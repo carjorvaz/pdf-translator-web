@@ -97,6 +97,9 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
   };
   const apiCalls = [];
   let failNextApi = false;
+  let apiDelayMs = 70;
+  let inFlightApi = 0;
+  let maxConcurrentApi = 0;
 
   const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1');
@@ -110,13 +113,20 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         res.writeHead(500, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
         return res.end('Simulated upstream 500');
       }
-      const chunks = [];
-      for await (const c of req) chunks.push(c);
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      apiCalls.push(body);
-      const user = body.messages.find((m) => m.role === 'user')?.content || '';
-      res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-      return res.end(JSON.stringify({ choices: [{ message: { content: `[EN] ${user}` }, finish_reason: 'stop' }] }));
+      inFlightApi++;
+      if (inFlightApi > maxConcurrentApi) maxConcurrentApi = inFlightApi;
+      try {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        apiCalls.push(body);
+        if (apiDelayMs > 0) await new Promise((r) => setTimeout(r, apiDelayMs));
+        const user = body.messages.find((m) => m.role === 'user')?.content || '';
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+        return res.end(JSON.stringify({ choices: [{ message: { content: `[EN] ${user}` }, finish_reason: 'stop' }] }));
+      } finally {
+        inFlightApi--;
+      }
     }
     if (fixtures[u.pathname]) {
       res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': fixtures[u.pathname].byteLength });
@@ -342,10 +352,24 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     assert.equal(digital.peekOff, true);
     assert.ok(digital.wIn > digital.w0 && digital.wReset === digital.w0, `zoom must grow and reset cleanly (${JSON.stringify(digital)})`);
     assert.ok(digital.blks.length >= 2, 'should separate columns');
+    assert.ok(maxConcurrentApi >= 2, `API blocks should execute concurrently in pool, observed maxConcurrent=${maxConcurrentApi}`);
     assert.ok(!digital.blks.some((b) => b.src.includes('MARGINHEAD')), 'rotated margin text must be dropped');
     assert.ok(digital.blks.some((b) => b.src.includes('entraînement')), 'hyphenated word must be joined');
     assert.equal(apiCalls.at(-1).thinking, undefined, '?api= must not leak DeepSeek thinking parameter');
     assert.deepEqual(apiCalls.at(-1).chat_template_kwargs, { enable_thinking: false });
+
+    // Overlay font selector switches prose blocks between sans and serif cleanly
+    const fonts = await evalJs(`(() => {
+      const sel = document.getElementById('fontPref');
+      sel.value = 'sans'; sel.dispatchEvent(new Event('change'));
+      const fSans = document.querySelector('#overlay .blk.prose')?.style.fontFamily || '';
+      sel.value = 'serif'; sel.dispatchEvent(new Event('change'));
+      const fSerif = document.querySelector('#overlay .blk.prose')?.style.fontFamily || '';
+      sel.value = 'auto'; sel.dispatchEvent(new Event('change'));
+      return { fSans, fSerif };
+    })()`);
+    assert.match(fonts.fSans, /Helvetica|Arial|sans-serif/i);
+    assert.match(fonts.fSerif, /Georgia|Times|serif/i);
 
     // Click block -> inspect popover (Original + Translation) -> Re-translate single block
     const callsBeforeRetr = apiCalls.length;

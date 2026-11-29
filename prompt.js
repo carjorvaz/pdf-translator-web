@@ -163,10 +163,19 @@ export function buildSystemPrompt({ sourceLang, targetLang, glossaryNote }) {
   return sys;
 }
 
+export function estimateMaxTokens(text) {
+  const len = String(text || '').trim().length;
+  return Math.min(768, Math.max(48, Math.ceil(len * 0.45) + 48));
+}
+
 export function buildTranslateGemmaMessages(text, { sourceLang, targetLang, glossaryNote }) {
   const src = langInfo(sourceLang === 'auto' ? 'fr' : sourceLang).tg;
   const dst = langInfo(targetLang).tg;
-  const body = glossaryNote ? `${text}\n\nTerminology: ${glossaryNote}` : text;
+  // Only append Terminology hints on multi-word prose (>= 36 chars); on short phrases TranslateGemma
+  // echoes the Terminology line verbatim (short exact hits already fast-path before reaching the LLM).
+  const body = glossaryNote && String(text || '').trim().length >= 36
+    ? `${text}\n\nTerminology: ${glossaryNote}`
+    : text;
   return [{ role: 'user', content: [{ type: 'text', source_lang_code: src, target_lang_code: dst, text: body }] }];
 }
 
@@ -180,10 +189,12 @@ export function isRefusal(text) {
   return REFUSAL_RE.test(t);
 }
 
-// Strip reasoning tags, outer quotes, meta-commentary; suppress pure refusals to ''.
+// Strip reasoning tags, echoed terminology notes, outer quotes, meta-commentary; suppress refusals.
 export function cleanOutput(raw) {
   let t = String(raw || '').trim();
   t = t.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<\/?think>/gi, '').trim();
+  t = t.replace(/\n+\s*Terminology\s*:[\s\S]*$/i, '').trim();
+  t = t.replace(/\*\*([^*\n]{1,60})\*\*/g, '$1').replace(/\*([^*\n]{1,40})\*/g, '$1');
   if (META_RE.test(t)) {
     const m = t.match(SALVAGE_RE);
     if (m) t = m[1].trim();

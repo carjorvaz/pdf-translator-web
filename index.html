@@ -149,6 +149,14 @@
       <label class="chk"><input type="checkbox" id="chkAuto"> Auto-translate on page turn</label>
       <label class="chk"><input type="checkbox" id="chkForceOcr"> Force OCR (ignore embedded PDF text)</label>
       <label class="field">
+        <span>Overlay font</span>
+        <select id="fontPref" aria-label="Overlay font">
+          <option value="auto">Auto (match original)</option>
+          <option value="serif">Book Serif</option>
+          <option value="sans">Clean Sans</option>
+        </select>
+      </label>
+      <label class="field">
         <span>Export layout</span>
         <select id="exportMode">
           <option value="overlay">In-place PDF (lossless original scans)</option>

@@ -1,9 +1,10 @@
-// Two clean translation providers with explicit phase events, cancellation, and stall recovery:
+// Two clean translation providers with live token streaming, concurrent API cancellation,
+// explicit phase events, and stall recovery:
 // 1. 'local': Browser WebGPU TranslateGemma-4B (Transformers.js v4 in a dedicated worker).
 // 2. 'api':   Generic OpenAI-compatible HTTP client (DeepSeek, OpenAI, OpenRouter, Ollama, Custom).
 import {
   LOCAL_MODEL, API_PRESETS, PROMPT_VERSION,
-  lookupGlossaryExact, glossaryNoteFor, buildSystemPrompt, cleanOutput,
+  lookupGlossaryExact, glossaryNoteFor, buildSystemPrompt, cleanOutput, estimateMaxTokens,
 } from './prompt.js';
 
 export { PROMPT_VERSION };
@@ -15,7 +16,7 @@ let workerReady = false;
 let seq = 0;
 let progressCb = null;
 let phaseCb = null;
-let activeFetchCtrl = null;
+const activeFetchCtrls = new Set();
 let stallTimer = null;
 const pending = new Map();
 
@@ -45,12 +46,31 @@ export function resetWorker(reason = 'worker reset') {
   pending.clear();
 }
 
-export function cancelActive(reason = 'Cancelled') {
-  if (activeFetchCtrl) {
-    activeFetchCtrl.abort();
-    activeFetchCtrl = null;
-  }
-  if (pending.size) resetWorker(reason);
+export function cancelActive(reason = 'Cancelled', { keepWorker = false } = {}) {
+  for (const ctrl of activeFetchCtrls) ctrl.abort();
+  activeFetchCtrls.clear();
+  if (!keepWorker && pending.size) resetWorker(reason);
+}
+
+// Bounded concurrent worker pool (used for 5x API concurrency, 1x local WebGPU).
+export async function runConcurrentPool(items, concurrency, workerFn, shouldStop = () => false) {
+  const limit = Math.max(1, Math.min(concurrency || 1, items.length || 1));
+  let cursor = 0;
+  let firstErr = null;
+  const runners = Array.from({ length: limit }, async () => {
+    while (cursor < items.length) {
+      if (firstErr || shouldStop()) return;
+      const idx = cursor++;
+      try {
+        await workerFn(items[idx], idx);
+      } catch (err) {
+        if (!firstErr) firstErr = err;
+        return;
+      }
+    }
+  });
+  await Promise.all(runners);
+  if (firstErr) throw firstErr;
 }
 
 function getWorker() {
@@ -68,6 +88,12 @@ function getWorker() {
         if (d.phase === 'ready') workerReady = true;
         bumpStallWatch();
         if (phaseCb) phaseCb(d);
+        return;
+      }
+      if (d.type === 'token') {
+        bumpStallWatch();
+        const p = pending.get(d.id);
+        if (p?.onToken) p.onToken(d.text);
         return;
       }
       if (d.type === 'fatal') {
@@ -93,7 +119,7 @@ export function providerCacheId(cfg) {
   return `api:${(cfg.endpoint || '').replace(/\/+$/, '')}:${cfg.model || ''}`;
 }
 
-async function translateApi(text, cfg, glossaryNote) {
+async function translateApi(text, cfg, glossaryNote, signal = null) {
   const endpoint = String(cfg.endpoint || '').trim().replace(/\/+$/, '');
   const model = String(cfg.model || '').trim();
   if (!endpoint || !model) throw new Error('Set API endpoint and model in Settings');
@@ -108,14 +134,19 @@ async function translateApi(text, cfg, glossaryNote) {
     model,
     messages: [{ role: 'system', content: sys }, { role: 'user', content: text }],
     temperature: 0,
-    max_tokens: 600,
+    max_tokens: estimateMaxTokens(text),
   };
   const mode = cfg.thinkingMode || preset.thinkingMode;
   if (mode === 'deepseek') body.thinking = { type: 'disabled' };
   else if (mode === 'chat_template') body.chat_template_kwargs = { enable_thinking: false };
 
   const ctrl = new AbortController();
-  activeFetchCtrl = ctrl;
+  const onExtAbort = () => ctrl.abort();
+  if (signal) {
+    if (signal.aborted) throw new Error('Cancelled');
+    signal.addEventListener('abort', onExtAbort, { once: true });
+  }
+  activeFetchCtrls.add(ctrl);
   let res;
   try {
     res = await fetch(`${endpoint}/chat/completions`, {
@@ -128,7 +159,8 @@ async function translateApi(text, cfg, glossaryNote) {
     if (e.name === 'AbortError') throw new Error('Cancelled');
     throw new Error(`API network/CORS error (${e.message})`);
   } finally {
-    if (activeFetchCtrl === ctrl) activeFetchCtrl = null;
+    activeFetchCtrls.delete(ctrl);
+    if (signal) signal.removeEventListener('abort', onExtAbort);
   }
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
@@ -138,12 +170,12 @@ async function translateApi(text, cfg, glossaryNote) {
   return cleanOutput(j?.choices?.[0]?.message?.content || '');
 }
 
-export async function translateText(text, cfg, glossary = []) {
+export async function translateText(text, cfg, glossary = [], { onToken = null, signal = null } = {}) {
   const exact = lookupGlossaryExact(text, glossary);
   if (exact !== null) return exact;
 
   const glossaryNote = glossaryNoteFor(text, glossary);
-  if (cfg.provider === 'api') return translateApi(text, cfg, glossaryNote);
+  if (cfg.provider === 'api') return translateApi(text, cfg, glossaryNote, signal);
 
   if (cfg.sourceLang === 'auto') {
     throw new Error('Select a specific Source language in Settings for local TranslateGemma');
@@ -151,7 +183,7 @@ export async function translateText(text, cfg, glossary = []) {
   const w = getWorker();
   return new Promise((resolve, reject) => {
     const id = ++seq;
-    pending.set(id, { resolve, reject });
+    pending.set(id, { resolve, reject, onToken });
     bumpStallWatch();
     w.postMessage({
       id,

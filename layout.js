@@ -1,7 +1,8 @@
-// Pure layout extraction & grouping in native top-left PDF points (zero A4 hardcoding).
+// Pure layout extraction & native typography measurement in top-left PDF points.
 // Handles both born-digital PDFs (pdf.js getTextContent) and full-page PP-OCRv6 scans.
 
 const URL_ONLY_RE = /^(?:https?:\/\/|www\.)\S+$/i;
+const SENTENCE_END_RE = /[.!?»"')\]…]$/;
 
 export function isNoiseText(text, score = 1) {
   if (score < 0.65) return true;
@@ -42,9 +43,14 @@ export function mulTransform(m1, m2) {
   ];
 }
 
-function median(nums) {
+function median(nums, fallback = 10) {
+  if (!nums.length) return fallback;
   const a = [...nums].sort((x, y) => x - y);
-  return a[a.length >> 1] || 10;
+  return a[a.length >> 1];
+}
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
 }
 
 function clampBox(b, pageW, pageH) {
@@ -55,14 +61,73 @@ function clampBox(b, pageW, pageH) {
   return { x, y, w: x1 - x, h: y1 - y };
 }
 
-function inferAlign(lines) {
+function inferAlign(lines, pageW) {
   if (lines.length < 2) return 'left';
   const centers = lines.map((l) => (l.x0 + l.x1) / 2);
   const lefts = lines.map((l) => l.x0);
+  const rights = lines.map((l) => l.x1);
   const h = median(lines.map((l) => l.h));
+  const bx0 = Math.min(...lefts);
+  const bx1 = Math.max(...rights);
+  const blockW = bx1 - bx0;
   const cSpread = Math.max(...centers) - Math.min(...centers);
   const lSpread = Math.max(...lefts) - Math.min(...lefts);
-  return cSpread < Math.max(10, h * 1.1) && cSpread < lSpread * 0.6 ? 'center' : 'left';
+  const rSpread = Math.max(...rights) - Math.min(...rights);
+
+  if (cSpread < Math.max(10, h * 1.1) && cSpread < lSpread * 0.6 && cSpread < rSpread * 0.6) {
+    return 'center';
+  }
+  if (rSpread <= Math.max(8, h * 0.8) && lSpread > rSpread * 2.2 && lSpread > h * 1.2) {
+    return 'right';
+  }
+  // Full-justified prose: >= 3 lines where non-last lines align cleanly on both left and right edges.
+  if (lines.length >= 3 && blockW >= pageW * 0.3) {
+    const firstIndented = lines[0].x0 - lines[1].x0 > h * 0.7;
+    const body = lines.slice(firstIndented ? 1 : 0, -1);
+    if (body.length >= 2) {
+      const bLefts = body.map((l) => l.x0);
+      const bRights = body.map((l) => l.x1);
+      const bLSpread = Math.max(...bLefts) - Math.min(...bLefts);
+      const bRSpread = Math.max(...bRights) - Math.min(...bRights);
+      if (bLSpread <= Math.max(8, blockW * 0.05) && bRSpread <= Math.max(10, blockW * 0.06)) {
+        return 'justify';
+      }
+    }
+  }
+  return 'left';
+}
+
+function inferIndent(lines, align, fontSize) {
+  if (lines.length < 2 || (align !== 'left' && align !== 'justify')) return 0;
+  const bodyLeft = median(lines.slice(1).map((l) => l.x0), lines[0].x0);
+  const diff = lines[0].x0 - bodyLeft;
+  if (diff >= fontSize * 0.7 && diff <= fontSize * 3.5) return +diff.toFixed(1);
+  return 0;
+}
+
+// Measure real inter-line pitch and calibrated optical fontSize from per-line boxes.
+export function measureTypography(lines, source) {
+  const rawH = median(lines.map((l) => l.h), 11);
+  const pitches = [];
+  for (let i = 1; i < lines.length; i++) {
+    const cy0 = (lines[i - 1].y0 + lines[i - 1].y1) / 2;
+    const cy1 = (lines[i].y0 + lines[i].y1) / 2;
+    const dy = cy1 - cy0;
+    if (dy >= rawH * 0.65 && dy <= rawH * 2.3) pitches.push(dy);
+  }
+  const pitch = pitches.length ? median(pitches, rawH * 1.25) : null;
+
+  let fontSize;
+  if (source === 'pdf') {
+    fontSize = rawH;
+  } else {
+    // PP-OCRv6 boxes include ~26-28% vertical padding around ascenders/descenders.
+    const est = rawH * 0.72;
+    fontSize = pitch ? clamp(est, pitch * 0.60, pitch * 0.80) : est;
+  }
+  fontSize = +clamp(fontSize, 6, 48).toFixed(2);
+  const lineHeight = pitch ? +clamp(pitch / fontSize, 1.12, 1.55).toFixed(2) : 1.22;
+  return { fontSize, lineHeight, pitch: pitch ? +pitch.toFixed(2) : +(fontSize * lineHeight).toFixed(2) };
 }
 
 function isShortHeading(text) {
@@ -73,14 +138,34 @@ function isShortHeading(text) {
   return letters.length >= 2 && upper / letters.length > 0.78;
 }
 
+function parseFontHints(fontName = '', style = null) {
+  const combined = `${fontName} ${style?.fontFamily || ''}`.toLowerCase();
+  const bold = /bold|black|heavy|demi|semibold|extrabold|medium/.test(combined);
+  const italic = /italic|oblique|slanted/.test(combined);
+  let family = 'serif';
+  if (/mono|courier|consolas|menlo|code/.test(combined)) family = 'mono';
+  else if (/sans|helv|arial|gothic|futura|avenir|inter|roboto|calibri|verdana|tahoma|trebuchet|frutiger|gill/.test(combined)) family = 'sans';
+  else if (/serif|times|garamond|georgia|palatino|baskerville|caslon|cambria|minion/.test(combined)) family = 'serif';
+  return { family, bold, italic };
+}
+
+function majority(vals, fallback) {
+  if (!vals.length) return fallback;
+  const counts = new Map();
+  for (const v of vals) counts.set(v, (counts.get(v) || 0) + 1);
+  let best = fallback, bestN = -1;
+  for (const [k, n] of counts) {
+    if (n > bestN) { best = k; bestN = n; }
+  }
+  return best;
+}
+
 function sortReadingOrder(lines, pageW) {
-  // Detect clear two-column split (lines separated cleanly across page midpoint).
   const mid = pageW / 2;
   const leftOnly = lines.filter((l) => l.x1 <= mid + 8);
   const rightOnly = lines.filter((l) => l.x0 >= mid - 8);
   const spanning = lines.filter((l) => l.x1 > mid + 8 && l.x0 < mid - 8);
   if (leftOnly.length >= 3 && rightOnly.length >= 3 && spanning.length <= lines.length * 0.35) {
-    // Keep spanning headers/footers in vertical bands; order left column before right within bands.
     const byY = (a, b) => a.y0 - b.y0 || a.x0 - b.x0;
     const spanSorted = [...spanning].sort(byY);
     const leftSorted = [...leftOnly].sort(byY);
@@ -98,7 +183,7 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor }) {
 
   for (const l of ordered) {
     if (l.standalone) {
-      blocks.push({ lines: [l], standalone: true, dark: !!l.dark });
+      blocks.push({ lines: [l], gaps: [], chars: l.text.length, standalone: true, dark: !!l.dark });
       continue;
     }
     let target = null;
@@ -111,23 +196,54 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor }) {
       const minH = Math.min(l.h, last.h);
       const gap = l.y0 - last.y1;
       if (gap < -refH * 0.4 || gap > refH * maxGapFactor) continue;
-      if (refH / Math.max(1, minH) > 1.38) continue;
-      // Same column check: require horizontal overlap.
+      if (refH / Math.max(1, minH) > 1.28) continue;
+
       const bx0 = Math.min(...b.lines.map((x) => x.x0));
       const bx1 = Math.max(...b.lines.map((x) => x.x1));
+      const bW = bx1 - bx0;
       if (l.x1 < bx0 || l.x0 > bx1) continue;
+
       const firstCenter = (first.x0 + first.x1) / 2;
       const curCenter = (l.x0 + l.x1) / 2;
-      const leftAligned = Math.abs(l.x0 - first.x0) < Math.max(20, refH * 2.4);
-      const indentFollow = b.lines.length === 1 && first.x0 > l.x0 && (first.x0 - l.x0) < refH * 3.8 && Math.abs(l.x1 - first.x1) < Math.max(36, refH * 4.5);
-      const centered = Math.abs(curCenter - firstCenter) < Math.max(16, refH * 1.8);
-      if (leftAligned || indentFollow || centered) {
+      const centered = Math.abs(curCenter - firstCenter) < Math.max(16, refH * 1.8) &&
+        Math.abs(l.x0 - first.x0) > refH * 0.8;
+
+      // Paragraph & subheading break detection: keep subheadings distinct and avoid 2,800-char monoliths.
+      if (b.lines.length === 1 && (first.x1 - first.x0) < pageW * 0.62 && gap > refH * 0.55) continue;
+      if (b.lines.length >= 2) {
+        const normalGap = b.gaps.length ? median(b.gaps, refH * 0.25) : refH * 0.25;
+        // 1. Clear vertical paragraph spacing above normal line leading.
+        if (gap > Math.max(refH * 0.55, normalGap + refH * 0.42)) continue;
+        // 2. Previous line ended a paragraph (short line ending with punctuation).
+        const prevShort = bW > refH * 10 && (bx1 - last.x1) > Math.max(refH * 2.5, bW * 0.16);
+        if (!centered && prevShort && SENTENCE_END_RE.test(last.text.trim())) continue;
+        // 3. New paragraph first-line indent (common in French book typesetting).
+        const bodyLeft = median(b.lines.slice(1).map((x) => x.x0), bx0);
+        const isNewIndent = !centered && (l.x0 - bodyLeft) >= refH * 0.75 && (l.x0 - bodyLeft) <= refH * 3.8;
+        if (isNewIndent && SENTENCE_END_RE.test(last.text.trim())) continue;
+        // 4. Soft length cap (~850-1050 chars) so huge un-indented walls split at sentence bounds.
+        if (b.chars >= 850 && SENTENCE_END_RE.test(last.text.trim())) continue;
+        if (b.chars >= 1100) continue;
+      }
+
+      const leftAligned = Math.abs(l.x0 - first.x0) < Math.max(20, refH * 2.4) ||
+        Math.abs(l.x0 - bx0) < Math.max(16, refH * 1.8);
+      const indentFollow = b.lines.length === 1 && first.x0 > l.x0 && (first.x0 - l.x0) < refH * 3.8 &&
+        Math.abs(l.x1 - first.x1) < Math.max(36, refH * 4.5);
+      const centerAligned = Math.abs(curCenter - firstCenter) < Math.max(16, refH * 1.8);
+      if (leftAligned || indentFollow || centerAligned) {
         target = b;
         break;
       }
     }
-    if (target) target.lines.push(l);
-    else blocks.push({ lines: [l], standalone: false, dark: false });
+    if (target) {
+      const prev = target.lines.at(-1);
+      target.gaps.push(Math.max(0, l.y0 - prev.y1));
+      target.lines.push(l);
+      target.chars += l.text.length + 1;
+    } else {
+      blocks.push({ lines: [l], gaps: [], chars: l.text.length, standalone: false, dark: false });
+    }
   }
 
   return blocks.map((b, idx) => {
@@ -136,41 +252,58 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor }) {
     const y0 = Math.min(...ls.map((l) => l.y0));
     const x1 = Math.max(...ls.map((l) => l.x1));
     const y1 = Math.max(...ls.map((l) => l.y1));
-    const size = median(ls.map((l) => l.h));
+    const { fontSize, lineHeight, pitch } = measureTypography(ls, source);
     const pad = b.standalone ? 3 : 2;
     const text = dehyphenate(ls.map((l) => l.text));
+    const align = b.standalone ? 'center' : inferAlign(ls, pageW);
+    const indent = b.standalone ? 0 : inferIndent(ls, align, fontSize);
+    const family = b.standalone
+      ? 'sans'
+      : majority(ls.map((l) => l.family).filter(Boolean), 'serif');
+    const bold = b.standalone || isShortHeading(text)
+      ? true
+      : majority(ls.map((l) => l.bold).filter((v) => typeof v === 'boolean'), false);
+    const italic = majority(ls.map((l) => l.italic).filter((v) => typeof v === 'boolean'), false);
+
     return {
       id: idx,
       kind: b.standalone ? 'label' : 'prose',
       text,
       box: clampBox({ x: x0 - pad, y: y0 - pad, w: (x1 - x0) + pad * 2, h: (y1 - y0) + pad * 2 }, pageW, pageH),
-      size,
-      align: b.standalone ? 'center' : inferAlign(ls),
+      lines: ls.map((l) => ({ x: +l.x0.toFixed(1), y: +l.y0.toFixed(1), w: +(l.x1 - l.x0).toFixed(1), h: +l.h.toFixed(1) })),
+      size: fontSize,
+      lineHeight,
+      pitch,
+      align,
+      indent,
+      family,
+      bold,
+      italic,
       source,
     };
   }).filter((b) => !isNoiseText(b.text));
 }
 
-// Digital PDF text extraction using real item widths and baseline grouping.
+// Digital PDF text extraction using real item widths, baseline grouping, and PDF font styles.
 export function extractDigitalBlocks(textContent, viewport) {
   const pageW = viewport.width;
   const pageH = viewport.height;
   const scale = viewport.scale || 1;
+  const styles = textContent?.styles || {};
   const spans = [];
 
   for (const it of textContent?.items || []) {
     if (!it.str || !it.str.trim()) continue;
     const tx = mulTransform(viewport.transform, it.transform);
-    // Drop rotated/vertical text (e.g. 90-deg running heads).
     if (Math.abs(tx[1]) > Math.abs(tx[0]) * 0.5) continue;
     const h = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 10;
     const w = (typeof it.width === 'number' && it.width > 0)
       ? it.width * scale
       : Math.max(h * 0.5, it.str.length * h * 0.52);
-    spans.push({ str: it.str, x0: tx[4], x1: tx[4] + w, by: tx[5], h });
+    const hints = parseFontHints(it.fontName, styles[it.fontName]);
+    spans.push({ str: it.str, x0: tx[4], x1: tx[4] + w, by: tx[5], h, ...hints });
   }
 
-  // Group spans by baseline (tx[5]), never baseline - h (prevents outlier-h collisions).
   spans.sort((a, b) => a.by - b.by || a.x0 - b.x0);
   const rawLines = [];
   for (const s of spans) {
@@ -185,7 +318,6 @@ export function extractDigitalBlocks(textContent, viewport) {
     else rawLines.push({ by: s.by, refH: s.h, spans: [s] });
   }
 
-  // Split multi-column lines and join spans honoring actual horizontal gaps.
   const lines = [];
   for (const rl of rawLines) {
     rl.spans.sort((a, b) => a.x0 - b.x0);
@@ -214,7 +346,13 @@ export function extractDigitalBlocks(textContent, viewport) {
       const h = Math.min(medH, pageH * 0.15);
       const y0 = rl.by - h * 0.88;
       const y1 = rl.by + h * 0.22;
-      lines.push({ text, x0, y0, x1, y1, h, standalone: isShortHeading(text) && x1 - x0 < pageW * 0.45 });
+      lines.push({
+        text, x0, y0, x1, y1, h,
+        family: majority(seg.map((s) => s.family), 'serif'),
+        bold: majority(seg.map((s) => s.bold), false),
+        italic: majority(seg.map((s) => s.italic), false),
+        standalone: isShortHeading(text) && x1 - x0 < pageW * 0.45,
+      });
     }
   }
 

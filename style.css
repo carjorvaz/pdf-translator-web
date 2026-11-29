@@ -448,22 +448,32 @@ kbd { background: var(--panel); border: 1px solid var(--border-hi); border-radiu
 .blk {
   position: absolute;
   overflow: hidden;
-  border-radius: 2px;
+  border-radius: 1px;
   cursor: pointer;
+  overflow-wrap: break-word;
 }
 .blk:hover { outline: 1.5px solid rgba(79, 142, 247, 0.85); }
 .blk.prose {
   font-family: Georgia, "Times New Roman", serif;
-  padding: 2px 5px;
+  padding: 1px 3px;
+}
+.blk.prose.justified {
+  hyphens: auto;
+  -webkit-hyphens: auto;
 }
 .blk.label {
   white-space: nowrap;
   font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
   font-weight: 700;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.015em;
   display: flex;
   align-items: center;
   justify-content: center;
+}
+.blk.streaming::after {
+  content: "▍";
+  opacity: 0.45;
+  margin-left: 1px;
 }
 
 /* Popover & Shortcuts Dialog */
