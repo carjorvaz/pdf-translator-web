@@ -2,6 +2,7 @@
 // streams stay untouched). Mirrors native font family, bold/italic, calibrated size/lineHeight,
 // alignment (left/center/right/justify), first-line indent, and sampled bg/ink colors.
 import { PDFDocument, StandardFonts, rgb } from './vendor/pdf-lib.esm.min.js';
+import { computeSafeSlack, coordinateTierSizes } from './layout.js';
 
 const WINANSI_EXTRA = new Set([
   0x20AC, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
@@ -114,19 +115,64 @@ function drawJustifiedLine(page, line, { x, y, width, size, font, color }) {
   }
 }
 
+function fitProseForPdf(b, font, maxH) {
+  const pad = 2;
+  const innerW = Math.max(12, b.box.w - pad * 2);
+  const lh = Math.max(1.1, Math.min(1.55, b.lineHeight || 1.24));
+  const indent = b.indent && b.indent > 0 && b.indent < innerW * 0.3 ? b.indent : 0;
+  let size = Math.max(5.5, Math.min(28, b.size || 10.5));
+  let lines = [];
+  for (; size > 5.5; size -= 0.4) {
+    lines = wrapLines(b.tr, font, size, innerW, indent);
+    if (lines.length * size * lh <= maxH - pad + 1) break;
+  }
+  if (!lines.length) lines = wrapLines(b.tr, font, size, innerW, indent);
+  return { size, lines, lh, indent, innerW, pad };
+}
+
 function drawBlockOverlays(page, blocks, { ox, oy, pageH, fonts, fontPref = 'auto' }) {
   const translated = (blocks || []).filter((b) => b.tr && b.tr.trim());
   if (!translated.length) return;
 
-  // Phase 1: draw all background covers first so adjacent text never gets covered.
+  // Compute safe vertical slack + coordinated tier sizes matching DOM overlay parity.
+  const slack = computeSafeSlack(blocks, pageH);
+  const fittedById = new Map();
+  const layouts = new Map();
+  for (const b of translated) {
+    if (b.kind !== 'prose') continue;
+    const font = pickFont(fonts, b, fontPref);
+    const maxH = b.box.h + (slack.get(b.id) || 0);
+    const fit = fitProseForPdf(b, font, maxH);
+    fittedById.set(b.id, fit.size);
+    layouts.set(b.id, { font, maxH, fit });
+  }
+  const coordinated = coordinateTierSizes(translated, fittedById, 0.82);
+  for (const b of translated) {
+    if (b.kind !== 'prose') continue;
+    const entry = layouts.get(b.id);
+    const target = coordinated.get(b.id);
+    if (entry && target !== undefined && Math.abs(target - entry.fit.size) > 0.05) {
+      const { pad, innerW, lh, indent } = entry.fit;
+      const lines = wrapLines(b.tr, entry.font, target, innerW, indent);
+      entry.fit = { size: target, lines, lh, indent, innerW, pad };
+    }
+  }
+
+  // Phase 1: draw all background covers first (expanding height only if prose used safe slack).
   for (const b of translated) {
     const x = ox + b.box.x;
     const yTop = oy + pageH - b.box.y;
     const bg = toRgb(b.bg?.bg, [252, 251, 248]);
-    page.drawRectangle({ x, y: yTop - b.box.h, width: b.box.w, height: b.box.h, color: bg });
+    let coverH = b.box.h;
+    const entry = layouts.get(b.id);
+    if (entry) {
+      const neededH = entry.fit.lines.length * entry.fit.size * entry.fit.lh + entry.fit.pad * 2;
+      if (neededH > b.box.h) coverH = Math.min(entry.maxH, neededH);
+    }
+    page.drawRectangle({ x, y: yTop - coverH, width: b.box.w, height: coverH, color: bg });
   }
 
-  // Phase 2: draw fitted vector text on top honoring original typography.
+  // Phase 2: draw fitted vector text on top honoring harmonized page typography.
   for (const b of translated) {
     const x = ox + b.box.x;
     const w = b.box.w;
@@ -135,9 +181,9 @@ function drawBlockOverlays(page, blocks, { ox, oy, pageH, fonts, fontPref = 'aut
     const fg = toRgb(b.bg?.fg, [22, 22, 24]);
     const text = winAnsi(b.tr);
     if (!text) continue;
-    const font = pickFont(fonts, b, fontPref);
 
     if (b.kind === 'label') {
+      const font = pickFont(fonts, b, fontPref);
       let size = Math.max(5.5, Math.min((b.size || 10) * 1.0, h * 0.72));
       while (size > 5 && font.widthOfTextAtSize(text, size) > w - 4) size -= 0.4;
       const tw = font.widthOfTextAtSize(text, size);
@@ -149,17 +195,8 @@ function drawBlockOverlays(page, blocks, { ox, oy, pageH, fonts, fontPref = 'aut
         color: fg,
       });
     } else {
-      const pad = 2;
-      const innerW = Math.max(12, w - pad * 2);
-      const lh = Math.max(1.1, Math.min(1.55, b.lineHeight || 1.24));
-      const indent = b.indent && b.indent > 0 && b.indent < innerW * 0.3 ? b.indent : 0;
-      let size = Math.max(5.5, Math.min(28, b.size || 10.5));
-      let lines = [];
-      for (; size > 5.5; size -= 0.4) {
-        lines = wrapLines(text, font, size, innerW, indent);
-        if (lines.length * size * lh <= h - pad + 1) break;
-      }
-      if (!lines.length) lines = wrapLines(text, font, size, innerW, indent);
+      const { font, fit } = layouts.get(b.id);
+      const { size, lines, lh, indent, innerW, pad } = fit;
       let y = yTop - pad - size * 0.86;
       for (let idx = 0; idx < lines.length; idx++) {
         const line = lines[idx];

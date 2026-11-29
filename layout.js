@@ -1,4 +1,4 @@
-// Pure layout extraction & native typography measurement in top-left PDF points.
+// Pure layout extraction & page-level typographic harmonization in top-left PDF points.
 // Handles both born-digital PDFs (pdf.js getTextContent) and full-page PP-OCRv6 scans.
 
 const URL_ONLY_RE = /^(?:https?:\/\/|www\.)\S+$/i;
@@ -47,6 +47,18 @@ function median(nums, fallback = 10) {
   if (!nums.length) return fallback;
   const a = [...nums].sort((x, y) => x - y);
   return a[a.length >> 1];
+}
+
+function weightedMedian(pairs, fallback = 10) {
+  if (!pairs.length) return fallback;
+  const sorted = [...pairs].sort((a, b) => a.v - b.v);
+  const totalW = sorted.reduce((s, p) => s + p.w, 0);
+  let acc = 0;
+  for (const p of sorted) {
+    acc += p.w;
+    if (acc >= totalW / 2) return p.v;
+  }
+  return sorted.at(-1).v;
 }
 
 function clamp(v, lo, hi) {
@@ -115,19 +127,127 @@ export function measureTypography(lines, source) {
     const dy = cy1 - cy0;
     if (dy >= rawH * 0.65 && dy <= rawH * 2.3) pitches.push(dy);
   }
-  const pitch = pitches.length ? median(pitches, rawH * 1.25) : null;
+  const hasPitch = pitches.length > 0;
+  const pitch = hasPitch ? median(pitches, rawH * 1.25) : null;
 
   let fontSize;
   if (source === 'pdf') {
     fontSize = rawH;
+  } else if (hasPitch) {
+    // In scanned books, inter-line pitch is far steadier than OCR single-line y1-y0 jitter;
+    // anchor optical fontSize cleanly around 0.73 * pitch (bounded by rawH).
+    fontSize = clamp(rawH * 0.74, pitch * 0.68, pitch * 0.78);
   } else {
-    // PP-OCRv6 boxes include ~26-28% vertical padding around ascenders/descenders.
-    const est = rawH * 0.72;
-    fontSize = pitch ? clamp(est, pitch * 0.60, pitch * 0.80) : est;
+    fontSize = rawH * 0.74;
   }
   fontSize = +clamp(fontSize, 6, 48).toFixed(2);
-  const lineHeight = pitch ? +clamp(pitch / fontSize, 1.12, 1.55).toFixed(2) : 1.22;
-  return { fontSize, lineHeight, pitch: pitch ? +pitch.toFixed(2) : +(fontSize * lineHeight).toFixed(2) };
+  const lineHeight = hasPitch ? +clamp(pitch / fontSize, 1.15, 1.48).toFixed(2) : 1.24;
+  return {
+    fontSize,
+    lineHeight,
+    pitch: hasPitch ? +pitch.toFixed(2) : +(fontSize * lineHeight).toFixed(2),
+    hasPitch,
+  };
+}
+
+// Snap same-size prose blocks on a page into uniform typographic tiers so OCR box jitter
+// and single-line vs multi-line blocks never render at distracting mismatched font sizes.
+export function harmonizeTiers(blocks) {
+  const prose = (blocks || []).filter((b) => b.kind === 'prose');
+  if (!prose.length) return blocks;
+
+  // Sort by stable size metric (multi-line pitch-derived size first, then size) to form clean clusters.
+  const entries = prose.map((b) => ({
+    b,
+    metric: b.hasPitch && b.source === 'ocr' ? b.pitch * 0.73 : b.size,
+    weight: Math.max(1, b.lines?.length || 1),
+  })).sort((a, b) => a.metric - b.metric);
+
+  const tiers = [];
+  for (const e of entries) {
+    let hit = null;
+    for (const t of tiers) {
+      if (Math.abs(e.metric - t.anchor) / Math.max(1, t.anchor) <= 0.20) {
+        hit = t;
+        break;
+      }
+    }
+    if (hit) {
+      hit.items.push(e);
+      hit.anchor = weightedMedian(hit.items.map((x) => ({ v: x.metric, w: x.weight })), hit.anchor);
+    } else {
+      tiers.push({ anchor: e.metric, items: [e] });
+    }
+  }
+
+  tiers.forEach((t, tierId) => {
+    const multi = t.items.filter((x) => x.b.hasPitch);
+    const refItems = multi.length ? multi : t.items;
+    const canonSize = +weightedMedian(refItems.map((x) => ({ v: x.b.size, w: x.weight })), t.anchor).toFixed(2);
+    const canonLh = +weightedMedian(refItems.map((x) => ({ v: x.b.lineHeight, w: x.weight })), 1.28).toFixed(2);
+    const canonPitch = +(canonSize * canonLh).toFixed(2);
+    for (const { b } of t.items) {
+      b.tier = tierId;
+      b.size = canonSize;
+      b.lineHeight = canonLh;
+      b.pitch = canonPitch;
+    }
+  });
+  return blocks;
+}
+
+// Compute safe empty vertical slack immediately below each prose block so slightly longer
+// translations can breathe before shrinking font size (without ever colliding with blocks below).
+export function computeSafeSlack(blocks, pageH) {
+  const slack = new Map();
+  const list = blocks || [];
+  for (const b of list) {
+    if (b.kind !== 'prose' || b.bg?.confident === false) {
+      slack.set(b.id, 0);
+      continue;
+    }
+    const bottom = b.box.y + b.box.h;
+    let nextTop = pageH - 18;
+    for (const o of list) {
+      if (o.id === b.id) continue;
+      const horizOverlap = o.box.x < b.box.x + b.box.w && o.box.x + o.box.w > b.box.x;
+      if (horizOverlap && o.box.y >= bottom - 1 && o.box.y < nextTop) {
+        nextTop = o.box.y;
+      }
+    }
+    const gapBelow = nextTop - bottom;
+    const maxBreath = (b.size || 10.5) * (b.lineHeight || 1.3) * 0.95;
+    slack.set(b.id, gapBelow > 5 ? +Math.max(0, Math.min(gapBelow - 4, maxBreath)).toFixed(2) : 0);
+  }
+  return slack;
+}
+
+// Compute coordinated per-tier target sizes from individually fitted block sizes.
+// Harmonizes modest sibling shrinks down to a sensible floor (82% of canonical tier size)
+// while keeping extreme cramped outliers isolated so they never crush the whole page.
+export function coordinateTierSizes(blocks, fittedById, minRatio = 0.82) {
+  const byTier = new Map();
+  for (const b of blocks || []) {
+    if (b.kind !== 'prose' || typeof b.tier !== 'number') continue;
+    if (!fittedById.has(b.id)) continue;
+    let arr = byTier.get(b.tier);
+    if (!arr) { arr = []; byTier.set(b.tier, arr); }
+    arr.push(b);
+  }
+
+  const out = new Map(fittedById);
+  for (const arr of byTier.values()) {
+    if (arr.length < 2) continue;
+    const canon = arr[0].size || 10.5;
+    const floor = +(canon * minRatio).toFixed(2);
+    const inBand = arr.map((b) => fittedById.get(b.id)).filter((s) => s >= floor);
+    const tierSize = inBand.length ? Math.min(...inBand) : floor;
+    for (const b of arr) {
+      const own = fittedById.get(b.id);
+      if (own >= floor) out.set(b.id, Math.min(own, tierSize));
+    }
+  }
+  return out;
 }
 
 function isShortHeading(text) {
@@ -192,16 +312,23 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor }) {
       if (b.standalone) continue;
       const last = b.lines.at(-1);
       const first = b.lines[0];
-      const refH = Math.max(l.h, last.h);
-      const minH = Math.min(l.h, last.h);
+      const blockMedH = median(b.lines.map((x) => x.h), last.h);
+      const refH = Math.max(l.h, blockMedH);
+      const minH = Math.min(l.h, blockMedH);
       const gap = l.y0 - last.y1;
       if (gap < -refH * 0.4 || gap > refH * maxGapFactor) continue;
-      if (refH / Math.max(1, minH) > 1.28) continue;
 
       const bx0 = Math.min(...b.lines.map((x) => x.x0));
       const bx1 = Math.max(...b.lines.map((x) => x.x1));
       const bW = bx1 - bx0;
       if (l.x1 < bx0 || l.x0 > bx1) continue;
+
+      // Compare against block median height (not single outlier line) and allow shorter lowercase
+      // closing lines (e.g. "plus loin et beaucoup plus vite.") to stay attached to their paragraph.
+      const normalGap = b.gaps.length ? median(b.gaps, refH * 0.25) : refH * 0.25;
+      const flushLeftCont = Math.abs(l.x0 - bx0) < refH * 1.2 && gap <= normalGap + 4;
+      const maxHeightRatio = (flushLeftCont && l.h < blockMedH) ? 1.52 : 1.30;
+      if (refH / Math.max(1, minH) > maxHeightRatio) continue;
 
       const firstCenter = (first.x0 + first.x1) / 2;
       const curCenter = (l.x0 + l.x1) / 2;
@@ -211,17 +338,12 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor }) {
       // Paragraph & subheading break detection: keep subheadings distinct and avoid 2,800-char monoliths.
       if (b.lines.length === 1 && (first.x1 - first.x0) < pageW * 0.62 && gap > refH * 0.55) continue;
       if (b.lines.length >= 2) {
-        const normalGap = b.gaps.length ? median(b.gaps, refH * 0.25) : refH * 0.25;
-        // 1. Clear vertical paragraph spacing above normal line leading.
         if (gap > Math.max(refH * 0.55, normalGap + refH * 0.42)) continue;
-        // 2. Previous line ended a paragraph (short line ending with punctuation).
         const prevShort = bW > refH * 10 && (bx1 - last.x1) > Math.max(refH * 2.5, bW * 0.16);
         if (!centered && prevShort && SENTENCE_END_RE.test(last.text.trim())) continue;
-        // 3. New paragraph first-line indent (common in French book typesetting).
         const bodyLeft = median(b.lines.slice(1).map((x) => x.x0), bx0);
         const isNewIndent = !centered && (l.x0 - bodyLeft) >= refH * 0.75 && (l.x0 - bodyLeft) <= refH * 3.8;
         if (isNewIndent && SENTENCE_END_RE.test(last.text.trim())) continue;
-        // 4. Soft length cap (~850-1050 chars) so huge un-indented walls split at sentence bounds.
         if (b.chars >= 850 && SENTENCE_END_RE.test(last.text.trim())) continue;
         if (b.chars >= 1100) continue;
       }
@@ -246,13 +368,13 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor }) {
     }
   }
 
-  return blocks.map((b, idx) => {
+  const out = blocks.map((b, idx) => {
     const ls = b.lines;
     const x0 = Math.min(...ls.map((l) => l.x0));
     const y0 = Math.min(...ls.map((l) => l.y0));
     const x1 = Math.max(...ls.map((l) => l.x1));
     const y1 = Math.max(...ls.map((l) => l.y1));
-    const { fontSize, lineHeight, pitch } = measureTypography(ls, source);
+    const { fontSize, lineHeight, pitch, hasPitch } = measureTypography(ls, source);
     const pad = b.standalone ? 3 : 2;
     const text = dehyphenate(ls.map((l) => l.text));
     const align = b.standalone ? 'center' : inferAlign(ls, pageW);
@@ -274,6 +396,7 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor }) {
       size: fontSize,
       lineHeight,
       pitch,
+      hasPitch,
       align,
       indent,
       family,
@@ -282,6 +405,8 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor }) {
       source,
     };
   }).filter((b) => !isNoiseText(b.text));
+
+  return harmonizeTiers(out);
 }
 
 // Digital PDF text extraction using real item widths, baseline grouping, and PDF font styles.
