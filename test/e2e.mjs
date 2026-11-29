@@ -96,6 +96,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     '/fixtures/scan.pdf': null,
   };
   const apiCalls = [];
+  let failNextApi = false;
 
   const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1');
@@ -103,6 +104,11 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       if (req.method === 'OPTIONS') {
         res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'POST,OPTIONS' });
         return res.end();
+      }
+      if (failNextApi) {
+        failNextApi = false;
+        res.writeHead(500, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
+        return res.end('Simulated upstream 500');
       }
       const chunks = [];
       for await (const c of req) chunks.push(c);
@@ -213,7 +219,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         pageErrors.push(`EXCEPTION: ${d.params.exceptionDetails.text} ${d.params.exceptionDetails.exception?.description || ''}`);
       } else if (d.method === 'Log.entryAdded' && d.params.entry.level === 'error') {
         const txt = d.params.entry.text || '';
-        if (!txt.includes('onnxruntime')) pageErrors.push(`LOG: ${txt}`);
+        if (!txt.includes('onnxruntime') && !txt.includes('status of 500')) pageErrors.push(`LOG: ${txt}`);
       }
     };
     const evalJs = async (expr) => {
@@ -275,7 +281,15 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     const letterUploadPath = path.join(userDataDir, 'upload-letter.pdf');
     fs.writeFileSync(letterUploadPath, fixtures['/fixtures/letter.pdf']);
     await cdp('Page.navigate', { url: `${base}/?source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock` });
-    await waitFor(`document.getElementById('file')?.disabled === false && (document.getElementById('srcLang')?.options?.length || 0) > 0`);
+    await waitFor(`document.getElementById('bootOverlay')?.hidden === true && document.getElementById('file')?.disabled === false && (document.getElementById('srcLang')?.options?.length || 0) > 0`);
+    assert.equal(await evalJs(`document.getElementById('cfgPill').textContent`), 'FR→EN · Custom API');
+
+    // Slide-over Settings drawer opens and closes via Esc
+    await evalJs(`document.getElementById('btnSettings').click()`);
+    await waitFor(`document.getElementById('drawer')?.hidden === false`);
+    await evalJs(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await waitFor(`document.getElementById('drawer')?.hidden === true`);
+
     const rootDoc = await cdp('DOM.getDocument');
     const fileInput = await cdp('DOM.querySelector', { nodeId: rootDoc.root.nodeId, selector: '#file' });
     await cdp('DOM.setFileInputFiles', { nodeId: fileInput.nodeId, files: [letterUploadPath] });
@@ -292,18 +306,34 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       const peekOn = document.getElementById('overlay').classList.contains('peeking');
       window.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space', key: ' ', bubbles: true }));
       const peekOff = !document.getElementById('overlay').classList.contains('peeking');
-      return { ratio: +(c.width / c.height).toFixed(3), outlineHidden: document.getElementById('btnOutline').hidden, blks, peekOn, peekOff };
+      const w0 = parseFloat(c.style.width);
+      document.getElementById('btnZoomIn').click();
+      const wIn = parseFloat(c.style.width);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '0', bubbles: true }));
+      const wReset = parseFloat(c.style.width);
+      return { ratio: +(c.width / c.height).toFixed(3), outlineHidden: document.getElementById('btnOutline').hidden, blks, peekOn, peekOff, w0, wIn, wReset };
     })()`);
 
     assert.ok(Math.abs(digital.ratio - 612 / 792) < 0.01, `expected Letter ratio 0.773, got ${digital.ratio}`);
     assert.equal(digital.outlineHidden, true);
     assert.equal(digital.peekOn, true);
     assert.equal(digital.peekOff, true);
+    assert.ok(digital.wIn > digital.w0 && digital.wReset === digital.w0, `zoom must grow and reset cleanly (${JSON.stringify(digital)})`);
     assert.ok(digital.blks.length >= 2, 'should separate columns');
     assert.ok(!digital.blks.some((b) => b.src.includes('MARGINHEAD')), 'rotated margin text must be dropped');
     assert.ok(digital.blks.some((b) => b.src.includes('entraînement')), 'hyphenated word must be joined');
     assert.equal(apiCalls.at(-1).thinking, undefined, '?api= must not leak DeepSeek thinking parameter');
     assert.deepEqual(apiCalls.at(-1).chat_template_kwargs, { enable_thinking: false });
+
+    // Click block -> inspect popover (Original + Translation) -> Re-translate single block
+    const callsBeforeRetr = apiCalls.length;
+    await evalJs(`document.querySelector('#overlay .blk').click()`);
+    await waitFor(`document.getElementById('popover')?.hidden === false`);
+    const pop = await evalJs(`({ src: document.getElementById('popSrc').textContent, tr: document.getElementById('popTr').textContent })`);
+    assert.ok(pop.src.length > 0 && pop.tr.startsWith('[EN] '), `popover must display original and translation: ${JSON.stringify(pop)}`);
+    await evalJs(`document.getElementById('btnRetranslate').click()`);
+    await waitFor(`document.getElementById('status')?.textContent.includes('Re-translated') && !document.getElementById('btnTranslate').disabled`);
+    assert.equal(apiCalls.length, callsBeforeRetr + 1, 'Re-translate block should make exactly 1 API call');
 
     await evalJs(`document.getElementById('btnExport').click()`);
     await waitFor(`window.__lastExportB64 !== null`);
@@ -363,14 +393,36 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     await waitFor(`document.getElementById('status')?.textContent.includes('Page 2 / 2')`);
     assert.equal(await evalJs(`document.getElementById('pageInput').value`), '2', 'reopening PDF without ?page= must resume meta.lastPage');
 
+    // --- 4. Actionable error banner on HTTP 500 + Retry recovery ---
+    failNextApi = true;
+    await evalJs(`document.getElementById('btnTranslate').click()`);
+    await waitFor(`document.getElementById('noticeBar')?.hidden === false && document.getElementById('noticeBar').classList.contains('error') && !document.getElementById('btnTranslate').disabled`);
+    assert.match(await evalJs(`document.getElementById('noticeText').textContent`), /HTTP 500/);
+    await evalJs(`document.querySelector('#noticeActions button.primary').click()`);
+    await waitFor(`document.getElementById('noticeBar')?.hidden === true && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
+
+    // --- 5. First-time local WebGPU download notice -> 1-click switch to API ---
+    await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/letter.pdf` });
+    await waitFor(`document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`);
+    await evalJs(`document.getElementById('btnTranslate').click()`);
+    await waitFor(`document.getElementById('noticeBar')?.hidden === false`);
+    const noticeBtns = await evalJs(`[...document.querySelectorAll('#noticeActions button')].map((b) => b.textContent)`);
+    assert.ok(noticeBtns.some((t) => t.includes('Use API key') || t.includes('Open API Settings')), `expected API switch CTA in notice, got ${JSON.stringify(noticeBtns)}`);
+    await evalJs(`[...document.querySelectorAll('#noticeActions button')].find((b) => b.textContent.includes('API')).click()`);
+    await waitFor(`document.getElementById('drawer')?.hidden === false && document.getElementById('providerSel').value === 'api'`);
+
     assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
   } finally {
     if (ws) ws.close();
     const exited = new Promise((r) => child.once('exit', r));
     child.kill('SIGTERM');
     await Promise.race([exited, new Promise((r) => setTimeout(r, 2000))]);
+    if (child.exitCode === null) {
+      child.kill('SIGKILL');
+      await Promise.race([exited, new Promise((r) => setTimeout(r, 1000))]);
+    }
     server.closeAllConnections?.();
     server.close();
-    fs.rmSync(userDataDir, { recursive: true, force: true });
+    try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 }); } catch {}
   }
 });

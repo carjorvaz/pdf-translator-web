@@ -8,119 +8,213 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header id="topbar">
-  <div class="brand">
-    <strong>PDF Translator</strong>
-    <span class="tag">static · private · in-browser</span>
+
+<div id="bootOverlay" role="status" aria-live="polite">
+  <div class="boot-card">
+    <span class="spinner lg"></span>
+    <strong>Loading PDF Translator…</strong>
+    <span class="hint">Initializing in-browser PDF reader</span>
   </div>
-  <div class="controls">
+</div>
+
+<header id="topbar">
+  <div class="bar-left">
+    <strong class="brand-title">PDF Translator</strong>
+    <span id="docTitle" class="doc-title" hidden></span>
     <label class="btn file-btn">Open PDF<input type="file" id="file" accept="application/pdf" disabled></label>
-    <div class="nav-group">
+    <button id="btnOutline" class="icon-btn" title="Document outline" hidden>Outline</button>
+  </div>
+
+  <div id="readerControls" class="bar-center" hidden>
+    <div class="seg-group" role="group" aria-label="Page navigation">
       <button id="prev" title="Previous page (Left arrow)" disabled>‹</button>
       <input id="pageInput" type="number" min="1" value="1" aria-label="Page number" disabled>
       <span id="pageTotal">/ –</span>
       <button id="next" title="Next page (Right arrow)" disabled>›</button>
     </div>
-    <button id="btnOutline" title="Document outline" hidden>Outline</button>
-    <div class="lang-group">
-      <select id="srcLang" aria-label="Source language"></select>
-      <span class="muted">→</span>
-      <select id="dstLang" aria-label="Target language"></select>
+    <div class="seg-group" role="group" aria-label="Zoom controls">
+      <button id="btnZoomOut" title="Zoom out (-)">−</button>
+      <select id="zoomSel" aria-label="Zoom mode">
+        <option value="fit-width" selected>Fit width</option>
+        <option value="fit-page">Fit page</option>
+        <option value="0.75">75%</option>
+        <option value="1">100%</option>
+        <option value="1.25">125%</option>
+        <option value="1.5">150%</option>
+        <option value="2">200%</option>
+      </select>
+      <button id="btnZoomIn" title="Zoom in (+)">+</button>
     </div>
-    <button id="btnTranslate" class="primary" disabled>Translate</button>
-    <button id="btnView" title="Switch between in-place and side-by-side" disabled>Side-by-side</button>
-    <button id="btnPeek" title="Hold Space or press here to peek at original" disabled>Peek</button>
-    <button id="btnExport" disabled>Export PDF</button>
-    <button id="btnSettings" aria-expanded="false">Settings</button>
   </div>
-  <span id="status">Loading app…</span>
+
+  <div class="bar-right">
+    <span id="status" class="status-pill" aria-live="polite">Loading app…</span>
+    <button id="btnTranslate" class="primary" title="Translate current page (T)" disabled hidden>Translate</button>
+    <button id="btnView" title="Toggle side-by-side view (S)" disabled hidden>Side-by-side</button>
+    <button id="btnPeek" title="Hold Space or press here to peek at original" disabled hidden>Peek</button>
+    <button id="btnExport" title="Export lossless PDF" disabled hidden>Export</button>
+    <button id="btnSettings" aria-expanded="false" title="Settings, languages, glossary &amp; batch">
+      <span>Settings</span>
+      <span id="cfgPill" class="cfg-pill">FR→EN · WebGPU</span>
+    </button>
+    <button id="btnHelp" class="icon-btn" title="Keyboard shortcuts (?)">?</button>
+  </div>
+  <div id="progressTrack" hidden><div id="progressFill"></div></div>
 </header>
 
-<section id="drawer" hidden>
-  <div class="drawer-grid">
-    <fieldset class="panel">
-      <legend>Provider</legend>
-      <div class="row">
-        <select id="providerSel" aria-label="Translation provider">
-          <option value="local">Local Browser WebGPU (TranslateGemma 4B · Free)</option>
-          <option value="api">OpenAI-Compatible API (BYOK / Local Server)</option>
-        </select>
-      </div>
-      <div id="localNote" class="hint">
-        Runs 100% locally in WebGPU (~3.1 GB one-time download, cached in browser).
-        <span class="probe">No WebGPU or want one-click cloud translation without API keys? <a id="probeLink" href="mailto:carlos@carjorvaz.com?subject=PDF%20Translator%20hosted%20access">Request hosted access</a>.</span>
-      </div>
-      <div id="apiConfig" hidden>
-        <div class="row">
-          <select id="presetSel" aria-label="API preset"></select>
-          <input id="apiKey" type="password" placeholder="API key (session only)" autocomplete="off">
-        </div>
-        <div class="row">
-          <input id="apiEndpoint" type="url" placeholder="https://api.deepseek.com/v1">
-          <input id="apiModel" type="text" placeholder="Model name">
-        </div>
-        <div class="hint">
-          Keys stay in <code>sessionStorage</code> only.
-          <span class="probe">Prefer no API keys? <a href="mailto:carlos@carjorvaz.com?subject=PDF%20Translator%20hosted%20access">Register interest for hosted access</a>.</span>
-        </div>
-      </div>
-    </fieldset>
+<div id="activityBar" hidden role="status" aria-live="polite">
+  <span class="spinner"></span>
+  <span id="activityText">Working…</span>
+  <span id="activityTime" class="muted"></span>
+  <button id="btnCancelActive" class="small danger">Cancel</button>
+</div>
 
-    <fieldset class="panel">
-      <legend>Reader &amp; Batch</legend>
-      <div class="row">
-        <label class="chk"><input type="checkbox" id="chkAuto"> Auto-translate on page turn</label>
-        <label class="chk"><input type="checkbox" id="chkForceOcr"> Force OCR (ignore PDF text)</label>
-      </div>
-      <div class="row">
-        <label>Export
-          <select id="exportMode">
-            <option value="overlay">In-place PDF (lossless)</option>
-            <option value="spread">Side-by-side Spread PDF</option>
-          </select>
+<div id="noticeBar" hidden role="alert">
+  <div id="noticeText" class="notice-text"></div>
+  <div id="noticeActions" class="notice-actions"></div>
+</div>
+
+<div id="drawerBackdrop" hidden></div>
+<aside id="drawer" aria-label="Settings, Glossary and Batch" hidden>
+  <div class="drawer-head">
+    <strong>Settings &amp; Tools</strong>
+    <button id="btnCloseDrawer" class="small" title="Close (Esc)">✕</button>
+  </div>
+  <div class="drawer-body">
+    <section class="card">
+      <h3>Languages</h3>
+      <div class="lang-row">
+        <label class="field">
+          <span>Source</span>
+          <select id="srcLang" aria-label="Source language"></select>
+        </label>
+        <span class="lang-arrow">→</span>
+        <label class="field">
+          <span>Target</span>
+          <select id="dstLang" aria-label="Target language"></select>
         </label>
       </div>
-      <div class="row">
-        <span>Batch</span>
-        <input id="batchFrom" type="number" min="1" value="1" aria-label="Batch start page">
-        <span class="muted">→</span>
-        <input id="batchTo" type="number" min="1" value="1" aria-label="Batch end page">
-        <button id="btnBatch" disabled>Run batch</button>
-        <button id="btnCancel" disabled>Cancel</button>
-      </div>
-      <div id="batchInfo" class="hint"></div>
-    </fieldset>
+    </section>
 
-    <fieldset class="panel">
-      <legend>Glossary <span id="glossaryCount" class="muted">(0 terms)</span></legend>
-      <textarea id="glossaryText" rows="4" placeholder="source = target (one per line, accent-insensitive)"></textarea>
+    <section class="card">
+      <h3>Translation Provider</h3>
+      <select id="providerSel" aria-label="Translation provider">
+        <option value="local">Local Browser WebGPU (TranslateGemma 4B · Free)</option>
+        <option value="api">OpenAI-Compatible API (BYOK / Local Server)</option>
+      </select>
+      <div id="localNote" class="hint">
+        Runs 100% locally in WebGPU (~3.0 GB one-time download, cached in browser; needs ≥ 6 GB free disk).
+        <span class="probe">No WebGPU or want one-click cloud translation without API keys? <a id="probeLink" href="mailto:carlos@carjorvaz.com?subject=PDF%20Translator%20hosted%20access">Request hosted access</a>.</span>
+      </div>
+      <form id="apiConfig" class="stack" autocomplete="off" hidden>
+        <label class="field">
+          <span>Preset</span>
+          <select id="presetSel" aria-label="API preset"></select>
+        </label>
+        <label class="field">
+          <span>API Key <em class="muted">(sessionStorage only)</em></span>
+          <input id="apiKey" type="password" placeholder="sk-..." autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Endpoint</span>
+          <input id="apiEndpoint" type="url" placeholder="https://api.deepseek.com/v1">
+        </label>
+        <label class="field">
+          <span>Model</span>
+          <input id="apiModel" type="text" placeholder="deepseek-v4-flash">
+        </label>
+        <div class="hint">
+          Keys never leave this browser tab.
+          <span class="probe">Prefer no API keys? <a href="mailto:carlos@carjorvaz.com?subject=PDF%20Translator%20hosted%20access">Register interest for hosted access</a>.</span>
+        </div>
+      </form>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h3>Glossary</h3>
+        <span id="glossaryCount" class="badge">0 terms</span>
+      </div>
+      <textarea id="glossaryText" rows="5" placeholder="source = target (one per line, accent-insensitive)"></textarea>
       <div class="row">
         <label class="btn small">Load .txt<input type="file" id="glossaryFile" accept=".txt,text/plain"></label>
         <button id="btnClearGlossary" class="small">Clear</button>
         <span class="hint">Saved per document in IndexedDB.</span>
       </div>
-    </fieldset>
+    </section>
+
+    <section class="card">
+      <h3>Reader, Batch &amp; Export</h3>
+      <label class="chk"><input type="checkbox" id="chkAuto"> Auto-translate on page turn</label>
+      <label class="chk"><input type="checkbox" id="chkForceOcr"> Force OCR (ignore embedded PDF text)</label>
+      <label class="field">
+        <span>Export layout</span>
+        <select id="exportMode">
+          <option value="overlay">In-place PDF (lossless original scans)</option>
+          <option value="spread">Side-by-side Spread PDF (lossless)</option>
+        </select>
+      </label>
+      <div class="batch-box">
+        <div class="row">
+          <span class="muted">Batch pages</span>
+          <input id="batchFrom" type="number" min="1" value="1" aria-label="Batch start page">
+          <span class="muted">→</span>
+          <input id="batchTo" type="number" min="1" value="1" aria-label="Batch end page">
+        </div>
+        <div class="row">
+          <button id="btnBatch" class="primary small" disabled>Run batch</button>
+          <button id="btnCancel" class="small" disabled>Cancel batch</button>
+        </div>
+        <div id="batchInfo" class="hint"></div>
+      </div>
+    </section>
   </div>
-</section>
+</aside>
 
 <div id="workspace">
   <aside id="outlinePane" hidden>
     <div class="outline-head">
       <strong>Outline</strong>
-      <button id="btnCloseOutline" class="small">×</button>
+      <button id="btnCloseOutline" class="small">✕</button>
     </div>
     <ul id="outlineList"></ul>
   </aside>
+
   <main id="viewer">
-    <div id="empty">
-      <p>Drop a PDF anywhere or click <strong>Open PDF</strong>.</p>
-      <p class="hint">Works on born-digital PDFs and raw image scans (auto-OCR via PP-OCRv6). Hold <kbd>Space</kbd> to peek at the original page.</p>
-    </div>
+    <section id="empty">
+      <div id="dropZone" class="drop-zone" role="button" tabindex="0">
+        <div class="drop-icon" aria-hidden="true">📄</div>
+        <h1>Read &amp; translate any PDF in your browser</h1>
+        <p class="lead">Everything runs locally on your device — your files are never uploaded to any server.</p>
+        <div class="drop-cta">
+          <button id="btnWelcomeOpen" type="button" class="primary lg">Choose a PDF</button>
+          <span class="hint">or drag &amp; drop a file anywhere on this page</span>
+        </div>
+      </div>
+
+      <div class="mode-cards">
+        <button id="pickLocal" type="button" class="mode-card active">
+          <strong>Local Browser (WebGPU)</strong>
+          <span>Free &amp; 100% private. Uses TranslateGemma 4B (~3.0 GB one-time cache).</span>
+        </button>
+        <button id="pickApi" type="button" class="mode-card">
+          <strong>API Key / Local Server (Fast)</strong>
+          <span>DeepSeek, OpenAI, OpenRouter, or Ollama. 0 GB disk, translates in seconds.</span>
+        </button>
+      </div>
+
+      <p class="welcome-foot">
+        Works on born-digital PDFs &amp; raw image scans (auto PP-OCRv6) · Hold <kbd>Space</kbd> to peek at original · Press <kbd>?</kbd> for shortcuts
+      </p>
+    </section>
+
     <div id="stageWrap" hidden>
       <div id="origPane" class="page-pane" hidden>
+        <div class="pane-tag">Original</div>
         <canvas id="origPage"></canvas>
       </div>
       <div id="transPane" class="page-pane">
+        <div id="transTag" class="pane-tag" hidden>Translated</div>
         <canvas id="page"></canvas>
         <div id="overlay"></div>
       </div>
@@ -129,12 +223,33 @@
 </div>
 
 <div id="popover" hidden>
-  <div class="pop-label">Original</div>
-  <div id="popSrc" class="pop-src"></div>
-  <div class="pop-actions">
-    <button id="btnRetranslate" class="small">Re-translate</button>
-    <button id="btnClosePop" class="small">Close</button>
+  <div class="pop-head">
+    <span class="pop-label">Original</span>
+    <button id="btnClosePop" class="small">✕</button>
   </div>
+  <div id="popSrc" class="pop-text"></div>
+  <div class="pop-label">Translation</div>
+  <div id="popTr" class="pop-text pop-tr"></div>
+  <div class="pop-actions">
+    <button id="btnCopyPop" class="small">Copy</button>
+    <button id="btnRetranslate" class="small primary">Re-translate block</button>
+  </div>
+</div>
+
+<div id="helpModal" hidden role="dialog" aria-label="Keyboard shortcuts">
+  <div class="pop-head">
+    <strong>Keyboard Shortcuts</strong>
+    <button id="btnCloseHelp" class="small">✕</button>
+  </div>
+  <dl class="shortcuts">
+    <div><dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Previous / next page</dd></div>
+    <div><dt><kbd>Space</kbd></dt><dd>Hold to peek at untouched original</dd></div>
+    <div><dt><kbd>T</kbd></dt><dd>Translate current page</dd></div>
+    <div><dt><kbd>S</kbd></dt><dd>Toggle side-by-side view</dd></div>
+    <div><dt><kbd>G</kbd> or <kbd>/</kbd></dt><dd>Jump to page number</dd></div>
+    <div><dt><kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd></dt><dd>Zoom in / out / fit width</dd></div>
+    <div><dt><kbd>Esc</kbd></dt><dd>Close drawer, popover, or dialog</dd></div>
+  </dl>
 </div>
 
 <script type="module" src="app.js"></script>

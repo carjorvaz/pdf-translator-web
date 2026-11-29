@@ -170,7 +170,7 @@ export function buildTranslateGemmaMessages(text, { sourceLang, targetLang, glos
   return [{ role: 'user', content: [{ type: 'text', source_lang_code: src, target_lang_code: dst, text: body }] }];
 }
 
-const REFUSAL_RE = /^(?:i'?m sorry|i cannot|i can'?t|i am unable|sorry[,! ]|unfortunately[, ]|please provide|no (?:translatable )?text|cannot (?:translate|provide)|the (?:provided |given )?text (?:seems|appears|does not|doesn'?t|is not)|this (?:appears|seems) to be (?:garbled|unreadable|nonsense|not )|it (?:appears|seems) (?:that |to be )?(?:garbled|unreadable|not ))/i;
+const REFUSAL_RE = /^(?:i'?m sorry|i cannot|i can'?t|i am unable|sorry[,! ]|unfortunately[, ]|please provide|no (?:translatable )?text|cannot (?:translate|provide)|the (?:provided |given )?text (?:seems|appears|does not|doesn'?t|is not)|this (?:appears|seems) to be (?:a )?(?:garbled|unreadable|nonsens(?:e|ical)|meaningless|gibberish|not )|it (?:appears|seems) (?:that |to be )?(?:a )?(?:garbled|unreadable|nonsens(?:e|ical)|meaningless|gibberish|not ))/i;
 const SALVAGE_RE = /(?:the translation is|translation is|translation:|here(?:'s| is) the translation)\s*:?\s*([\s\S]+)/i;
 const META_RE = /^(?:this appears to be|assuming the intended|note:|the text (?:seems|appears)|it seems)/i;
 
@@ -199,6 +199,8 @@ export function cleanOutput(raw) {
 // Aggregate parallel model-shard download progress monotonically across files.
 export function aggregateShardProgress(shards, ev, prevPct = 0) {
   if (!ev || typeof ev !== 'object') return null;
+  let prevTotal = 0;
+  for (const s of shards.values()) prevTotal += s.total;
   if (ev.status === 'done' && ev.file) {
     const cur = shards.get(ev.file);
     if (cur) cur.loaded = cur.total;
@@ -210,6 +212,8 @@ export function aggregateShardProgress(shards, ev, prevPct = 0) {
   let loaded = 0, total = 0;
   for (const s of shards.values()) { loaded += s.loaded; total += s.total; }
   if (total <= 0) return null;
-  const pct = Math.max(prevPct, Math.min(100, Math.round((100 * loaded) / total)));
+  const rawPct = Math.min(100, Math.round((100 * loaded) / total));
+  // Reset monotonic floor when a huge weight shard joins after small config/tokenizer files finished.
+  const pct = prevTotal > 0 && total >= prevTotal * 4 ? rawPct : Math.max(prevPct, rawPct);
   return { pct, loaded, total };
 }

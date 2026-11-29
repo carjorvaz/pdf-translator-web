@@ -116,6 +116,7 @@ test('pre-LLM noise and post-LLM refusal guards suppress garbage without overwri
   assert.equal(isNoiseText('Bonjour le monde', 0.95), false);
 
   assert.equal(cleanOutput("I'm sorry, but '=[8' doesn't appear to be French."), '');
+  assert.equal(cleanOutput("This appears to be a nonsensical phrase. There's no clear meaning in the original French."), '');
   assert.equal(cleanOutput('I cannot provide a translation for garbled symbols.'), '');
   assert.equal(cleanOutput('<think>reasoning here</think> NONE'), '');
   assert.equal(isRefusal('NONE'), true);
@@ -227,8 +228,14 @@ test('non-destructive pdf-lib export preserves non-A4 Letter geometry, tiny over
   assert.equal(spreadSize.height, 792);
 });
 
-test('parallel model shard progress aggregates monotonically across interleaved files', () => {
+test('parallel model shard progress aggregates monotonically and resets after tiny metadata files', () => {
   const shards = new Map();
+  // Small tokenizer finishes at 100% first; large weight shards must reset floor instead of staying stuck at 100%
+  const tok = aggregateShardProgress(shards, { status: 'progress', file: 'tokenizer.json', loaded: 30, total: 30 }, 0);
+  assert.equal(tok.pct, 100);
+  const firstShard = aggregateShardProgress(shards, { status: 'progress', file: 'model_q4.onnx_data', loaded: 100, total: 2000 }, tok.pct);
+  assert.ok(firstShard.pct < 20, `expected progress to reset when 2GB shard joins after tokenizer, got ${firstShard.pct}%`);
+
   const events = [
     { status: 'progress', file: 'model_q4.onnx_data', loaded: 500, total: 2000 },
     { status: 'progress', file: 'model_q4.onnx_data_1', loaded: 100, total: 1000 },
@@ -237,7 +244,7 @@ test('parallel model shard progress aggregates monotonically across interleaved 
     { status: 'done', file: 'model_q4.onnx_data_1' },
     { status: 'done', file: 'model_q4.onnx_data' },
   ];
-  let prev = 0;
+  let prev = firstShard.pct;
   for (const ev of events) {
     const res = aggregateShardProgress(shards, ev, prev);
     assert.ok(res && res.pct >= prev, `progress must never move backward (${res?.pct} < ${prev})`);

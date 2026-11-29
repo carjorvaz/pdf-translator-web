@@ -9,11 +9,11 @@ Your PDF files never leave your browser.
 
 - **Unified Digital + Scan Pipeline**: Automatically extracts clean text via vendored `pdf.js` on digital PDFs (real item widths, baseline grouping, column-aware de-hyphenation) and switches automatically to full-page **PP-OCRv6** (48 Latin languages + CJK/Japanese, WebGPU/WASM) on image-only scans—or whenever **Force OCR** is enabled.
 - **Two Clean Translation Providers**:
-  - **Local Browser (WebGPU, Free, Private)**: `TranslateGemma-4B` (q4) via Transformers.js v4 in a dedicated Web Worker (~3.1 GB one-time download, cached in browser).
+  - **Local Browser (WebGPU, Free, Private)**: `TranslateGemma-4B` (`q4` weights / FP32 activations) via Transformers.js v4 in a dedicated Web Worker (~3.0 GB one-time download, cached in browser, with inline download confirmation, live phase/progress bar, single-click Cancel, and 120 s stall recovery).
   - **OpenAI-Compatible API (BYOK / Local Server)**: One generic client with presets for DeepSeek V4 Flash (`thinking` disabled automatically), OpenAI, OpenRouter, Local / Ollama, and Custom endpoints. API keys are kept in `sessionStorage` only.
 - **Reader-First UX**:
   - In-place overlay with perimeter-sampled background colors (dark figure bars stay dark with light text; tinted/gray panels match their background; photos fall back to clean light cards).
-  - **Side-by-side** view toggle, **Hold `Space`** (or press **Peek**) to reveal the untouched original page, hover/click any block to inspect source text or re-translate it, PDF outline sidebar, and automatic IndexedDB cache restore.
+  - **Zoom controls** (`Fit width`, `Fit page`, `75%–200%`), **Side-by-side** view toggle (`S`), **Hold `Space`** (or press **Peek**) to reveal the untouched original page, click any block to inspect Original + Translation / Copy / Re-translate, slide-over Settings/Glossary/Batch drawer, keyboard shortcuts (`?`, `←`/`→`, `T`, `S`, `G`/`/`, `+`/`-`/`0`, `Esc`), PDF outline sidebar, and automatic IndexedDB cache restore.
   - Per-document optional **Glossary** (`source = target` lines, NFD accent-insensitive matching): instant 0 ms fast-path for short labels and conditional terminology injection for prose.
 - **Lossless Non-Destructive PDF Export**:
   - Draws background-sampled vector plates and translated text directly onto the original PDF via vendored `pdf-lib` (`PDFDocument.load`), preserving native page sizes and original compressed scan images with near-zero size overhead (~0.6 s for a 500-page book).

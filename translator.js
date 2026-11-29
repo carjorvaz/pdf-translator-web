@@ -1,4 +1,4 @@
-// Two clean translation providers:
+// Two clean translation providers with explicit phase events, cancellation, and stall recovery:
 // 1. 'local': Browser WebGPU TranslateGemma-4B (Transformers.js v4 in a dedicated worker).
 // 2. 'api':   Generic OpenAI-compatible HTTP client (DeepSeek, OpenAI, OpenRouter, Ollama, Custom).
 import {
@@ -8,28 +8,76 @@ import {
 
 export { PROMPT_VERSION };
 
+const STALL_TIMEOUT_MS = 120000;
+
 let worker = null;
+let workerReady = false;
 let seq = 0;
 let progressCb = null;
+let phaseCb = null;
+let activeFetchCtrl = null;
+let stallTimer = null;
 const pending = new Map();
 
 export function onProgress(fn) { progressCb = fn; }
+export function onPhase(fn) { phaseCb = fn; }
+export function isLocalWorkerReady() { return workerReady && !!worker; }
+
+function clearStallWatch() {
+  if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+}
+
+function bumpStallWatch() {
+  clearStallWatch();
+  if (!pending.size) return;
+  stallTimer = setTimeout(() => {
+    resetWorker(
+      'Local model stalled for 120 s (low disk space can evict browser cache, or WebGPU shader compile timed out). Retry or switch to an API provider in Settings (0 GB disk).'
+    );
+  }, STALL_TIMEOUT_MS);
+}
 
 export function resetWorker(reason = 'worker reset') {
+  clearStallWatch();
+  workerReady = false;
   if (worker) { worker.terminate(); worker = null; }
   for (const p of pending.values()) p.reject(new Error(reason));
   pending.clear();
 }
 
+export function cancelActive(reason = 'Cancelled') {
+  if (activeFetchCtrl) {
+    activeFetchCtrl.abort();
+    activeFetchCtrl = null;
+  }
+  if (pending.size) resetWorker(reason);
+}
+
 function getWorker() {
   if (!worker) {
+    workerReady = false;
     worker = new Worker(new URL('./workers/translate.worker.js', import.meta.url), { type: 'module' });
     worker.onmessage = (e) => {
       const d = e.data;
-      if (d.type === 'progress') { if (progressCb) progressCb(d.p); return; }
+      if (d.type === 'progress') {
+        bumpStallWatch();
+        if (progressCb) progressCb(d.p);
+        return;
+      }
+      if (d.type === 'phase') {
+        if (d.phase === 'ready') workerReady = true;
+        bumpStallWatch();
+        if (phaseCb) phaseCb(d);
+        return;
+      }
+      if (d.type === 'fatal') {
+        resetWorker(d.error || 'WebGPU translation worker failed');
+        return;
+      }
       const p = pending.get(d.id);
       if (!p) return;
       pending.delete(d.id);
+      if (!pending.size) clearStallWatch();
       if (d.error) p.reject(new Error(d.error));
       else p.resolve(d.text);
     };
@@ -66,15 +114,21 @@ async function translateApi(text, cfg, glossaryNote) {
   if (mode === 'deepseek') body.thinking = { type: 'disabled' };
   else if (mode === 'chat_template') body.chat_template_kwargs = { enable_thinking: false };
 
+  const ctrl = new AbortController();
+  activeFetchCtrl = ctrl;
   let res;
   try {
     res = await fetch(`${endpoint}/chat/completions`, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
+      signal: ctrl.signal,
     });
   } catch (e) {
+    if (e.name === 'AbortError') throw new Error('Cancelled');
     throw new Error(`API network/CORS error (${e.message})`);
+  } finally {
+    if (activeFetchCtrl === ctrl) activeFetchCtrl = null;
   }
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
@@ -92,12 +146,13 @@ export async function translateText(text, cfg, glossary = []) {
   if (cfg.provider === 'api') return translateApi(text, cfg, glossaryNote);
 
   if (cfg.sourceLang === 'auto') {
-    throw new Error('Select a specific Source language for local TranslateGemma');
+    throw new Error('Select a specific Source language in Settings for local TranslateGemma');
   }
   const w = getWorker();
   return new Promise((resolve, reject) => {
     const id = ++seq;
     pending.set(id, { resolve, reject });
+    bumpStallWatch();
     w.postMessage({
       id,
       text,
