@@ -488,11 +488,20 @@ async function doExport() {
   }
 }
 
+function invalidateTranslations(refresh = true) {
+  pageState.clear();
+  if (refresh && doc) showPage(pageNo, { allowAuto: false });
+  else {
+    $('overlay').innerHTML = '';
+    updateChrome();
+  }
+}
+
 function bindEvents() {
   $('file').addEventListener('change', async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    try { await loadPdfBytes(await f.arrayBuffer(), f.name, 1); }
+    try { await loadPdfBytes(await f.arrayBuffer(), f.name); }
     catch (err) { setStatus(`Load failed: ${err.message}`); }
   });
 
@@ -501,7 +510,7 @@ function bindEvents() {
     e.preventDefault();
     const f = e.dataTransfer?.files?.[0];
     if (f && f.name.toLowerCase().endsWith('.pdf')) {
-      try { await loadPdfBytes(await f.arrayBuffer(), f.name, 1); }
+      try { await loadPdfBytes(await f.arrayBuffer(), f.name); }
       catch (err) { setStatus(`Load failed: ${err.message}`); }
     }
   });
@@ -554,26 +563,31 @@ function bindEvents() {
     if (e.code === 'Space') setPeek(false);
   });
 
-  $('srcLang').onchange = (e) => { cfg.sourceLang = e.target.value; showPage(pageNo, { allowAuto: false }); };
-  $('dstLang').onchange = (e) => { cfg.targetLang = e.target.value; showPage(pageNo, { allowAuto: false }); };
+  $('srcLang').onchange = (e) => { cfg.sourceLang = e.target.value; invalidateTranslations(); };
+  $('dstLang').onchange = (e) => { cfg.targetLang = e.target.value; invalidateTranslations(); };
   $('providerSel').onchange = (e) => {
     cfg.provider = e.target.value;
     if (cfg.provider !== 'local') resetWorker();
     syncSettingsUI();
-    showPage(pageNo, { allowAuto: false });
+    invalidateTranslations();
   };
   $('presetSel').onchange = (e) => {
     cfg.preset = e.target.value;
     const p = API_PRESETS[cfg.preset];
-    if (p && cfg.preset !== 'custom') {
-      cfg.endpoint = p.endpoint;
-      cfg.model = p.model;
+    if (p) {
       cfg.thinkingMode = p.thinkingMode;
+      if (cfg.preset !== 'custom') {
+        cfg.endpoint = p.endpoint;
+        cfg.model = p.model;
+      }
     }
     syncSettingsUI();
+    invalidateTranslations();
   };
-  $('apiEndpoint').oninput = (e) => { cfg.endpoint = e.target.value.trim(); };
-  $('apiModel').oninput = (e) => { cfg.model = e.target.value.trim(); };
+  $('apiEndpoint').oninput = (e) => { cfg.endpoint = e.target.value.trim(); invalidateTranslations(false); };
+  $('apiEndpoint').onchange = () => { if (doc) showPage(pageNo, { allowAuto: false }); };
+  $('apiModel').oninput = (e) => { cfg.model = e.target.value.trim(); invalidateTranslations(false); };
+  $('apiModel').onchange = () => { if (doc) showPage(pageNo, { allowAuto: false }); };
   $('apiKey').oninput = (e) => {
     cfg.apiKey = e.target.value;
     try { sessionStorage.setItem('pdf-translator:api-key', cfg.apiKey); } catch {}
@@ -581,15 +595,15 @@ function bindEvents() {
   $('chkAuto').onchange = (e) => { cfg.autoTranslate = e.target.checked; };
   $('chkForceOcr').onchange = async (e) => {
     cfg.forceOcr = e.target.checked;
-    pageState.clear();
     await saveDocMetaNow();
-    showPage(pageNo, { allowAuto: false });
+    invalidateTranslations();
   };
 
   $('glossaryText').oninput = async (e) => {
     glossaryRaw = e.target.value;
     glossaryEntries = parseGlossary(glossaryRaw);
     $('glossaryCount').textContent = `(${glossaryEntries.length} terms)`;
+    invalidateTranslations(false);
     await saveDocMetaNow();
   };
   $('glossaryFile').onchange = async (e) => {
@@ -599,6 +613,7 @@ function bindEvents() {
     glossaryEntries = parseGlossary(glossaryRaw);
     syncSettingsUI();
     await saveDocMetaNow();
+    invalidateTranslations();
     setStatus(`Loaded ${glossaryEntries.length} glossary terms`);
   };
   $('btnClearGlossary').onclick = async () => {
@@ -606,6 +621,7 @@ function bindEvents() {
     glossaryEntries = [];
     syncSettingsUI();
     await saveDocMetaNow();
+    invalidateTranslations();
   };
 
   $('btnBatch').onclick = () => runBatch();
@@ -656,6 +672,7 @@ function bindEvents() {
     cfg.provider = 'api';
     cfg.preset = 'custom';
     cfg.endpoint = params.get('api');
+    cfg.thinkingMode = API_PRESETS.custom.thinkingMode;
     if (params.get('model')) cfg.model = params.get('model');
   }
   syncSettingsUI();
@@ -663,7 +680,7 @@ function bindEvents() {
   updateChrome();
 
   const pdfUrl = params.get('pdf');
-  const start = Number(params.get('page') || 1) || 1;
+  const start = params.get('page') ? (Number(params.get('page')) || null) : null;
   if (pdfUrl) {
     try {
       setStatus('Fetching PDF…');
