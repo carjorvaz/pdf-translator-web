@@ -17,61 +17,62 @@
   </div>
 </div>
 
-<header id="topbar">
-  <div class="bar-left">
-    <strong class="brand-title">PDF Translator</strong>
-    <span id="docTitle" class="doc-title" hidden></span>
-    <label class="btn file-btn">Open PDF<input type="file" id="file" accept="application/pdf" disabled></label>
-    <button id="btnOutline" class="icon-btn" title="Document outline" hidden>Outline</button>
-  </div>
-
-  <div id="readerControls" class="bar-center" hidden>
-    <div class="seg-group" role="group" aria-label="Page navigation">
-      <button id="prev" title="Previous page (Left arrow)" disabled>‹</button>
-      <input id="pageInput" type="number" min="1" value="1" aria-label="Page number" disabled>
-      <span id="pageTotal">/ –</span>
-      <button id="next" title="Next page (Right arrow)" disabled>›</button>
+<div id="chromeTop">
+  <header id="topbar">
+    <div class="bar-left">
+      <strong class="brand-title">PDF Translator</strong>
+      <span id="docTitle" class="doc-title" hidden></span>
+      <label class="btn file-btn">Open PDF<input type="file" id="file" accept="application/pdf" disabled></label>
+      <button id="btnOutline" class="icon-btn" title="Document outline" hidden>Outline</button>
     </div>
-    <div class="seg-group" role="group" aria-label="Zoom controls">
-      <button id="btnZoomOut" title="Zoom out (-)">−</button>
-      <select id="zoomSel" aria-label="Zoom mode">
-        <option value="fit-width" selected>Fit width</option>
-        <option value="fit-page">Fit page</option>
-        <option value="0.75">75%</option>
-        <option value="1">100%</option>
-        <option value="1.25">125%</option>
-        <option value="1.5">150%</option>
-        <option value="2">200%</option>
-      </select>
-      <button id="btnZoomIn" title="Zoom in (+)">+</button>
+
+    <div id="readerControls" class="bar-center" hidden>
+      <div class="seg-group" role="group" aria-label="Page navigation">
+        <button id="prev" title="Previous page (Left arrow)" disabled>‹</button>
+        <input id="pageInput" type="number" min="1" value="1" aria-label="Page number" disabled>
+        <span id="pageTotal">/ –</span>
+        <button id="next" title="Next page (Right arrow)" disabled>›</button>
+      </div>
+      <div class="seg-group" role="group" aria-label="Zoom controls">
+        <button id="btnZoomOut" title="Zoom out (-)">−</button>
+        <select id="zoomSel" aria-label="Zoom mode">
+          <option value="fit-width" selected>Fit width</option>
+          <option value="fit-page">Fit page</option>
+          <option value="0.75">75%</option>
+          <option value="1">100%</option>
+          <option value="1.25">125%</option>
+          <option value="1.5">150%</option>
+          <option value="2">200%</option>
+        </select>
+        <button id="btnZoomIn" title="Zoom in (+)">+</button>
+      </div>
     </div>
+
+    <div class="bar-right">
+      <button id="btnTranslate" class="primary" title="Translate current page (T)" disabled hidden>Translate</button>
+      <button id="btnView" title="Toggle side-by-side view (S)" disabled hidden>Side-by-side</button>
+      <button id="btnPeek" title="Hold Space or press here to peek at original" disabled hidden>Peek</button>
+      <button id="btnExport" title="Export lossless PDF" disabled hidden>Export</button>
+      <button id="btnSettings" aria-expanded="false" title="Settings, languages, glossary &amp; batch">
+        <span>Settings</span>
+        <span id="cfgPill" class="cfg-pill">FR→EN · WebGPU</span>
+      </button>
+      <button id="btnHelp" class="icon-btn" title="Keyboard shortcuts (?)">?</button>
+    </div>
+    <div id="progressTrack" hidden><div id="progressFill"></div></div>
+  </header>
+
+  <div id="activityBar" hidden role="status" aria-live="polite">
+    <span class="spinner"></span>
+    <span id="activityText">Working…</span>
+    <span id="activityTime" class="muted"></span>
+    <button id="btnCancelActive" class="small danger">Cancel</button>
   </div>
 
-  <div class="bar-right">
-    <span id="status" class="status-pill" aria-live="polite">Loading app…</span>
-    <button id="btnTranslate" class="primary" title="Translate current page (T)" disabled hidden>Translate</button>
-    <button id="btnView" title="Toggle side-by-side view (S)" disabled hidden>Side-by-side</button>
-    <button id="btnPeek" title="Hold Space or press here to peek at original" disabled hidden>Peek</button>
-    <button id="btnExport" title="Export lossless PDF" disabled hidden>Export</button>
-    <button id="btnSettings" aria-expanded="false" title="Settings, languages, glossary &amp; batch">
-      <span>Settings</span>
-      <span id="cfgPill" class="cfg-pill">FR→EN · WebGPU</span>
-    </button>
-    <button id="btnHelp" class="icon-btn" title="Keyboard shortcuts (?)">?</button>
+  <div id="noticeBar" hidden role="alert">
+    <div id="noticeText" class="notice-text"></div>
+    <div id="noticeActions" class="notice-actions"></div>
   </div>
-  <div id="progressTrack" hidden><div id="progressFill"></div></div>
-</header>
-
-<div id="activityBar" hidden role="status" aria-live="polite">
-  <span class="spinner"></span>
-  <span id="activityText">Working…</span>
-  <span id="activityTime" class="muted"></span>
-  <button id="btnCancelActive" class="small danger">Cancel</button>
-</div>
-
-<div id="noticeBar" hidden role="alert">
-  <div id="noticeText" class="notice-text"></div>
-  <div id="noticeActions" class="notice-actions"></div>
 </div>
 
 <div id="drawerBackdrop" hidden></div>
@@ -207,6 +208,10 @@
         Works on born-digital PDFs &amp; raw image scans (auto PP-OCRv6) · Hold <kbd>Space</kbd> to peek at original · Press <kbd>?</kbd> for shortcuts
       </p>
     </section>
+
+    <div id="viewerMeta" hidden>
+      <span id="status" class="status-pill" aria-live="polite">Loading app…</span>
+    </div>
 
     <div id="stageWrap" hidden>
       <div id="origPane" class="page-pane" hidden>
