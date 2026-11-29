@@ -5,7 +5,7 @@ import { extractDigitalBlocks, groupOcrItems, dehyphenate, isNoiseText } from '.
 import { sampleBlockColors } from '../background.js';
 import {
   parseGlossary, lookupGlossaryExact, glossaryNoteFor,
-  cleanOutput, isRefusal, buildTranslateGemmaMessages,
+  cleanOutput, isRefusal, buildTranslateGemmaMessages, aggregateShardProgress,
 } from '../prompt.js';
 import { exportPdf, winAnsi } from '../export.js';
 
@@ -225,4 +225,23 @@ test('non-destructive pdf-lib export preserves non-A4 Letter geometry, tiny over
   const spreadSize = spreadDoc.getPage(0).getSize();
   assert.equal(spreadSize.width, 1224, 'spread width should be 2x native Letter width');
   assert.equal(spreadSize.height, 792);
+});
+
+test('parallel model shard progress aggregates monotonically across interleaved files', () => {
+  const shards = new Map();
+  const events = [
+    { status: 'progress', file: 'model_q4.onnx_data', loaded: 500, total: 2000 },
+    { status: 'progress', file: 'model_q4.onnx_data_1', loaded: 100, total: 1000 },
+    { status: 'progress', file: 'model_q4.onnx_data', loaded: 1200, total: 2000 },
+    { status: 'progress', file: 'model_q4.onnx_data_1', loaded: 400, total: 1000 },
+    { status: 'done', file: 'model_q4.onnx_data_1' },
+    { status: 'done', file: 'model_q4.onnx_data' },
+  ];
+  let prev = 0;
+  for (const ev of events) {
+    const res = aggregateShardProgress(shards, ev, prev);
+    assert.ok(res && res.pct >= prev, `progress must never move backward (${res?.pct} < ${prev})`);
+    prev = res.pct;
+  }
+  assert.equal(prev, 100);
 });

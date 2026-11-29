@@ -6,7 +6,7 @@ import { sampleBlockColors, rgbCss } from './background.js';
 import { ocrCanvas } from './ocr.js';
 import {
   LANGUAGES, API_PRESETS, PROMPT_VERSION,
-  parseGlossary, cleanOutput,
+  parseGlossary, lookupGlossaryExact, cleanOutput, aggregateShardProgress,
 } from './prompt.js';
 import { translateText, providerCacheId, onProgress, resetWorker } from './translator.js';
 import {
@@ -36,6 +36,9 @@ let batchCancel = false;
 let glossaryRaw = '';
 let glossaryEntries = [];
 let activePopoverBlock = null;
+let localModelConfirmed = false;
+const modelShards = new Map();
+let maxModelPct = 0;
 
 // pageNo -> { mode: 'pdf'|'ocr', blocks: [...] }
 const pageState = new Map();
@@ -250,6 +253,34 @@ async function restoreCachedTranslations(n, blocks) {
   return { blocks: out, hits };
 }
 
+const LOW_DISK_BYTES = 5 * 1024 * 1024 * 1024;
+
+async function ensureLocalModelReady() {
+  if (cfg.provider !== 'local' || localModelConfirmed) return;
+  if (!navigator.gpu) {
+    throw new Error('WebGPU unavailable — open Settings to use an OpenAI-compatible API (0 GB local disk)');
+  }
+  if (navigator.storage?.estimate) {
+    try {
+      const { quota = 0, usage = 0 } = await navigator.storage.estimate();
+      const avail = Math.max(0, quota - usage);
+      if (quota > 0 && avail < LOW_DISK_BYTES) {
+        const gb = (avail / 1073741824).toFixed(1);
+        const ok = window.confirm(
+          `Local TranslateGemma-4B downloads ~3.1 GB into browser cache (only ~${gb} GB storage quota appears free).\n\n` +
+          'Continue downloading? Click Cancel to switch to an OpenAI-compatible API in Settings (0 GB local disk).'
+        );
+        if (!ok) {
+          throw new Error('Cancelled local model download — open Settings to use an API provider (0 GB local disk)');
+        }
+      }
+    } catch (err) {
+      if (err?.message?.startsWith('Cancelled')) throw err;
+    }
+  }
+  localModelConfirmed = true;
+}
+
 async function translateBlocksForPage(n, canvasForPage, { forceSingleBlock = null } = {}) {
   const extracted = await extractPage(n, canvasForPage);
   const blocks = extracted.blocks.map((b) => ({ ...b }));
@@ -268,6 +299,9 @@ async function translateBlocksForPage(n, canvasForPage, { forceSingleBlock = nul
       b.tr = cleanOutput(cached);
       hits++;
     } else {
+      if (cfg.provider === 'local' && lookupGlossaryExact(b.text, glossaryEntries) === null) {
+        await ensureLocalModelReady();
+      }
       setStatus(`Page ${n} (${extracted.mode.toUpperCase()}): translating ${i + 1}/${blocks.length}…`);
       const tr = await translateText(b.text, cfg, glossaryEntries);
       await setTranslation(key, tr);
@@ -567,7 +601,12 @@ function bindEvents() {
   $('dstLang').onchange = (e) => { cfg.targetLang = e.target.value; invalidateTranslations(); };
   $('providerSel').onchange = (e) => {
     cfg.provider = e.target.value;
-    if (cfg.provider !== 'local') resetWorker();
+    if (cfg.provider !== 'local') {
+      resetWorker();
+      localModelConfirmed = false;
+      modelShards.clear();
+      maxModelPct = 0;
+    }
     syncSettingsUI();
     invalidateTranslations();
   };
@@ -651,9 +690,13 @@ function bindEvents() {
   });
 
   onProgress((p) => {
-    if (p?.text) setStatus(p.text);
-    else if (p?.status === 'progress' && p.total) {
-      setStatus(`Loading model ${Math.round((100 * p.loaded) / p.total)}%`);
+    if (p?.text) { setStatus(p.text); return; }
+    if (p?.status === 'ready') { modelShards.clear(); maxModelPct = 0; return; }
+    const agg = aggregateShardProgress(modelShards, p, maxModelPct);
+    if (agg) {
+      maxModelPct = agg.pct;
+      const mb = (n) => Math.round(n / 1048576);
+      setStatus(`Loading model ${agg.pct}% (${mb(agg.loaded)}/${mb(agg.total)} MB)`);
     }
   });
 }

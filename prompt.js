@@ -195,3 +195,21 @@ export function cleanOutput(raw) {
   if (isRefusal(t)) return '';
   return t;
 }
+
+// Aggregate parallel model-shard download progress monotonically across files.
+export function aggregateShardProgress(shards, ev, prevPct = 0) {
+  if (!ev || typeof ev !== 'object') return null;
+  if (ev.status === 'done' && ev.file) {
+    const cur = shards.get(ev.file);
+    if (cur) cur.loaded = cur.total;
+  } else if (ev.status === 'progress' && ev.total > 0) {
+    shards.set(ev.file || 'model', { loaded: Math.min(ev.loaded || 0, ev.total), total: ev.total });
+  } else {
+    return null;
+  }
+  let loaded = 0, total = 0;
+  for (const s of shards.values()) { loaded += s.loaded; total += s.total; }
+  if (total <= 0) return null;
+  const pct = Math.max(prevPct, Math.min(100, Math.round((100 * loaded) / total)));
+  return { pct, loaded, total };
+}
