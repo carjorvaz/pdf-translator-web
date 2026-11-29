@@ -1,0 +1,14 @@
+# Copyrighted source PDFs (book.pdf, demo.pdf, multi.pdf) and generated sample exports (docs/*.pdf)
+*.pdf
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

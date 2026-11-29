@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lafay Reader — browser prototype</title>
+<link rel="stylesheet" href="style.css">
+</head><body>
+<header>
+  <strong>Lafay Reader</strong>
+  <span class="tag">static • no server • pdf.js</span>
+  <nav>
+    <input type="file" id="file" accept="application/pdf" title="Open a PDF">
+    <button id="prev" title="Previous page">‹</button>
+    <span id="pageInfo">–</span>
+    <button id="next" title="Next page">›</button>
+    <button id="btnBlocks">Show blocks</button>
+    <button id="btnOcr">Find labels (OCR)</button>
+    <button id="btnTranslate">Translate prose</button>
+    <button id="btnExport">Export PDF</button>
+    <button id="btnOverlay">Toggle overlay</button>
+    <span id="status">loading…</span>
+  </nav>
+</header>
+<div id="batchbar">
+  <span>Model</span>
+  <select id="modelSel" title="Translation model">
+    <option value="fast">2B fast</option>
+    <option value="quality" selected>TG 4B quality</option>
+    <option value="tiberius">Tiberius (home)</option>
+    <option value="deepseek">DeepSeek V4 Flash</option>
+  </select>
+  <input id="apiKey" type="password" placeholder="DeepSeek key (session only)" autocomplete="off" style="display:none;width:190px">
+  <select id="exportMode" title="PDF export layout"><option value="overlay" selected>in-place</option><option value="spread">side-by-side overlay</option><option value="bilingual">side-by-side text</option></select>
+  <span>Batch</span>
+  <input id="batchFrom" type="number" min="1" value="1" title="from page">
+  <span class="arrow">→</span>
+  <input id="batchTo" type="number" min="1" title="to page">
+  <label class="chk"><input type="checkbox" id="batchOcr" checked> labels</label>
+  <button id="btnBatch">Translate range</button>
+  <button id="btnCancel" disabled>Cancel</button>
+  <span id="batchInfo"></span>
+</div>
+<main><div id="stage"><canvas id="page"></canvas><div id="overlay"></div><div id="ocrLayer"></div><div id="debug"></div></div></main>
+<script type="module" src="app.js?v=20261117b"></script>
+</body></html>
