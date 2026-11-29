@@ -483,6 +483,11 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     await evalJs(`(() => { const s = document.getElementById('dstLang'); s.value = 'de'; s.dispatchEvent(new Event('change')); })()`);
     await waitFor(`!document.getElementById('next').disabled`);
     assert.equal(await evalJs(`document.getElementById('btnExport').disabled`), true, 'changing dstLang must invalidate stale export state');
+    assert.equal(await evalJs(`document.getElementById('exportScriptNote').hidden`), true, 'Latin target language must keep exportScriptNote hidden');
+    await evalJs(`(() => { const s = document.getElementById('dstLang'); s.value = 'ar'; s.dispatchEvent(new Event('change')); })()`);
+    assert.equal(await evalJs(`document.getElementById('exportScriptNote').hidden`), false, 'non-Latin target language must reveal exportScriptNote');
+    await evalJs(`(() => { const s = document.getElementById('dstLang'); s.value = 'de'; s.dispatchEvent(new Event('change')); })()`);
+    assert.equal(await evalJs(`document.getElementById('exportScriptNote').hidden`), true, 'switching back to Latin target must hide exportScriptNote');
 
     await evalJs(`document.getElementById('next').click()`);
     await waitFor(`document.getElementById('status')?.textContent.includes('Page 2 / 2') && !document.getElementById('prev').disabled`);
