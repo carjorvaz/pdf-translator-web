@@ -186,6 +186,37 @@ export function sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, { isLabel 
   };
 }
 
+// Recover true background inside tightly-cropped highlight strips / shaded table cells
+// when the outer perimeter ring spills onto surrounding white paper (causing inkRatio >= 0.82).
+function detectInteriorBg(rgba, imgW, imgH, lineBoxesPx, outerBg) {
+  const pixels = [];
+  for (const lb of lineBoxesPx) {
+    const trimY = lb.h * 0.14;
+    const x0 = Math.max(0, Math.floor(lb.x));
+    const y0 = Math.max(0, Math.floor(lb.y + trimY));
+    const x1 = Math.min(imgW, Math.ceil(lb.x + lb.w));
+    const y1 = Math.min(imgH, Math.ceil(lb.y + lb.h - trimY));
+    const area = Math.max(1, (x1 - x0) * (y1 - y0));
+    const step = Math.max(1, Math.floor(Math.sqrt(area / 420)));
+    for (let y = y0; y < y1; y += step) {
+      for (let x = x0; x < x1; x += step) {
+        const i = (y * imgW + x) * 4;
+        const px = [rgba[i], rgba[i + 1], rgba[i + 2]];
+        const lum = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
+        pixels.push({ px, lum });
+      }
+    }
+  }
+  if (pixels.length < MIN_SAMPLES * 2) return null;
+  pixels.sort((a, b) => a.lum - b.lum);
+  const n = pixels.length;
+  const hi = evalCluster(pixels.slice(Math.floor(n * 0.52), Math.ceil(n * 0.90)).map((p) => p.px));
+  const lo = evalCluster(pixels.slice(Math.floor(n * 0.10), Math.ceil(n * 0.48)).map((p) => p.px));
+  if (hi && colorDist(hi, outerBg) >= 24) return hi;
+  if (lo && colorDist(lo, outerBg) >= 24) return lo;
+  return null;
+}
+
 export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false, lineBoxesPx = null } = {}) {
   const left = Math.floor(boxPx.x);
   const top = Math.floor(boxPx.y);
@@ -233,7 +264,14 @@ export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false
   let inverted = false;
   let inkRatio = 0;
   if (confident && lineBoxesPx?.length) {
-    const sampled = sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, { isLabel: preferSides });
+    let sampled = sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, { isLabel: preferSides });
+    if (!splitBg && sampled.inkRatio >= 0.82) {
+      const interiorBg = detectInteriorBg(rgba, imgW, imgH, lineBoxesPx, bg);
+      if (interiorBg) {
+        const retry = sampleInkAndWeight(rgba, imgW, imgH, interiorBg, lineBoxesPx, { isLabel: preferSides });
+        if (retry.inkRatio < sampled.inkRatio - 0.2) sampled = retry;
+      }
+    }
     bg = sampled.bg;
     fg = sampled.fg;
     bold = sampled.bold;

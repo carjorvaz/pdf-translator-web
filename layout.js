@@ -23,7 +23,7 @@ export function dehyphenate(lines) {
     if (!out) { out = line; continue; }
     const trimmed = out.trimEnd();
     const lastWord = trimmed.split(/\s+/).at(-1) || '';
-    if (trimmed.endsWith('-') && lastWord.length >= 5 && /^\p{Ll}/u.test(line)) {
+    if (trimmed.endsWith('-') && lastWord.length >= 3 && /^\p{L}{2,}-$/u.test(lastWord) && /^\p{Ll}/u.test(line)) {
       out = trimmed.slice(0, -1) + line;
     } else {
       out = trimmed + ' ' + line;
@@ -46,7 +46,8 @@ export function mulTransform(m1, m2) {
 function median(nums, fallback = 10) {
   if (!nums.length) return fallback;
   const a = [...nums].sort((x, y) => x - y);
-  return a[a.length >> 1];
+  const mid = a.length >> 1;
+  return a.length % 2 ? a[mid] : (a[mid - 1] + a[mid]) / 2;
 }
 
 function weightedMedian(pairs, fallback = 10) {
@@ -125,7 +126,7 @@ export function measureTypography(lines, source) {
     const cy0 = (lines[i - 1].y0 + lines[i - 1].y1) / 2;
     const cy1 = (lines[i].y0 + lines[i].y1) / 2;
     const dy = cy1 - cy0;
-    if (dy >= rawH * 0.65 && dy <= rawH * 2.3) pitches.push(dy);
+    if (dy >= rawH * 0.75 && dy <= rawH * 1.75) pitches.push(dy);
   }
   const hasPitch = pitches.length > 0;
   const pitch = hasPitch ? median(pitches, rawH * 1.25) : null;
@@ -135,8 +136,10 @@ export function measureTypography(lines, source) {
     fontSize = rawH;
   } else if (hasPitch) {
     // In scanned books, inter-line pitch is far steadier than OCR single-line y1-y0 jitter;
-    // anchor optical fontSize around 0.86 * pitch so Charter/book serif matches printed size & fill.
-    fontSize = clamp(rawH * 0.88, pitch * 0.82, pitch * 0.90);
+    // anchor optical fontSize around 0.86 * pitch while capping against loose/double-spaced lines.
+    const lo = Math.min(pitch * 0.82, rawH * 0.96);
+    const hi = Math.min(pitch * 0.90, rawH * 1.08);
+    fontSize = clamp(rawH * 0.88, lo, Math.max(lo, hi));
   } else {
     fontSize = rawH * 0.84;
   }
@@ -275,10 +278,13 @@ export function harmonizeBlockWeights(blocks) {
       const t = String(b.text || '').trim();
       const isShortSubhead = (b.lines?.length || 1) === 1 && t.length <= 90;
       const noTerminalPeriod = !/[.!?]$/.test(t);
+      const questionOrExclSubhead = isShortSubhead && /[?!]$/.test(t);
       if (b.bold && isShortHeading(t)) {
         b.bold = true;
       } else if (isShortSubhead && noTerminalPeriod) {
         b.bold = r >= Math.max(0.30, bodyInk * 1.05);
+      } else if (questionOrExclSubhead) {
+        b.bold = r >= Math.max(0.38, bodyInk * 1.22);
       } else {
         // Body sentences & multi-line prose stay uniformly regular unless clearly bolded relative to the tier.
         b.bold = r >= Math.max(0.45, bodyInk * 1.38);
@@ -290,7 +296,7 @@ export function harmonizeBlockWeights(blocks) {
 
 function isShortHeading(text) {
   const t = text.trim();
-  if (t.length > 36) return false;
+  if (t.length > 36 || /\.{2,}/.test(t) || /\b\p{Lu}\p{Ll}+\b/u.test(t)) return false;
   const letters = t.replace(/[^\p{L}]/gu, '');
   const upper = (t.match(/\p{Lu}/gu) || []).length;
   return letters.length >= 2 && upper / letters.length > 0.78;
@@ -373,8 +379,13 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor }) {
       const centered = Math.abs(curCenter - firstCenter) < Math.max(16, refH * 1.8) &&
         Math.abs(l.x0 - first.x0) > refH * 0.8;
 
-      // Paragraph & subheading break detection: keep subheadings distinct and avoid 2,800-char monoliths.
-      if (b.lines.length === 1 && (first.x1 - first.x0) < pageW * 0.62 && gap > refH * 0.55) continue;
+      // Paragraph & subheading break detection: split 1-line paragraphs across blank-line gaps
+      // regardless of line width, keep subheadings distinct, and avoid 2,800-char monoliths.
+      if (b.lines.length === 1) {
+        if (gap > refH * 0.68) continue;
+        if ((first.x1 - first.x0) < pageW * 0.62 && gap > refH * 0.50) continue;
+        if (SENTENCE_END_RE.test(first.text.trim()) && gap > refH * 0.52) continue;
+      }
       if (b.lines.length >= 2) {
         if (gap > Math.max(refH * 0.55, normalGap + refH * 0.42)) continue;
         const prevShort = bW > refH * 10 && (bx1 - last.x1) > Math.max(refH * 2.5, bW * 0.16);

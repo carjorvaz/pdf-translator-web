@@ -8,7 +8,7 @@ import {
 import { sampleBlockColors, rgbCss } from './background.js';
 import { ocrCanvas } from './ocr.js';
 import {
-  LANGUAGES, API_PRESETS, PROMPT_VERSION,
+  LANGUAGES, API_PRESETS, PROMPT_VERSION, isNonLatinLang,
   parseGlossary, lookupGlossaryExact, cleanOutput, aggregateShardProgress,
 } from './prompt.js';
 import {
@@ -27,7 +27,7 @@ const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const ZOOM_STEPS = [0.75, 1, 1.25, 1.5, 2];
 const API_CONCURRENCY = 5;
-const LAYOUT_CACHE_REV = 'v4';
+const LAYOUT_CACHE_REV = 'v5';
 
 const FONT_STACKS = {
   serif: 'Charter, "Iowan Old Style", Georgia, "Liberation Serif", "Times New Roman", serif',
@@ -204,6 +204,8 @@ function syncSettingsUI() {
   $('chkAuto').checked = cfg.autoTranslate;
   $('chkForceOcr').checked = cfg.forceOcr;
   if ($('fontPref')) $('fontPref').value = cfg.fontPref;
+  const scriptNote = $('exportScriptNote');
+  if (scriptNote) scriptNote.hidden = !isNonLatinLang(cfg.targetLang);
   $('glossaryText').value = glossaryRaw;
   $('glossaryCount').textContent = `${glossaryEntries.length} terms`;
   $('cfgPill').textContent = `${cfg.sourceLang.toUpperCase()}→${cfg.targetLang.toUpperCase()} · ${providerShortLabel()}`;

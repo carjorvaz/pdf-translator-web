@@ -20,6 +20,12 @@ export const LANGUAGES = [
   { code: 'ko', name: 'Korean', tg: 'ko', ocr: 'en' },
 ];
 
+export const NON_LATIN_LANGS = new Set(['ru', 'uk', 'el', 'ar', 'he', 'ja', 'zh-CN', 'ko']);
+
+export function isNonLatinLang(code) {
+  return NON_LATIN_LANGS.has(code);
+}
+
 export const LOCAL_MODEL = {
   id: 'translategemma-4b-q4',
   hf: 'onnx-community/translategemma-text-4b-it-ONNX',

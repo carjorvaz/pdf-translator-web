@@ -7,7 +7,7 @@ import {
 } from '../layout.js';
 import { sampleBlockColors, sampleInkAndWeight, contrastRatio } from '../background.js';
 import {
-  parseGlossary, lookupGlossaryExact, glossaryNoteFor,
+  parseGlossary, lookupGlossaryExact, glossaryNoteFor, isNonLatinLang,
   cleanOutput, isRefusal, buildTranslateGemmaMessages, aggregateShardProgress, estimateMaxTokens,
 } from '../prompt.js';
 import { runConcurrentPool } from '../translator.js';
@@ -494,4 +494,71 @@ test('art-direction invariants: white-on-mid-gray preservation, split-banner sea
   }));
   const longBlocks = groupOcrItems(longPara, 900, 1274, 595, 842);
   assert.equal(longBlocks.length, 1, `1,450-char continuous paragraph must stay 1 block, got ${longBlocks.length}`);
+});
+
+test('stress-pass regressions: 1-line paragraph split, double-spaced pitch cap, TOC acronym row, tight highlight bar, bold question subhead, non-Latin script flag', () => {
+  // 1. Wide 1-line paragraph (>= 62% page width) followed by blank-line gap must NOT merge into next paragraph
+  const progRaw = [
+    { text: 'Fréquence : Quatre fois la première semaine. Trois fois par la suite.', score: 0.99, x0: 90, y0: 274, x1: 745, y1: 294 },
+    { text: 'Principe de progression : À chaque séance, essayez d’ajouter une', score: 0.99, x0: 88, y0: 320, x1: 752, y1: 344 },
+    { text: 'répétition à chaque série de chaque exercice.', score: 0.99, x0: 88, y0: 347, x1: 520, y1: 368 },
+  ];
+  const progBlocks = groupOcrItems(progRaw, 900, 1274, 595, 842);
+  assert.equal(progBlocks.length, 2, `1-line paragraph across blank-line gap must stay distinct, got ${progBlocks.length}`);
+  assert.equal(progBlocks[0].size, progBlocks[1].size, 'sibling body paragraphs must share canonical tier size');
+
+  // 2. Loose/double-spaced pitch must never inflate optical OCR fontSize past line height
+  const looseTypo = measureTypography([
+    { y0: 100, y1: 116, h: 16 },
+    { y0: 132, y1: 148, h: 16 },
+  ], 'ocr');
+  assert.ok(looseTypo.fontSize <= 16.5, `wide gap must not inflate fontSize, got ${looseTypo.fontSize}`);
+
+  // 3. TOC entry with Title-Case + acronym + dotted leaders must stay prose (not bold centered sans label)
+  const tocRaw = [
+    { text: 'SOMMAIRE', score: 0.99, x0: 380, y0: 40, x1: 580, y1: 72 },
+    { text: 'Introduction..', score: 0.99, x0: 170, y0: 300, x1: 360, y1: 325 },
+    { text: 'Le B.A. BA...', score: 0.99, x0: 170, y0: 410, x1: 340, y1: 438 },
+  ];
+  const tocBlocks = groupOcrItems(tocRaw, 900, 1274, 595, 842);
+  assert.equal(tocBlocks[0].kind, 'label', 'SOMMAIRE stays standalone label');
+  assert.equal(tocBlocks[1].kind, 'prose');
+  assert.equal(tocBlocks[2].kind, 'prose', 'Le B.A. BA... must remain TOC prose, not label');
+  assert.equal(tocBlocks[1].size, tocBlocks[2].size, 'TOC rows must harmonize to identical tier size');
+
+  // 4. Tightly-cropped gray highlight strip surrounded by white paper recovers gray bg instead of painting white
+  const w = 140, h = 60;
+  const img = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const inBar = x >= 14 && x < 126 && y >= 22 && y < 38;
+      const isInk = inBar && y >= 24 && y < 36 && (x % 5 === 0);
+      const v = isInk ? 30 : (inBar ? 170 : 255);
+      img[i] = v; img[i + 1] = v; img[i + 2] = v; img[i + 3] = 255;
+    }
+  }
+  const hiRes = sampleBlockColors(img, w, h, { x: 12, y: 20, w: 116, h: 20 }, {
+    lineBoxesPx: [{ x: 14, y: 21, w: 112, h: 18 }],
+  });
+  assert.ok(hiRes.bg[0] >= 150 && hiRes.bg[0] <= 190, `tight gray highlight bar must recover gray bg (~170), got ${JSON.stringify(hiRes.bg)}`);
+  assert.ok(hiRes.fg[0] < 60, `dark ink on gray highlight bar must stay dark, got ${JSON.stringify(hiRes.fg)}`);
+
+  // 5. Bold 1-line question subheading stands out while regular 1-line period statement stays regular
+  const qWeighted = harmonizeBlockWeights([
+    { id: 1, kind: 'prose', source: 'ocr', tier: 0, text: 'Body paragraph text repeated across lines.', lines: [{}, {}, {}], bold: false, bg: { inkRatio: 0.34 } },
+    { id: 2, kind: 'prose', source: 'ocr', tier: 0, text: 'Que faire quand vous stagnez ?', lines: [{}], bold: false, bg: { inkRatio: 0.44 } },
+    { id: 3, kind: 'prose', source: 'ocr', tier: 0, text: 'Regular single sentence ending in period.', lines: [{}], bold: false, bg: { inkRatio: 0.33 } },
+  ]);
+  assert.equal(qWeighted[1].bold, true, 'heavy 1-line question subheading must stay bold');
+  assert.equal(qWeighted[2].bold, false, 'regular 1-line sentence must stay regular');
+
+  // 6. Short-syllable dehyphenation + non-Latin export notice detection
+  assert.equal(dehyphenate(['marre de ce ni-', 'veau entier.']), 'marre de ce niveau entier.');
+  assert.equal(isNonLatinLang('ja'), true);
+  assert.equal(isNonLatinLang('ar'), true);
+  assert.equal(isNonLatinLang('ru'), true);
+  assert.equal(isNonLatinLang('zh-CN'), true);
+  assert.equal(isNonLatinLang('en'), false);
+  assert.equal(isNonLatinLang('fr'), false);
 });
