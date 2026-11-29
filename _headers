@@ -6,4 +6,5 @@
   Cache-Control: no-cache
 
 /vendor/*
+  ! Cache-Control
   Cache-Control: public, max-age=86400
