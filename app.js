@@ -2,7 +2,9 @@
 // 5x concurrent API pool, live WebGPU TextStreamer, non-blocking page navigation,
 // smart page+1 prefetch, native book typography matching, and lossless export.
 import * as pdfjsLib from './vendor/pdf.js';
-import { extractDigitalBlocks, groupOcrItems } from './layout.js';
+import {
+  extractDigitalBlocks, groupOcrItems, computeSafeSlack, coordinateTierSizes,
+} from './layout.js';
 import { sampleBlockColors, rgbCss } from './background.js';
 import { ocrCanvas } from './ocr.js';
 import {
@@ -25,7 +27,7 @@ const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const ZOOM_STEPS = [0.75, 1, 1.25, 1.5, 2];
 const API_CONCURRENCY = 5;
-const LAYOUT_CACHE_REV = 'v2';
+const LAYOUT_CACHE_REV = 'v3';
 
 const FONT_STACKS = {
   serif: 'Georgia, "Times New Roman", Times, serif',
@@ -340,10 +342,15 @@ function resolveFontStack(b) {
   return FONT_STACKS[b.family] || FONT_STACKS.serif;
 }
 
-function fitText(el, start, min, oneLine, lineHeight) {
+function fitText(el, start, min, oneLine, lineHeight, maxH = null) {
   let s = start;
   el.style.fontSize = `${s}px`;
   if (!oneLine) el.style.lineHeight = String(lineHeight || 1.24);
+  // Before shrinking a prose block, allow safe empty vertical slack below it if text overflows slightly.
+  if (!oneLine && maxH && el.scrollHeight > el.clientHeight + 1) {
+    const needed = Math.min(maxH, el.scrollHeight + 1);
+    el.style.height = `${needed}px`;
+  }
   let guard = 70;
   while (guard-- > 0 && s > min) {
     const over = oneLine ? el.scrollWidth > el.clientWidth + 1 : el.scrollHeight > el.clientHeight + 1;
@@ -351,17 +358,18 @@ function fitText(el, start, min, oneLine, lineHeight) {
     s -= 0.4;
     el.style.fontSize = `${s}px`;
   }
+  return s;
 }
 
 // Incremental single-block DOM update (avoids tearing down #overlay during live token streaming).
-function upsertBlockEl(b, k, { streaming = false } = {}) {
+function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = null } = {}) {
   const layer = $('overlay');
   layer.lang = cfg.targetLang || 'en';
   const key = String(b.id);
   let el = layer.querySelector(`.blk[data-block-id="${key}"]`);
   if (!b.tr) {
     if (el) el.remove();
-    return;
+    return null;
   }
   if (!el) {
     el = document.createElement('div');
@@ -386,20 +394,42 @@ function upsertBlockEl(b, k, { streaming = false } = {}) {
   el.textContent = b.tr;
   el.title = b.text;
 
+  const baseSize = forcedSizePt !== null ? forcedSizePt : (b.size || 10.5);
   const startPx = b.kind === 'label'
     ? Math.min((b.size || 10) * k * 1.05, b.box.h * k * 0.78)
-    : (b.size || 10.5) * k;
-  fitText(el, Math.max(6.5, startPx), 5.5, b.kind === 'label', b.lineHeight || 1.24);
+    : baseSize * k;
+  const maxHPx = b.kind === 'prose' && slackPt > 0 ? (b.box.h + slackPt) * k : null;
+  const fittedPx = fitText(el, Math.max(6.5, startPx), 5.5, b.kind === 'label', b.lineHeight || 1.24, maxHPx);
+  return fittedPx / k;
+}
+
+// Coordinate fitted font sizes across siblings in the same typographic tier so all
+// same-size paragraphs/items on a page render at one calm, uniform English font size.
+function harmonizeOverlayTiers(blocks, k) {
+  const translated = (blocks || []).filter((b) => b.tr);
+  if (!translated.length) return;
+  const slack = computeSafeSlack(blocks, pageH);
+  const fittedById = new Map();
+  for (const b of translated) {
+    const fittedPt = upsertBlockEl(b, k, { slackPt: slack.get(b.id) || 0 });
+    if (fittedPt !== null && b.kind === 'prose') fittedById.set(b.id, fittedPt);
+  }
+  const coordinated = coordinateTierSizes(translated, fittedById, 0.82);
+  for (const b of translated) {
+    if (b.kind !== 'prose') continue;
+    const target = coordinated.get(b.id);
+    const cur = fittedById.get(b.id);
+    if (target !== undefined && cur !== undefined && Math.abs(target - cur) > 0.05) {
+      upsertBlockEl(b, k, { slackPt: slack.get(b.id) || 0, forcedSizePt: target });
+    }
+  }
 }
 
 function drawOverlay(blocks) {
   const layer = $('overlay');
   layer.innerHTML = '';
   layer.lang = cfg.targetLang || 'en';
-  const k = dispScale();
-  for (const b of blocks || []) {
-    if (b.tr) upsertBlockEl(b, k);
-  }
+  harmonizeOverlayTiers(blocks, dispScale());
 }
 
 function showPopover(block, ev) {
@@ -632,6 +662,7 @@ async function translateBlocksForPage(n, { forceSingleBlock = null, silent = fal
     currentBlockLabel = '';
     currentBlockPct = null;
     pageState.set(n, { mode: extracted.mode, blocks });
+    if (n === pageNo) harmonizeOverlayTiers(blocks, dispScale());
   }
   return { mode: extracted.mode, blocks, hits, translated };
 }

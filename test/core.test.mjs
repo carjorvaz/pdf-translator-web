@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PDFDocument, StandardFonts, rgb } from '../vendor/pdf-lib.esm.min.js';
-import { extractDigitalBlocks, groupOcrItems, measureTypography, dehyphenate, isNoiseText } from '../layout.js';
+import {
+  extractDigitalBlocks, groupOcrItems, measureTypography, harmonizeTiers,
+  computeSafeSlack, coordinateTierSizes, dehyphenate, isNoiseText,
+} from '../layout.js';
 import { sampleBlockColors, sampleInkAndWeight, contrastRatio } from '../background.js';
 import {
   parseGlossary, lookupGlossaryExact, glossaryNoteFor,
@@ -270,8 +273,8 @@ test('typography calibration measures median line pitch, justify, first-line ind
     { y0: 142, y1: 160, h: 18 },
   ], 'ocr');
   assert.equal(typo.pitch, 21);
-  assert.ok(typo.fontSize >= 12.5 && typo.fontSize <= 15.0, `expected calibrated OCR fontSize ~13pt, got ${typo.fontSize}`);
-  assert.ok(typo.lineHeight >= 1.35 && typo.lineHeight <= 1.55, `expected real lineHeight ratio, got ${typo.lineHeight}`);
+  assert.ok(typo.fontSize >= 14.0 && typo.fontSize <= 16.5, `expected pitch-anchored OCR fontSize ~15.3pt, got ${typo.fontSize}`);
+  assert.ok(typo.lineHeight >= 1.25 && typo.lineHeight <= 1.48, `expected real lineHeight ratio, got ${typo.lineHeight}`);
 
   // Justified paragraph with first-line indent + split before second paragraph
   const raw = [
@@ -368,4 +371,57 @@ test('dynamic max_new_tokens scales with input length and concurrent pool bounds
     await new Promise((r) => setTimeout(r, 10));
   }, () => cancel);
   assert.ok(stoppedAt <= 2, `cancel must prevent queueing remaining items, ran ${stoppedAt}`);
+});
+
+test('page-level typographic tier harmonization snaps same-size siblings, attaches short closing lines, and coordinates fitting', () => {
+  // 1. OCR jitter across 2 same-font paragraphs + 1 single-line body paragraph + 1 large heading
+  const blocks = harmonizeTiers([
+    { id: 0, kind: 'prose', source: 'ocr', lines: [{ h: 15 }, { h: 14 }, { h: 15 }], size: 10.8, lineHeight: 1.42, pitch: 15.6, hasPitch: true },
+    { id: 1, kind: 'prose', source: 'ocr', lines: [{ h: 13 }, { h: 13 }, { h: 14 }, { h: 13 }], size: 9.8, lineHeight: 1.48, pitch: 15.5, hasPitch: true },
+    { id: 2, kind: 'prose', source: 'ocr', lines: [{ h: 16 }, { h: 13 }, { h: 17 }], size: 11.6, lineHeight: 1.38, pitch: 16.0, hasPitch: true },
+    { id: 3, kind: 'prose', source: 'ocr', lines: [{ h: 14 }], size: 10.4, lineHeight: 1.24, pitch: 12.9, hasPitch: false },
+    { id: 4, kind: 'prose', source: 'ocr', lines: [{ h: 28 }], size: 20.7, lineHeight: 1.24, pitch: 25.7, hasPitch: false },
+  ]);
+  // First 4 blocks share one body tier with identical canonical size & lineHeight
+  assert.equal(blocks[0].tier, blocks[1].tier);
+  assert.equal(blocks[0].tier, blocks[2].tier);
+  assert.equal(blocks[0].tier, blocks[3].tier);
+  assert.equal(blocks[0].size, blocks[1].size);
+  assert.equal(blocks[0].size, blocks[2].size);
+  assert.equal(blocks[0].size, blocks[3].size);
+  assert.equal(blocks[0].lineHeight, blocks[3].lineHeight);
+  // Distinct large heading stays in its own tier
+  assert.notEqual(blocks[4].tier, blocks[0].tier);
+  assert.ok(blocks[4].size > 19);
+
+  // 2. Short lowercase closing line (smaller OCR h) stays attached to its paragraph instead of splitting off
+  const raw = [
+    { text: 'Tout d’abord, rappelez-vous que vous avez accès', score: 0.98, x0: 90, y0: 600, x1: 760, y1: 624 },
+    { text: 'à la version la plus évoluée de cette méthode', score: 0.98, x0: 90, y0: 626, x1: 758, y1: 646 },
+    { text: 'qui permet vraiment d’aller beaucoup', score: 0.98, x0: 90, y0: 650, x1: 755, y1: 675 },
+    { text: 'plus loin et beaucoup plus vite.', score: 0.98, x0: 92, y0: 677, x1: 390, y1: 694 },
+  ];
+  const grouped = groupOcrItems(raw, 900, 1274, 595, 842);
+  assert.equal(grouped.length, 1, `short lowercase closing line must stay inside paragraph, got ${grouped.length} blocks`);
+
+  // 3. Safe vertical slack respects distance to next block below without colliding
+  const slack = computeSafeSlack([
+    { id: 1, kind: 'prose', size: 11, lineHeight: 1.35, box: { x: 50, y: 100, w: 450, h: 80 }, bg: { confident: true } },
+    { id: 2, kind: 'prose', size: 11, lineHeight: 1.35, box: { x: 50, y: 196, w: 450, h: 80 }, bg: { confident: true } },
+  ], 842);
+  assert.ok(slack.get(1) > 8 && slack.get(1) <= 12, `expected safe slack ~12pt (gap=16 minus 4pt margin), got ${slack.get(1)}`);
+
+  // 4. Coordinated tier fitting unifies modest sibling shrinks while isolating extreme cramped outliers
+  const tierBlocks = [
+    { id: 1, kind: 'prose', tier: 0, size: 11.4 },
+    { id: 2, kind: 'prose', tier: 0, size: 11.4 },
+    { id: 3, kind: 'prose', tier: 0, size: 11.4 },
+    { id: 4, kind: 'prose', tier: 0, size: 11.4 },
+  ];
+  const fitted = new Map([[1, 11.4], [2, 10.2], [3, 11.4], [4, 7.0]]);
+  const coord = coordinateTierSizes(tierBlocks, fitted, 0.82);
+  assert.equal(coord.get(1), 10.2, 'siblings in tier harmonize to modest shrink 10.2');
+  assert.equal(coord.get(2), 10.2);
+  assert.equal(coord.get(3), 10.2);
+  assert.equal(coord.get(4), 7.0, 'extreme cramped outlier (< 82% floor) stays isolated without crushing page');
 });
