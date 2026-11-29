@@ -219,7 +219,9 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         pageErrors.push(`EXCEPTION: ${d.params.exceptionDetails.text} ${d.params.exceptionDetails.exception?.description || ''}`);
       } else if (d.method === 'Log.entryAdded' && d.params.entry.level === 'error') {
         const txt = d.params.entry.text || '';
-        if (!txt.includes('onnxruntime') && !txt.includes('status of 500')) pageErrors.push(`LOG: ${txt}`);
+        if (!txt.includes('onnxruntime') && !txt.includes('status of 500') && !txt.includes('status of 404')) {
+          pageErrors.push(`LOG: ${txt}`);
+        }
       }
     };
     const evalJs = async (expr) => {
@@ -277,6 +279,19 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       };
     })()`;
 
+    // --- 0. Corrupt/evicted IndexedDB regression (0 stores at current DB_VERSION) ---
+    await cdp('Page.navigate', { url: `${base}/` });
+    await waitFor(`document.getElementById('bootOverlay')?.hidden === true`);
+    await evalJs(`new Promise((res, rej) => {
+      const del = indexedDB.deleteDatabase('pdf-translator-v2');
+      del.onsuccess = del.onerror = () => {
+        const req = indexedDB.open('pdf-translator-v2', 2);
+        req.onupgradeneeded = () => { /* intentionally leave 0 object stores */ };
+        req.onsuccess = () => { req.result.close(); res(true); };
+        req.onerror = () => rej(req.error);
+      };
+    })`);
+
     // --- 1. Real <input type="file"> upload of synthetic US Letter (612x792) 2-column digital PDF ---
     const letterUploadPath = path.join(userDataDir, 'upload-letter.pdf');
     fs.writeFileSync(letterUploadPath, fixtures['/fixtures/letter.pdf']);
@@ -294,6 +309,13 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     const fileInput = await cdp('DOM.querySelector', { nodeId: rootDoc.root.nodeId, selector: '#file' });
     await cdp('DOM.setFileInputFiles', { nodeId: fileInput.nodeId, files: [letterUploadPath] });
     await waitFor(`document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('stageWrap').hidden && !document.getElementById('btnTranslate').disabled`);
+    assert.equal(await evalJs(`document.getElementById('noticeBar').hidden`), true, 'corrupt IDB must self-heal silently without load error');
+    const healedStores = await evalJs(`new Promise((res, rej) => {
+      const req = indexedDB.open('pdf-translator-v2');
+      req.onsuccess = () => { const names = [...req.result.objectStoreNames].sort(); req.result.close(); res(names); };
+      req.onerror = () => rej(req.error);
+    })`);
+    assert.deepEqual(healedStores, ['docs', 'pages', 'translations'], 'self-healed IndexedDB must recreate all 3 object stores');
     assert.equal(await evalJs(`document.getElementById('file').value`), '', 'file input should reset after load so re-selecting works');
     await evalJs(installExportSpy);
     await evalJs(`document.getElementById('btnTranslate').click()`);
@@ -393,15 +415,23 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     await waitFor(`document.getElementById('status')?.textContent.includes('Page 2 / 2')`);
     assert.equal(await evalJs(`document.getElementById('pageInput').value`), '2', 'reopening PDF without ?page= must resume meta.lastPage');
 
-    // --- 4. Actionable error banner on HTTP 500 + Retry recovery ---
+    // --- 4. Actionable error banner on HTTP 500 (includes Open API Settings + Retry) ---
     failNextApi = true;
     await evalJs(`document.getElementById('btnTranslate').click()`);
     await waitFor(`document.getElementById('noticeBar')?.hidden === false && document.getElementById('noticeBar').classList.contains('error') && !document.getElementById('btnTranslate').disabled`);
     assert.match(await evalJs(`document.getElementById('noticeText').textContent`), /HTTP 500/);
+    const apiErrBtns = await evalJs(`[...document.querySelectorAll('#noticeActions button')].map((b) => b.textContent)`);
+    assert.ok(apiErrBtns.includes('Open API Settings'), `translation errors should suggest API settings, got ${JSON.stringify(apiErrBtns)}`);
     await evalJs(`document.querySelector('#noticeActions button.primary').click()`);
     await waitFor(`document.getElementById('noticeBar')?.hidden === true && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
 
-    // --- 5. First-time local WebGPU download notice -> 1-click switch to API ---
+    // --- 5. PDF Load error must NOT show Open API Settings ---
+    await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/missing.pdf` });
+    await waitFor(`document.getElementById('noticeBar')?.hidden === false && document.getElementById('noticeBar').classList.contains('error')`);
+    const loadErrBtns = await evalJs(`[...document.querySelectorAll('#noticeActions button')].map((b) => b.textContent)`);
+    assert.ok(!loadErrBtns.includes('Open API Settings'), `PDF load error must not show Open API Settings, got ${JSON.stringify(loadErrBtns)}`);
+
+    // --- 6. First-time local WebGPU download notice -> 1-click switch to API ---
     await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/letter.pdf` });
     await waitFor(`document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`);
     await evalJs(`document.getElementById('btnTranslate').click()`);
