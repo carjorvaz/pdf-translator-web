@@ -234,6 +234,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     await cdp('Page.enable');
     await cdp('Runtime.enable');
     await cdp('Log.enable');
+    await cdp('DOM.enable');
     await cdp('Fetch.enable', { patterns: [{ urlPattern: 'https://paddle-model-ecology.bj.bcebos.com/*' }] });
 
     // Generate deterministic 0-text-layer JPEG scan PDF using browser canvas (zero extra deps).
@@ -270,9 +271,16 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       };
     })()`;
 
-    // --- 1. Synthetic US Letter (612x792) 2-column digital PDF ---
-    await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/letter.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock` });
-    await waitFor(`document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`);
+    // --- 1. Real <input type="file"> upload of synthetic US Letter (612x792) 2-column digital PDF ---
+    const letterUploadPath = path.join(userDataDir, 'upload-letter.pdf');
+    fs.writeFileSync(letterUploadPath, fixtures['/fixtures/letter.pdf']);
+    await cdp('Page.navigate', { url: `${base}/?source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock` });
+    await waitFor(`document.getElementById('file')?.disabled === false && (document.getElementById('srcLang')?.options?.length || 0) > 0`);
+    const rootDoc = await cdp('DOM.getDocument');
+    const fileInput = await cdp('DOM.querySelector', { nodeId: rootDoc.root.nodeId, selector: '#file' });
+    await cdp('DOM.setFileInputFiles', { nodeId: fileInput.nodeId, files: [letterUploadPath] });
+    await waitFor(`document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('stageWrap').hidden && !document.getElementById('btnTranslate').disabled`);
+    assert.equal(await evalJs(`document.getElementById('file').value`), '', 'file input should reset after load so re-selecting works');
     await evalJs(installExportSpy);
     await evalJs(`document.getElementById('btnTranslate').click()`);
     await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);

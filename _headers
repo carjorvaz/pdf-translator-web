@@ -3,3 +3,7 @@
   X-Content-Type-Options: nosniff
   X-Frame-Options: DENY
   Referrer-Policy: no-referrer
+  Cache-Control: no-cache
+
+/vendor/*
+  Cache-Control: public, max-age=86400

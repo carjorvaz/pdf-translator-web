@@ -48,7 +48,7 @@ Open `http://127.0.0.1:8765` and drop or select any local PDF.
 | `translator.js`, `workers/translate.worker.js` | Two-provider client (WebGPU worker + OpenAI-compatible `fetch`) |
 | `cache.js` | IndexedDB stores (`translations`, `pages`, `docs`) |
 | `export.js` | Non-destructive `pdf-lib` in-place & spread export + WinAnsi sanitizer + JPEG fallback |
-| `vendor/` | Vendored `pdfjs-dist@6.5.438` (`pdf.mjs`, `pdf.worker.mjs`) and `pdf-lib@1.17.1` (`pdf-lib.esm.min.js`) |
+| `vendor/` | Vendored `pdfjs-dist@6.5.438` (`pdf.js`, `pdf.worker.js`) and `pdf-lib@1.17.1` (`pdf-lib.esm.min.js`) |
 
 Heavy ML runtimes (`@huggingface/transformers@4.3.2` and `@paddleocr/paddleocr-js@0.4.2`) are lazy-loaded only when local WebGPU or OCR is used.
 
