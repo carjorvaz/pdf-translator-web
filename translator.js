@@ -1,126 +1,109 @@
-// Translation client: one worker per model, inline fallback if workers are unavailable.
-import { MODELS, DEFAULT_MODEL, PROMPT_VERSION, SYS, glossaryNoteFor, cleanOutput } from './prompt.js';
-import { translateWebLLM, onProgress as onWebLLMProgress, reset as resetWebLLM } from './webllm.js';
+// Two clean translation providers:
+// 1. 'local': Browser WebGPU TranslateGemma-4B (Transformers.js v4 in a dedicated worker).
+// 2. 'api':   Generic OpenAI-compatible HTTP client (DeepSeek, OpenAI, OpenRouter, Ollama, Custom).
+import {
+  LOCAL_MODEL, API_PRESETS, PROMPT_VERSION,
+  lookupGlossaryExact, glossaryNoteFor, buildSystemPrompt, cleanOutput,
+} from './prompt.js';
+
 export { PROMPT_VERSION };
 
-let current = DEFAULT_MODEL;
 let worker = null;
 let seq = 0;
-let broken = false;
 let progressCb = null;
-let inlinePipe = null;
 const pending = new Map();
 
-export const currentModelId = () => MODELS[current].id;
-export const currentNeedsKey = () => !!MODELS[current].needsKey;
+export function onProgress(fn) { progressCb = fn; }
 
-let apiKey = '';
-export function setApiKey(k) { apiKey = String(k || '').trim(); }
-export const currentModelLabel = () => MODELS[current].label;
-export function onProgress(fn) { progressCb = fn; onWebLLMProgress(fn); }
-
-export function setModel(key) {
-  if (!MODELS[key] || key === current) return false;
-  current = key;
+export function resetWorker(reason = 'worker reset') {
   if (worker) { worker.terminate(); worker = null; }
-  for (const p of pending.values()) p.reject(new Error('model switched'));
+  for (const p of pending.values()) p.reject(new Error(reason));
   pending.clear();
-  broken = false;
-  inlinePipe = null;
-  resetWebLLM();
-  return true;
 }
 
 function getWorker() {
   if (!worker) {
-    worker = new Worker(`./workers/translate.worker.js?model=${encodeURIComponent(current)}`, { type: 'module' });
+    worker = new Worker(new URL('./workers/translate.worker.js', import.meta.url), { type: 'module' });
     worker.onmessage = (e) => {
       const d = e.data;
       if (d.type === 'progress') { if (progressCb) progressCb(d.p); return; }
       const p = pending.get(d.id);
       if (!p) return;
       pending.delete(d.id);
-      if (d.error) p.reject(new Error(d.error)); else p.resolve(d.en);
+      if (d.error) p.reject(new Error(d.error));
+      else p.resolve(d.text);
     };
-    worker.onerror = () => {
-      broken = true;
-      for (const p of pending.values()) p.reject(new Error('translate worker failed'));
-      pending.clear();
+    worker.onerror = (e) => {
+      resetWorker(e?.message || 'WebGPU translation worker failed');
     };
   }
   return worker;
 }
 
-async function translateInline(text) {
-  if (!inlinePipe) {
-    inlinePipe = (async () => {
-      if (!navigator.gpu) throw new Error('WebGPU not available in this browser');
-      const { pipeline } = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/+esm');
-      const spec = MODELS[current];
-      return pipeline('text-generation', spec.hf, {
-        device: 'webgpu', dtype: 'q4f16',
-        progress_callback: (p) => { if (progressCb) progressCb(p); },
-      });
-    })();
-  }
-  const gen = await inlinePipe;
-  const spec = MODELS[current];
-  let messages;
-  if (spec.tg) {
-    const note = glossaryNoteFor(text);
-    const body = note ? `${text}\n\nTerminology: ${note}` : text;
-    messages = [{ role: 'user', content: [{ type: 'text', source_lang_code: 'fr_FR', target_lang_code: 'en', text: body }] }];
-  } else {
-    const sys = spec.noThink ? SYS + ' /no_think' : SYS;
-    messages = [{ role: 'system', content: sys }, { role: 'user', content: text }];
-  }
-  const out = await gen(messages, { max_new_tokens: 340, do_sample: false });
-  return cleanOutput(out[0].generated_text.at(-1).content);
+export function providerCacheId(cfg) {
+  if (cfg.provider === 'local') return LOCAL_MODEL.id;
+  return `api:${(cfg.endpoint || '').replace(/\/+$/, '')}:${cfg.model || ''}`;
 }
 
-async function translateRemote(text, spec) {
+async function translateApi(text, cfg, glossaryNote) {
+  const endpoint = String(cfg.endpoint || '').trim().replace(/\/+$/, '');
+  const model = String(cfg.model || '').trim();
+  if (!endpoint || !model) throw new Error('Set API endpoint and model in Settings');
+  const preset = API_PRESETS[cfg.preset] || API_PRESETS.custom;
   const headers = { 'Content-Type': 'application/json' };
-  if (spec.needsKey) {
-    if (!apiKey) throw new Error(`${spec.label}: enter an API key in the Model row`);
-    headers.Authorization = 'Bearer ' + apiKey;
-  }
+  const key = String(cfg.apiKey || '').trim();
+  if (key) headers.Authorization = `Bearer ${key}`;
+  else if (preset.needsKey) throw new Error(`Enter an API key for ${preset.label} in Settings`);
+
+  const sys = buildSystemPrompt({ sourceLang: cfg.sourceLang, targetLang: cfg.targetLang, glossaryNote });
   const body = {
-    model: spec.model,
-    messages: [{ role: 'system', content: SYS }, { role: 'user', content: text }],
+    model,
+    messages: [{ role: 'system', content: sys }, { role: 'user', content: text }],
     temperature: 0,
-    max_tokens: 400,
+    max_tokens: 600,
   };
-  if (spec.thinkingMode === 'chat_template') body.chat_template_kwargs = { enable_thinking: false };
-  if (spec.thinkingMode === 'deepseek') body.thinking = { type: 'disabled' };
+  const mode = cfg.thinkingMode || preset.thinkingMode;
+  if (mode === 'deepseek') body.thinking = { type: 'disabled' };
+  else if (mode === 'chat_template') body.chat_template_kwargs = { enable_thinking: false };
+
   let res;
   try {
-    res = await fetch(`${spec.endpoint}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body) });
+    res = await fetch(`${endpoint}/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
   } catch (e) {
-    throw new Error(`${spec.label}: network/CORS blocked (${e.message})`);
+    throw new Error(`API network/CORS error (${e.message})`);
   }
   if (!res.ok) {
-    const t = await res.text().catch(() => '');
-    throw new Error(`${spec.label}: HTTP ${res.status} ${t.slice(0, 160)}`);
+    const errText = await res.text().catch(() => '');
+    throw new Error(`API HTTP ${res.status}: ${errText.slice(0, 160)}`);
   }
   const j = await res.json();
   return cleanOutput(j?.choices?.[0]?.message?.content || '');
 }
 
-export async function translateText(text) {
-  if (MODELS[current].backend === 'remote') return translateRemote(text, MODELS[current]);
-  if (MODELS[current].backend === 'webllm') return translateWebLLM(text);
-  if (!broken) {
-    try {
-      const w = getWorker();
-      return await new Promise((resolve, reject) => {
-        const id = ++seq;
-        pending.set(id, { resolve, reject });
-        w.postMessage({ id, text });
-      });
-    } catch (e) {
-      console.warn('Translation worker unavailable, falling back inline:', e.message);
-      broken = true;
-    }
+export async function translateText(text, cfg, glossary = []) {
+  const exact = lookupGlossaryExact(text, glossary);
+  if (exact !== null) return exact;
+
+  const glossaryNote = glossaryNoteFor(text, glossary);
+  if (cfg.provider === 'api') return translateApi(text, cfg, glossaryNote);
+
+  if (cfg.sourceLang === 'auto') {
+    throw new Error('Select a specific Source language for local TranslateGemma');
   }
-  return translateInline(text);
+  const w = getWorker();
+  return new Promise((resolve, reject) => {
+    const id = ++seq;
+    pending.set(id, { resolve, reject });
+    w.postMessage({
+      id,
+      text,
+      sourceLang: cfg.sourceLang,
+      targetLang: cfg.targetLang,
+      glossaryNote,
+    });
+  });
 }

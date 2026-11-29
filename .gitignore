@@ -1,5 +1,10 @@
-# Copyrighted source PDFs (book.pdf, demo.pdf, multi.pdf) and generated sample exports (docs/*.pdf)
+# Local PDFs and fixture images (never commit copyrighted books or screenshots)
 *.pdf
+test/tmp/
+
+# Build / deploy / tooling artifacts
+.wrangler/
+node_modules/
 
 # Local environment and secrets
 .env

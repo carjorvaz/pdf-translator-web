@@ -1,41 +1,37 @@
-// Translation worker. The model is chosen by ?model=fast|quality on the worker URL.
-import { MODELS, SYS, glossaryNoteFor, cleanOutput } from '../prompt.js';
+// Local WebGPU translation worker (TranslateGemma-4B via Transformers.js v4).
+import { LOCAL_MODEL, buildTranslateGemmaMessages, cleanOutput } from '../prompt.js';
 
-const key = new URL(self.location.href).searchParams.get('model') || 'fast';
-const spec = MODELS[key] || MODELS.fast;
-const SYS_TEXT = spec.noThink ? SYS + ' /no_think' : SYS;
+const TRANSFORMERS_CDN = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/+esm';
 
 let pipePromise = null;
+
 async function getPipe() {
   if (!pipePromise) {
     pipePromise = (async () => {
-      if (!navigator.gpu) throw new Error('WebGPU not available in worker');
-      const { pipeline } = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/+esm');
-      return pipeline('text-generation', spec.hf, {
+      if (!navigator.gpu) throw new Error('WebGPU is not available in this browser');
+      const { pipeline } = await import(TRANSFORMERS_CDN);
+      return pipeline('text-generation', LOCAL_MODEL.hf, {
         device: 'webgpu',
-        dtype: spec.dtype || 'q4f16',
+        dtype: LOCAL_MODEL.dtype,
         progress_callback: (p) => self.postMessage({ type: 'progress', p }),
       });
-    })();
+    })().catch((err) => {
+      pipePromise = null;
+      throw err;
+    });
   }
   return pipePromise;
 }
 
 self.onmessage = async (e) => {
-  const { id, text } = e.data;
+  const { id, text, sourceLang, targetLang, glossaryNote } = e.data;
   try {
     const gen = await getPipe();
-    let messages;
-    if (spec.tg) {
-      const note = glossaryNoteFor(text);
-      const body = note ? `${text}\n\nTerminology: ${note}` : text;
-      messages = [{ role: 'user', content: [{ type: 'text', source_lang_code: 'fr_FR', target_lang_code: 'en', text: body }] }];
-    } else {
-      messages = [{ role: 'system', content: SYS_TEXT }, { role: 'user', content: text }];
-    }
-    const out = await gen(messages, { max_new_tokens: 340, do_sample: false });
-    self.postMessage({ id, en: cleanOutput(out[0].generated_text.at(-1).content) });
+    const messages = buildTranslateGemmaMessages(text, { sourceLang, targetLang, glossaryNote });
+    const out = await gen(messages, { max_new_tokens: 400, do_sample: false });
+    const raw = out?.[0]?.generated_text?.at(-1)?.content || '';
+    self.postMessage({ id, text: cleanOutput(raw) });
   } catch (err) {
-    self.postMessage({ id, error: String(err) });
+    self.postMessage({ id, error: err?.message || String(err) });
   }
 };

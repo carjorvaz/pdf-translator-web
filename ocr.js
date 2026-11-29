@@ -1,29 +1,47 @@
-// PP-OCRv5 on the main thread (~1–8 s/page). It stayed out of a worker:
-// the OpenCV WASM backend used by paddleocr-js needs DOM APIs and hangs there.
+// Lazy full-page PP-OCRv6 wrapper (48 Latin languages + CJK/JP, WebGPU/WASM auto).
+// Uses ortOptions.backend = 'auto' (verified in @paddleocr/paddleocr-js@0.4.2).
+import { langInfo } from './prompt.js';
+
+const PADDLE_CDN = 'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm';
+
 let enginePromise = null;
 
-async function getEngine() {
+async function getEngine(sourceLang, onStatus) {
+  // All PP-OCRv6 languages share the single PP-OCRv6_small_det + PP-OCRv6_small_rec pair.
   if (!enginePromise) {
+    const lang = langInfo(sourceLang === 'auto' ? 'fr' : sourceLang).ocr || 'fr';
     enginePromise = (async () => {
-      const mod = await import('https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm');
-      return mod.PaddleOCR.create({ lang: 'en', ocrVersion: 'PP-OCRv5', runtime: { backend: 'auto' } });
-    })();
+      if (onStatus) onStatus('OCR: downloading PP-OCRv6 (~30 MB, cached)…');
+      const mod = await import(PADDLE_CDN);
+      return mod.PaddleOCR.create({
+        lang,
+        ocrVersion: 'PP-OCRv6',
+        ortOptions: { backend: 'auto' },
+      });
+    })().catch((err) => {
+      enginePromise = null;
+      throw err;
+    });
   }
   return enginePromise;
 }
 
-export async function ocrCanvas(canvas) {
-  const ocr = await getEngine();
+export async function ocrCanvas(canvas, sourceLang = 'fr', onStatus = null) {
+  const ocr = await getEngine(sourceLang, onStatus);
   const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
   const [result] = await ocr.predict(blob);
-  return (result.items || []).map((i) => {
-    const pts = i.box || i.poly || i.bbox;
-    const xs = pts.map((p) => p[0] ?? p.x);
-    const ys = pts.map((p) => p[1] ?? p.y);
+  return (result?.items || []).map((i) => {
+    const poly = i.poly || i.box || i.bbox || [];
+    const xs = poly.map((p) => p[0] ?? p.x);
+    const ys = poly.map((p) => p[1] ?? p.y);
     return {
-      text: i.text || '', score: i.score ?? 0,
-      x0: Math.min(...xs), y0: Math.min(...ys),
-      x1: Math.max(...xs), y1: Math.max(...ys),
+      text: i.text || '',
+      score: i.score ?? 1,
+      poly,
+      x0: Math.min(...xs),
+      y0: Math.min(...ys),
+      x1: Math.max(...xs),
+      y1: Math.max(...ys),
     };
   });
 }
