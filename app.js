@@ -699,7 +699,9 @@ async function runTranslateCurrentPage() {
   updateChrome();
   startActivity(`Page ${targetPage}: preparing…`);
   try {
-    const res = await translateBlocksForPage(targetPage);
+    const res = await translateBlocksForPage(targetPage, {
+      shouldStop: () => pageCancel || batchCancel || myNav !== navSeq,
+    });
     if (myNav !== navSeq) return;
     stopActivity();
     if (!res.blocks.length) setStatus(`Page ${targetPage} (${res.mode.toUpperCase()}) · no text detected`);
@@ -776,7 +778,9 @@ async function showPage(n, { allowAuto = true } = {}) {
       updateChrome();
       startActivity(`Page ${pageNo}: auto-translating…`);
       try {
-        const res = await translateBlocksForPage(pageNo);
+        const res = await translateBlocksForPage(pageNo, {
+          shouldStop: () => pageCancel || batchCancel || myNav !== navSeq,
+        });
         if (myNav !== navSeq) return;
         stopActivity();
         setStatus(`Page ${pageNo} (${res.mode.toUpperCase()}) · ${res.blocks.length} blocks (${res.hits} cached)`, 'ok');
@@ -1198,7 +1202,10 @@ function bindEvents() {
     updateChrome();
     startActivity(`Re-translating block on page ${pageNo}…`);
     try {
-      await translateBlocksForPage(pageNo, { forceSingleBlock: blk });
+      await translateBlocksForPage(pageNo, {
+        forceSingleBlock: blk,
+        shouldStop: () => pageCancel || batchCancel || myNav !== navSeq,
+      });
       if (myNav !== navSeq) return;
       stopActivity();
       setStatus(`Re-translated block on page ${pageNo}`, 'ok');

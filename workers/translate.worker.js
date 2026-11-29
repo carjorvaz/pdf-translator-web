@@ -8,6 +8,7 @@ const TRANSFORMERS_CDN = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers
 let pipePromise = null;
 let TextStreamerCtor = null;
 let activeId = null;
+let queue = Promise.resolve();
 
 function postPhase(phase, text) {
   self.postMessage({ type: 'phase', phase, text });
@@ -82,8 +83,10 @@ async function getPipe() {
   return pipePromise;
 }
 
-self.onmessage = async (e) => {
-  const { id, text, sourceLang, targetLang, glossaryNote } = e.data;
+// Strictly serialize inference calls so overlapping prefetch / rapid page-flip requests
+// never invoke ORT WebGPU gen() concurrently on the same session or clobber activeId.
+async function handleMessage(data) {
+  const { id, text, sourceLang, targetLang, glossaryNote } = data;
   activeId = id;
   try {
     const gen = await getPipe();
@@ -118,4 +121,8 @@ self.onmessage = async (e) => {
     activeId = null;
     self.postMessage({ id, error: err?.message || String(err) });
   }
+}
+
+self.onmessage = (e) => {
+  queue = queue.then(() => handleMessage(e.data));
 };
