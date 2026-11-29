@@ -210,14 +210,16 @@ function updateChrome() {
 
 async function saveDocMetaNow(extra = {}) {
   if (!docId) return;
-  const cur = (await getDocMeta(docId)) || {};
-  await setDocMeta(docId, {
-    ...cur,
-    lastPage: pageNo,
-    forceOcr: cfg.forceOcr,
-    glossaryText: glossaryRaw,
-    ...extra,
-  });
+  try {
+    const cur = (await getDocMeta(docId)) || {};
+    await setDocMeta(docId, {
+      ...cur,
+      lastPage: pageNo,
+      forceOcr: cfg.forceOcr,
+      glossaryText: glossaryRaw,
+      ...extra,
+    });
+  } catch {}
 }
 
 async function translationKey(n, text) {
@@ -482,7 +484,7 @@ async function translateBlocksForPage(n, canvasForPage, { forceSingleBlock = nul
   return { mode: extracted.mode, blocks, hits, translated };
 }
 
-function showActionableError(prefix, err, retryFn) {
+function showActionableError(prefix, err, { retryFn = null, suggestApi = false } = {}) {
   const msg = err?.message || String(err);
   if (msg === 'SwitchedToApi') {
     setStatus('Switched to API provider — enter your key in Settings');
@@ -495,14 +497,16 @@ function showActionableError(prefix, err, retryFn) {
   setStatus(`${prefix}: ${msg}`, 'err');
   const actions = [];
   if (retryFn) actions.push({ label: 'Retry', primary: true, onClick: retryFn });
-  actions.push({
-    label: 'Open API Settings',
-    onClick: () => {
-      cfg.provider = 'api';
-      syncSettingsUI();
-      openDrawer('apiKey');
-    },
-  });
+  if (suggestApi) {
+    actions.push({
+      label: 'Open API Settings',
+      onClick: () => {
+        cfg.provider = 'api';
+        syncSettingsUI();
+        openDrawer('apiKey');
+      },
+    });
+  }
   actions.push({ label: 'Dismiss' });
   showNotice(`${prefix}: ${msg}`, { isError: true, actions });
 }
@@ -521,7 +525,7 @@ async function runTranslateCurrentPage() {
     else setStatus(`Page ${pageNo} (${res.mode.toUpperCase()}) · ${res.blocks.length} blocks (${res.hits} cached)`, 'ok');
   } catch (err) {
     stopActivity();
-    showActionableError('Translate failed', err, () => runTranslateCurrentPage());
+    showActionableError('Translate failed', err, { retryFn: () => runTranslateCurrentPage(), suggestApi: true });
   } finally {
     busy = false;
     pageCancel = false;
@@ -569,12 +573,17 @@ async function showPage(n, { allowAuto = true } = {}) {
 
     if (allowAuto && cfg.autoTranslate && restoredHits === 0) {
       startActivity(`Page ${pageNo}: auto-translating…`);
-      const res = await translateBlocksForPage(pageNo, $('page'));
-      stopActivity();
-      setStatus(`Page ${pageNo} (${res.mode.toUpperCase()}) · ${res.blocks.length} blocks (${res.hits} cached)`, 'ok');
-      // Only background-prefetch next page in Digital mode (never block main thread with Scan OCR).
-      if (res.mode === 'pdf' && pageNo < total && !batchRunning) {
-        prefetchDigitalPage(pageNo + 1).catch(() => {});
+      try {
+        const res = await translateBlocksForPage(pageNo, $('page'));
+        stopActivity();
+        setStatus(`Page ${pageNo} (${res.mode.toUpperCase()}) · ${res.blocks.length} blocks (${res.hits} cached)`, 'ok');
+        // Only background-prefetch next page in Digital mode (never block main thread with Scan OCR).
+        if (res.mode === 'pdf' && pageNo < total && !batchRunning) {
+          prefetchDigitalPage(pageNo + 1).catch(() => {});
+        }
+      } catch (err) {
+        stopActivity();
+        showActionableError('Translate failed', err, { retryFn: () => runTranslateCurrentPage(), suggestApi: true });
       }
     }
   } catch (err) {
@@ -641,7 +650,7 @@ async function loadPdfBytes(bytes, name, startPage = null) {
     total = doc.numPages;
     docId = await hashKey(`${docName}|${originalBytes.byteLength}|${total}`);
 
-    const meta = (await getDocMeta(docId)) || {};
+    const meta = (await getDocMeta(docId).catch(() => null)) || {};
     glossaryRaw = meta.glossaryText || '';
     glossaryEntries = parseGlossary(glossaryRaw);
     cfg.forceOcr = !!meta.forceOcr;
@@ -708,7 +717,7 @@ async function runBatch() {
   } catch (err) {
     stopActivity();
     await saveDocMetaNow({ batch: { from, to, next: n } });
-    showActionableError(`Batch failed on page ${n}`, err);
+    showActionableError(`Batch failed on page ${n}`, err, { suggestApi: true });
   } finally {
     batchRunning = false;
     batchCancel = false;
@@ -982,7 +991,7 @@ function bindEvents() {
       setStatus(`Re-translated block on page ${pageNo}`, 'ok');
     } catch (err) {
       stopActivity();
-      showActionableError('Re-translate failed', err);
+      showActionableError('Re-translate failed', err, { suggestApi: true });
     } finally {
       busy = false;
       pageCancel = false;
