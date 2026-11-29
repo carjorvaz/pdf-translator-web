@@ -135,13 +135,13 @@ export function measureTypography(lines, source) {
     fontSize = rawH;
   } else if (hasPitch) {
     // In scanned books, inter-line pitch is far steadier than OCR single-line y1-y0 jitter;
-    // anchor optical fontSize cleanly around 0.73 * pitch (bounded by rawH).
-    fontSize = clamp(rawH * 0.74, pitch * 0.68, pitch * 0.78);
+    // anchor optical fontSize around 0.86 * pitch so Charter/book serif matches printed size & fill.
+    fontSize = clamp(rawH * 0.88, pitch * 0.82, pitch * 0.90);
   } else {
-    fontSize = rawH * 0.74;
+    fontSize = rawH * 0.84;
   }
   fontSize = +clamp(fontSize, 6, 48).toFixed(2);
-  const lineHeight = hasPitch ? +clamp(pitch / fontSize, 1.15, 1.48).toFixed(2) : 1.24;
+  const lineHeight = hasPitch ? +clamp(pitch / fontSize, 1.12, 1.38).toFixed(2) : 1.24;
   return {
     fontSize,
     lineHeight,
@@ -156,10 +156,10 @@ export function harmonizeTiers(blocks) {
   const prose = (blocks || []).filter((b) => b.kind === 'prose');
   if (!prose.length) return blocks;
 
-  // Sort by stable size metric (multi-line pitch-derived size first, then size) to form clean clusters.
+  // Sort by calibrated size to cluster same-tier prose blocks (including 1-line body blocks).
   const entries = prose.map((b) => ({
     b,
-    metric: b.hasPitch && b.source === 'ocr' ? b.pitch * 0.73 : b.size,
+    metric: b.size,
     weight: Math.max(1, b.lines?.length || 1),
   })).sort((a, b) => a.metric - b.metric);
 
@@ -167,7 +167,7 @@ export function harmonizeTiers(blocks) {
   for (const e of entries) {
     let hit = null;
     for (const t of tiers) {
-      if (Math.abs(e.metric - t.anchor) / Math.max(1, t.anchor) <= 0.20) {
+      if (Math.abs(e.metric - t.anchor) / Math.max(e.metric, t.anchor, 1) <= 0.22) {
         hit = t;
         break;
       }
@@ -248,6 +248,44 @@ export function coordinateTierSizes(blocks, fittedById, minRatio = 0.82) {
     }
   }
   return out;
+}
+
+// Harmonize boldness across scan blocks relative to each tier's body ink density so identical
+// regular paragraphs never randomly flip bold while genuinely heavy subheadings stand out.
+export function harmonizeBlockWeights(blocks) {
+  const byTier = new Map();
+  for (const b of blocks || []) {
+    if (b.kind !== 'prose' || typeof b.tier !== 'number') continue;
+    let arr = byTier.get(b.tier);
+    if (!arr) { arr = []; byTier.set(b.tier, arr); }
+    arr.push(b);
+  }
+
+  for (const arr of byTier.values()) {
+    const ocrBlocks = arr.filter((b) => b.source === 'ocr');
+    if (!ocrBlocks.length) continue;
+    const multi = ocrBlocks.filter((b) => (b.lines?.length || 1) >= 2 && (b.bg?.inkRatio || 0) > 0);
+    const refPool = multi.length ? multi : ocrBlocks.filter((b) => (b.bg?.inkRatio || 0) > 0);
+    const bodyInk = refPool.length
+      ? weightedMedian(refPool.map((b) => ({ v: b.bg.inkRatio, w: Math.max(1, b.lines?.length || 1) })), 0.30)
+      : 0.30;
+
+    for (const b of ocrBlocks) {
+      const r = b.bg?.inkRatio || 0;
+      const t = String(b.text || '').trim();
+      const isShortSubhead = (b.lines?.length || 1) === 1 && t.length <= 90;
+      const noTerminalPeriod = !/[.!?]$/.test(t);
+      if (b.bold && isShortHeading(t)) {
+        b.bold = true;
+      } else if (isShortSubhead && noTerminalPeriod) {
+        b.bold = r >= Math.max(0.30, bodyInk * 1.05);
+      } else {
+        // Body sentences & multi-line prose stay uniformly regular unless clearly bolded relative to the tier.
+        b.bold = r >= Math.max(0.45, bodyInk * 1.38);
+      }
+    }
+  }
+  return blocks;
 }
 
 function isShortHeading(text) {
@@ -344,8 +382,8 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor }) {
         const bodyLeft = median(b.lines.slice(1).map((x) => x.x0), bx0);
         const isNewIndent = !centered && (l.x0 - bodyLeft) >= refH * 0.75 && (l.x0 - bodyLeft) <= refH * 3.8;
         if (isNewIndent && SENTENCE_END_RE.test(last.text.trim())) continue;
-        if (b.chars >= 850 && SENTENCE_END_RE.test(last.text.trim())) continue;
-        if (b.chars >= 1100) continue;
+        if (b.chars >= 1750 && SENTENCE_END_RE.test(last.text.trim())) continue;
+        if (b.chars >= 2100) continue;
       }
 
       const leftAligned = Math.abs(l.x0 - first.x0) < Math.max(20, refH * 2.4) ||
@@ -375,7 +413,8 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor }) {
     const x1 = Math.max(...ls.map((l) => l.x1));
     const y1 = Math.max(...ls.map((l) => l.y1));
     const { fontSize, lineHeight, pitch, hasPitch } = measureTypography(ls, source);
-    const pad = b.standalone ? 3 : 2;
+    const padX = b.standalone ? 3 : 2;
+    const padY = b.standalone ? 1 : 2;
     const text = dehyphenate(ls.map((l) => l.text));
     const align = b.standalone ? 'center' : inferAlign(ls, pageW);
     const indent = b.standalone ? 0 : inferIndent(ls, align, fontSize);
@@ -391,7 +430,7 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor }) {
       id: idx,
       kind: b.standalone ? 'label' : 'prose',
       text,
-      box: clampBox({ x: x0 - pad, y: y0 - pad, w: (x1 - x0) + pad * 2, h: (y1 - y0) + pad * 2 }, pageW, pageH),
+      box: clampBox({ x: x0 - padX, y: y0 - padY, w: (x1 - x0) + padX * 2, h: (y1 - y0) + padY * 2 }, pageW, pageH),
       lines: ls.map((l) => ({ x: +l.x0.toFixed(1), y: +l.y0.toFixed(1), w: +(l.x1 - l.x0).toFixed(1), h: +l.h.toFixed(1) })),
       size: fontSize,
       lineHeight,

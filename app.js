@@ -3,7 +3,7 @@
 // smart page+1 prefetch, native book typography matching, and lossless export.
 import * as pdfjsLib from './vendor/pdf.js';
 import {
-  extractDigitalBlocks, groupOcrItems, computeSafeSlack, coordinateTierSizes,
+  extractDigitalBlocks, groupOcrItems, computeSafeSlack, coordinateTierSizes, harmonizeBlockWeights,
 } from './layout.js';
 import { sampleBlockColors, rgbCss } from './background.js';
 import { ocrCanvas } from './ocr.js';
@@ -27,10 +27,10 @@ const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const ZOOM_STEPS = [0.75, 1, 1.25, 1.5, 2];
 const API_CONCURRENCY = 5;
-const LAYOUT_CACHE_REV = 'v3';
+const LAYOUT_CACHE_REV = 'v4';
 
 const FONT_STACKS = {
-  serif: 'Georgia, "Times New Roman", Times, serif',
+  serif: 'Charter, "Iowan Old Style", Georgia, "Liberation Serif", "Times New Roman", serif',
   sans: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif',
   mono: 'ui-monospace, Menlo, Consolas, monospace',
 };
@@ -383,11 +383,18 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
   el.style.top = `${b.box.y * k}px`;
   el.style.width = `${b.box.w * k}px`;
   el.style.height = `${b.box.h * k}px`;
-  el.style.background = rgbCss(b.bg?.bg || [252, 251, 248]);
+  const split = b.bg?.splitBg;
+  if (split) {
+    const pct = Math.round(split.seamRatio * 100);
+    el.style.background = `linear-gradient(to bottom, ${rgbCss(split.top)} 0%, ${rgbCss(split.top)} ${pct}%, ${rgbCss(split.bottom)} ${pct}%, ${rgbCss(split.bottom)} 100%)`;
+    el.style.paddingTop = `${Math.round(b.box.h * k * split.seamRatio)}px`;
+  } else {
+    el.style.background = rgbCss(b.bg?.bg || [252, 251, 248]);
+    el.style.paddingTop = '';
+  }
   el.style.color = rgbCss(b.bg?.fg || [22, 22, 24]);
   el.style.fontFamily = resolveFontStack(b);
-  const isBold = b.bold || b.kind === 'label' || (!!b.bg?.bold && (b.text?.length || 0) <= 160);
-  el.style.fontWeight = isBold ? '700' : '400';
+  el.style.fontWeight = (b.bold || b.kind === 'label' || b.bg?.inverted) ? '700' : '400';
   el.style.fontStyle = b.italic ? 'italic' : 'normal';
   el.style.textAlign = b.align || 'left';
   el.style.textIndent = b.kind === 'prose' && b.indent ? `${b.indent * k}px` : '0';
@@ -395,8 +402,9 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
   el.title = b.text;
 
   const baseSize = forcedSizePt !== null ? forcedSizePt : (b.size || 10.5);
+  const availLabelH = split ? b.box.h * k * (1 - split.seamRatio) : b.box.h * k;
   const startPx = b.kind === 'label'
-    ? Math.min((b.size || 10) * k * 1.05, b.box.h * k * 0.78)
+    ? Math.min((b.size || 10) * k * 1.08, availLabelH * 0.88)
     : baseSize * k;
   const maxHPx = b.kind === 'prose' && slackPt > 0 ? (b.box.h + slackPt) * k : null;
   const fittedPx = fitText(el, Math.max(6.5, startPx), 5.5, b.kind === 'label', b.lineHeight || 1.24, maxHPx);
@@ -541,6 +549,7 @@ async function extractPage(n, { silent = false } = {}) {
       x: b.box.x * sx, y: b.box.y * sy, w: b.box.w * sx, h: b.box.h * sy,
     }, { preferSides: b.kind === 'label', lineBoxesPx });
   }
+  harmonizeBlockWeights(blocks);
 
   const record = { mode, blocks };
   await setPageBlocks(docId, n, modeKey, record);
