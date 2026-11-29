@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PDFDocument, StandardFonts, rgb } from '../vendor/pdf-lib.esm.min.js';
-import { extractDigitalBlocks, groupOcrItems, dehyphenate, isNoiseText } from '../layout.js';
-import { sampleBlockColors } from '../background.js';
+import { extractDigitalBlocks, groupOcrItems, measureTypography, dehyphenate, isNoiseText } from '../layout.js';
+import { sampleBlockColors, sampleInkAndWeight, contrastRatio } from '../background.js';
 import {
   parseGlossary, lookupGlossaryExact, glossaryNoteFor,
-  cleanOutput, isRefusal, buildTranslateGemmaMessages, aggregateShardProgress,
+  cleanOutput, isRefusal, buildTranslateGemmaMessages, aggregateShardProgress, estimateMaxTokens,
 } from '../prompt.js';
+import { runConcurrentPool } from '../translator.js';
 import { exportPdf, winAnsi } from '../export.js';
 
 // Helper: identity PDF top-left viewport transform for a page of size (W, H).
@@ -101,11 +102,18 @@ test('NFD glossary matching handles French accents, whole-word boundaries, and e
   assert.ok(note.includes('avant-bras=forearms'), `expected avant-bras match, got: ${note}`);
   assert.ok(!note.includes('dips=dips'), 'must not substring-match dips inside adipose');
 
-  // Dynamic TranslateGemma locale mapping + trailing Terminology note
-  const msgs = buildTranslateGemmaMessages('Faites 3 séries.', { sourceLang: 'fr', targetLang: 'en', glossaryNote: 'séries=sets' });
-  assert.equal(msgs[0].content[0].source_lang_code, 'fr_FR');
-  assert.equal(msgs[0].content[0].target_lang_code, 'en');
-  assert.match(msgs[0].content[0].text, /\n\nTerminology: séries=sets$/);
+  // Dynamic TranslateGemma locale mapping: appends Terminology on prose (>= 36 chars), omits on short phrases
+  const proseMsg = buildTranslateGemmaMessages(
+    'Faites trois séries complètes de douze répétitions avec le dos droit.',
+    { sourceLang: 'fr', targetLang: 'en', glossaryNote: 'séries=sets' }
+  );
+  assert.equal(proseMsg[0].content[0].source_lang_code, 'fr_FR');
+  assert.equal(proseMsg[0].content[0].target_lang_code, 'en');
+  assert.match(proseMsg[0].content[0].text, /\n\nTerminology: séries=sets$/);
+
+  const shortMsg = buildTranslateGemmaMessages('Position basse', { sourceLang: 'fr', targetLang: 'en', glossaryNote: 'position basse=bottom position' });
+  assert.ok(!shortMsg[0].content[0].text.includes('Terminology:'), 'short phrases must not append Terminology line');
+  assert.equal(cleanOutput('Bottom position\n\nTerminology: position basse=bottom position'), 'Bottom position');
 });
 
 test('pre-LLM noise and post-LLM refusal guards suppress garbage without overwriting artwork', () => {
@@ -121,6 +129,7 @@ test('pre-LLM noise and post-LLM refusal guards suppress garbage without overwri
   assert.equal(cleanOutput('<think>reasoning here</think> NONE'), '');
   assert.equal(isRefusal('NONE'), true);
   assert.equal(cleanOutput('<think>ok</think> "Three sets of 12 reps."'), 'Three sets of 12 reps.');
+  assert.equal(cleanOutput('Does that make it *better* or **stronger**?'), 'Does that make it better or stronger?');
   assert.equal(
     cleanOutput('This appears to be a typo. Assuming the intended French, the translation is: Keep your back straight.'),
     'Keep your back straight.'
@@ -251,4 +260,112 @@ test('parallel model shard progress aggregates monotonically and resets after ti
     prev = res.pct;
   }
   assert.equal(prev, 100);
+});
+
+test('typography calibration measures median line pitch, justify, first-line indent, font hints, and paragraph splits', () => {
+  // Calibrated OCR fontSize & real inter-line pitch
+  const typo = measureTypography([
+    { y0: 100, y1: 118, h: 18 },
+    { y0: 121, y1: 139, h: 18 },
+    { y0: 142, y1: 160, h: 18 },
+  ], 'ocr');
+  assert.equal(typo.pitch, 21);
+  assert.ok(typo.fontSize >= 12.5 && typo.fontSize <= 15.0, `expected calibrated OCR fontSize ~13pt, got ${typo.fontSize}`);
+  assert.ok(typo.lineHeight >= 1.35 && typo.lineHeight <= 1.55, `expected real lineHeight ratio, got ${typo.lineHeight}`);
+
+  // Justified paragraph with first-line indent + split before second paragraph
+  const raw = [
+    { text: 'Premier paragraphe avec un retrait initial clair', score: 0.98, x0: 145, y0: 100, x1: 760, y1: 122 },
+    { text: 'qui continue sur toute la largeur de la colonne', score: 0.98, x0: 100, y0: 128, x1: 762, y1: 150 },
+    { text: 'exactement alignée sur la marge droite du livre', score: 0.98, x0: 100, y0: 156, x1: 758, y1: 178 },
+    { text: 'et se termine par une ligne courte.', score: 0.98, x0: 100, y0: 184, x1: 420, y1: 206 },
+    // Second paragraph starts immediately below with fresh indent
+    { text: 'Deuxième paragraphe distinct qui ne doit jamais', score: 0.98, x0: 145, y0: 214, x1: 760, y1: 236 },
+    { text: 'être fusionné dans un seul bloc monolithique.', score: 0.98, x0: 100, y0: 242, x1: 520, y1: 264 },
+  ];
+  const blocks = groupOcrItems(raw, 900, 1274, 595, 842);
+  assert.equal(blocks.length, 2, `expected 2 separate paragraphs, got ${blocks.length}`);
+  assert.equal(blocks[0].align, 'justify');
+  assert.ok(blocks[0].indent > 15, `expected first-line indent in PDF pts, got ${blocks[0].indent}`);
+  assert.equal(blocks[0].lines.length, 4);
+
+  // Digital PDF font hints (bold italic sans-serif)
+  const vp = topLeftViewport(612, 792);
+  const dig = extractDigitalBlocks({
+    styles: { f1: { fontFamily: 'sans-serif' } },
+    items: [
+      { str: 'Ceci est un sous-titre en gras italique sans empattement pour vérifier les styles.', width: 420, fontName: 'Helvetica-BoldOblique', transform: [12, 0, 0, 12, 72, 700] },
+    ],
+  }, vp);
+  assert.equal(dig.isDigital, true);
+  assert.equal(dig.blocks[0].family, 'sans');
+  assert.equal(dig.blocks[0].bold, true);
+  assert.equal(dig.blocks[0].italic, true);
+});
+
+test('foreground ink sampler matches original ink color, boldness, halftone gray, and WCAG contrast', () => {
+  const makeSolid = (w, h, [r, g, b]) => {
+    const buf = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      buf[i * 4] = r; buf[i * 4 + 1] = g; buf[i * 4 + 2] = b; buf[i * 4 + 3] = 255;
+    }
+    return buf;
+  };
+  // Paint slate-navy ink stripes inside a line box (heavy ~40% coverage -> bold)
+  const w = 100, h = 60;
+  const img = makeSolid(w, h, [248, 247, 244]);
+  for (let y = 20; y < 38; y++) {
+    for (let x = 14; x < 86; x++) {
+      if (x % 5 < 2) { // 40% ink coverage
+        const i = (y * w + x) * 4;
+        img[i] = 32; img[i + 1] = 54; img[i + 2] = 92; // slate navy
+      }
+    }
+  }
+  const res = sampleBlockColors(img, w, h, { x: 10, y: 16, w: 80, h: 26 }, {
+    lineBoxesPx: [{ x: 12, y: 18, w: 76, h: 22 }],
+  });
+  assert.equal(res.confident, true);
+  assert.equal(res.bold, true, `expected bold on 40% coverage, inkRatio=${res.inkRatio}`);
+  assert.ok(res.fg[2] > res.fg[0] + 30, `expected slate-navy ink hue preserved, got ${JSON.stringify(res.fg)}`);
+  assert.ok(contrastRatio(res.bg, res.fg) >= 4.5, 'sampled ink must satisfy WCAG >= 4.5:1');
+
+  // Light regular stroke (~16% coverage -> non-bold)
+  const lightImg = makeSolid(w, h, [252, 252, 250]);
+  for (let y = 20; y < 38; y++) {
+    for (let x = 14; x < 86; x++) {
+      if (x % 6 === 0) {
+        const i = (y * w + x) * 4;
+        lightImg[i] = 40; lightImg[i + 1] = 40; lightImg[i + 2] = 44;
+      }
+    }
+  }
+  const lightInk = sampleInkAndWeight(lightImg, w, h, [252, 252, 250], [{ x: 12, y: 18, w: 76, h: 22 }]);
+  assert.equal(lightInk.bold, false, `expected non-bold on 16% coverage, inkRatio=${lightInk.inkRatio}`);
+});
+
+test('dynamic max_new_tokens scales with input length and concurrent pool bounds parallelism with cancel', async () => {
+  assert.ok(estimateMaxTokens('EXERCICES') <= 60);
+  assert.ok(estimateMaxTokens('a'.repeat(1200)) >= 550 && estimateMaxTokens('a'.repeat(5000)) === 768);
+
+  let inFlight = 0, maxInFlight = 0;
+  const done = [];
+  await runConcurrentPool([1, 2, 3, 4, 5, 6], 3, async (item) => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((r) => setTimeout(r, 15));
+    done.push(item);
+    inFlight--;
+  });
+  assert.equal(maxInFlight, 3);
+  assert.equal(done.length, 6);
+
+  let stoppedAt = 0;
+  let cancel = false;
+  await runConcurrentPool([1, 2, 3, 4, 5, 6], 2, async () => {
+    stoppedAt++;
+    cancel = true;
+    await new Promise((r) => setTimeout(r, 10));
+  }, () => cancel);
+  assert.ok(stoppedAt <= 2, `cancel must prevent queueing remaining items, ran ${stoppedAt}`);
 });

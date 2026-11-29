@@ -1,11 +1,12 @@
-// Local WebGPU translation worker (TranslateGemma-4B via Transformers.js v4).
-// Emits explicit lifecycle phases (init -> download -> compile -> ready -> generate)
-// and forwards unhandled rejections so the main thread never hangs silently.
-import { LOCAL_MODEL, buildTranslateGemmaMessages, cleanOutput } from '../prompt.js';
+// Local WebGPU translation worker (TranslateGemma-4B q4 via Transformers.js v4).
+// Streams partial tokens via TextStreamer (~90 ms throttle) for <1-2s perceived latency,
+// uses dynamic max_new_tokens, and forwards unhandled rejections cleanly.
+import { LOCAL_MODEL, buildTranslateGemmaMessages, cleanOutput, estimateMaxTokens } from '../prompt.js';
 
 const TRANSFORMERS_CDN = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/+esm';
 
 let pipePromise = null;
+let TextStreamerCtor = null;
 let activeId = null;
 
 function postPhase(phase, text) {
@@ -68,8 +69,9 @@ async function getPipe() {
       const adapter = await navigator.gpu.requestAdapter();
       if (!adapter) throw new Error('No WebGPU adapter available');
       postPhase('init', 'Loading Transformers.js WebGPU runtime…');
-      const { pipeline } = await import(TRANSFORMERS_CDN);
-      const pipe = await loadPipeline(pipeline);
+      const mod = await import(TRANSFORMERS_CDN);
+      TextStreamerCtor = mod.TextStreamer || null;
+      const pipe = await loadPipeline(mod.pipeline);
       postPhase('ready', 'Model ready on WebGPU');
       return pipe;
     })().catch((err) => {
@@ -87,7 +89,28 @@ self.onmessage = async (e) => {
     const gen = await getPipe();
     postPhase('generate', 'Generating translation…');
     const messages = buildTranslateGemmaMessages(text, { sourceLang, targetLang, glossaryNote });
-    const out = await gen(messages, { max_new_tokens: 400, do_sample: false });
+    const opts = { max_new_tokens: estimateMaxTokens(text), do_sample: false };
+
+    if (TextStreamerCtor && gen.tokenizer) {
+      let acc = '';
+      let lastEmit = 0;
+      opts.streamer = new TextStreamerCtor(gen.tokenizer, {
+        skip_prompt: true,
+        skip_special_tokens: true,
+        callback_function: (chunk) => {
+          if (!chunk) return;
+          acc += chunk;
+          const now = performance.now();
+          if (now - lastEmit >= 90) {
+            lastEmit = now;
+            const cleaned = cleanOutput(acc);
+            if (cleaned) self.postMessage({ type: 'token', id, text: cleaned });
+          }
+        },
+      });
+    }
+
+    const out = await gen(messages, opts);
     const raw = out?.[0]?.generated_text?.at(-1)?.content || '';
     activeId = null;
     self.postMessage({ id, text: cleanOutput(raw) });

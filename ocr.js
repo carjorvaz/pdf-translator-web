@@ -1,5 +1,5 @@
 // Lazy full-page PP-OCRv6 wrapper (48 Latin languages + CJK/JP, WebGPU/WASM auto).
-// Uses ortOptions.backend = 'auto' (verified in @paddleocr/paddleocr-js@0.4.2).
+// Passes HTMLCanvasElement directly to predict() (avoids 1-3 MB PNG encode/decode roundtrip).
 import { langInfo } from './prompt.js';
 
 const PADDLE_CDN = 'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm';
@@ -28,8 +28,13 @@ async function getEngine(sourceLang, onStatus) {
 
 export async function ocrCanvas(canvas, sourceLang = 'fr', onStatus = null) {
   const ocr = await getEngine(sourceLang, onStatus);
-  const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
-  const [result] = await ocr.predict(blob);
+  let result;
+  try {
+    [result] = await ocr.predict(canvas);
+  } catch {
+    const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
+    [result] = await ocr.predict(blob);
+  }
   return (result?.items || []).map((i) => {
     const poly = i.poly || i.box || i.bbox || [];
     const xs = poly.map((p) => p[0] ?? p.x);

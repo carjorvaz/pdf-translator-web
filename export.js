@@ -1,5 +1,6 @@
 // Non-destructive vector PDF export via vendored pdf-lib (original compressed image
-// streams stay untouched). Falls back to JPEG (q=0.82) rasterization only if loading fails.
+// streams stay untouched). Mirrors native font family, bold/italic, calibrated size/lineHeight,
+// alignment (left/center/right/justify), first-line indent, and sampled bg/ink colors.
 import { PDFDocument, StandardFonts, rgb } from './vendor/pdf-lib.esm.min.js';
 
 const WINANSI_EXTRA = new Set([
@@ -37,13 +38,14 @@ export function winAnsi(text) {
   return out;
 }
 
-function wrapLines(text, font, size, maxW) {
+function wrapLines(text, font, size, maxW, firstIndent = 0) {
   const words = winAnsi(text).split(/\s+/).filter(Boolean);
   const out = [];
   let cur = '';
   for (const w of words) {
+    const avail = out.length === 0 ? Math.max(24, maxW - firstIndent) : maxW;
     const cand = cur ? `${cur} ${w}` : w;
-    if (font.widthOfTextAtSize(cand, size) <= maxW) cur = cand;
+    if (font.widthOfTextAtSize(cand, size) <= avail) cur = cand;
     else {
       if (cur) out.push(cur);
       cur = w;
@@ -58,7 +60,61 @@ function toRgb(arr, fallback) {
   return rgb(c[0] / 255, c[1] / 255, c[2] / 255);
 }
 
-function drawBlockOverlays(page, blocks, { ox, oy, pageH, serif, bold }) {
+async function embedFontSet(pdfDoc) {
+  return {
+    serif: await pdfDoc.embedFont(StandardFonts.TimesRoman),
+    serifBold: await pdfDoc.embedFont(StandardFonts.TimesRomanBold),
+    serifItalic: await pdfDoc.embedFont(StandardFonts.TimesRomanItalic),
+    serifBoldItalic: await pdfDoc.embedFont(StandardFonts.TimesRomanBoldItalic),
+    sans: await pdfDoc.embedFont(StandardFonts.Helvetica),
+    sansBold: await pdfDoc.embedFont(StandardFonts.HelveticaBold),
+    sansItalic: await pdfDoc.embedFont(StandardFonts.HelveticaOblique),
+    sansBoldItalic: await pdfDoc.embedFont(StandardFonts.HelveticaBoldOblique),
+    mono: await pdfDoc.embedFont(StandardFonts.Courier),
+    monoBold: await pdfDoc.embedFont(StandardFonts.CourierBold),
+  };
+}
+
+function pickFont(fonts, block, fontPref = 'auto') {
+  const fam = block.kind === 'label'
+    ? 'sans'
+    : (fontPref === 'serif' || fontPref === 'sans' ? fontPref : (block.family || 'serif'));
+  const bold = !!(block.bold || block.kind === 'label' || (block.bg?.bold && (block.text?.length || 0) <= 160));
+  const italic = !!block.italic;
+  if (fam === 'mono') return bold ? fonts.monoBold : fonts.mono;
+  if (fam === 'sans') {
+    if (bold && italic) return fonts.sansBoldItalic;
+    if (bold) return fonts.sansBold;
+    if (italic) return fonts.sansItalic;
+    return fonts.sans;
+  }
+  if (bold && italic) return fonts.serifBoldItalic;
+  if (bold) return fonts.serifBold;
+  if (italic) return fonts.serifItalic;
+  return fonts.serif;
+}
+
+function drawJustifiedLine(page, line, { x, y, width, size, font, color }) {
+  const words = line.split(' ').filter(Boolean);
+  if (words.length <= 1) {
+    page.drawText(line, { x, y, size, font, color });
+    return;
+  }
+  const wordsW = words.reduce((s, w) => s + font.widthOfTextAtSize(w, size), 0);
+  const gap = (width - wordsW) / (words.length - 1);
+  // Guard against overly stretched rivers on short lines
+  if (gap <= 0 || gap > size * 1.4) {
+    page.drawText(line, { x, y, size, font, color });
+    return;
+  }
+  let cx = x;
+  for (const w of words) {
+    page.drawText(w, { x: cx, y, size, font, color });
+    cx += font.widthOfTextAtSize(w, size) + gap;
+  }
+}
+
+function drawBlockOverlays(page, blocks, { ox, oy, pageH, fonts, fontPref = 'auto' }) {
   const translated = (blocks || []).filter((b) => b.tr && b.tr.trim());
   if (!translated.length) return;
 
@@ -70,7 +126,7 @@ function drawBlockOverlays(page, blocks, { ox, oy, pageH, serif, bold }) {
     page.drawRectangle({ x, y: yTop - b.box.h, width: b.box.w, height: b.box.h, color: bg });
   }
 
-  // Phase 2: draw fitted vector text on top.
+  // Phase 2: draw fitted vector text on top honoring original typography.
   for (const b of translated) {
     const x = ox + b.box.x;
     const w = b.box.w;
@@ -79,34 +135,52 @@ function drawBlockOverlays(page, blocks, { ox, oy, pageH, serif, bold }) {
     const fg = toRgb(b.bg?.fg, [22, 22, 24]);
     const text = winAnsi(b.tr);
     if (!text) continue;
+    const font = pickFont(fonts, b, fontPref);
 
     if (b.kind === 'label') {
-      let size = Math.max(5.5, Math.min(b.size * 0.82, h * 0.72));
-      while (size > 5 && bold.widthOfTextAtSize(text, size) > w - 4) size -= 0.4;
-      const tw = bold.widthOfTextAtSize(text, size);
+      let size = Math.max(5.5, Math.min((b.size || 10) * 1.0, h * 0.72));
+      while (size > 5 && font.widthOfTextAtSize(text, size) > w - 4) size -= 0.4;
+      const tw = font.widthOfTextAtSize(text, size);
       page.drawText(text, {
         x: x + Math.max(2, (w - tw) / 2),
         y: yTop - h / 2 - size * 0.34,
         size,
-        font: bold,
+        font,
         color: fg,
       });
     } else {
       const pad = 2;
       const innerW = Math.max(12, w - pad * 2);
-      let size = Math.max(5.5, Math.min(24, b.size * 0.96));
+      const lh = Math.max(1.1, Math.min(1.55, b.lineHeight || 1.24));
+      const indent = b.indent && b.indent > 0 && b.indent < innerW * 0.3 ? b.indent : 0;
+      let size = Math.max(5.5, Math.min(28, b.size || 10.5));
       let lines = [];
-      for (; size > 5.5; size -= 0.5) {
-        lines = wrapLines(text, serif, size, innerW);
-        if (lines.length * size * 1.32 <= h - pad) break;
+      for (; size > 5.5; size -= 0.4) {
+        lines = wrapLines(text, font, size, innerW, indent);
+        if (lines.length * size * lh <= h - pad + 1) break;
       }
-      if (!lines.length) lines = wrapLines(text, serif, size, innerW);
-      let y = yTop - pad - size * 0.88;
-      for (const line of lines) {
-        const lw = serif.widthOfTextAtSize(line, size);
-        const lx = b.align === 'center' ? x + Math.max(pad, (w - lw) / 2) : x + pad;
-        page.drawText(line, { x: lx, y, size, font: serif, color: fg });
-        y -= size * 1.32;
+      if (!lines.length) lines = wrapLines(text, font, size, innerW, indent);
+      let y = yTop - pad - size * 0.86;
+      for (let idx = 0; idx < lines.length; idx++) {
+        const line = lines[idx];
+        const lineIndent = idx === 0 ? indent : 0;
+        const lw = font.widthOfTextAtSize(line, size);
+        if (b.align === 'justify' && idx < lines.length - 1) {
+          drawJustifiedLine(page, line, {
+            x: x + pad + lineIndent,
+            y,
+            width: innerW - lineIndent,
+            size,
+            font,
+            color: fg,
+          });
+        } else {
+          let lx = x + pad + lineIndent;
+          if (b.align === 'center') lx = x + Math.max(pad, (w - lw) / 2);
+          else if (b.align === 'right') lx = x + Math.max(pad, w - pad - lw);
+          page.drawText(line, { x: lx, y, size, font, color: fg });
+        }
+        y -= size * lh;
       }
     }
   }
@@ -119,34 +193,32 @@ function getPageBlocksFor(pageMap, n) {
 
 // Primary non-destructive vector overlay (or side-by-side spread sharing the original page XObject).
 // Falls back to JPEG (q=0.82) rasterization only if PDFDocument.load fails on encrypted/corrupt PDFs.
-export async function exportPdf(originalBytes, pageMap, { mode = 'overlay', title = '', renderFallbackPage = null, pageCount = 0 } = {}) {
+export async function exportPdf(originalBytes, pageMap, { mode = 'overlay', title = '', fontPref = 'auto', renderFallbackPage = null, pageCount = 0 } = {}) {
   try {
     const srcDoc = await PDFDocument.load(originalBytes);
-    if (mode === 'spread') return await buildSpread(srcDoc, pageMap, title);
+    if (mode === 'spread') return await buildSpread(srcDoc, pageMap, title, fontPref);
 
     if (title) srcDoc.setTitle(winAnsi(title));
-    const serif = await srcDoc.embedFont(StandardFonts.TimesRoman);
-    const bold = await srcDoc.embedFont(StandardFonts.HelveticaBold);
+    const fonts = await embedFontSet(srcDoc);
     const pages = srcDoc.getPages();
     for (let i = 0; i < pages.length; i++) {
       const blocks = getPageBlocksFor(pageMap, i + 1);
       if (!blocks?.length) continue;
       const page = pages[i];
       const box = page.getCropBox() || page.getMediaBox();
-      drawBlockOverlays(page, blocks, { ox: box.x, oy: box.y, pageH: box.height, serif, bold });
+      drawBlockOverlays(page, blocks, { ox: box.x, oy: box.y, pageH: box.height, fonts, fontPref });
     }
     return await srcDoc.save();
   } catch (err) {
     if (!renderFallbackPage || !pageCount) throw err;
-    return await exportJpegFallback(pageCount, pageMap, { title, renderFallbackPage });
+    return await exportJpegFallback(pageCount, pageMap, { title, fontPref, renderFallbackPage });
   }
 }
 
-async function buildSpread(srcDoc, pageMap, title) {
+async function buildSpread(srcDoc, pageMap, title, fontPref) {
   const out = await PDFDocument.create();
   if (title) out.setTitle(winAnsi(title));
-  const serif = await out.embedFont(StandardFonts.TimesRoman);
-  const bold = await out.embedFont(StandardFonts.HelveticaBold);
+  const fonts = await embedFontSet(out);
   const srcPages = srcDoc.getPages();
   const embedded = await out.embedPages(srcPages);
 
@@ -159,17 +231,16 @@ async function buildSpread(srcDoc, pageMap, title) {
     page.drawPage(ep, { x: w, y: 0, width: w, height: h });
     const blocks = getPageBlocksFor(pageMap, i + 1);
     if (blocks?.length) {
-      drawBlockOverlays(page, blocks, { ox: w, oy: 0, pageH: h, serif, bold });
+      drawBlockOverlays(page, blocks, { ox: w, oy: 0, pageH: h, fonts, fontPref });
     }
   }
   return out.save();
 }
 
-async function exportJpegFallback(pageCount, pageMap, { title, renderFallbackPage }) {
+async function exportJpegFallback(pageCount, pageMap, { title, fontPref, renderFallbackPage }) {
   const out = await PDFDocument.create();
   if (title) out.setTitle(winAnsi(title));
-  const serif = await out.embedFont(StandardFonts.TimesRoman);
-  const bold = await out.embedFont(StandardFonts.HelveticaBold);
+  const fonts = await embedFontSet(out);
 
   for (let n = 1; n <= pageCount; n++) {
     const { jpegBytes, width, height } = await renderFallbackPage(n);
@@ -178,7 +249,7 @@ async function exportJpegFallback(pageCount, pageMap, { title, renderFallbackPag
     page.drawImage(jpg, { x: 0, y: 0, width, height });
     const blocks = getPageBlocksFor(pageMap, n);
     if (blocks?.length) {
-      drawBlockOverlays(page, blocks, { ox: 0, oy: 0, pageH: height, serif, bold });
+      drawBlockOverlays(page, blocks, { ox: 0, oy: 0, pageH: height, fonts, fontPref });
     }
   }
   return out.save();

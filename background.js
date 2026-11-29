@@ -1,12 +1,12 @@
-// Perimeter-ring background color sampler (ported from pdf-translator-rs/background.rs).
-// Samples pixels around a box, accepts a solid color when the perimeter forms a tight
-// low-variance cluster, otherwise falls back to a clean light paper card.
+// Perimeter-ring background color sampler + foreground ink & stroke-weight estimator.
+// Matches solid paper, dark bars, and subtle halftone gray panels while falling back safely
+// on high-variance photos/illustrations. Enforces WCAG >= 4.5:1 text contrast.
 
 const RING_PX = 4;
 const MIN_SAMPLES = 8;
-const INLIER_DIST = 24;
-const MAX_P90 = 14;
-const MIN_INLIER_RATIO = 0.75;
+const INLIER_DIST = 30;
+const MAX_P90 = 22;
+const MIN_INLIER_RATIO = 0.72;
 
 const FALLBACK_BG = [252, 251, 248];
 const DARK_INK = [22, 22, 24];
@@ -34,13 +34,32 @@ function relLuminance([r, g, b]) {
   return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
 }
 
-function contrastRatio(c1, c2) {
+export function contrastRatio(c1, c2) {
   const l1 = relLuminance(c1), l2 = relLuminance(c2);
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
 export function pickInk(bg) {
   return contrastRatio(bg, LIGHT_INK) > contrastRatio(bg, DARK_INK) ? LIGHT_INK : DARK_INK;
+}
+
+function enforceContrast(bg, ink, minRatio = 4.5) {
+  if (!ink) return pickInk(bg);
+  if (contrastRatio(bg, ink) >= minRatio) return ink;
+  const target = pickInk(bg);
+  if (contrastRatio(bg, ink) < 2.0) return target;
+  // Nudge sampled ink smoothly toward dark/light target while preserving hue tint.
+  let cur = ink;
+  for (let i = 1; i <= 8; i++) {
+    const t = i / 8;
+    cur = [
+      Math.round(ink[0] + (target[0] - ink[0]) * t),
+      Math.round(ink[1] + (target[1] - ink[1]) * t),
+      Math.round(ink[2] + (target[2] - ink[2]) * t),
+    ];
+    if (contrastRatio(bg, cur) >= minRatio) return cur;
+  }
+  return target;
 }
 
 function evalCluster(samples) {
@@ -54,7 +73,50 @@ function evalCluster(samples) {
   return p90 <= MAX_P90 ? med : null;
 }
 
-export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false } = {}) {
+// Sample foreground ink color and stroke coverage (boldness) inside tight line boxes.
+export function sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx) {
+  if (!lineBoxesPx?.length) return { fg: pickInk(bg), bold: false, inkRatio: 0 };
+  const allFg = [];
+  let total = 0;
+  let strongCount = 0;
+
+  for (const lb of lineBoxesPx) {
+    // Trim 14% top/bottom vertical padding of each line box to focus on actual glyph strokes.
+    const trimY = lb.h * 0.14;
+    const x0 = Math.max(0, Math.floor(lb.x));
+    const y0 = Math.max(0, Math.floor(lb.y + trimY));
+    const x1 = Math.min(imgW, Math.ceil(lb.x + lb.w));
+    const y1 = Math.min(imgH, Math.ceil(lb.y + lb.h - trimY));
+    const area = Math.max(1, (x1 - x0) * (y1 - y0));
+    const step = Math.max(1, Math.floor(Math.sqrt(area / 320)));
+    for (let y = y0; y < y1; y += step) {
+      for (let x = x0; x < x1; x += step) {
+        const i = (y * imgW + x) * 4;
+        const px = [rgba[i], rgba[i + 1], rgba[i + 2]];
+        const d = colorDist(px, bg);
+        total++;
+        if (d >= 36) {
+          strongCount++;
+          allFg.push({ px, d });
+        } else if (d >= 24) {
+          allFg.push({ px, d });
+        }
+      }
+    }
+  }
+
+  const inkRatio = total > 0 ? strongCount / total : 0;
+  if (allFg.length < 6) return { fg: pickInk(bg), bold: false, inkRatio };
+
+  // Use the core (farthest 35%) foreground pixels so anti-aliased edge halos don't wash out ink color.
+  allFg.sort((a, b) => b.d - a.d);
+  const core = allFg.slice(0, Math.max(6, Math.ceil(allFg.length * 0.35))).map((o) => o.px);
+  const rawInk = medianRgb(core);
+  const fg = enforceContrast(bg, rawInk, 4.5);
+  return { fg, bold: inkRatio >= 0.38, inkRatio: +inkRatio.toFixed(3) };
+}
+
+export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false, lineBoxesPx = null } = {}) {
   const left = Math.floor(boxPx.x);
   const top = Math.floor(boxPx.y);
   const right = Math.ceil(boxPx.x + boxPx.w);
@@ -97,7 +159,18 @@ export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false
   const bg = matched || FALLBACK_BG;
   const confident = !!matched;
   const lum = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2];
-  return { bg, fg: pickInk(bg), dark: confident && lum < 95, confident };
+
+  let fg = pickInk(bg);
+  let bold = false;
+  let inkRatio = 0;
+  if (confident && lineBoxesPx?.length) {
+    const sampled = sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx);
+    fg = sampled.fg;
+    bold = sampled.bold;
+    inkRatio = sampled.inkRatio;
+  }
+
+  return { bg, fg, dark: confident && lum < 95, confident, bold, inkRatio };
 }
 
 export function rgbCss([r, g, b]) {
