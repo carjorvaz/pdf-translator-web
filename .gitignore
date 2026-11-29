@@ -1,0 +1,19 @@
+# Local PDFs and fixture images (never commit copyrighted books or screenshots)
+*.pdf
+test/tmp/
+
+# Build / deploy / tooling artifacts
+.wrangler/
+node_modules/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

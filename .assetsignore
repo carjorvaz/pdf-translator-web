@@ -1,0 +1,16 @@
+# Exclude non-runtime files from Cloudflare Workers Static Assets deployment
+.git/
+.jj/
+.wrangler/
+node_modules/
+test/
+docs/
+*.pdf
+*.png
+.gitignore
+.assetsignore
+wrangler.toml
+README.md
+.env
+.env.*
+.DS_Store
