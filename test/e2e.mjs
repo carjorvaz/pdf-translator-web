@@ -1,0 +1,368 @@
+// Deterministic headless browser E2E invariant harness (zero copyrighted fixtures, zero npm deps).
+// Enforces the exact production _headers CSP against synthetic digital and image-only scan PDFs.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { PDFDocument, StandardFonts, rgb, degrees } from '../vendor/pdf-lib.esm.min.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function findBrowser() {
+  const candidates = [
+    process.env.BROWSER,
+    '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/usr/bin/brave-browser',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  throw new Error('No Chromium/Brave browser found; set BROWSER=/path/to/browser');
+}
+
+function readProductionCsp() {
+  const raw = fs.readFileSync(path.join(ROOT, '_headers'), 'utf8');
+  const m = raw.match(/Content-Security-Policy:\s*(.+)/);
+  assert.ok(m, '_headers must declare Content-Security-Policy');
+  return m[1].trim();
+}
+
+async function makeLetterDigitalPdf() {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const p = doc.addPage([612, 792]);
+  // 90-degree rotated margin text (must be filtered out)
+  p.drawText('MARGINHEAD', { x: 24, y: 320, size: 14, font: bold, rotate: degrees(90), color: rgb(0.4, 0.4, 0.4) });
+  p.drawText('DOCUMENT NUMERIQUE LETTER', { x: 72, y: 740, size: 14, font: bold, color: rgb(0.1, 0.1, 0.1) });
+  const left = [
+    'Ceci est la colonne de gauche au format',
+    'US Letter avec une largeur réelle pour',
+    'vérifier le découpage en deux colonnes.',
+  ];
+  left.forEach((l, i) => p.drawText(l, { x: 72, y: 695 - i * 16, size: 11, font, color: rgb(0.1, 0.1, 0.1) }));
+  const right = [
+    'La colonne droite contient un entraî-',
+    'nement simple avec des répétitions et',
+    'des accents français sans utiliser OCR.',
+  ];
+  right.forEach((l, i) => p.drawText(l, { x: 330, y: 695 - i * 16, size: 11, font, color: rgb(0.1, 0.1, 0.1) }));
+  return doc.save();
+}
+
+async function makeTwoPageDigitalPdf() {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  for (const n of [1, 2]) {
+    const p = doc.addPage([612, 792]);
+    p.drawText(`Page ${n}: Voici un paragraphe numérique complet pour tester la reprise de lecture.`, {
+      x: 72, y: 700, size: 12, font, color: rgb(0.1, 0.1, 0.1),
+    });
+  }
+  return doc.save();
+}
+
+async function makeScanPdfFromJpeg(jpgBytes) {
+  const doc = await PDFDocument.create();
+  const jpg = await doc.embedJpg(jpgBytes);
+  const p = doc.addPage([595, 842]);
+  p.drawImage(jpg, { x: 0, y: 0, width: 595, height: 842 });
+  return doc.save();
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.pdf': 'application/pdf',
+};
+
+test('headless browser E2E invariants under production _headers CSP', { timeout: 120000 }, async () => {
+  const browserBin = findBrowser();
+  const csp = readProductionCsp();
+  const fixtures = {
+    '/fixtures/letter.pdf': await makeLetterDigitalPdf(),
+    '/fixtures/two.pdf': await makeTwoPageDigitalPdf(),
+    '/fixtures/scan.pdf': null,
+  };
+  const apiCalls = [];
+
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/mock/v1/chat/completions') {
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'POST,OPTIONS' });
+        return res.end();
+      }
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      apiCalls.push(body);
+      const user = body.messages.find((m) => m.role === 'user')?.content || '';
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+      return res.end(JSON.stringify({ choices: [{ message: { content: `[EN] ${user}` }, finish_reason: 'stop' }] }));
+    }
+    if (fixtures[u.pathname]) {
+      res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': fixtures[u.pathname].byteLength });
+      return res.end(Buffer.from(fixtures[u.pathname]));
+    }
+    const rel = u.pathname === '/' ? 'index.html' : u.pathname.replace(/^\/+/, '');
+    const full = path.resolve(ROOT, rel);
+    if (!full.startsWith(ROOT) || !fs.existsSync(full)) { res.writeHead(404); return res.end('not found'); }
+    const data = fs.readFileSync(full);
+    res.writeHead(200, {
+      'Content-Type': MIME[path.extname(full)] || 'application/octet-stream',
+      'Content-Length': data.byteLength,
+      'Content-Security-Policy': csp,
+    });
+    res.end(data);
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-tr-e2e-'));
+  const modelCacheDir = path.join(os.tmpdir(), 'pdf-translator-e2e-models');
+  fs.mkdirSync(modelCacheDir, { recursive: true });
+  const dbgPort = 19500 + Math.floor(Math.random() * 400);
+  const child = spawn(browserBin, [
+    '--headless=new',
+    `--remote-debugging-port=${dbgPort}`,
+    `--user-data-dir=${userDataDir}`,
+    '--window-size=1280,1000',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-networking',
+    '--enable-unsafe-webgpu',
+    'about:blank',
+  ], { stdio: 'ignore' });
+
+  let ws;
+  const pageErrors = [];
+  try {
+    let wsUrl = null;
+    for (let i = 0; i < 60; i++) {
+      try {
+        const list = await (await fetch(`http://127.0.0.1:${dbgPort}/json/list`)).json();
+        wsUrl = list.find((t) => t.type === 'page')?.webSocketDebuggerUrl;
+        if (wsUrl) break;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.ok(wsUrl, 'headless browser CDP endpoint must come up');
+
+    ws = new WebSocket(wsUrl);
+    await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+
+    async function fetchCachedModel(url) {
+      const name = path.basename(new URL(url).pathname).replace(/[^a-zA-Z0-9._-]/g, '_');
+      const dst = path.join(modelCacheDir, name);
+      if (fs.existsSync(dst) && fs.statSync(dst).size > 100000) return fs.readFileSync(dst);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const r = await fetch(url);
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const buf = Buffer.from(await r.arrayBuffer());
+          fs.writeFileSync(dst, buf);
+          return buf;
+        } catch (err) {
+          if (attempt === 2) throw err;
+          await new Promise((r) => setTimeout(r, 800));
+        }
+      }
+    }
+
+    let seq = 0;
+    const inflight = new Map();
+    const cdp = (method, params = {}) => new Promise((res, rej) => {
+      const id = ++seq;
+      inflight.set(id, { res, rej });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    ws.onmessage = (ev) => {
+      const d = JSON.parse(ev.data);
+      if (d.id && inflight.has(d.id)) {
+        const p = inflight.get(d.id);
+        inflight.delete(d.id);
+        if (d.error) p.rej(new Error(d.error.message));
+        else p.res(d.result);
+      } else if (d.method === 'Fetch.requestPaused') {
+        const { requestId, request } = d.params;
+        fetchCachedModel(request.url)
+          .then((buf) => cdp('Fetch.fulfillRequest', {
+            requestId,
+            responseCode: 200,
+            responseHeaders: [
+              { name: 'Content-Type', value: 'application/x-tar' },
+              { name: 'Access-Control-Allow-Origin', value: '*' },
+            ],
+            body: buf.toString('base64'),
+          }))
+          .catch(() => cdp('Fetch.continueRequest', { requestId }).catch(() => {}));
+      } else if (d.method === 'Runtime.exceptionThrown') {
+        pageErrors.push(`EXCEPTION: ${d.params.exceptionDetails.text} ${d.params.exceptionDetails.exception?.description || ''}`);
+      } else if (d.method === 'Log.entryAdded' && d.params.entry.level === 'error') {
+        const txt = d.params.entry.text || '';
+        if (!txt.includes('onnxruntime')) pageErrors.push(`LOG: ${txt}`);
+      }
+    };
+    const evalJs = async (expr) => {
+      const r = await cdp('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+      return r.result.value;
+    };
+    const waitFor = async (expr, ms = 60000) => {
+      const t0 = Date.now();
+      while (Date.now() - t0 < ms) {
+        if (await evalJs(`Boolean(${expr})`)) return;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      const st = await evalJs(`document.getElementById('status')?.textContent`);
+      throw new Error(`Timeout waiting for ${expr}; status=${st}`);
+    };
+
+    await cdp('Page.enable');
+    await cdp('Runtime.enable');
+    await cdp('Log.enable');
+    await cdp('Fetch.enable', { patterns: [{ urlPattern: 'https://paddle-model-ecology.bj.bcebos.com/*' }] });
+
+    // Generate deterministic 0-text-layer JPEG scan PDF using browser canvas (zero extra deps).
+    const scanJpegB64 = await evalJs(`(() => {
+      const c = document.createElement('canvas');
+      c.width = 900; c.height = 1274;
+      const g = c.getContext('2d');
+      g.fillStyle = '#ffffff'; g.fillRect(0, 0, c.width, c.height);
+      // Thin horizontal dark bar with crisp white caption
+      g.fillStyle = '#222224'; g.fillRect(60, 120, 780, 44);
+      g.fillStyle = '#f6f6f4'; g.font = 'bold 26px Helvetica, Arial, sans-serif';
+      g.textAlign = 'center'; g.textBaseline = 'middle';
+      g.fillText('POSITION BASSE', 450, 142);
+      // French prose with diacritics below the bar
+      g.fillStyle = '#141414'; g.font = '26px Georgia, serif'; g.textAlign = 'left';
+      g.fillText('Pour protéger le dos, gardez le ventre', 90, 340);
+      g.fillText('bien gainé et légèrement rentré durant', 90, 384);
+      g.fillText('toutes les répétitions de cet exercice.', 90, 428);
+      return c.toDataURL('image/jpeg', 0.92).split(',')[1];
+    })()`);
+    fixtures['/fixtures/scan.pdf'] = await makeScanPdfFromJpeg(Buffer.from(scanJpegB64, 'base64'));
+
+    const installExportSpy = `(() => {
+      window.__lastExportB64 = null;
+      const orig = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (blob) => {
+        blob.arrayBuffer().then((buf) => {
+          const u8 = new Uint8Array(buf);
+          let bin = '';
+          for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+          window.__lastExportB64 = btoa(bin);
+        });
+        return orig(blob);
+      };
+    })()`;
+
+    // --- 1. Synthetic US Letter (612x792) 2-column digital PDF ---
+    await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/letter.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock` });
+    await waitFor(`document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`);
+    await evalJs(installExportSpy);
+    await evalJs(`document.getElementById('btnTranslate').click()`);
+    await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
+
+    const digital = await evalJs(`(() => {
+      const c = document.getElementById('page');
+      const blks = [...document.querySelectorAll('#overlay .blk')].map((el) => ({ src: el.title, tr: el.textContent, x: parseFloat(el.style.left), w: parseFloat(el.style.width) }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space', key: ' ', bubbles: true }));
+      const peekOn = document.getElementById('overlay').classList.contains('peeking');
+      window.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space', key: ' ', bubbles: true }));
+      const peekOff = !document.getElementById('overlay').classList.contains('peeking');
+      return { ratio: +(c.width / c.height).toFixed(3), outlineHidden: document.getElementById('btnOutline').hidden, blks, peekOn, peekOff };
+    })()`);
+
+    assert.ok(Math.abs(digital.ratio - 612 / 792) < 0.01, `expected Letter ratio 0.773, got ${digital.ratio}`);
+    assert.equal(digital.outlineHidden, true);
+    assert.equal(digital.peekOn, true);
+    assert.equal(digital.peekOff, true);
+    assert.ok(digital.blks.length >= 2, 'should separate columns');
+    assert.ok(!digital.blks.some((b) => b.src.includes('MARGINHEAD')), 'rotated margin text must be dropped');
+    assert.ok(digital.blks.some((b) => b.src.includes('entraînement')), 'hyphenated word must be joined');
+    assert.equal(apiCalls.at(-1).thinking, undefined, '?api= must not leak DeepSeek thinking parameter');
+    assert.deepEqual(apiCalls.at(-1).chat_template_kwargs, { enable_thinking: false });
+
+    await evalJs(`document.getElementById('btnExport').click()`);
+    await waitFor(`window.__lastExportB64 !== null`);
+    const expDigitalBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
+    const expDigitalDoc = await PDFDocument.load(expDigitalBytes);
+    assert.deepEqual(expDigitalDoc.getPage(0).getSize(), { width: 612, height: 792 });
+    assert.ok(expDigitalBytes.byteLength - fixtures['/fixtures/letter.pdf'].byteLength < 20000, 'digital vector export overhead must stay tiny');
+
+    // --- 2. Synthetic 0-text-layer JPEG scan PDF (PP-OCRv6 + dark bar + glossary + lossless export) ---
+    apiCalls.length = 0;
+    await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/scan.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock` });
+    await waitFor(`document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`);
+    await evalJs(installExportSpy);
+    await evalJs(`(() => {
+      const ta = document.getElementById('glossaryText');
+      ta.value = 'position basse = bottom position\\nrépétitions = reps';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await evalJs(`document.getElementById('btnTranslate').click()`);
+    await waitFor(`document.getElementById('status')?.textContent.includes('(OCR)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`, 90000);
+
+    const scan = await evalJs(`(() => [...document.querySelectorAll('#overlay .blk')].map((el) => ({
+      cls: el.className, src: el.title, tr: el.textContent, bg: el.style.background, color: el.style.color,
+    })))()`);
+    const labelBlk = scan.find((b) => b.tr === 'BOTTOM POSITION');
+    assert.ok(labelBlk, `expected dark-bar glossary label BOTTOM POSITION, got: ${JSON.stringify(scan)}`);
+    const bgNums = labelBlk.bg.match(/\d+/g).map(Number);
+    const fgNums = labelBlk.color.match(/\d+/g).map(Number);
+    assert.ok(Math.max(...bgNums) < 90, `dark caption bar must sample dark bg, got ${labelBlk.bg}`);
+    assert.ok(Math.min(...fgNums) > 220, `dark caption bar must use light ink, got ${labelBlk.color}`);
+
+    const proseBlk = scan.find((b) => /prot[eé]ger/i.test(b.src));
+    assert.ok(proseBlk, `expected French prose extracted by PP-OCRv6, got: ${JSON.stringify(scan)}`);
+    assert.equal(apiCalls.length, 1, 'glossary fast-path should handle label with 0 LLM calls (only 1 call for prose)');
+    assert.match(apiCalls[0].messages[0].content, /répétitions=reps/, 'NFD glossary hint must be injected into system prompt');
+
+    await evalJs(`document.getElementById('btnExport').click()`);
+    await waitFor(`window.__lastExportB64 !== null`);
+    const expScanBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
+    const expScanDoc = await PDFDocument.load(expScanBytes);
+    assert.deepEqual(expScanDoc.getPage(0).getSize(), { width: 595, height: 842 });
+    assert.ok(expScanBytes.byteLength - fixtures['/fixtures/scan.pdf'].byteLength < 25000, 'scan export must stay lossless without PNG bloat');
+
+    // --- 3. Settings invalidation & lastPage resume ---
+    await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/two.pdf&api=${encodeURIComponent(base + '/mock/v1')}&model=mock` });
+    await waitFor(`document.getElementById('status')?.textContent.includes('Page 1 / 2') && !document.getElementById('btnTranslate').disabled`);
+    await evalJs(`document.getElementById('btnTranslate').click()`);
+    await waitFor(`!document.getElementById('btnExport').disabled && !document.getElementById('btnTranslate').disabled`);
+    await evalJs(`(() => { const s = document.getElementById('dstLang'); s.value = 'de'; s.dispatchEvent(new Event('change')); })()`);
+    await waitFor(`!document.getElementById('next').disabled`);
+    assert.equal(await evalJs(`document.getElementById('btnExport').disabled`), true, 'changing dstLang must invalidate stale export state');
+
+    await evalJs(`document.getElementById('next').click()`);
+    await waitFor(`document.getElementById('status')?.textContent.includes('Page 2 / 2') && !document.getElementById('prev').disabled`);
+    await new Promise((r) => setTimeout(r, 200));
+    await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/two.pdf&api=${encodeURIComponent(base + '/mock/v1')}&model=mock` });
+    await waitFor(`document.getElementById('status')?.textContent.includes('Page 2 / 2')`);
+    assert.equal(await evalJs(`document.getElementById('pageInput').value`), '2', 'reopening PDF without ?page= must resume meta.lastPage');
+
+    assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+  } finally {
+    if (ws) ws.close();
+    const exited = new Promise((r) => child.once('exit', r));
+    child.kill('SIGTERM');
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 2000))]);
+    server.closeAllConnections?.();
+    server.close();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});

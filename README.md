@@ -54,9 +54,16 @@ Heavy ML runtimes (`@huggingface/transformers@4.3.2` and `@paddleocr/paddleocr-j
 
 ## Tests
 
-Pure core invariants (`layout`, `background`, `prompt`, `export`) run with Node's built-in test runner and zero npm dependencies:
+Pure core invariants (`layout`, `background`, `prompt`, `export`) and the deterministic headless browser E2E harness (enforcing the exact `_headers` CSP against synthetic US Letter digital and 0-text-layer JPEG scan PDFs) run with Node's built-in test runner and zero npm dependencies:
 
 ```bash
+# Fast pure unit tests (~200 ms)
+node --test test/core.test.mjs
+
+# Headless Brave/Chromium E2E invariants (digital, PP-OCRv6 scan, CSP, lossless export, resume)
+node test/e2e.mjs
+
+# Full suite
 node --test
 ```
 
