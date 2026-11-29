@@ -454,7 +454,7 @@ kbd { background: var(--panel); border: 1px solid var(--border-hi); border-radiu
 }
 .blk:hover { outline: 1.5px solid rgba(79, 142, 247, 0.85); }
 .blk.prose {
-  font-family: Georgia, "Times New Roman", serif;
+  font-family: Charter, "Iowan Old Style", Georgia, "Liberation Serif", "Times New Roman", serif;
   padding: 1px 3px;
 }
 .blk.prose.justified {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { PDFDocument, StandardFonts, rgb } from '../vendor/pdf-lib.esm.min.js';
 import {
   extractDigitalBlocks, groupOcrItems, measureTypography, harmonizeTiers,
-  computeSafeSlack, coordinateTierSizes, dehyphenate, isNoiseText,
+  harmonizeBlockWeights, computeSafeSlack, coordinateTierSizes, dehyphenate, isNoiseText,
 } from '../layout.js';
 import { sampleBlockColors, sampleInkAndWeight, contrastRatio } from '../background.js';
 import {
@@ -273,8 +273,8 @@ test('typography calibration measures median line pitch, justify, first-line ind
     { y0: 142, y1: 160, h: 18 },
   ], 'ocr');
   assert.equal(typo.pitch, 21);
-  assert.ok(typo.fontSize >= 14.0 && typo.fontSize <= 16.5, `expected pitch-anchored OCR fontSize ~15.3pt, got ${typo.fontSize}`);
-  assert.ok(typo.lineHeight >= 1.25 && typo.lineHeight <= 1.48, `expected real lineHeight ratio, got ${typo.lineHeight}`);
+  assert.ok(typo.fontSize >= 17.0 && typo.fontSize <= 19.2, `expected optical OCR fontSize ~18pt (~0.86*pitch), got ${typo.fontSize}`);
+  assert.ok(typo.lineHeight >= 1.12 && typo.lineHeight <= 1.35, `expected real lineHeight ratio, got ${typo.lineHeight}`);
 
   // Justified paragraph with first-line indent + split before second paragraph
   const raw = [
@@ -424,4 +424,74 @@ test('page-level typographic tier harmonization snaps same-size siblings, attach
   assert.equal(coord.get(2), 10.2);
   assert.equal(coord.get(3), 10.2);
   assert.equal(coord.get(4), 7.0, 'extreme cramped outlier (< 82% floor) stays isolated without crushing page');
+});
+
+test('art-direction invariants: white-on-mid-gray preservation, split-banner seam, relative boldness, and 1450-char paragraph cohesion', () => {
+  const makeSolid = (w, h, [r, g, b]) => {
+    const buf = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      buf[i * 4] = r; buf[i * 4 + 1] = g; buf[i * 4 + 2] = b; buf[i * 4 + 3] = 255;
+    }
+    return buf;
+  };
+
+  // 1. White text on mid-gray panel must stay white (never flipped to black) and gently darken bg for contrast
+  const gw = 120, gh = 60;
+  const grayPanel = makeSolid(gw, gh, [152, 155, 157]);
+  for (let y = 20; y < 40; y++) {
+    for (let x = 16; x < 104; x++) {
+      if (x % 4 === 0) {
+        const i = (y * gw + x) * 4;
+        grayPanel[i] = 248; grayPanel[i + 1] = 249; grayPanel[i + 2] = 248;
+      }
+    }
+  }
+  const invRes = sampleBlockColors(grayPanel, gw, gh, { x: 12, y: 16, w: 96, h: 28 }, {
+    preferSides: true,
+    lineBoxesPx: [{ x: 14, y: 18, w: 92, h: 24 }],
+  });
+  assert.equal(invRes.inverted, true, 'must detect light-on-mid-gray polarity');
+  assert.ok(invRes.fg[0] > 240, `white-on-gray text must stay white, got ${JSON.stringify(invRes.fg)}`);
+  assert.ok(invRes.bg[0] < 150, `mid-gray bg should darken gently for contrast, got ${JSON.stringify(invRes.bg)}`);
+  assert.ok(contrastRatio(invRes.bg, invRes.fg) >= 3.4, 'inverted label must have legible contrast');
+
+  // 2. Split top-banner / bottom-paper seam detection (e.g. header straddling bottom edge of gray bar)
+  const bw = 160, bh = 70;
+  const splitImg = makeSolid(bw, bh, [255, 255, 255]);
+  for (let y = 0; y < 28; y++) {
+    for (let x = 0; x < bw; x++) {
+      const i = (y * bw + x) * 4;
+      splitImg[i] = 156; splitImg[i + 1] = 159; splitImg[i + 2] = 161;
+    }
+  }
+  const splitRes = sampleBlockColors(splitImg, bw, bh, { x: 40, y: 18, w: 80, h: 30 }, {
+    preferSides: true,
+    lineBoxesPx: [{ x: 42, y: 20, w: 76, h: 26 }],
+  });
+  assert.ok(splitRes.splitBg, 'should detect top-banner / bottom-paper seam');
+  assert.ok(splitRes.splitBg.seamRatio > 0.2 && splitRes.splitBg.seamRatio < 0.5, `expected seam ~0.33, got ${splitRes.splitBg.seamRatio}`);
+
+  // 3. Relative-to-body boldness harmonization keeps body prose regular while bolding heavy subheadings
+  const weighted = harmonizeBlockWeights([
+    { id: 1, kind: 'prose', source: 'ocr', tier: 0, text: 'A'.repeat(240), lines: [{}, {}, {}, {}], bold: false, bg: { inkRatio: 0.31 } },
+    { id: 2, kind: 'prose', source: 'ocr', tier: 0, text: 'B'.repeat(240), lines: [{}, {}, {}, {}], bold: false, bg: { inkRatio: 0.39 } },
+    { id: 3, kind: 'prose', source: 'ocr', tier: 0, text: 'Short bold subheading', lines: [{}], bold: false, bg: { inkRatio: 0.43 } },
+    { id: 4, kind: 'prose', source: 'ocr', tier: 0, text: 'Regular single body line.', lines: [{}], bold: false, bg: { inkRatio: 0.32 } },
+  ]);
+  assert.equal(weighted[0].bold, false);
+  assert.equal(weighted[1].bold, false, 'slightly darker body paragraph must stay regular relative to tier');
+  assert.equal(weighted[2].bold, true, 'heavier short subheading must stay bold');
+  assert.equal(weighted[3].bold, false, 'regular single-line body sentence must stay regular');
+
+  // 4. 1,450-char continuous 20-line paragraph must NOT split artificially in the middle
+  const longPara = Array.from({ length: 20 }, (_, i) => ({
+    text: `Ligne numéro ${String(i + 1).padStart(2, '0')} d'un long paragraphe continu et bien justifié dans le livre.`,
+    score: 0.98,
+    x0: 100,
+    y0: 100 + i * 24,
+    x1: i === 19 ? 500 : 760,
+    y1: 120 + i * 24,
+  }));
+  const longBlocks = groupOcrItems(longPara, 900, 1274, 595, 842);
+  assert.equal(longBlocks.length, 1, `1,450-char continuous paragraph must stay 1 block, got ${longBlocks.length}`);
 });

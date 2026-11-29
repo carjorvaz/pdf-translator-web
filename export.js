@@ -80,7 +80,7 @@ function pickFont(fonts, block, fontPref = 'auto') {
   const fam = block.kind === 'label'
     ? 'sans'
     : (fontPref === 'serif' || fontPref === 'sans' ? fontPref : (block.family || 'serif'));
-  const bold = !!(block.bold || block.kind === 'label' || (block.bg?.bold && (block.text?.length || 0) <= 160));
+  const bold = !!(block.bold || block.kind === 'label' || block.bg?.inverted);
   const italic = !!block.italic;
   if (fam === 'mono') return bold ? fonts.monoBold : fonts.mono;
   if (fam === 'sans') {
@@ -158,10 +158,19 @@ function drawBlockOverlays(page, blocks, { ox, oy, pageH, fonts, fontPref = 'aut
     }
   }
 
-  // Phase 1: draw all background covers first (expanding height only if prose used safe slack).
+  // Phase 1: draw all background covers first (expanding height only if prose used safe slack,
+  // and preserving split top-banner/bottom-paper seams cleanly).
   for (const b of translated) {
     const x = ox + b.box.x;
     const yTop = oy + pageH - b.box.y;
+    const split = b.bg?.splitBg;
+    if (split) {
+      const topH = b.box.h * split.seamRatio;
+      const botH = b.box.h - topH;
+      page.drawRectangle({ x, y: yTop - topH, width: b.box.w, height: topH, color: toRgb(split.top, [156, 159, 161]) });
+      page.drawRectangle({ x, y: yTop - b.box.h, width: b.box.w, height: botH, color: toRgb(split.bottom, [255, 255, 255]) });
+      continue;
+    }
     const bg = toRgb(b.bg?.bg, [252, 251, 248]);
     let coverH = b.box.h;
     const entry = layouts.get(b.id);
@@ -184,12 +193,15 @@ function drawBlockOverlays(page, blocks, { ox, oy, pageH, fonts, fontPref = 'aut
 
     if (b.kind === 'label') {
       const font = pickFont(fonts, b, fontPref);
-      let size = Math.max(5.5, Math.min((b.size || 10) * 1.0, h * 0.72));
+      const split = b.bg?.splitBg;
+      const topOffset = split ? h * split.seamRatio : 0;
+      const availH = h - topOffset;
+      let size = Math.max(5.5, Math.min((b.size || 10) * 1.05, availH * 0.84));
       while (size > 5 && font.widthOfTextAtSize(text, size) > w - 4) size -= 0.4;
       const tw = font.widthOfTextAtSize(text, size);
       page.drawText(text, {
         x: x + Math.max(2, (w - tw) / 2),
-        y: yTop - h / 2 - size * 0.34,
+        y: (yTop - topOffset) - availH / 2 - size * 0.34,
         size,
         font,
         color: fg,
