@@ -50,6 +50,7 @@ button.primary:hover:not(:disabled) { background: #3b7ae0; }
 button.active { background: #3c4d6e; border-color: var(--accent); }
 button.small, .btn.small { padding: 3px 8px; font-size: 11px; }
 .file-btn input, .btn input[type=file] { display: none; }
+.file-btn:has(input:disabled) { opacity: 0.4; cursor: default; }
 
 input, select, textarea {
   background: #121214;

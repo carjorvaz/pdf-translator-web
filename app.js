@@ -1,6 +1,6 @@
 // Main reader controller: vendored pdf.js, unified Digital/PP-OCRv6 extractor,
 // IndexedDB restore, Spacebar peek, side-by-side mode, glossary, and lossless export.
-import * as pdfjsLib from './vendor/pdf.mjs';
+import * as pdfjsLib from './vendor/pdf.js';
 import { extractDigitalBlocks, groupOcrItems } from './layout.js';
 import { sampleBlockColors, rgbCss } from './background.js';
 import { ocrCanvas } from './ocr.js';
@@ -15,7 +15,7 @@ import {
 } from './cache.js';
 import { exportPdf, downloadBytes } from './export.js';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.mjs', import.meta.url).href;
+pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.js', import.meta.url).href;
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -535,8 +535,10 @@ function bindEvents() {
   $('file').addEventListener('change', async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
+    setStatus(`Reading ${f.name}…`);
     try { await loadPdfBytes(await f.arrayBuffer(), f.name); }
     catch (err) { setStatus(`Load failed: ${err.message}`); }
+    finally { e.target.value = ''; }
   });
 
   document.body.addEventListener('dragover', (e) => { e.preventDefault(); });
@@ -544,6 +546,7 @@ function bindEvents() {
     e.preventDefault();
     const f = e.dataTransfer?.files?.[0];
     if (f && f.name.toLowerCase().endsWith('.pdf')) {
+      setStatus(`Reading ${f.name}…`);
       try { await loadPdfBytes(await f.arrayBuffer(), f.name); }
       catch (err) { setStatus(`Load failed: ${err.message}`); }
     }
@@ -720,7 +723,15 @@ function bindEvents() {
   }
   syncSettingsUI();
   bindEvents();
+  $('file').disabled = false;
+  setStatus('Open a PDF to begin (files never leave your browser)');
   updateChrome();
+
+  window.addEventListener('error', (ev) => { if (ev?.message) setStatus(`Error: ${ev.message}`); });
+  window.addEventListener('unhandledrejection', (ev) => {
+    const msg = ev?.reason?.message || String(ev?.reason || '');
+    if (msg) setStatus(`Error: ${msg}`);
+  });
 
   const pdfUrl = params.get('pdf');
   const start = params.get('page') ? (Number(params.get('page')) || null) : null;

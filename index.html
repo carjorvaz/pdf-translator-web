@@ -14,7 +14,7 @@
     <span class="tag">static · private · in-browser</span>
   </div>
   <div class="controls">
-    <label class="btn file-btn">Open PDF<input type="file" id="file" accept="application/pdf"></label>
+    <label class="btn file-btn">Open PDF<input type="file" id="file" accept="application/pdf" disabled></label>
     <div class="nav-group">
       <button id="prev" title="Previous page (Left arrow)" disabled>‹</button>
       <input id="pageInput" type="number" min="1" value="1" aria-label="Page number" disabled>
@@ -33,7 +33,7 @@
     <button id="btnExport" disabled>Export PDF</button>
     <button id="btnSettings" aria-expanded="false">Settings</button>
   </div>
-  <span id="status">Open a PDF to begin (files never leave your browser)</span>
+  <span id="status">Loading app…</span>
 </header>
 
 <section id="drawer" hidden>
