@@ -71,6 +71,8 @@ function setStatus(msg, tone = '') {
   el.textContent = msg;
   el.title = msg;
   el.className = `status-pill${tone ? ' ' + tone : ''}`;
+  const meta = $('viewerMeta');
+  if (meta) meta.hidden = !doc && tone !== 'err';
 }
 
 function startActivity(text, pct = null) {
@@ -185,6 +187,7 @@ function updateChrome() {
   const loaded = !!doc;
   $('readerControls').hidden = !loaded;
   $('docTitle').hidden = !loaded;
+  $('viewerMeta').hidden = !loaded && !$('status').classList.contains('err');
   $('btnTranslate').hidden = !loaded;
   $('btnView').hidden = !loaded;
   $('btnPeek').hidden = !loaded;

@@ -293,7 +293,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     })`);
 
     // --- 1. Real <input type="file"> upload of synthetic US Letter (612x792) 2-column digital PDF ---
-    const letterUploadPath = path.join(userDataDir, 'upload-letter.pdf');
+    const letterUploadPath = path.join(userDataDir, 'long-sample-document-filename-check.pdf');
     fs.writeFileSync(letterUploadPath, fixtures['/fixtures/letter.pdf']);
     await cdp('Page.navigate', { url: `${base}/?source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock` });
     await waitFor(`document.getElementById('bootOverlay')?.hidden === true && document.getElementById('file')?.disabled === false && (document.getElementById('srcLang')?.options?.length || 0) > 0`);
@@ -356,6 +356,58 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     await evalJs(`document.getElementById('btnRetranslate').click()`);
     await waitFor(`document.getElementById('status')?.textContent.includes('Re-translated') && !document.getElementById('btnTranslate').disabled`);
     assert.equal(apiCalls.length, callsBeforeRetr + 1, 'Re-translate block should make exactly 1 API call');
+
+    // Geometric zero-overlap topbar invariant across desktop, intermediate, and narrow viewports
+    const sweepSizes = [[800, 700], [900, 700], [1120, 800], [1280, 800], [1440, 900]];
+    for (const [vw, vh] of sweepSizes) {
+      await cdp('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: 1, mobile: false });
+      await evalJs(`window.dispatchEvent(new Event('resize'))`);
+      await new Promise((r) => setTimeout(r, 80));
+      const geom = await evalJs(`(() => {
+        const selectors = [
+          '.brand-title', '#docTitle', '.file-btn', '#btnOutline',
+          '#prev', '#pageInput', '#pageTotal', '#next',
+          '#btnZoomOut', '#zoomSel', '#btnZoomIn',
+          '#btnTranslate', '#btnView', '#btnPeek', '#btnExport', '#btnSettings', '#btnHelp',
+        ];
+        const items = [];
+        for (const sel of selectors) {
+          const el = document.querySelector('#topbar ' + sel);
+          if (!el) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          items.push({
+            sel,
+            left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width,
+            scrollW: el.scrollWidth, clientW: el.clientWidth,
+          });
+        }
+        const overlaps = [];
+        for (let i = 0; i < items.length; i++) {
+          for (let j = i + 1; j < items.length; j++) {
+            const a = items[i], b = items[j];
+            if (a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1) {
+              overlaps.push([a.sel, b.sel]);
+            }
+          }
+        }
+        const bar = document.getElementById('topbar').getBoundingClientRect();
+        const st = document.getElementById('status').getBoundingClientRect();
+        return { items, overlaps, barBottom: bar.bottom, barHeight: bar.height, stTop: st.top, stWidth: st.width };
+      })()`);
+      assert.deepEqual(geom.overlaps, [], `topbar overlap at ${vw}x${vh}: ${JSON.stringify(geom.overlaps)}`);
+      for (const it of geom.items) {
+        assert.ok(it.left >= -0.5 && it.right <= vw + 0.5, `${it.sel} overflows viewport at ${vw}x${vh}: [${it.left}, ${it.right}]`);
+        if (it.sel === '#docTitle') {
+          assert.ok(it.width >= 80, `#docTitle crushed below 80px at ${vw}x${vh}: ${it.width}`);
+        } else if (it.sel !== '#pageInput') {
+          assert.ok(it.scrollW <= it.clientW + 2, `${it.sel} text clipped at ${vw}x${vh}: scrollW=${it.scrollW} > clientW=${it.clientW}`);
+        }
+      }
+      assert.ok(geom.stTop >= geom.barBottom - 1, `#status overlaps #topbar at ${vw}x${vh}`);
+      assert.ok(geom.stWidth >= 60, `#status crushed at ${vw}x${vh}: width=${geom.stWidth}`);
+    }
+    await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
 
     await evalJs(`document.getElementById('btnExport').click()`);
     await waitFor(`window.__lastExportB64 !== null`);
