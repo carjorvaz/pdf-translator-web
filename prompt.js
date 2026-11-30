@@ -114,9 +114,14 @@ function lev(a, b) {
   return prev[n];
 }
 
+const SPACELESS_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+
 function matchCase(source, target) {
-  const letters = source.replace(/[^\p{L}]/gu, '');
-  if (letters.length >= 2 && letters === letters.toUpperCase()) return target.toUpperCase();
+  const cased = source.replace(/[^\p{Lu}\p{Ll}]/gu, '');
+  if (cased.length >= 2 && cased === cased.toUpperCase() && cased !== cased.toLowerCase()) {
+    return target.toUpperCase();
+  }
   if (/^\p{Lu}/u.test(source.trim()) && /^\p{Ll}/u.test(target)) {
     return target[0].toUpperCase() + target.slice(1);
   }
@@ -143,14 +148,32 @@ export function lookupGlossaryExact(text, entries) {
   return null;
 }
 
-// Conditional terminology note using NFD accent-normalized whole-word matching.
+function matchesGlossaryEntry(padded, key) {
+  if (!SPACELESS_CHAR_RE.test(key)) return padded.includes(` ${key} `);
+  const chars = [...key];
+  const needLeftBound = !SPACELESS_CHAR_RE.test(chars[0]);
+  const needRightBound = !SPACELESS_CHAR_RE.test(chars[chars.length - 1]);
+  if (!needLeftBound && !needRightBound) return padded.includes(key);
+  let idx = padded.indexOf(key);
+  while (idx !== -1) {
+    const left = padded[idx - 1] || ' ';
+    const right = padded[idx + key.length] || ' ';
+    const leftOk = !needLeftBound || left === ' ' || SPACELESS_CHAR_RE.test(left);
+    const rightOk = !needRightBound || right === ' ' || SPACELESS_CHAR_RE.test(right);
+    if (leftOk && rightOk) return true;
+    idx = padded.indexOf(key, idx + 1);
+  }
+  return false;
+}
+
+// Conditional terminology note using NFD accent-normalized whole-word matching (and spaceless CJK).
 export function glossaryNoteFor(text, entries) {
   if (!entries?.length) return null;
   const padded = ` ${normText(text)} `;
   const hits = [];
   const seen = new Set();
   for (const e of entries) {
-    if (!seen.has(e.key) && padded.includes(` ${e.key} `)) {
+    if (!seen.has(e.key) && matchesGlossaryEntry(padded, e.key)) {
       seen.add(e.key);
       hits.push(`${e.src}=${e.dst}`);
     }
@@ -170,8 +193,10 @@ export function buildSystemPrompt({ sourceLang, targetLang, glossaryNote }) {
 }
 
 export function estimateMaxTokens(text) {
-  const len = String(text || '').trim().length;
-  return Math.min(768, Math.max(48, Math.ceil(len * 0.45) + 48));
+  const s = String(text || '').trim();
+  const cjk = (s.match(CJK_CHAR_RE) || []).length;
+  const other = s.length - cjk;
+  return Math.min(768, Math.max(48, Math.ceil(other * 0.45 + cjk * 0.95) + 48));
 }
 
 export function buildTranslateGemmaMessages(text, { sourceLang, targetLang, glossaryNote }) {
@@ -185,29 +210,71 @@ export function buildTranslateGemmaMessages(text, { sourceLang, targetLang, glos
   return [{ role: 'user', content: [{ type: 'text', source_lang_code: src, target_lang_code: dst, text: body }] }];
 }
 
-const REFUSAL_RE = /^(?:i'?m sorry|i cannot|i can'?t|i am unable|sorry[,! ]|unfortunately[, ]|please provide|no (?:translatable )?text|cannot (?:translate|provide)|the (?:provided |given )?text (?:seems|appears|does not|doesn'?t|is not)|this (?:appears|seems) to be (?:a )?(?:garbled|unreadable|nonsens(?:e|ical)|meaningless|gibberish|not )|it (?:appears|seems) (?:that |to be )?(?:a )?(?:garbled|unreadable|nonsens(?:e|ical)|meaningless|gibberish|not ))/i;
-const SALVAGE_RE = /(?:the translation is|translation is|translation:|here(?:'s| is) the translation)\s*:?\s*([\s\S]+)/i;
+const DIRECT_REFUSAL_RE = /^(?:as an ai\b|i (?:cannot|can'?t|am unable to|couldn'?t) (?:translate|provide (?:a )?translation|process|decipher|read|interpret|understand (?:the |this )?(?:text|input|phrase|characters|symbols))|cannot (?:translate|provide)|please provide (?:the |some |a )?(?:text|input|content|source|phrase|passage)|no (?:translatable )?text\b|the (?:provided |given |input |source |original )?text (?:seems|appears|does not|doesn'?t|is (?:not|unreadable|garbled|nonsens(?:e|ical)|meaningless|gibberish|corrupt|ocr\b))|(?:this|it) (?:appears|seems) (?:that |to be )?(?:a )?(?:garbled|unreadable|nonsens(?:e|ical)|meaningless|gibberish|ocr\b|not (?:a )?(?:valid |real )?(?:text|word|sentence|language|translatable)))/i;
+const APOLOGY_OPEN_RE = /^(?:i'?m sorry|i am sorry|i apologize|sorry|unfortunately)\b/i;
+const REFUSAL_SIGNAL_RE = /(?:translat|unable|cannot|can'?t|doesn'?t appear to be|does not appear to be|no (?:translatable )?text|unreadable|garbled|nonsens(?:e|ical)|meaningless|gibberish|\bocr\b|provided text|given text|input text|the text|provide (?:the |a )?text)/i;
+const SALVAGE_RE = /(?:the (?:[a-z-]+\s+)?translation is|translation is|translation:|here(?:'s| is) (?:the |a )?(?:[a-z-]+\s+)?translation)\s*:?\s*([\s\S]+)/i;
 const META_RE = /^(?:this appears to be|assuming the intended|note:|the text (?:seems|appears)|it seems)/i;
+const PREAMBLE_RE = /^(?:(?:sure|certainly|of course|okay|ok)[!,.\s]+)?(?:here(?:'s| is) (?:the |a )?(?:[a-z-]+\s+){0,2}translation(?:\s+(?:into|in)\s+[a-z-]+)?|the (?:[a-z-]+\s+){0,2}translation is|translated text|translation)\s*:\s*/i;
 
 export function isRefusal(text) {
   const t = String(text || '').trim();
   if (!t || /^none\.?$/i.test(t) || /^n\/a\.?$/i.test(t)) return true;
-  return REFUSAL_RE.test(t);
+  if (DIRECT_REFUSAL_RE.test(t)) return true;
+  if (APOLOGY_OPEN_RE.test(t) && REFUSAL_SIGNAL_RE.test(t)) return true;
+  return false;
 }
 
-// Strip reasoning tags, echoed terminology notes, outer quotes, meta-commentary; suppress refusals.
+function stripOuterQuotes(t) {
+  if (t.length < 2) return t;
+  const q = t[0];
+  if ((q !== '"' && q !== "'") || t.at(-1) !== q) return t;
+  const inner = t.slice(1, -1);
+  if (q === '"') {
+    if (!inner.includes('"') || (inner.length >= 2 && inner[0] === '"' && inner.at(-1) === '"')) {
+      return inner.trim();
+    }
+    return t;
+  }
+  const withoutApostrophes = inner.replace(/(?<=\p{L})'(?=\p{L})/gu, '');
+  if (!withoutApostrophes.includes("'") || (inner.length >= 2 && inner[0] === "'" && inner.at(-1) === "'")) {
+    return inner.trim();
+  }
+  return t;
+}
+
+function stripMarkdownEmphasis(t) {
+  return t
+    .replace(/\*\*\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*\*\*/g, '$1')
+    .replace(/\*\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*\*/g, '$1')
+    .replace(/(?<![\w*])\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*(?![\w*])/g, '$1');
+}
+
+// Idempotently strip reasoning tags, code fences, echoed terminology/notes, preambles,
+// markdown emphasis, outer wrapper quotes, and meta-commentary; suppress refusals.
 export function cleanOutput(raw) {
   let t = String(raw || '').trim();
-  t = t.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<\/?think>/gi, '').trim();
-  t = t.replace(/\n+\s*Terminology\s*:[\s\S]*$/i, '').trim();
-  t = t.replace(/\*\*([^*\n]{1,60})\*\*/g, '$1').replace(/\*([^*\n]{1,40})\*/g, '$1');
-  if (META_RE.test(t)) {
-    const m = t.match(SALVAGE_RE);
-    if (m) t = m[1].trim();
-  }
-  t = t.replace(/^(?:Translation|Translated text)\s*:\s*/i, '').trim();
-  if (t.length >= 2 && ((t[0] === '"' && t.at(-1) === '"') || (t[0] === "'" && t.at(-1) === "'"))) {
-    t = t.slice(1, -1).trim();
+  for (let pass = 0; pass < 8; pass++) {
+    const prev = t;
+    t = t
+      .replace(/<(think|thought|reasoning)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+      .replace(/<(?:think|thought|reasoning)\b[^>]*>[\s\S]*$/gi, '')
+      .replace(/<\/(?:think|thought|reasoning)>/gi, '')
+      .trim();
+    const fence = t.match(/^```[^\n]*\r?\n([\s\S]*?)\r?\n```$/) || t.match(/^```[^\n]*\s*```$/);
+    if (fence) t = (fence[1] ?? '').trim();
+    t = stripOuterQuotes(t);
+    t = t
+      .replace(/(?:^|\n+)\s*Terminology\s*:[\s\S]*$/i, '')
+      .replace(/\n+\s*(?:translator'?s?\s+)?notes?\s*:[\s\S]*$/i, '')
+      .trim();
+    if (META_RE.test(t)) {
+      const m = t.match(SALVAGE_RE);
+      if (m) t = m[1].trim();
+    }
+    t = t.replace(PREAMBLE_RE, '').trim();
+    t = stripMarkdownEmphasis(t).trim();
+    if (t === prev) break;
   }
   if (isRefusal(t)) return '';
   return t;
@@ -221,16 +288,18 @@ export function aggregateShardProgress(shards, ev, prevPct = 0) {
   if (ev.status === 'done' && ev.file) {
     const cur = shards.get(ev.file);
     if (cur) cur.loaded = cur.total;
-  } else if (ev.status === 'progress' && ev.total > 0) {
-    shards.set(ev.file || 'model', { loaded: Math.min(ev.loaded || 0, ev.total), total: ev.total });
+  } else if (ev.status === 'progress' && Number.isFinite(ev.total) && ev.total > 0) {
+    const safeLoaded = Number.isFinite(ev.loaded) ? Math.max(0, Math.min(ev.loaded, ev.total)) : 0;
+    shards.set(ev.file || 'model', { loaded: safeLoaded, total: ev.total });
   } else {
     return null;
   }
   let loaded = 0, total = 0;
   for (const s of shards.values()) { loaded += s.loaded; total += s.total; }
   if (total <= 0) return null;
-  const rawPct = Math.min(100, Math.round((100 * loaded) / total));
+  const safePrev = Number.isFinite(prevPct) ? Math.max(0, Math.min(100, prevPct)) : 0;
+  const rawPct = Math.max(0, Math.min(100, Math.round((100 * loaded) / total)));
   // Reset monotonic floor when a huge weight shard joins after small config/tokenizer files finished.
-  const pct = prevTotal > 0 && total >= prevTotal * 4 ? rawPct : Math.max(prevPct, rawPct);
+  const pct = prevTotal > 0 && total >= prevTotal * 4 ? rawPct : Math.max(safePrev, rawPct);
   return { pct, loaded, total };
 }

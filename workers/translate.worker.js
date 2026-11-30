@@ -9,6 +9,7 @@ let pipePromise = null;
 let TextStreamerCtor = null;
 let activeId = null;
 let queue = Promise.resolve();
+const cancelledIds = new Set();
 
 function postPhase(phase, text) {
   self.postMessage({ type: 'phase', phase, text });
@@ -87,9 +88,14 @@ async function getPipe() {
 // never invoke ORT WebGPU gen() concurrently on the same session or clobber activeId.
 async function handleMessage(data) {
   const { id, text, sourceLang, targetLang, glossaryNote } = data;
+  if (cancelledIds.delete(id)) return;
   activeId = id;
   try {
     const gen = await getPipe();
+    if (cancelledIds.delete(id)) {
+      activeId = null;
+      return;
+    }
     postPhase('generate', 'Generating translation…');
     const messages = buildTranslateGemmaMessages(text, { sourceLang, targetLang, glossaryNote });
     const opts = { max_new_tokens: estimateMaxTokens(text), do_sample: false };
@@ -101,8 +107,9 @@ async function handleMessage(data) {
         skip_prompt: true,
         skip_special_tokens: true,
         callback_function: (chunk) => {
-          if (!chunk) return;
+          if (!chunk || cancelledIds.has(id)) return;
           acc += chunk;
+          if (/<think>/i.test(acc) && !/<\/think>/i.test(acc)) return;
           const now = performance.now();
           if (now - lastEmit >= 90) {
             lastEmit = now;
@@ -114,15 +121,32 @@ async function handleMessage(data) {
     }
 
     const out = await gen(messages, opts);
+    if (cancelledIds.delete(id)) {
+      activeId = null;
+      return;
+    }
     const raw = out?.[0]?.generated_text?.at(-1)?.content || '';
     activeId = null;
     self.postMessage({ id, text: cleanOutput(raw) });
   } catch (err) {
+    const wasCancelled = cancelledIds.delete(id);
     activeId = null;
-    self.postMessage({ id, error: err?.message || String(err) });
+    if (!wasCancelled) {
+      self.postMessage({ id, error: err?.message || String(err) });
+    }
   }
 }
 
 self.onmessage = (e) => {
-  queue = queue.then(() => handleMessage(e.data));
+  const d = e.data;
+  if (d?.type === 'cancel') {
+    if (typeof d.id === 'number') cancelledIds.add(d.id);
+    if (Array.isArray(d.ids)) {
+      for (const cid of d.ids) {
+        if (typeof cid === 'number') cancelledIds.add(cid);
+      }
+    }
+    return;
+  }
+  queue = queue.then(() => handleMessage(d));
 };

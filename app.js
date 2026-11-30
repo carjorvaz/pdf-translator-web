@@ -3,12 +3,13 @@
 // smart page+1 prefetch, native book typography matching, and lossless export.
 import * as pdfjsLib from './vendor/pdf.js';
 import {
-  extractDigitalBlocks, groupOcrItems, computeSafeSlack, coordinateTierSizes, harmonizeBlockWeights,
+  extractDigitalBlocks, groupOcrItems, computeSafeSlack, coordinateTierSizes,
+  harmonizeBlockWeights, detectFullPageImage,
 } from './layout.js';
 import { sampleBlockColors, rgbCss } from './background.js';
 import { ocrCanvas } from './ocr.js';
 import {
-  LANGUAGES, API_PRESETS, PROMPT_VERSION, isNonLatinLang,
+  LANGUAGES, API_PRESETS, PROMPT_VERSION, isNonLatinLang, langInfo,
   parseGlossary, lookupGlossaryExact, cleanOutput, aggregateShardProgress,
 } from './prompt.js';
 import {
@@ -20,6 +21,10 @@ import {
   getPageBlocks, setPageBlocks, getAllPageBlocks, getDocMeta, setDocMeta,
 } from './cache.js';
 import { exportPdf, downloadBytes } from './export.js';
+import {
+  computeDocId, createReaderState, transition,
+  canLoadDoc, canStartBatch, canStartExport, isNavCurrent, createPageCache,
+} from './state.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.js', import.meta.url).href;
 
@@ -28,6 +33,7 @@ const params = new URLSearchParams(location.search);
 const ZOOM_STEPS = [0.75, 1, 1.25, 1.5, 2];
 const API_CONCURRENCY = 5;
 const LAYOUT_CACHE_REV = 'v5';
+const PAGE_CACHE_MAX = 24;
 
 const FONT_STACKS = {
   serif: 'Charter, "Iowan Old Style", Georgia, "Liberation Serif", "Times New Roman", serif',
@@ -35,22 +41,18 @@ const FONT_STACKS = {
   mono: 'ui-monospace, Menlo, Consolas, monospace',
 };
 
+let reader = createReaderState();
 let doc = null;
+let docLoadingTask = null;
 let originalBytes = null;
-let docId = '';
 let docName = 'document';
-let total = 0;
-let pageNo = 1;
 let pageW = 595;
 let pageH = 842;
 let zoomMode = 'fit-width';
 let sideBySide = false;
-let translating = false;
-let exporting = false;
 let pageCancel = false;
-let batchRunning = false;
 let batchCancel = false;
-let navSeq = 0;
+let activeTranslateCtrl = null;
 let prefetchTimer = null;
 let prefetchCtrl = null;
 let prefetchCancel = false;
@@ -65,9 +67,76 @@ const modelShards = new Map();
 let maxModelPct = 0;
 let activityTimer = null;
 let activityStart = 0;
+let ocrReleases = 0;
+let pageCleanups = 0;
+let pinnedPage = null;
+let hasTranslatedPages = false;
 
-// pageNo -> { mode: 'pdf'|'ocr', blocks: [...] }
-const pageState = new Map();
+function dispatch(event) {
+  reader = transition(reader, event);
+  return reader;
+}
+
+function abortActiveTranslate() {
+  if (activeTranslateCtrl) {
+    activeTranslateCtrl.abort();
+    activeTranslateCtrl = null;
+  }
+}
+
+function cleanupPdfPage(pdfPage) {
+  if (!pdfPage || typeof pdfPage.cleanup !== 'function') return;
+  try {
+    pdfPage.cleanup();
+    pageCleanups++;
+  } catch {}
+}
+
+function releaseCanvas(canvas, { countOcr = false } = {}) {
+  if (!canvas) return;
+  try {
+    canvas.width = 0;
+    canvas.height = 0;
+    if (countOcr) ocrReleases++;
+  } catch {}
+}
+
+// Bounded LRU cache: pageNo -> { mode: 'pdf'|'ocr', blocks: [...] }
+const pageState = createPageCache(PAGE_CACHE_MAX, {
+  onEvict: () => {},
+});
+
+function pinActivePage(pageNo) {
+  if (pinnedPage !== null && pinnedPage !== pageNo) {
+    pageState.unpin(pinnedPage);
+  }
+  pinnedPage = pageNo;
+  if (pageNo !== null && pageState.has(pageNo)) {
+    pageState.pin(pageNo);
+  }
+}
+
+function setPageState(pageNo, entry) {
+  pageState.set(pageNo, entry);
+  if (entry?.blocks?.some((b) => b.tr)) hasTranslatedPages = true;
+  if (pageNo === reader.currentPage) {
+    if (pinnedPage !== null && pinnedPage !== pageNo) pageState.unpin(pinnedPage);
+    pageState.pin(pageNo);
+    pinnedPage = pageNo;
+  }
+}
+
+window.__pdfTranslatorDiag = () => {
+  const st = pageState.stats();
+  return {
+    docId: reader.docId,
+    pageCacheSize: pageState.size(),
+    pageCacheMax: st.maxEntries,
+    pageCacheEvictions: st.evictions,
+    ocrReleases,
+    pageCleanups,
+  };
+};
 
 const cfg = {
   provider: 'local',
@@ -84,7 +153,8 @@ const cfg = {
 };
 
 function modeCacheKey() {
-  return cfg.forceOcr ? `ocr-${LAYOUT_CACHE_REV}` : `auto-${LAYOUT_CACHE_REV}`;
+  const ocrLang = langInfo(cfg.sourceLang === 'auto' ? 'fr' : cfg.sourceLang).ocr || 'fr';
+  return cfg.forceOcr ? `ocr-${ocrLang}-${LAYOUT_CACHE_REV}` : `auto-${ocrLang}-${LAYOUT_CACHE_REV}`;
 }
 
 function setStatus(msg, tone = '') {
@@ -133,6 +203,9 @@ function cancelPrefetch() {
   prefetchCancel = true;
   if (prefetchTimer) { clearTimeout(prefetchTimer); prefetchTimer = null; }
   if (prefetchCtrl) { prefetchCtrl.abort(); prefetchCtrl = null; }
+  if (reader.prefetchingPage !== null) {
+    dispatch({ type: 'FINISH_PREFETCH' });
+  }
 }
 
 function hideNotice() {
@@ -214,7 +287,7 @@ function syncSettingsUI() {
 }
 
 function updateChrome() {
-  const loaded = !!doc;
+  const loaded = !!doc && !!reader.docId;
   $('readerControls').hidden = !loaded;
   $('docTitle').hidden = !loaded;
   $('viewerMeta').hidden = !loaded && !$('status').classList.contains('err');
@@ -225,31 +298,32 @@ function updateChrome() {
   $('transTag').hidden = !sideBySide;
 
   // Non-blocking page navigation: user can flip pages even during single-page translation.
-  const navLocked = !loaded || batchRunning || exporting;
+  const navLocked = !loaded || !canLoadDoc(reader);
   $('pageInput').disabled = navLocked;
-  $('pageInput').value = loaded ? String(pageNo) : '1';
-  $('pageInput').max = String(total || 1);
-  $('pageTotal').textContent = loaded ? `/ ${total}` : '/ –';
-  $('prev').disabled = navLocked || pageNo <= 1;
-  $('next').disabled = navLocked || pageNo >= total;
-  $('btnTranslate').disabled = !loaded || translating || batchRunning || exporting;
+  $('pageInput').value = loaded ? String(reader.currentPage) : '1';
+  $('pageInput').max = String(reader.totalPages || 1);
+  $('pageTotal').textContent = loaded ? `/ ${reader.totalPages}` : '/ –';
+  $('prev').disabled = navLocked || reader.currentPage <= 1;
+  $('next').disabled = navLocked || reader.currentPage >= reader.totalPages;
+  $('btnTranslate').disabled = !loaded || reader.translating || !canLoadDoc(reader);
   $('btnView').disabled = !loaded;
   $('btnView').classList.toggle('active', sideBySide);
   $('btnView').textContent = sideBySide ? 'Single page' : 'Side-by-side';
   $('btnPeek').disabled = !loaded;
-  $('btnBatch').disabled = !loaded || batchRunning || translating || exporting;
-  $('btnCancel').disabled = !batchRunning;
-  const hasAny = [...pageState.values()].some((s) => s.blocks?.some((b) => b.tr));
-  $('btnExport').disabled = !loaded || translating || exporting || !hasAny;
+  $('file').disabled = !canLoadDoc(reader);
+  $('btnBatch').disabled = !loaded || !canStartBatch(reader) || reader.translating;
+  $('btnCancel').disabled = !reader.batchRunning;
+  const hasAny = hasTranslatedPages;
+  $('btnExport').disabled = !loaded || !canStartExport(reader) || reader.translating || !hasAny;
 }
 
 async function saveDocMetaNow(extra = {}) {
-  if (!docId) return;
+  if (!reader.docId) return;
   try {
-    const cur = (await getDocMeta(docId)) || {};
-    await setDocMeta(docId, {
+    const cur = (await getDocMeta(reader.docId)) || {};
+    await setDocMeta(reader.docId, {
       ...cur,
-      lastPage: pageNo,
+      lastPage: reader.currentPage,
       forceOcr: cfg.forceOcr,
       fontPref: cfg.fontPref,
       glossaryText: glossaryRaw,
@@ -261,7 +335,7 @@ async function saveDocMetaNow(extra = {}) {
 // Book-wide cache key (page-agnostic) so repeated headers/captions/labels reuse instantly across pages.
 async function translationKey(text) {
   const gHash = glossaryEntries.length ? await hashKey(glossaryRaw) : '0';
-  return hashKey(`${docId}|${providerCacheId(cfg)}|${cfg.sourceLang}|${cfg.targetLang}|${gHash}|${PROMPT_VERSION}|${text}`);
+  return hashKey(`${reader.docId}|${providerCacheId(cfg)}|${cfg.sourceLang}|${cfg.targetLang}|${gHash}|${PROMPT_VERSION}|${text}`);
 }
 
 function computeDisplayWidth() {
@@ -328,7 +402,7 @@ function applyZoomSizing() {
   const w = computeDisplayWidth();
   $('page').style.width = `${w}px`;
   if (sideBySide) $('origPage').style.width = `${w}px`;
-  const st = pageState.get(pageNo);
+  const st = pageState.get(reader.currentPage);
   if (st?.blocks?.length) drawOverlay(st.blocks);
 }
 
@@ -345,22 +419,32 @@ function resolveFontStack(b) {
 }
 
 function fitText(el, start, min, oneLine, lineHeight, maxH = null) {
-  let s = start;
-  el.style.fontSize = `${s}px`;
+  const hiStart = Math.max(min, start);
+  el.style.fontSize = `${hiStart}px`;
   if (!oneLine) el.style.lineHeight = String(lineHeight || 1.24);
   // Before shrinking a prose block, allow safe empty vertical slack below it if text overflows slightly.
   if (!oneLine && maxH && el.scrollHeight > el.clientHeight + 1) {
     const needed = Math.min(maxH, el.scrollHeight + 1);
     el.style.height = `${needed}px`;
   }
-  let guard = 70;
-  while (guard-- > 0 && s > min) {
-    const over = oneLine ? el.scrollWidth > el.clientWidth + 1 : el.scrollHeight > el.clientHeight + 1;
-    if (!over) break;
-    s -= 0.4;
-    el.style.fontSize = `${s}px`;
+  const overflows = () => (oneLine ? el.scrollWidth > el.clientWidth + 1 : el.scrollHeight > el.clientHeight + 1);
+  if (!overflows() || hiStart <= min) return hiStart;
+
+  let lo = min;
+  let hi = hiStart;
+  let best = min;
+  for (let i = 0; i < 8 && hi - lo > 0.25; i++) {
+    const mid = (lo + hi) / 2;
+    el.style.fontSize = `${mid}px`;
+    if (overflows()) hi = mid;
+    else {
+      best = mid;
+      lo = mid;
+    }
   }
-  return s;
+  best = +Math.max(min, best).toFixed(2);
+  el.style.fontSize = `${best}px`;
+  return best;
 }
 
 // Incremental single-block DOM update (avoids tearing down #overlay during live token streaming).
@@ -376,9 +460,10 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
   if (!el) {
     el = document.createElement('div');
     el.dataset.blockId = key;
-    el.addEventListener('click', (ev) => showPopover(b, ev));
+    el.addEventListener('click', (ev) => showPopover(el._block, ev));
     layer.appendChild(el);
   }
+  el._block = b;
   const justified = b.kind === 'prose' && b.align === 'justify';
   el.className = `blk ${b.kind}${justified ? ' justified' : ''}${streaming ? ' streaming' : ''}`;
   el.style.left = `${b.box.x * k}px`;
@@ -513,49 +598,73 @@ async function ensureLocalModelReady() {
   localModelConfirmed = true;
 }
 
-async function extractPage(n, { silent = false } = {}) {
+async function extractPage(n, { silent = false, signal = null } = {}) {
+  if (signal?.aborted) throw new Error('Cancelled');
+  const activeDocId = reader.docId;
   const modeKey = modeCacheKey();
-  const cached = await getPageBlocks(docId, n, modeKey);
+  const cached = await getPageBlocks(activeDocId, n, modeKey);
   if (cached?.blocks) return cached;
+  if (signal?.aborted) throw new Error('Cancelled');
 
   const pdfPage = await doc.getPage(n);
-  const { canvas: c, vp1 } = await renderOcrCanvas(pdfPage);
-  const ctx = c.getContext('2d', { willReadFrequently: true });
-  const rgba = ctx.getImageData(0, 0, c.width, c.height).data;
-  const sx = c.width / vp1.width;
-  const sy = c.height / vp1.height;
+  let c = null;
+  try {
+    if (signal?.aborted) throw new Error('Cancelled');
+    const rendered = await renderOcrCanvas(pdfPage);
+    c = rendered.canvas;
+    const vp1 = rendered.vp1;
+    if (signal?.aborted) throw new Error('Cancelled');
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    const rgba = ctx.getImageData(0, 0, c.width, c.height).data;
+    const sx = c.width / vp1.width;
+    const sy = c.height / vp1.height;
 
-  let mode = 'pdf';
-  let blocks = [];
-  if (!cfg.forceOcr) {
-    const tc = await pdfPage.getTextContent();
-    const res = extractDigitalBlocks(tc, vp1);
-    if (res.isDigital) blocks = res.blocks;
-    else mode = 'ocr';
-  } else {
-    mode = 'ocr';
+    let mode = 'pdf';
+    let blocks = [];
+    if (!cfg.forceOcr) {
+      const tc = await pdfPage.getTextContent();
+      if (signal?.aborted) throw new Error('Cancelled');
+      const opList = await pdfPage.getOperatorList().catch(() => null);
+      if (signal?.aborted) throw new Error('Cancelled');
+      const hasFullPageImage = detectFullPageImage(opList, vp1.width, vp1.height, pdfjsLib.OPS);
+      const res = extractDigitalBlocks(tc, vp1, { hasFullPageImage });
+      if (res.isDigital) blocks = res.blocks;
+      else mode = 'ocr';
+    } else {
+      mode = 'ocr';
+    }
+
+    if (mode === 'ocr') {
+      if (!silent) startActivity(`Page ${n}: scanning with PP-OCRv6…`);
+      const raw = await ocrCanvas(c, cfg.sourceLang, {
+        priority: silent ? 'low' : 'high',
+        signal,
+        onStatus: silent ? null : (msg) => startActivity(msg),
+      });
+      if (signal?.aborted) throw new Error('Cancelled');
+      const isDark = (pxBox) => sampleBlockColors(rgba, c.width, c.height, pxBox, { preferSides: true }).dark;
+      blocks = groupOcrItems(raw, c.width, c.height, vp1.width, vp1.height, isDark);
+    }
+
+    for (const b of blocks) {
+      const lineBoxesPx = (b.lines || []).map((l) => ({
+        x: l.x * sx, y: l.y * sy, w: l.w * sx, h: l.h * sy,
+      }));
+      b.bg = sampleBlockColors(rgba, c.width, c.height, {
+        x: b.box.x * sx, y: b.box.y * sy, w: b.box.w * sx, h: b.box.h * sy,
+      }, { preferSides: b.kind === 'label', lineBoxesPx });
+    }
+    harmonizeBlockWeights(blocks);
+
+    const record = { mode, blocks };
+    if (!signal?.aborted && reader.docId === activeDocId) {
+      await setPageBlocks(activeDocId, n, modeKey, record);
+    }
+    return record;
+  } finally {
+    if (c) releaseCanvas(c, { countOcr: true });
+    cleanupPdfPage(pdfPage);
   }
-
-  if (mode === 'ocr') {
-    if (!silent) startActivity(`Page ${n}: scanning with PP-OCRv6…`);
-    const raw = await ocrCanvas(c, cfg.sourceLang, silent ? null : (msg) => startActivity(msg));
-    const isDark = (pxBox) => sampleBlockColors(rgba, c.width, c.height, pxBox, { preferSides: true }).dark;
-    blocks = groupOcrItems(raw, c.width, c.height, vp1.width, vp1.height, isDark);
-  }
-
-  for (const b of blocks) {
-    const lineBoxesPx = (b.lines || []).map((l) => ({
-      x: l.x * sx, y: l.y * sy, w: l.w * sx, h: l.h * sy,
-    }));
-    b.bg = sampleBlockColors(rgba, c.width, c.height, {
-      x: b.box.x * sx, y: b.box.y * sy, w: b.box.w * sx, h: b.box.h * sy,
-    }, { preferSides: b.kind === 'label', lineBoxesPx });
-  }
-  harmonizeBlockWeights(blocks);
-
-  const record = { mode, blocks };
-  await setPageBlocks(docId, n, modeKey, record);
-  return record;
 }
 
 async function restoreCachedTranslations(blocks) {
@@ -575,12 +684,12 @@ async function restoreCachedTranslations(blocks) {
 }
 
 async function translateBlocksForPage(n, { forceSingleBlock = null, silent = false, signal = null, shouldStop = null } = {}) {
-  const stopCheck = shouldStop || (() => pageCancel || batchCancel);
-  const extracted = await extractPage(n, { silent });
+  const stopCheck = () => Boolean(signal?.aborted || (shouldStop ? shouldStop() : (pageCancel || batchCancel)));
+  const extracted = await extractPage(n, { silent, signal });
   if (stopCheck()) throw new Error('Cancelled');
   const blocks = extracted.blocks.map((b) => ({ ...b }));
   if (!blocks.length) {
-    if (!silent) pageState.set(n, { mode: extracted.mode, blocks: [] });
+    if (!silent) setPageState(n, { mode: extracted.mode, blocks: [] });
     return { mode: extracted.mode, blocks: [], hits: 0, translated: 0 };
   }
 
@@ -615,7 +724,7 @@ async function translateBlocksForPage(n, { forceSingleBlock = null, silent = fal
     grp.blocks.push(b);
   }
 
-  if (!silent && n === pageNo) drawOverlay(blocks);
+  if (!silent && n === reader.currentPage) drawOverlay(blocks);
 
   // Confirm first-time ~3.0 GB WebGPU download once before starting uncached local work.
   if (workGroups.length && cfg.provider === 'local') {
@@ -628,8 +737,9 @@ async function translateBlocksForPage(n, { forceSingleBlock = null, silent = fal
   let doneGroups = 0;
   const totalGroups = workGroups.length;
 
-  await runConcurrentPool(workGroups, concurrency, async (grp) => {
-    if (stopCheck()) throw new Error('Cancelled');
+  await runConcurrentPool(workGroups, concurrency, async (grp, _idx, poolSignal) => {
+    const effSignal = poolSignal || signal;
+    if (stopCheck() || effSignal?.aborted) throw new Error('Cancelled');
     const idxNow = Math.min(totalGroups, doneGroups + 1);
     if (!silent) {
       const pct = Math.round(((doneGroups + 0.5) / Math.max(1, totalGroups)) * 100);
@@ -640,9 +750,9 @@ async function translateBlocksForPage(n, { forceSingleBlock = null, silent = fal
     }
 
     const tr = await translateText(grp.text, cfg, glossaryEntries, {
-      signal,
+      signal: effSignal,
       onToken: silent ? null : (partial) => {
-        if (n !== pageNo || stopCheck()) return;
+        if (n !== reader.currentPage || stopCheck() || effSignal?.aborted) return;
         const k = dispScale();
         for (const b of grp.blocks) {
           b.tr = partial;
@@ -656,7 +766,7 @@ async function translateBlocksForPage(n, { forceSingleBlock = null, silent = fal
     for (const b of grp.blocks) {
       b.tr = tr;
       translated++;
-      if (!silent && n === pageNo && !stopCheck()) {
+      if (!silent && n === reader.currentPage && !stopCheck()) {
         upsertBlockEl(b, dispScale(), { streaming: false });
       }
     }
@@ -666,39 +776,41 @@ async function translateBlocksForPage(n, { forceSingleBlock = null, silent = fal
       currentBlockPct = pct;
       if (doneGroups < totalGroups) startActivity(currentBlockLabel, pct);
     }
-  }, stopCheck);
+  }, signal || stopCheck);
 
   if (stopCheck()) throw new Error('Cancelled');
   if (!silent) {
     currentBlockLabel = '';
     currentBlockPct = null;
-    pageState.set(n, { mode: extracted.mode, blocks });
-    if (n === pageNo) harmonizeOverlayTiers(blocks, dispScale());
+    setPageState(n, { mode: extracted.mode, blocks });
+    if (n === reader.currentPage) harmonizeOverlayTiers(blocks, dispScale());
   }
   return { mode: extracted.mode, blocks, hits, translated };
 }
 
 function schedulePrefetch(nextPage, expectedNav) {
   cancelPrefetch();
-  if (!doc || nextPage < 1 || nextPage > total || batchRunning || exporting) return;
+  if (!doc || !reader.docId || nextPage < 1 || nextPage > reader.totalPages || !canLoadDoc(reader)) return;
   if (cfg.provider === 'local' && !isLocalWorkerReady()) return;
 
   prefetchCancel = false;
   prefetchTimer = setTimeout(async () => {
     prefetchTimer = null;
-    if (prefetchCancel || expectedNav !== navSeq || translating || batchRunning || !doc) return;
+    if (prefetchCancel || !isNavCurrent(reader, expectedNav) || reader.translating || !canLoadDoc(reader) || !doc) return;
     const ctrl = new AbortController();
     prefetchCtrl = ctrl;
+    dispatch({ type: 'START_PREFETCH', page: nextPage, navSeq: expectedNav });
     try {
       await translateBlocksForPage(nextPage, {
         silent: true,
         signal: ctrl.signal,
-        shouldStop: () => prefetchCancel || expectedNav !== navSeq || translating || batchRunning,
+        shouldStop: () => prefetchCancel || !isNavCurrent(reader, expectedNav) || reader.translating || !canLoadDoc(reader),
       });
     } catch {
-      // Background prefetch failures are intentionally silent.
+      // Background prefetch failures and aborts are intentionally silent.
     } finally {
       if (prefetchCtrl === ctrl) prefetchCtrl = null;
+      dispatch({ type: 'FINISH_PREFETCH', page: nextPage, navSeq: expectedNav });
     }
   }, 400);
 }
@@ -709,7 +821,7 @@ function showActionableError(prefix, err, { retryFn = null, suggestApi = false }
     setStatus('Switched to API provider — enter your key in Settings');
     return;
   }
-  if (msg === 'Cancelled') {
+  if (msg === 'Cancelled' || err?.name === 'AbortError') {
     setStatus('Cancelled');
     return;
   }
@@ -731,31 +843,37 @@ function showActionableError(prefix, err, { retryFn = null, suggestApi = false }
 }
 
 async function runTranslateCurrentPage() {
-  if (!doc || translating || batchRunning || exporting) return;
+  if (!doc || !reader.docId || reader.translating || !canLoadDoc(reader)) return;
   cancelPrefetch();
   hideNotice();
-  const myNav = navSeq;
-  const targetPage = pageNo;
-  translating = true;
+  const myNav = reader.navSeq;
+  const targetPage = reader.currentPage;
+  dispatch({ type: 'START_TRANSLATE', navSeq: myNav });
+  if (!reader.translating) return;
   pageCancel = false;
+  abortActiveTranslate();
+  const ctrl = new AbortController();
+  activeTranslateCtrl = ctrl;
   updateChrome();
   startActivity(`Page ${targetPage}: preparing…`);
   try {
     const res = await translateBlocksForPage(targetPage, {
-      shouldStop: () => pageCancel || batchCancel || myNav !== navSeq,
+      signal: ctrl.signal,
+      shouldStop: () => pageCancel || batchCancel || !isNavCurrent(reader, myNav),
     });
-    if (myNav !== navSeq) return;
+    if (!isNavCurrent(reader, myNav)) return;
     stopActivity();
     if (!res.blocks.length) setStatus(`Page ${targetPage} (${res.mode.toUpperCase()}) · no text detected`);
     else setStatus(`Page ${targetPage} (${res.mode.toUpperCase()}) · ${res.blocks.length} blocks (${res.hits} cached)`, 'ok');
-    if (targetPage < total) schedulePrefetch(targetPage + 1, myNav);
+    if (targetPage < reader.totalPages) schedulePrefetch(targetPage + 1, myNav);
   } catch (err) {
-    if (myNav !== navSeq) return;
+    if (!isNavCurrent(reader, myNav)) return;
     stopActivity();
     showActionableError('Translate failed', err, { retryFn: () => runTranslateCurrentPage(), suggestApi: true });
   } finally {
-    if (myNav === navSeq) {
-      translating = false;
+    if (activeTranslateCtrl === ctrl) activeTranslateCtrl = null;
+    if (isNavCurrent(reader, myNav)) {
+      dispatch({ type: 'FINISH_TRANSLATE', navSeq: myNav });
       pageCancel = false;
       updateChrome();
     }
@@ -763,86 +881,99 @@ async function runTranslateCurrentPage() {
 }
 
 async function showPage(n, { allowAuto = true } = {}) {
-  if (!doc || batchRunning || exporting) return;
+  if (!doc || !reader.docId || !canLoadDoc(reader)) return;
   cancelPrefetch();
   hidePopover();
-  const myNav = ++navSeq;
-  if (translating) {
+  if (reader.translating) {
     pageCancel = true;
+    abortActiveTranslate();
     // Abort API fetches immediately, but keep warm local WebGPU worker alive across page flips.
     cancelActive('Cancelled', { keepWorker: true });
     stopActivity();
-    translating = false;
   }
 
-  pageNo = Math.min(Math.max(1, n), total);
+  dispatch({ type: 'NAVIGATE', page: n });
+  const myNav = reader.navSeq;
+  const targetPage = reader.currentPage;
+  pinActivePage(targetPage);
   updateChrome();
   try {
-    const pdfPage = await doc.getPage(pageNo);
-    if (myNav !== navSeq) return;
-    const vp1 = pdfPage.getViewport({ scale: 1 });
-    pageW = vp1.width;
-    pageH = vp1.height;
+    let pdfPage = null;
+    try {
+      pdfPage = await doc.getPage(targetPage);
+      if (!isNavCurrent(reader, myNav)) return;
+      const vp1 = pdfPage.getViewport({ scale: 1 });
+      pageW = vp1.width;
+      pageH = vp1.height;
 
-    const vpMain = await renderCanvas(pdfPage, $('page'));
-    if (!vpMain || myNav !== navSeq) return;
-    if (sideBySide) {
-      $('origPane').hidden = false;
-      const vpOrig = await renderCanvas(pdfPage, $('origPage'));
-      if (!vpOrig || myNav !== navSeq) return;
-    } else {
-      $('origPane').hidden = true;
+      const vpMain = await renderCanvas(pdfPage, $('page'));
+      if (!vpMain || !isNavCurrent(reader, myNav)) return;
+      if (sideBySide) {
+        $('origPane').hidden = false;
+        const vpOrig = await renderCanvas(pdfPage, $('origPage'));
+        if (!vpOrig || !isNavCurrent(reader, myNav)) return;
+      } else {
+        $('origPane').hidden = true;
+      }
+    } finally {
+      cleanupPdfPage(pdfPage);
     }
 
     $('overlay').innerHTML = '';
-    const stored = pageState.get(pageNo) || await getPageBlocks(docId, pageNo, modeCacheKey());
-    if (myNav !== navSeq) return;
+    const stored = pageState.get(targetPage) || await getPageBlocks(reader.docId, targetPage, modeCacheKey());
+    if (!isNavCurrent(reader, myNav)) return;
     let restoredHits = 0;
     if (stored?.blocks) {
       const res = await restoreCachedTranslations(stored.blocks);
-      if (myNav !== navSeq) return;
+      if (!isNavCurrent(reader, myNav)) return;
       restoredHits = res.hits;
-      pageState.set(pageNo, { mode: stored.mode, blocks: res.blocks });
+      setPageState(targetPage, { mode: stored.mode, blocks: res.blocks });
       if (restoredHits > 0) drawOverlay(res.blocks);
     }
 
     saveDocMetaNow().catch(() => {});
     if (restoredHits > 0) {
-      setStatus(`Page ${pageNo} / ${total} · ${(stored.mode || '').toUpperCase()} · ${restoredHits} cached`, 'ok');
+      setStatus(`Page ${targetPage} / ${reader.totalPages} · ${(stored.mode || '').toUpperCase()} · ${restoredHits} cached`, 'ok');
     } else {
-      setStatus(`Page ${pageNo} / ${total}`);
+      setStatus(`Page ${targetPage} / ${reader.totalPages}`);
     }
     updateChrome();
 
     if (allowAuto && cfg.autoTranslate && restoredHits === 0) {
-      translating = true;
+      dispatch({ type: 'START_TRANSLATE', navSeq: myNav });
+      if (!reader.translating) return;
       pageCancel = false;
+      abortActiveTranslate();
+      const ctrl = new AbortController();
+      activeTranslateCtrl = ctrl;
       updateChrome();
-      startActivity(`Page ${pageNo}: auto-translating…`);
+      startActivity(`Page ${targetPage}: auto-translating…`);
       try {
-        const res = await translateBlocksForPage(pageNo, {
-          shouldStop: () => pageCancel || batchCancel || myNav !== navSeq,
+        const res = await translateBlocksForPage(targetPage, {
+          signal: ctrl.signal,
+          shouldStop: () => pageCancel || batchCancel || !isNavCurrent(reader, myNav),
         });
-        if (myNav !== navSeq) return;
+        if (!isNavCurrent(reader, myNav)) return;
         stopActivity();
-        setStatus(`Page ${pageNo} (${res.mode.toUpperCase()}) · ${res.blocks.length} blocks (${res.hits} cached)`, 'ok');
-        if (pageNo < total) schedulePrefetch(pageNo + 1, myNav);
+        setStatus(`Page ${targetPage} (${res.mode.toUpperCase()}) · ${res.blocks.length} blocks (${res.hits} cached)`, 'ok');
+        if (targetPage < reader.totalPages) schedulePrefetch(targetPage + 1, myNav);
       } catch (err) {
-        if (myNav !== navSeq) return;
+        if (!isNavCurrent(reader, myNav)) return;
         stopActivity();
         showActionableError('Translate failed', err, { retryFn: () => runTranslateCurrentPage(), suggestApi: true });
       } finally {
-        if (myNav === navSeq) {
-          translating = false;
+        if (activeTranslateCtrl === ctrl) activeTranslateCtrl = null;
+        if (isNavCurrent(reader, myNav)) {
+          dispatch({ type: 'FINISH_TRANSLATE', navSeq: myNav });
           pageCancel = false;
           updateChrome();
         }
       }
     }
   } catch (err) {
-    if (myNav !== navSeq) return;
+    if (!isNavCurrent(reader, myNav)) return;
     stopActivity();
-    showActionableError(`Page ${pageNo} error`, err);
+    showActionableError(`Page ${targetPage} error`, err);
   }
 }
 
@@ -878,22 +1009,53 @@ async function buildOutline() {
 }
 
 async function loadPdfBytes(bytes, name, startPage = null) {
+  if (!canLoadDoc(reader)) return;
   cancelPrefetch();
+  if (reader.translating) {
+    pageCancel = true;
+    abortActiveTranslate();
+    cancelActive('Cancelled', { keepWorker: true });
+  }
+  dispatch({ type: 'CANCEL_ACTIVE' });
+  const loadNav = reader.navSeq;
   hideNotice();
-  if (doc) { try { await doc.destroy(); } catch {} }
+  if (docLoadingTask) {
+    const prevTask = docLoadingTask;
+    docLoadingTask = null;
+    doc = null;
+    try { await prevTask.destroy(); } catch {}
+  } else if (doc) {
+    const prevDoc = doc;
+    doc = null;
+    try { await prevDoc.destroy?.(); } catch {}
+  }
   pageState.clear();
+  pinnedPage = null;
+  hasTranslatedPages = false;
   originalBytes = new Uint8Array(bytes);
   docName = name || 'document.pdf';
   const mb = (originalBytes.byteLength / 1048576).toFixed(1);
   startActivity(`Opening ${docName} (${mb} MB)…`);
 
+  let nextTask = null;
   try {
     // Copy buffer before handing to pdf.js so worker transfer never detaches originalBytes.
-    doc = await pdfjsLib.getDocument({ data: originalBytes.slice() }).promise;
-    total = doc.numPages;
-    docId = await hashKey(`${docName}|${originalBytes.byteLength}|${total}`);
+    nextTask = pdfjsLib.getDocument({ data: originalBytes.slice() });
+    const loadedDoc = await nextTask.promise;
+    if (!isNavCurrent(reader, loadNav)) {
+      try { await nextTask.destroy(); } catch {}
+      return;
+    }
+    docLoadingTask = nextTask;
+    doc = loadedDoc;
+    const numPages = doc.numPages;
+    const nextDocId = computeDocId(originalBytes);
 
-    const meta = (await getDocMeta(docId).catch(() => null)) || {};
+    const meta = (await getDocMeta(nextDocId).catch(() => null)) || {};
+    if (!isNavCurrent(reader, loadNav)) return;
+    const target = startPage || meta.lastPage || 1;
+    dispatch({ type: 'LOAD_DOC', docId: nextDocId, totalPages: numPages, startPage: target });
+
     glossaryRaw = meta.glossaryText || '';
     glossaryEntries = parseGlossary(glossaryRaw);
     cfg.forceOcr = !!meta.forceOcr;
@@ -904,46 +1066,55 @@ async function loadPdfBytes(bytes, name, startPage = null) {
 
     $('empty').hidden = true;
     $('stageWrap').hidden = false;
-    $('batchFrom').max = String(total);
-    $('batchTo').max = String(total);
-    $('batchTo').value = String(total);
+    $('batchFrom').max = String(reader.totalPages);
+    $('batchTo').max = String(reader.totalPages);
+    $('batchTo').value = String(reader.totalPages);
     if (meta.batch && meta.batch.next <= meta.batch.to) {
       $('batchFrom').value = String(meta.batch.next);
       $('batchTo').value = String(meta.batch.to);
       $('batchInfo').textContent = `Resume batch at page ${meta.batch.next} of ${meta.batch.to}`;
     } else {
       $('batchFrom').value = '1';
-      $('batchInfo').textContent = `${total} pages`;
+      $('batchInfo').textContent = `${reader.totalPages} pages`;
     }
 
     await buildOutline();
     stopActivity();
-    const target = startPage || meta.lastPage || 1;
-    await showPage(target, { allowAuto: false });
+    await showPage(reader.currentPage, { allowAuto: false });
   } catch (err) {
+    if (nextTask && docLoadingTask !== nextTask) {
+      try { await nextTask.destroy(); } catch {}
+    }
     stopActivity();
     throw err;
   }
 }
 
 async function runBatch() {
-  if (!doc || batchRunning || translating || exporting) return;
+  if (!doc || !canStartBatch(reader) || reader.translating) return;
   const from = Math.max(1, parseInt($('batchFrom').value || '1', 10));
-  const to = Math.min(total, parseInt($('batchTo').value || String(total), 10));
+  const to = Math.min(reader.totalPages, parseInt($('batchTo').value || String(reader.totalPages), 10));
   if (!(from <= to)) { setStatus('Invalid batch range', 'err'); return; }
 
   cancelPrefetch();
   hideNotice();
-  batchRunning = true;
+  dispatch({ type: 'START_BATCH' });
+  if (!reader.batchRunning) return;
   batchCancel = false;
+  abortActiveTranslate();
+  const ctrl = new AbortController();
+  activeTranslateCtrl = ctrl;
   updateChrome();
   let n = from;
   try {
     for (; n <= to; n++) {
-      if (batchCancel) break;
+      if (batchCancel || ctrl.signal.aborted) break;
       const pct = Math.round(((n - from) / (to - from + 1)) * 100);
       startActivity(`Batch: page ${n} / ${to}…`, pct);
-      const res = await translateBlocksForPage(n);
+      const res = await translateBlocksForPage(n, {
+        signal: ctrl.signal,
+        shouldStop: () => batchCancel || ctrl.signal.aborted,
+      });
       await saveDocMetaNow({ batch: { from, to, next: n + 1 } });
       $('batchInfo').textContent = `${n - from + 1}/${to - from + 1} pages (${res.mode}, ${res.hits} cached)`;
       updateChrome();
@@ -964,43 +1135,201 @@ async function runBatch() {
     await saveDocMetaNow({ batch: { from, to, next: n } });
     showActionableError(`Batch failed on page ${n}`, err, { suggestApi: true });
   } finally {
-    batchRunning = false;
+    if (activeTranslateCtrl === ctrl) activeTranslateCtrl = null;
+    dispatch({ type: batchCancel ? 'CANCEL_BATCH' : 'FINISH_BATCH' });
     batchCancel = false;
     updateChrome();
   }
 }
 
+function wrapCanvasLines(ctx, text, maxW, firstIndent = 0) {
+  const paragraphs = String(text || '').replace(/\r\n/g, '\n').split('\n');
+  const lines = [];
+  let lineIdx = 0;
+  const availFor = (idx) => (idx === 0 ? Math.max(16, maxW - firstIndent) : maxW);
+  for (const para of paragraphs) {
+    const words = para.trim().split(/\s+/).filter(Boolean);
+    if (!words.length) continue;
+    let cur = '';
+    for (const word of words) {
+      const avail = availFor(lineIdx);
+      const cand = cur ? `${cur} ${word}` : word;
+      if (ctx.measureText(cand).width <= avail) {
+        cur = cand;
+      } else {
+        if (cur) {
+          lines.push(cur);
+          lineIdx++;
+          cur = '';
+        }
+        const nextAvail = availFor(lineIdx);
+        if (ctx.measureText(word).width <= nextAvail) {
+          cur = word;
+        } else {
+          // Wrap CJK and long unspaced tokens cleanly by Unicode code points.
+          let part = '';
+          for (const ch of Array.from(word)) {
+            const pCand = part + ch;
+            if (part && ctx.measureText(pCand).width > availFor(lineIdx)) {
+              lines.push(part);
+              lineIdx++;
+              part = ch;
+            } else {
+              part = pCand;
+            }
+          }
+          cur = part;
+        }
+      }
+    }
+    if (cur) {
+      lines.push(cur);
+      lineIdx++;
+    }
+  }
+  return lines;
+}
+
+// Render non-Latin Unicode blocks on a crisp 2x offscreen canvas using local system fonts
+// (zero external font downloads / zero CSP changes); returns PNG Uint8Array or null.
+async function renderUnicodeBlockCanvas(block, spec = {}) {
+  if (typeof document === 'undefined' || !block?.tr || !block?.box) return null;
+  const widthPt = Number.isFinite(spec?.width) && spec.width > 0 ? spec.width : block.box.w;
+  const heightPt = Number.isFinite(spec?.coverH) && spec.coverH > 0
+    ? spec.coverH
+    : (Number.isFinite(spec?.height) && spec.height > 0 ? spec.height : block.box.h);
+  if (!(widthPt > 0 && heightPt > 0)) return null;
+
+  const scale = 2;
+  const canvas = document.createElement('canvas');
+  try {
+    canvas.width = Math.max(2, Math.round(widthPt * scale));
+    canvas.height = Math.max(2, Math.round(heightPt * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx || typeof canvas.toBlob !== 'function') return null;
+
+    ctx.scale(scale, scale);
+
+    const split = block.bg?.splitBg;
+    let topOffset = 0;
+    if (split) {
+      const seamRatio = Math.max(0, Math.min(1, Number(split.seamRatio) || 0));
+      topOffset = heightPt * seamRatio;
+      ctx.fillStyle = rgbCss(split.top || [156, 159, 161]);
+      ctx.fillRect(0, 0, widthPt, topOffset);
+      ctx.fillStyle = rgbCss(split.bottom || [255, 255, 255]);
+      ctx.fillRect(0, topOffset, widthPt, Math.max(0, heightPt - topOffset));
+    } else {
+      ctx.fillStyle = rgbCss(block.bg?.bg || [252, 251, 248]);
+      ctx.fillRect(0, 0, widthPt, heightPt);
+    }
+
+    const fontPref = spec?.fontPref || cfg.fontPref || 'auto';
+    const fam = block.kind === 'label'
+      ? FONT_STACKS.sans
+      : (fontPref === 'serif' ? FONT_STACKS.serif : fontPref === 'sans' ? FONT_STACKS.sans : (FONT_STACKS[block.family] || FONT_STACKS.serif));
+    const weight = (block.bold || block.kind === 'label' || block.bg?.inverted) ? '700' : '400';
+    const style = block.italic ? 'italic' : 'normal';
+    const makeFont = (sz) => `${style} ${weight} ${sz}px ${fam}`;
+
+    const isRtl = /[\u0590-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(block.tr) || /^(?:ar|he|fa|ur)\b/i.test(cfg.targetLang || '');
+    ctx.direction = isRtl ? 'rtl' : 'ltr';
+    ctx.fillStyle = rgbCss(block.bg?.fg || [22, 22, 24]);
+
+    if (block.kind === 'label') {
+      const text = String(block.tr).replace(/\s+/g, ' ').trim();
+      const availH = Math.max(6, heightPt - topOffset);
+      const availW = Math.max(8, widthPt - 4);
+      let size = Math.max(5.5, Math.min((block.size || 10) * 1.05, availH * 0.84));
+      ctx.font = makeFont(size);
+      while (size > 5 && ctx.measureText(text).width > availW) {
+        size = Math.max(5, +(size - 0.4).toFixed(2));
+        ctx.font = makeFont(size);
+      }
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, widthPt / 2, topOffset + availH / 2, availW);
+    } else {
+      const pad = 2;
+      const innerW = Math.max(12, widthPt - pad * 2);
+      const availH = Math.max(8, heightPt - topOffset - pad * 2);
+      const lh = Math.max(1.1, Math.min(1.55, block.lineHeight || 1.24));
+      const indent = block.indent && block.indent > 0 && block.indent < innerW * 0.3 ? block.indent : 0;
+      let size = Math.max(5.5, Math.min(48, Number.isFinite(block.size) && block.size > 0 ? block.size : 10.5));
+      ctx.font = makeFont(size);
+      let lines = wrapCanvasLines(ctx, block.tr, innerW, indent);
+      while (size > 5.5 && lines.length * size * lh > availH + 1) {
+        size = Math.max(5.5, +(size - 0.4).toFixed(2));
+        ctx.font = makeFont(size);
+        lines = wrapCanvasLines(ctx, block.tr, innerW, indent);
+      }
+      ctx.textBaseline = 'top';
+      const align = block.align === 'center' || block.align === 'right'
+        ? block.align
+        : (isRtl ? 'right' : 'left');
+      ctx.textAlign = align;
+      let y = topOffset + pad;
+      const yMax = heightPt - pad + 1;
+      for (let i = 0; i < lines.length; i++) {
+        if (i > 0 && y + size * 0.7 > yMax) break;
+        const lineIndent = i === 0 ? indent : 0;
+        const x = align === 'center'
+          ? widthPt / 2
+          : (align === 'right' ? widthPt - pad - (isRtl ? lineIndent : 0) : pad + (isRtl ? 0 : lineIndent));
+        ctx.fillText(lines[i], x, y, Math.max(12, innerW - lineIndent));
+        y += size * lh;
+      }
+    }
+
+    const blob = await new Promise((resolve) => {
+      try { canvas.toBlob(resolve, 'image/png'); } catch { resolve(null); }
+    });
+    if (!blob) return null;
+    return new Uint8Array(await blob.arrayBuffer());
+  } finally {
+    releaseCanvas(canvas);
+  }
+}
+
 async function doExport() {
-  if (!doc || !originalBytes || exporting || translating) return;
+  if (!doc || !originalBytes || !canStartExport(reader) || reader.translating) return;
   cancelPrefetch();
   hideNotice();
-  exporting = true;
+  dispatch({ type: 'START_EXPORT' });
+  if (!reader.exporting) return;
   updateChrome();
   const mode = $('exportMode').value || 'overlay';
   startActivity('Building lossless PDF…');
   try {
-    const storedPages = await getAllPageBlocks(docId, modeCacheKey());
+    const storedPages = await getAllPageBlocks(reader.docId, modeCacheKey());
     const pageMap = new Map();
     for (const [n, st] of storedPages.entries()) {
-      const mem = pageState.get(n);
+      const mem = pageState.has(n) ? pageState.get(n) : null;
       const blocks = mem?.blocks || (await restoreCachedTranslations(st.blocks || [])).blocks;
       if (blocks.some((b) => b.tr)) pageMap.set(n, blocks);
     }
-    for (const [n, st] of pageState.entries()) {
-      if (st.blocks?.some((b) => b.tr)) pageMap.set(n, st.blocks);
+    for (const n of [...pageState.keys()]) {
+      const st = pageState.get(n);
+      if (st?.blocks?.some((b) => b.tr)) pageMap.set(n, st.blocks);
     }
     const bytes = await exportPdf(originalBytes, pageMap, {
       mode,
       title: docName,
       fontPref: cfg.fontPref,
-      pageCount: total,
+      pageCount: reader.totalPages,
+      renderUnicodeBlock: renderUnicodeBlockCanvas,
       renderFallbackPage: async (n) => {
         const p = await doc.getPage(n);
-        const vp1 = p.getViewport({ scale: 1 });
         const c = document.createElement('canvas');
-        await renderCanvas(p, c);
-        const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.82));
-        return { jpegBytes: new Uint8Array(await blob.arrayBuffer()), width: vp1.width, height: vp1.height };
+        try {
+          const vp1 = p.getViewport({ scale: 1 });
+          await renderCanvas(p, c);
+          const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.82));
+          return { jpegBytes: new Uint8Array(await blob.arrayBuffer()), width: vp1.width, height: vp1.height };
+        } finally {
+          releaseCanvas(c);
+          cleanupPdfPage(p);
+        }
       },
     });
     const stem = docName.replace(/\.pdf$/i, '');
@@ -1011,15 +1340,24 @@ async function doExport() {
     stopActivity();
     showActionableError('Export failed', err);
   } finally {
-    exporting = false;
+    dispatch({ type: 'FINISH_EXPORT' });
     updateChrome();
   }
 }
 
 function invalidateTranslations(refresh = true) {
   cancelPrefetch();
+  if (reader.translating) {
+    pageCancel = true;
+    abortActiveTranslate();
+    cancelActive('Cancelled', { keepWorker: true });
+    stopActivity();
+  }
+  dispatch({ type: 'INVALIDATE_TRANSLATIONS' });
   pageState.clear();
-  if (refresh && doc) return showPage(pageNo, { allowAuto: false });
+  pinnedPage = null;
+  hasTranslatedPages = false;
+  if (refresh && doc) return showPage(reader.currentPage, { allowAuto: false });
   $('overlay').innerHTML = '';
   updateChrome();
   return Promise.resolve();
@@ -1037,6 +1375,10 @@ function stepZoom(dir) {
 
 async function handleFileSelect(f) {
   if (!f) return;
+  if (!canLoadDoc(reader)) {
+    setStatus('Wait for active batch/export to finish or cancel first', 'err');
+    return;
+  }
   const mb = (f.size / 1048576).toFixed(1);
   startActivity(`Reading ${f.name} (${mb} MB)…`);
   try {
@@ -1080,8 +1422,8 @@ function bindEvents() {
     if (f && f.name.toLowerCase().endsWith('.pdf')) await handleFileSelect(f);
   });
 
-  $('prev').onclick = () => showPage(pageNo - 1);
-  $('next').onclick = () => showPage(pageNo + 1);
+  $('prev').onclick = () => showPage(reader.currentPage - 1);
+  $('next').onclick = () => showPage(reader.currentPage + 1);
   $('pageInput').onchange = (e) => showPage(parseInt(e.target.value, 10) || 1);
 
   $('zoomSel').onchange = (e) => { zoomMode = e.target.value; applyZoomSizing(); };
@@ -1101,16 +1443,17 @@ function bindEvents() {
     cancelPrefetch();
     pageCancel = true;
     batchCancel = true;
+    abortActiveTranslate();
+    dispatch({ type: 'CANCEL_ACTIVE' });
     cancelActive('Cancelled');
     stopActivity();
-    translating = false;
     updateChrome();
     setStatus('Cancelled');
   };
 
   $('btnView').onclick = () => {
     sideBySide = !sideBySide;
-    showPage(pageNo, { allowAuto: false });
+    showPage(reader.currentPage, { allowAuto: false });
   };
 
   const setPeek = (on) => $('overlay').classList.toggle('peeking', on);
@@ -1130,10 +1473,10 @@ function bindEvents() {
     if (e.key === '?') { $('helpModal').hidden = !$('helpModal').hidden; return; }
     if (!doc) return;
     if (e.code === 'Space') { e.preventDefault(); setPeek(true); }
-    else if (e.key === 'ArrowLeft') showPage(pageNo - 1);
-    else if (e.key === 'ArrowRight') showPage(pageNo + 1);
+    else if (e.key === 'ArrowLeft') showPage(reader.currentPage - 1);
+    else if (e.key === 'ArrowRight') showPage(reader.currentPage + 1);
     else if (e.key === 't' || e.key === 'T') runTranslateCurrentPage();
-    else if (e.key === 's' || e.key === 'S') { sideBySide = !sideBySide; showPage(pageNo, { allowAuto: false }); }
+    else if (e.key === 's' || e.key === 'S') { sideBySide = !sideBySide; showPage(reader.currentPage, { allowAuto: false }); }
     else if (e.key === 'g' || e.key === 'G' || e.key === '/') { e.preventDefault(); $('pageInput').focus(); $('pageInput').select(); }
     else if (e.key === '+' || e.key === '=') stepZoom(1);
     else if (e.key === '-') stepZoom(-1);
@@ -1171,9 +1514,9 @@ function bindEvents() {
     invalidateTranslations();
   };
   $('apiEndpoint').oninput = (e) => { cfg.endpoint = e.target.value.trim(); invalidateTranslations(false); };
-  $('apiEndpoint').onchange = () => { if (doc) showPage(pageNo, { allowAuto: false }); };
+  $('apiEndpoint').onchange = () => { if (doc) showPage(reader.currentPage, { allowAuto: false }); };
   $('apiModel').oninput = (e) => { cfg.model = e.target.value.trim(); invalidateTranslations(false); };
-  $('apiModel').onchange = () => { if (doc) showPage(pageNo, { allowAuto: false }); };
+  $('apiModel').onchange = () => { if (doc) showPage(reader.currentPage, { allowAuto: false }); };
   $('apiKey').oninput = (e) => {
     cfg.apiKey = e.target.value;
     try { sessionStorage.setItem('pdf-translator:api-key', cfg.apiKey); } catch {}
@@ -1187,7 +1530,7 @@ function bindEvents() {
   $('fontPref').onchange = async (e) => {
     cfg.fontPref = e.target.value;
     await saveDocMetaNow();
-    const st = pageState.get(pageNo);
+    const st = pageState.get(reader.currentPage);
     if (st?.blocks?.length) drawOverlay(st.blocks);
   };
 
@@ -1222,7 +1565,12 @@ function bindEvents() {
 
   $('btnBatch').onclick = () => runBatch();
   $('btnCancel').onclick = () => {
-    if (batchRunning) { batchCancel = true; cancelActive('Cancelled'); setStatus('Cancelling batch…'); }
+    if (reader.batchRunning) {
+      batchCancel = true;
+      abortActiveTranslate();
+      cancelActive('Cancelled');
+      setStatus('Cancelling batch…');
+    }
   };
   $('btnExport').onclick = () => doExport();
   $('btnClosePop').onclick = hidePopover;
@@ -1234,30 +1582,37 @@ function bindEvents() {
     } catch {}
   };
   $('btnRetranslate').onclick = async () => {
-    if (!activePopoverBlock || translating || exporting) return;
+    if (!activePopoverBlock || !doc || !reader.docId || reader.translating || !canLoadDoc(reader)) return;
     cancelPrefetch();
     const blk = activePopoverBlock;
     hidePopover();
-    const myNav = navSeq;
-    translating = true;
+    const myNav = reader.navSeq;
+    const targetPage = reader.currentPage;
+    dispatch({ type: 'START_TRANSLATE', navSeq: myNav });
+    if (!reader.translating) return;
     pageCancel = false;
+    abortActiveTranslate();
+    const ctrl = new AbortController();
+    activeTranslateCtrl = ctrl;
     updateChrome();
-    startActivity(`Re-translating block on page ${pageNo}…`);
+    startActivity(`Re-translating block on page ${targetPage}…`);
     try {
-      await translateBlocksForPage(pageNo, {
+      await translateBlocksForPage(targetPage, {
         forceSingleBlock: blk,
-        shouldStop: () => pageCancel || batchCancel || myNav !== navSeq,
+        signal: ctrl.signal,
+        shouldStop: () => pageCancel || batchCancel || !isNavCurrent(reader, myNav),
       });
-      if (myNav !== navSeq) return;
+      if (!isNavCurrent(reader, myNav)) return;
       stopActivity();
-      setStatus(`Re-translated block on page ${pageNo}`, 'ok');
+      setStatus(`Re-translated block on page ${targetPage}`, 'ok');
     } catch (err) {
-      if (myNav !== navSeq) return;
+      if (!isNavCurrent(reader, myNav)) return;
       stopActivity();
       showActionableError('Re-translate failed', err, { suggestApi: true });
     } finally {
-      if (myNav === navSeq) {
-        translating = false;
+      if (activeTranslateCtrl === ctrl) activeTranslateCtrl = null;
+      if (isNavCurrent(reader, myNav)) {
+        dispatch({ type: 'FINISH_TRANSLATE', navSeq: myNav });
         pageCancel = false;
         updateChrome();
       }
@@ -1267,7 +1622,7 @@ function bindEvents() {
   window.addEventListener('resize', () => applyZoomSizing());
 
   onPhase((ev) => {
-    if (!translating && !batchRunning) return;
+    if (!reader.translating && !reader.batchRunning) return;
     if (ev.phase === 'ready') {
       modelShards.clear();
       maxModelPct = 0;
@@ -1280,7 +1635,7 @@ function bindEvents() {
   });
 
   onProgress((p) => {
-    if (!translating && !batchRunning) return;
+    if (!reader.translating && !reader.batchRunning) return;
     if (p?.text) { startActivity(p.text); return; }
     if (p?.status === 'ready') {
       modelShards.clear();
@@ -1330,7 +1685,7 @@ function bindEvents() {
   });
   window.addEventListener('unhandledrejection', (ev) => {
     const msg = ev?.reason?.message || String(ev?.reason || '');
-    if (msg && msg !== 'Cancelled') showActionableError('App error', new Error(msg));
+    if (msg && msg !== 'Cancelled' && ev?.reason?.name !== 'AbortError') showActionableError('App error', new Error(msg));
   });
 
   const pdfUrl = params.get('pdf');

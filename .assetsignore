@@ -4,6 +4,7 @@
 .wrangler/
 node_modules/
 test/
+eval/
 docs/
 *.pdf
 *.png
@@ -11,6 +12,7 @@ docs/
 .assetsignore
 wrangler.toml
 README.md
+AGENTS.md
 .env
 .env.*
 .DS_Store

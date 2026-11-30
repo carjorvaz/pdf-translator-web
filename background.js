@@ -11,6 +11,8 @@ const MIN_INLIER_RATIO = 0.72;
 const FALLBACK_BG = [252, 251, 248];
 const DARK_INK = [22, 22, 24];
 const LIGHT_INK = [250, 250, 248];
+const PURE_BLACK = [0, 0, 0];
+const PURE_WHITE = [255, 255, 255];
 
 function medianRgb(samples) {
   const r = [], g = [], b = [];
@@ -40,7 +42,12 @@ export function contrastRatio(c1, c2) {
 }
 
 export function pickInk(bg) {
-  return contrastRatio(bg, LIGHT_INK) > contrastRatio(bg, DARK_INK) ? LIGHT_INK : DARK_INK;
+  const lightCr = contrastRatio(bg, LIGHT_INK);
+  const darkCr = contrastRatio(bg, DARK_INK);
+  if (Math.max(lightCr, darkCr) >= 4.5) {
+    return lightCr > darkCr ? LIGHT_INK : DARK_INK;
+  }
+  return contrastRatio(bg, PURE_WHITE) > contrastRatio(bg, PURE_BLACK) ? PURE_WHITE : PURE_BLACK;
 }
 
 function nudgeToward(color, target, steps, testFn) {
@@ -67,16 +74,21 @@ function enforcePolarityAndContrast(bg, rawInk, { isLabel = false } = {}) {
   const inverted = fgLum > bgLum + 0.08 && bgLum < 0.72;
 
   if (inverted) {
-    // Preserve crisp white/light ink; gently darken light-gray panels only as much as needed
-    // so cover plates blend seamlessly into surrounding halftone panels rather than turning dark charcoal.
-    const fg = fgLum >= 0.75 ? [252, 252, 250] : nudgeToward(rawInk, [252, 252, 250], 4, (c) => relLuminance(c) >= 0.82);
-    const minRatio = isLabel ? 3.4 : 3.0;
+    // Preserve crisp white/light ink; gently darken mid-tone panels only as much as needed
+    // so cover plates blend smoothly while meeting WCAG contrast (3.4:1 labels, 4.5:1 prose).
+    let fg = fgLum >= 0.75 ? [252, 252, 250] : nudgeToward(rawInk, [252, 252, 250], 8, (c) => relLuminance(c) >= 0.82);
+    const minRatio = isLabel ? 3.4 : 4.5;
     if (contrastRatio(bg, fg) >= minRatio) return { bg, fg, inverted: true };
-    const adjBg = nudgeToward(bg, [64, 66, 68], 16, (c) => contrastRatio(c, fg) >= minRatio);
+    if (contrastRatio(bg, PURE_WHITE) >= minRatio) {
+      fg = nudgeToward(fg, PURE_WHITE, 4, (c) => contrastRatio(bg, c) >= minRatio);
+      return { bg, fg, inverted: true };
+    }
+    if (!isLabel) fg = PURE_WHITE;
+    const adjBg = nudgeToward(bg, PURE_BLACK, 32, (c) => contrastRatio(c, fg) >= minRatio);
     return { bg: adjBg, fg, inverted: true };
   }
 
-  // Dark ink on light paper/panel
+  // Dark ink on light paper/panel (or low-contrast ink repair)
   if (contrastRatio(bg, rawInk) >= 4.5) return { bg, fg: rawInk, inverted: false };
   if (contrastRatio(bg, rawInk) < 2.0) return { bg, fg: pickInk(bg), inverted: false };
   const target = pickInk(bg);
@@ -98,16 +110,21 @@ function evalCluster(samples) {
 // Detect a horizontal background seam straddled by a header/label (e.g. gray top banner meeting white paper).
 function detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) {
   const h = bottom - top;
-  if (h < 10 || h > 90) return null;
+  if (h < 10 || h > 90 || imgW <= 0 || imgH <= 0) return null;
+  const yStart = Math.max(0, Math.min(imgH, top));
+  const yEnd = Math.max(0, Math.min(imgH, bottom));
+  const lx0 = Math.max(0, Math.min(imgW, left - 14));
+  const lx1 = Math.max(0, Math.min(imgW, left - 2));
+  const rx0 = Math.max(0, Math.min(imgW, right + 2));
+  const rx1 = Math.max(0, Math.min(imgW, right + 14));
   const rowColors = [];
-  for (let y = top; y < bottom; y++) {
-    if (y < 0 || y >= imgH) continue;
+  for (let y = yStart; y < yEnd; y++) {
     const rowSamples = [];
-    for (let x = Math.max(0, left - 14); x < Math.max(0, left - 2); x++) {
+    for (let x = lx0; x < lx1; x++) {
       const i = (y * imgW + x) * 4;
       rowSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
     }
-    for (let x = Math.min(imgW, right + 2); x < Math.min(imgW, right + 14); x++) {
+    for (let x = rx0; x < rx1; x++) {
       const i = (y * imgW + x) * 4;
       rowSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
     }
@@ -140,21 +157,25 @@ function detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) {
 
 // Sample foreground ink color, polarity, and stroke coverage (inkRatio) inside tight line boxes.
 export function sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, { isLabel = false } = {}) {
-  if (!lineBoxesPx?.length) return { bg, fg: pickInk(bg), bold: false, inverted: false, inkRatio: 0 };
+  if (!lineBoxesPx?.length || imgW <= 0 || imgH <= 0) {
+    return { bg, fg: pickInk(bg), bold: false, inverted: false, inkRatio: 0 };
+  }
   const allFg = [];
   let total = 0;
   let strongCount = 0;
 
   for (const lb of lineBoxesPx) {
     const trimY = lb.h * 0.14;
-    const x0 = Math.max(0, Math.floor(lb.x));
-    const y0 = Math.max(0, Math.floor(lb.y + trimY));
-    const x1 = Math.min(imgW, Math.ceil(lb.x + lb.w));
-    const y1 = Math.min(imgH, Math.ceil(lb.y + lb.h - trimY));
-    const area = Math.max(1, (x1 - x0) * (y1 - y0));
-    const step = Math.max(1, Math.floor(Math.sqrt(area / 360)));
-    for (let y = y0; y < y1; y += step) {
-      for (let x = x0; x < x1; x += step) {
+    const x0 = Math.max(0, Math.min(imgW, Math.floor(lb.x)));
+    const y0 = Math.max(0, Math.min(imgH, Math.floor(lb.y + trimY)));
+    const x1 = Math.max(0, Math.min(imgW, Math.ceil(lb.x + lb.w)));
+    const y1 = Math.max(0, Math.min(imgH, Math.ceil(lb.y + lb.h - trimY)));
+    if (x1 <= x0 || y1 <= y0) continue;
+    const area = (x1 - x0) * (y1 - y0);
+    const step = Math.max(1, Math.floor(Math.sqrt(area / 2400)));
+    for (let y = y0, row = 0; y < y1; y += step, row++) {
+      const xOff = step > 1 ? (row % step) : 0;
+      for (let x = x0 + xOff; x < x1; x += step) {
         const i = (y * imgW + x) * 4;
         const px = [rgba[i], rgba[i + 1], rgba[i + 2]];
         const d = colorDist(px, bg);
@@ -186,20 +207,24 @@ export function sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, { isLabel 
   };
 }
 
-// Recover true background inside tightly-cropped highlight strips / shaded table cells
-// when the outer perimeter ring spills onto surrounding white paper (causing inkRatio >= 0.82).
-function detectInteriorBg(rgba, imgW, imgH, lineBoxesPx, outerBg) {
+// Recover candidate interior background colors inside tightly-cropped highlight strips,
+// dark badges, or framed callout boxes when the outer perimeter ring hits surrounding paper
+// or a callout border (causing high apparent inkRatio against outerBg).
+function detectInteriorBgCandidates(rgba, imgW, imgH, lineBoxesPx, outerBg) {
+  if (imgW <= 0 || imgH <= 0) return [];
   const pixels = [];
   for (const lb of lineBoxesPx) {
     const trimY = lb.h * 0.14;
-    const x0 = Math.max(0, Math.floor(lb.x));
-    const y0 = Math.max(0, Math.floor(lb.y + trimY));
-    const x1 = Math.min(imgW, Math.ceil(lb.x + lb.w));
-    const y1 = Math.min(imgH, Math.ceil(lb.y + lb.h - trimY));
-    const area = Math.max(1, (x1 - x0) * (y1 - y0));
-    const step = Math.max(1, Math.floor(Math.sqrt(area / 420)));
-    for (let y = y0; y < y1; y += step) {
-      for (let x = x0; x < x1; x += step) {
+    const x0 = Math.max(0, Math.min(imgW, Math.floor(lb.x)));
+    const y0 = Math.max(0, Math.min(imgH, Math.floor(lb.y + trimY)));
+    const x1 = Math.max(0, Math.min(imgW, Math.ceil(lb.x + lb.w)));
+    const y1 = Math.max(0, Math.min(imgH, Math.ceil(lb.y + lb.h - trimY)));
+    if (x1 <= x0 || y1 <= y0) continue;
+    const area = (x1 - x0) * (y1 - y0);
+    const step = Math.max(1, Math.floor(Math.sqrt(area / 2400)));
+    for (let y = y0, row = 0; y < y1; y += step, row++) {
+      const xOff = step > 1 ? (row % step) : 0;
+      for (let x = x0 + xOff; x < x1; x += step) {
         const i = (y * imgW + x) * 4;
         const px = [rgba[i], rgba[i + 1], rgba[i + 2]];
         const lum = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
@@ -207,14 +232,22 @@ function detectInteriorBg(rgba, imgW, imgH, lineBoxesPx, outerBg) {
       }
     }
   }
-  if (pixels.length < MIN_SAMPLES * 2) return null;
+  if (pixels.length < MIN_SAMPLES * 2) return [];
   pixels.sort((a, b) => a.lum - b.lum);
   const n = pixels.length;
-  const hi = evalCluster(pixels.slice(Math.floor(n * 0.52), Math.ceil(n * 0.90)).map((p) => p.px));
-  const lo = evalCluster(pixels.slice(Math.floor(n * 0.10), Math.ceil(n * 0.48)).map((p) => p.px));
-  if (hi && colorDist(hi, outerBg) >= 24) return hi;
-  if (lo && colorDist(lo, outerBg) >= 24) return lo;
-  return null;
+  const slices = [
+    pixels.slice(Math.floor(n * 0.52), Math.ceil(n * 0.90)),
+    pixels.slice(Math.floor(n * 0.10), Math.ceil(n * 0.48)),
+    pixels.slice(Math.floor(n * 0.30), Math.ceil(n * 0.70)),
+  ];
+  const candidates = [];
+  for (const slice of slices) {
+    const col = evalCluster(slice.map((p) => p.px));
+    if (!col || colorDist(col, outerBg) < 24) continue;
+    if (candidates.some((c) => colorDist(c, col) <= 10)) continue;
+    candidates.push(col);
+  }
+  return candidates;
 }
 
 export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false, lineBoxesPx = null } = {}) {
@@ -222,31 +255,62 @@ export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false
   const top = Math.floor(boxPx.y);
   const right = Math.ceil(boxPx.x + boxPx.w);
   const bottom = Math.ceil(boxPx.y + boxPx.h);
-  const y0 = Math.max(0, top - RING_PX);
-  const y1 = Math.min(imgH, bottom + RING_PX);
-  const x0 = Math.max(0, left - RING_PX);
-  const x1 = Math.min(imgW, right + RING_PX);
+  const validImg = imgW > 0 && imgH > 0;
+  const y0 = validImg ? Math.max(0, Math.min(imgH, top - RING_PX)) : 0;
+  const y1 = validImg ? Math.max(0, Math.min(imgH, bottom + RING_PX)) : 0;
+  const x0 = validImg ? Math.max(0, Math.min(imgW, left - RING_PX)) : 0;
+  const x1 = validImg ? Math.max(0, Math.min(imgW, right + RING_PX)) : 0;
 
-  const midY0 = Math.max(0, Math.floor(top + (bottom - top) * 0.25));
-  const midY1 = Math.min(imgH, Math.ceil(bottom - (bottom - top) * 0.25));
+  const midY0 = validImg ? Math.max(0, Math.min(imgH, Math.floor(top + (bottom - top) * 0.25))) : 0;
+  const midY1 = validImg ? Math.max(0, Math.min(imgH, Math.ceil(bottom - (bottom - top) * 0.25))) : 0;
+  const slx0 = validImg ? Math.max(0, Math.min(imgW, left - 8)) : 0;
+  const slx1 = validImg ? Math.max(0, Math.min(imgW, left - 1)) : 0;
+  const srx0 = validImg ? Math.max(0, Math.min(imgW, right + 1)) : 0;
+  const srx1 = validImg ? Math.max(0, Math.min(imgW, right + 8)) : 0;
   const sideSamples = [];
   for (let y = midY0; y < midY1; y++) {
-    for (let x = Math.max(0, left - 8); x < Math.max(0, left - 1); x++) {
+    for (let x = slx0; x < slx1; x++) {
       const i = (y * imgW + x) * 4;
       sideSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
     }
-    for (let x = Math.min(imgW, right + 1); x < Math.min(imgW, right + 8); x++) {
+    for (let x = srx0; x < srx1; x++) {
       const i = (y * imgW + x) * 4;
       sideSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
     }
   }
 
+  // Sample all 4 perimeter ring strips directly so large-block step never skips right/bottom edges.
+  const clLeft = Math.max(x0, Math.min(x1, left));
+  const clRight = Math.max(clLeft, Math.min(x1, right));
+  const clTop = Math.max(y0, Math.min(y1, top));
+  const clBottom = Math.max(clTop, Math.min(y1, bottom));
   const perim = 2 * ((x1 - x0) + (y1 - y0));
   const step = Math.max(1, Math.floor(perim / 160));
   const ringSamples = [];
-  for (let y = y0; y < y1; y += step) {
-    for (let x = x0; x < x1; x += step) {
-      if (x >= left && x < right && y >= top && y < bottom) continue;
+  for (let y = y0; y < clTop; y++) {
+    const xOff = step > 1 ? ((y - y0) % step) : 0;
+    for (let x = x0 + xOff; x < x1; x += step) {
+      const i = (y * imgW + x) * 4;
+      ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
+    }
+  }
+  for (let y = clBottom; y < y1; y++) {
+    const xOff = step > 1 ? ((y - clBottom) % step) : 0;
+    for (let x = x0 + xOff; x < x1; x += step) {
+      const i = (y * imgW + x) * 4;
+      ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
+    }
+  }
+  for (let x = x0; x < clLeft; x++) {
+    const yOff = step > 1 ? ((x - x0) % step) : 0;
+    for (let y = clTop + yOff; y < clBottom; y += step) {
+      const i = (y * imgW + x) * 4;
+      ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
+    }
+  }
+  for (let x = clRight; x < x1; x++) {
+    const yOff = step > 1 ? ((x - clRight) % step) : 0;
+    for (let y = clTop + yOff; y < clBottom; y += step) {
       const i = (y * imgW + x) * 4;
       ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
     }
@@ -265,12 +329,16 @@ export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false
   let inkRatio = 0;
   if (confident && lineBoxesPx?.length) {
     let sampled = sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, { isLabel: preferSides });
-    if (!splitBg && sampled.inkRatio >= 0.82) {
-      const interiorBg = detectInteriorBg(rgba, imgW, imgH, lineBoxesPx, bg);
-      if (interiorBg) {
+    if (!splitBg && sampled.inkRatio >= 0.58) {
+      const candidates = detectInteriorBgCandidates(rgba, imgW, imgH, lineBoxesPx, bg);
+      let best = sampled;
+      for (const interiorBg of candidates) {
         const retry = sampleInkAndWeight(rgba, imgW, imgH, interiorBg, lineBoxesPx, { isLabel: preferSides });
-        if (retry.inkRatio < sampled.inkRatio - 0.2) sampled = retry;
+        if (retry.inkRatio < sampled.inkRatio - 0.2 && retry.inkRatio < best.inkRatio) {
+          best = retry;
+        }
       }
+      sampled = best;
     }
     bg = sampled.bg;
     fg = sampled.fg;
