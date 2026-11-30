@@ -10,6 +10,10 @@ import {
 export { PROMPT_VERSION };
 
 const STALL_TIMEOUT_MS = 120000;
+const DEFAULT_API_TIMEOUT_MS = 45000;
+const API_MAX_RETRIES = 2;
+const RETRYABLE_STATUSES = new Set([429, 503]);
+const MAX_RETRY_DELAY_MS = 10000;
 
 let worker = null;
 let workerReady = false;
@@ -49,27 +53,71 @@ export function resetWorker(reason = 'worker reset') {
 export function cancelActive(reason = 'Cancelled', { keepWorker = false } = {}) {
   for (const ctrl of activeFetchCtrls) ctrl.abort();
   activeFetchCtrls.clear();
-  if (!keepWorker && pending.size) resetWorker(reason);
+  if (!pending.size) return;
+  if (!keepWorker) {
+    resetWorker(reason);
+    return;
+  }
+  const ids = [...pending.keys()];
+  if (worker) {
+    try { worker.postMessage({ type: 'cancel', ids }); } catch {}
+  }
+  const toReject = [...pending.values()];
+  pending.clear();
+  clearStallWatch();
+  for (const p of toReject) p.reject(new Error(reason));
 }
 
 // Bounded concurrent worker pool (used for 5x API concurrency, 1x local WebGPU).
-export async function runConcurrentPool(items, concurrency, workerFn, shouldStop = () => false) {
-  const limit = Math.max(1, Math.min(concurrency || 1, items.length || 1));
+// Accepts either an AbortSignal or legacy () => boolean predicate as 4th arg;
+// passes a per-run poolSignal as 3rd arg to workerFn(item, idx, poolSignal)
+// and immediately aborts poolSignal on firstErr or external AbortSignal abort.
+export async function runConcurrentPool(items, concurrency, workerFn, signalOrShouldStop = null) {
+  const list = items || [];
+  const isSignal = Boolean(
+    signalOrShouldStop &&
+    typeof signalOrShouldStop === 'object' &&
+    'aborted' in signalOrShouldStop
+  );
+  const extSignal = isSignal ? signalOrShouldStop : null;
+  const shouldStop = typeof signalOrShouldStop === 'function'
+    ? signalOrShouldStop
+    : () => Boolean(extSignal?.aborted);
+
+  if (!list.length || extSignal?.aborted || shouldStop()) return;
+
+  const poolCtrl = new AbortController();
+  const poolSignal = poolCtrl.signal;
+  const onExtAbort = () => {
+    if (!poolCtrl.signal.aborted) poolCtrl.abort(extSignal.reason);
+  };
+  if (extSignal) {
+    extSignal.addEventListener('abort', onExtAbort, { once: true });
+  }
+
+  const limit = Math.max(1, Math.min(Number(concurrency) || 1, list.length));
   let cursor = 0;
   let firstErr = null;
   const runners = Array.from({ length: limit }, async () => {
-    while (cursor < items.length) {
-      if (firstErr || shouldStop()) return;
+    while (cursor < list.length) {
+      if (firstErr || poolSignal.aborted || shouldStop()) return;
       const idx = cursor++;
       try {
-        await workerFn(items[idx], idx);
+        await workerFn(list[idx], idx, poolSignal);
       } catch (err) {
-        if (!firstErr) firstErr = err;
+        if (!firstErr) {
+          firstErr = err;
+          if (!poolCtrl.signal.aborted) poolCtrl.abort(err);
+        }
         return;
       }
     }
   });
-  await Promise.all(runners);
+  try {
+    await Promise.all(runners);
+  } finally {
+    if (extSignal) extSignal.removeEventListener('abort', onExtAbort);
+  }
   if (firstErr) throw firstErr;
 }
 
@@ -119,7 +167,50 @@ export function providerCacheId(cfg) {
   return `api:${(cfg.endpoint || '').replace(/\/+$/, '')}:${cfg.model || ''}`;
 }
 
-async function translateApi(text, cfg, glossaryNote, signal = null) {
+function parseRetryAfterMs(headerVal, attempt) {
+  if (headerVal !== null && headerVal !== undefined) {
+    const raw = String(headerVal).trim();
+    if (raw) {
+      const secs = Number(raw);
+      if (Number.isFinite(secs) && secs >= 0) {
+        return Math.min(MAX_RETRY_DELAY_MS, Math.round(secs * 1000));
+      }
+      const dateMs = Date.parse(raw);
+      if (Number.isFinite(dateMs)) {
+        return Math.max(0, Math.min(MAX_RETRY_DELAY_MS, dateMs - Date.now()));
+      }
+    }
+  }
+  return Math.min(MAX_RETRY_DELAY_MS, 250 * Math.pow(2, attempt));
+}
+
+function abortableDelay(ms, signal) {
+  if (signal?.aborted) return Promise.reject(new Error('Cancelled'));
+  if (ms <= 0) {
+    return Promise.resolve().then(() => {
+      if (signal?.aborted) throw new Error('Cancelled');
+    });
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Cancelled'));
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function makeTimeoutError(ms) {
+  const err = new Error(`API request timed out after ${ms}ms`);
+  err.name = 'TimeoutError';
+  return err;
+}
+
+async function translateApi(text, cfg, glossaryNote, signal = null, timeoutMs = DEFAULT_API_TIMEOUT_MS) {
   const endpoint = String(cfg.endpoint || '').trim().replace(/\/+$/, '');
   const model = String(cfg.model || '').trim();
   if (!endpoint || !model) throw new Error('Set API endpoint and model in Settings');
@@ -140,50 +231,145 @@ async function translateApi(text, cfg, glossaryNote, signal = null) {
   if (mode === 'deepseek') body.thinking = { type: 'disabled' };
   else if (mode === 'chat_template') body.chat_template_kwargs = { enable_thinking: false };
 
+  const resolvedTimeoutMs = timeoutMs ?? cfg?.timeoutMs ?? DEFAULT_API_TIMEOUT_MS;
+  const hasTimeout = typeof resolvedTimeoutMs === 'number' && Number.isFinite(resolvedTimeoutMs) && resolvedTimeoutMs > 0;
+
   const ctrl = new AbortController();
-  const onExtAbort = () => ctrl.abort();
+  let timedOut = false;
+  let timeoutTimer = null;
+  const clearRequestTimeout = () => {
+    if (timeoutTimer !== null) {
+      clearTimeout(timeoutTimer);
+      timeoutTimer = null;
+    }
+  };
+  const armRequestTimeout = () => {
+    clearRequestTimeout();
+    if (!hasTimeout) return;
+    timeoutTimer = setTimeout(() => {
+      timeoutTimer = null;
+      if (!ctrl.signal.aborted) {
+        timedOut = true;
+        ctrl.abort();
+      }
+    }, resolvedTimeoutMs);
+  };
+  const onExtAbort = () => {
+    clearRequestTimeout();
+    ctrl.abort();
+  };
   if (signal) {
     if (signal.aborted) throw new Error('Cancelled');
     signal.addEventListener('abort', onExtAbort, { once: true });
   }
   activeFetchCtrls.add(ctrl);
-  let res;
+  const payload = JSON.stringify(body);
   try {
-    res = await fetch(`${endpoint}/chat/completions`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: ctrl.signal,
-    });
-  } catch (e) {
-    if (e.name === 'AbortError') throw new Error('Cancelled');
-    throw new Error(`API network/CORS error (${e.message})`);
+    let res;
+    for (let attempt = 0; ; attempt++) {
+      if (ctrl.signal.aborted) {
+        throw timedOut ? makeTimeoutError(resolvedTimeoutMs) : new Error('Cancelled');
+      }
+      armRequestTimeout();
+      try {
+        res = await fetch(`${endpoint}/chat/completions`, {
+          method: 'POST',
+          headers,
+          body: payload,
+          signal: ctrl.signal,
+        });
+      } catch (e) {
+        clearRequestTimeout();
+        if (timedOut) throw makeTimeoutError(resolvedTimeoutMs);
+        if (e?.name === 'AbortError' || ctrl.signal.aborted) throw new Error('Cancelled');
+        throw new Error(`API network/CORS error (${e.message})`);
+      }
+
+      if (RETRYABLE_STATUSES.has(res.status) && attempt < API_MAX_RETRIES) {
+        const retryAfter = res.headers?.get?.('retry-after');
+        await res.text().catch(() => '');
+        clearRequestTimeout();
+        if (timedOut) throw makeTimeoutError(resolvedTimeoutMs);
+        const delayMs = parseRetryAfterMs(retryAfter, attempt);
+        await abortableDelay(delayMs, ctrl.signal);
+        continue;
+      }
+      break;
+    }
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      clearRequestTimeout();
+      if (timedOut) throw makeTimeoutError(resolvedTimeoutMs);
+      throw new Error(`API HTTP ${res.status}: ${errText.slice(0, 160)}`);
+    }
+
+    let rawBody;
+    try {
+      rawBody = await res.text();
+    } catch (e) {
+      clearRequestTimeout();
+      if (timedOut) throw makeTimeoutError(resolvedTimeoutMs);
+      if (e?.name === 'AbortError' || ctrl.signal.aborted) throw new Error('Cancelled');
+      throw new Error(`API response read failed (${e.message})`);
+    }
+    clearRequestTimeout();
+    if (timedOut) throw makeTimeoutError(resolvedTimeoutMs);
+    let j;
+    try {
+      j = JSON.parse(rawBody);
+    } catch {
+      const snippet = rawBody.replace(/\s+/g, ' ').trim().slice(0, 120);
+      throw new Error(`API returned invalid JSON response${snippet ? `: ${snippet}` : ''}`);
+    }
+    if (!j || typeof j !== 'object') {
+      throw new Error('API returned invalid JSON response');
+    }
+    return cleanOutput(j?.choices?.[0]?.message?.content || '');
   } finally {
+    clearRequestTimeout();
     activeFetchCtrls.delete(ctrl);
     if (signal) signal.removeEventListener('abort', onExtAbort);
   }
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`API HTTP ${res.status}: ${errText.slice(0, 160)}`);
-  }
-  const j = await res.json();
-  return cleanOutput(j?.choices?.[0]?.message?.content || '');
 }
 
-export async function translateText(text, cfg, glossary = [], { onToken = null, signal = null } = {}) {
+export async function translateText(text, cfg, glossary = [], { onToken = null, signal = null, timeoutMs } = {}) {
   const exact = lookupGlossaryExact(text, glossary);
   if (exact !== null) return exact;
 
   const glossaryNote = glossaryNoteFor(text, glossary);
-  if (cfg.provider === 'api') return translateApi(text, cfg, glossaryNote, signal);
+  if (cfg.provider === 'api') {
+    const resolvedTimeoutMs = timeoutMs ?? cfg?.timeoutMs ?? DEFAULT_API_TIMEOUT_MS;
+    return translateApi(text, cfg, glossaryNote, signal, resolvedTimeoutMs);
+  }
 
   if (cfg.sourceLang === 'auto') {
     throw new Error('Select a specific Source language in Settings for local TranslateGemma');
   }
+  if (signal?.aborted) throw new Error('Cancelled');
   const w = getWorker();
   return new Promise((resolve, reject) => {
     const id = ++seq;
-    pending.set(id, { resolve, reject, onToken });
+    const cleanup = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      if (!pending.has(id)) return;
+      pending.delete(id);
+      cleanup();
+      if (!pending.size) clearStallWatch();
+      try { w.postMessage({ type: 'cancel', id }); } catch {}
+      reject(new Error('Cancelled'));
+    };
+    if (signal) {
+      if (signal.aborted) { reject(new Error('Cancelled')); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    pending.set(id, {
+      resolve: (v) => { cleanup(); resolve(v); },
+      reject: (e) => { cleanup(); reject(e); },
+      onToken,
+    });
     bumpStallWatch();
     w.postMessage({
       id,

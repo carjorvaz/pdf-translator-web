@@ -5,13 +5,142 @@ import { langInfo } from './prompt.js';
 const PADDLE_CDN = 'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm';
 
 let enginePromise = null;
-let ocrQueue = Promise.resolve();
+let engineLang = null;
+
+function makeAbortError() {
+  const err = new Error('Aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+// Pure, Node-importable, strictly serial (activeCount <= 1) prioritized & cancellable OCR queue.
+// Queued 'high' priority jobs preempt queued 'low' priority jobs (FIFO within each priority).
+// Pre-aborted or mid-queue aborted AbortSignals reject immediately with AbortError without invoking fn.
+export function createOcrQueue() {
+  const highQueue = [];
+  const lowQueue = [];
+  let active = 0;
+  let pumping = false;
+
+  function cleanupEntry(entry) {
+    if (entry.signal && entry.onAbort) {
+      entry.signal.removeEventListener('abort', entry.onAbort);
+      entry.onAbort = null;
+    }
+  }
+
+  function removeFromQueue(entry) {
+    const q = entry.priority === 'low' ? lowQueue : highQueue;
+    const idx = q.indexOf(entry);
+    if (idx !== -1) q.splice(idx, 1);
+  }
+
+  function pump() {
+    if (pumping) return;
+    pumping = true;
+    try {
+      while (active === 0) {
+        const entry = highQueue.length > 0 ? highQueue.shift() : lowQueue.shift();
+        if (!entry) break;
+        if (entry.cancelled) continue;
+        if (entry.signal?.aborted) {
+          cleanupEntry(entry);
+          entry.cancelled = true;
+          entry.reject(makeAbortError());
+          continue;
+        }
+        cleanupEntry(entry);
+        entry.started = true;
+        active = 1;
+        let result;
+        let threw = false;
+        let syncErr;
+        try {
+          result = entry.fn();
+        } catch (err) {
+          threw = true;
+          syncErr = err;
+        }
+        if (threw) {
+          active = 0;
+          entry.reject(syncErr);
+          continue;
+        }
+        Promise.resolve(result).then(
+          (val) => {
+            active = 0;
+            entry.resolve(val);
+            pump();
+          },
+          (err) => {
+            active = 0;
+            entry.reject(err);
+            pump();
+          }
+        );
+        break;
+      }
+    } finally {
+      pumping = false;
+    }
+  }
+
+  function enqueue(fn, opts) {
+    const priority = opts?.priority === 'low' ? 'low' : 'high';
+    const signal = opts?.signal;
+    if (signal?.aborted) {
+      return Promise.reject(makeAbortError());
+    }
+    return new Promise((resolve, reject) => {
+      const entry = {
+        fn,
+        priority,
+        signal,
+        resolve,
+        reject,
+        started: false,
+        cancelled: false,
+        onAbort: null,
+      };
+      if (signal && typeof signal.addEventListener === 'function') {
+        const onAbort = () => {
+          if (entry.started || entry.cancelled) return;
+          entry.cancelled = true;
+          removeFromQueue(entry);
+          cleanupEntry(entry);
+          entry.reject(makeAbortError());
+        };
+        entry.onAbort = onAbort;
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      if (priority === 'low') lowQueue.push(entry);
+      else highQueue.push(entry);
+      pump();
+    });
+  }
+
+  return {
+    enqueue,
+    pendingCount: () => highQueue.length + lowQueue.length,
+    activeCount: () => active,
+  };
+}
+
+const defaultOcrQueue = createOcrQueue();
 
 async function getEngine(sourceLang, onStatus) {
-  // All PP-OCRv6 languages share the single PP-OCRv6_small_det + PP-OCRv6_small_rec pair.
-  if (!enginePromise) {
-    const lang = langInfo(sourceLang === 'auto' ? 'fr' : sourceLang).ocr || 'fr';
+  const lang = langInfo(sourceLang === 'auto' ? 'fr' : sourceLang).ocr || 'fr';
+  if (!enginePromise || engineLang !== lang) {
+    const prevPromise = enginePromise;
+    engineLang = lang;
     enginePromise = (async () => {
+      if (prevPromise) {
+        try {
+          const prev = await prevPromise.catch(() => null);
+          if (typeof prev?.destroy === 'function') await prev.destroy();
+          else if (typeof prev?.dispose === 'function') await prev.dispose();
+        } catch {}
+      }
       if (onStatus) onStatus('OCR: downloading PP-OCRv6 (~30 MB, cached)…');
       const mod = await import(PADDLE_CDN);
       return mod.PaddleOCR.create({
@@ -20,41 +149,102 @@ async function getEngine(sourceLang, onStatus) {
         ortOptions: { backend: 'auto' },
       });
     })().catch((err) => {
-      enginePromise = null;
+      if (engineLang === lang) {
+        enginePromise = null;
+        engineLang = null;
+      }
       throw err;
     });
   }
   return enginePromise;
 }
 
-// Strictly serialize predict() calls so background page+1 prefetch never overlaps
-// foreground OCR on the same ONNX Runtime session ("Session mismatch").
-export function ocrCanvas(canvas, sourceLang = 'fr', onStatus = null) {
-  const run = async () => {
-    const ocr = await getEngine(sourceLang, onStatus);
-    let result;
-    try {
-      [result] = await ocr.predict(canvas);
-    } catch {
-      const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
-      [result] = await ocr.predict(blob);
+function extractOcrBox(item) {
+  const raw = item?.poly || item?.box || item?.bbox;
+  if (Array.isArray(raw) && raw.length === 4 && raw.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+    const [a, b, c, d] = raw;
+    const x0 = Math.min(a, c);
+    const x1 = Math.max(a, c);
+    const y0 = Math.min(b, d);
+    const y1 = Math.max(b, d);
+    return { poly: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], x0, y0, x1, y1 };
+  }
+  if (Array.isArray(raw) && raw.length > 0) {
+    const xs = [];
+    const ys = [];
+    for (const p of raw) {
+      const x = Array.isArray(p) ? p[0] : p?.x;
+      const y = Array.isArray(p) ? p[1] : p?.y;
+      if (typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y)) {
+        xs.push(x);
+        ys.push(y);
+      }
     }
-    return (result?.items || []).map((i) => {
-      const poly = i.poly || i.box || i.bbox || [];
-      const xs = poly.map((p) => p[0] ?? p.x);
-      const ys = poly.map((p) => p[1] ?? p.y);
+    if (xs.length > 0 && ys.length > 0) {
       return {
-        text: i.text || '',
-        score: i.score ?? 1,
-        poly,
+        poly: raw,
         x0: Math.min(...xs),
         y0: Math.min(...ys),
         x1: Math.max(...xs),
         y1: Math.max(...ys),
       };
-    });
-  };
-  const next = ocrQueue.then(run, run);
-  ocrQueue = next.catch(() => {});
-  return next;
+    }
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const x0 = raw.x0 ?? raw.left ?? raw.x;
+    const y0 = raw.y0 ?? raw.top ?? raw.y;
+    const x1 = raw.x1 ?? raw.right ?? (typeof x0 === 'number' && typeof raw.width === 'number' ? x0 + raw.width : undefined);
+    const y1 = raw.y1 ?? raw.bottom ?? (typeof y0 === 'number' && typeof raw.height === 'number' ? y0 + raw.height : undefined);
+    if ([x0, y0, x1, y1].every((n) => typeof n === 'number' && Number.isFinite(n))) {
+      const nx0 = Math.min(x0, x1);
+      const nx1 = Math.max(x0, x1);
+      const ny0 = Math.min(y0, y1);
+      const ny1 = Math.max(y0, y1);
+      return { poly: [[nx0, ny0], [nx1, ny0], [nx1, ny1], [nx0, ny1]], x0: nx0, y0: ny0, x1: nx1, y1: ny1 };
+    }
+  }
+  return null;
+}
+
+// Strictly serialize predict() calls so background page+1 prefetch never overlaps
+// foreground OCR on the same ONNX Runtime session ("Session mismatch"), while
+// letting foreground ('high') OCR preempt queued background ('low') prefetch and
+// allowing AbortSignal cancellation of queued OCR jobs.
+export function ocrCanvas(canvas, sourceLang = 'fr', opts = {}, extraOpts = null) {
+  const isFn = typeof opts === 'function';
+  const options = !isFn && opts && typeof opts === 'object'
+    ? opts
+    : (extraOpts && typeof extraOpts === 'object' ? extraOpts : {});
+  const onStatus = isFn ? opts : (typeof options.onStatus === 'function' ? options.onStatus : null);
+  const priority = options.priority || 'high';
+  const signal = options.signal;
+
+  return defaultOcrQueue.enqueue(async () => {
+    const ocr = await getEngine(sourceLang, onStatus);
+    if (signal?.aborted) throw makeAbortError();
+    let result;
+    try {
+      [result] = await ocr.predict(canvas);
+    } catch {
+      if (signal?.aborted) throw makeAbortError();
+      const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
+      if (!blob) throw new Error('OCR canvas snapshot failed');
+      [result] = await ocr.predict(blob);
+    }
+    const out = [];
+    for (const i of result?.items || []) {
+      const b = extractOcrBox(i);
+      if (!b) continue;
+      out.push({
+        text: i.text || '',
+        score: i.score ?? 1,
+        poly: b.poly,
+        x0: b.x0,
+        y0: b.y0,
+        x1: b.x1,
+        y1: b.y1,
+      });
+    }
+    return out;
+  }, { priority, signal });
 }
