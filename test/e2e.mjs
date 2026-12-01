@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inflateSync } from 'node:zlib';
 import {
   PDFDocument, StandardFonts, rgb, degrees,
-  PDFName, PDFArray, PDFDict, PDFRawStream,
+  PDFName, PDFArray, PDFDict, PDFRawStream, PDFString,
   TextRenderingMode, pushGraphicsState, popGraphicsState, setTextRenderingMode,
 } from '../vendor/pdf-lib.esm.min.js';
 import { contrastRatio } from '../background.js';
@@ -1033,6 +1033,55 @@ async function makeGlossaryOver30BookPdf() {
   return doc.save();
 }
 
+// 23: Synthetic 2-page PDF with real /Outlines bookmarks (including a long heading)
+// to verify #btnOutline height parity, wrapped #outlineList buttons, and Phase 9B UI/UX ergonomics.
+async function makeUiPolishOutlinePdf() {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const ink = rgb(0.1, 0.1, 0.12);
+
+  const p1 = doc.addPage([612, 792]);
+  p1.drawText('CHAPITRE UN : ERGONOMIE VISUELLE', { x: 72, y: 720, size: 14, font: bold, color: ink });
+  p1.drawText('Premier paragraphe de démonstration pour vérifier la mise en page calme et réactive.', {
+    x: 72, y: 675, size: 11, font, color: ink,
+  });
+  p1.drawText('Deuxième paragraphe destiné au contrôle du popover compact et du clic extérieur.', {
+    x: 72, y: 615, size: 11, font, color: ink,
+  });
+
+  const p2 = doc.addPage([612, 792]);
+  p2.drawText('CHAPITRE DEUX : ANNEXE TECHNIQUE', { x: 72, y: 720, size: 14, font: bold, color: ink });
+  p2.drawText('Contenu secondaire pour valider la navigation par sommaire.', {
+    x: 72, y: 675, size: 11, font, color: ink,
+  });
+
+  const outlinesRef = doc.context.nextRef();
+  const item1Ref = doc.context.nextRef();
+  const item2Ref = doc.context.nextRef();
+  doc.context.assign(item1Ref, doc.context.obj({
+    Title: PDFString.of('Chapter 1: Very Long Outline Section Heading That Must Wrap Cleanly Without Horizontal Clipping'),
+    Parent: outlinesRef,
+    Next: item2Ref,
+    Dest: [p1.ref, PDFName.of('Fit')],
+  }));
+  doc.context.assign(item2Ref, doc.context.obj({
+    Title: PDFString.of('Chapter 2: Technical Appendix and Visual Ergonomics Verification'),
+    Parent: outlinesRef,
+    Prev: item1Ref,
+    Dest: [p2.ref, PDFName.of('Fit')],
+  }));
+  doc.context.assign(outlinesRef, doc.context.obj({
+    Type: PDFName.of('Outlines'),
+    First: item1Ref,
+    Last: item2Ref,
+    Count: 2,
+  }));
+  doc.catalog.set(PDFName.of('Outlines'), outlinesRef);
+
+  return doc.save();
+}
+
 const BATCH_MARKER_RE = /<<<(\d+)>>>\s*([\s\S]*?)(?=(?:\r?\n)*<<<\d+>>>|$)/g;
 
 function makeBatchAwareMock(translateSingle, { onBatch = null, onSingle = null } = {}) {
@@ -1273,6 +1322,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     '/fixtures/glossary-miner.pdf': await makeGlossaryMinerBookPdf(),
     '/fixtures/arxiv-regression.pdf': await makeArxivRealDocRegressionPdf(),
     '/fixtures/glossary-over30.pdf': await makeGlossaryOver30BookPdf(),
+    '/fixtures/ui-polish-outline.pdf': await makeUiPolishOutlinePdf(),
     '/fixtures/scan.pdf': null,
     '/fixtures/scan-with-stamp.pdf': null,
     '/fixtures/scan-invisible-ocr.pdf': null,
@@ -1280,6 +1330,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
   const apiCalls = [];
   let failNextApi = false;
   let apiDelayMs = 70;
+  let apiGate = null;
   let inFlightApi = 0;
   let maxConcurrentApi = 0;
   const defaultMockTranslate = makeBatchAwareMock((seg) => `[EN] ${seg}`);
@@ -1304,6 +1355,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         for await (const c of req) chunks.push(c);
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         apiCalls.push(body);
+        if (apiGate) await apiGate;
         if (apiDelayMs > 0) await new Promise((r) => setTimeout(r, apiDelayMs));
         const user = body.messages.find((m) => m.role === 'user')?.content || '';
         const content = mockTranslate(user, body);
@@ -3555,6 +3607,300 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
 
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
       assert.deepEqual(failures, [], `Phase 8B real-document E2E regressions:\n- ${failures.join('\n- ')}`);
+    });
+
+    // --- 23. Phase 9B UI/UX Polish & Visual Ergonomics Invariants ---
+    await t.test('23. UI/UX polish & visual ergonomics invariants (custom selects, dark color-scheme, uniform topbar, floating viewerMeta/activityBar, compact popover, drawer overflow & wrapped outline)', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 20;
+      apiGate = null;
+      mockTranslate = defaultMockTranslate;
+      const failures = [];
+
+      const vw = 1280;
+      const vh = 860;
+      await cdp('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: 1, mobile: false });
+      await clearIdb();
+      await navigateAndWait(
+        `${base}/?pdf=/fixtures/ui-polish-outline.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+        `document.getElementById('docTitle')?.textContent === 'ui-polish-outline.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 2') && !document.getElementById('stageWrap').hidden && !document.getElementById('btnTranslate').disabled && !document.getElementById('btnOutline').hidden`
+      );
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      // 2. Dark color-scheme & uniform topbar action button heights (<= 2px spread)
+      const themeAndTopbar = await evalJs(`(() => {
+        const rootColorScheme = getComputedStyle(document.documentElement).colorScheme || '';
+        const btnSelectors = ['.file-btn', '#btnOutline', '#btnTranslate', '#btnView', '#btnPeek', '#btnExport', '#btnSettings', '#btnHelp'];
+        const buttons = [];
+        for (const sel of btnSelectors) {
+          const el = document.querySelector('#topbar ' + sel);
+          if (!el) continue;
+          const r = el.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          const visible = !el.hidden && r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+          if (visible) buttons.push({ sel, height: +r.height.toFixed(2), width: +r.width.toFixed(2) });
+        }
+        return { rootColorScheme, buttons };
+      })()`);
+      if (!String(themeAndTopbar.rootColorScheme).toLowerCase().includes('dark')) {
+        failures.push(`documentElement colorScheme must include "dark", got ${JSON.stringify(themeAndTopbar.rootColorScheme)}`);
+      }
+      if (themeAndTopbar.buttons.length < 8) {
+        failures.push(`expected all 8 topbar action buttons visible on outlined PDF, got ${JSON.stringify(themeAndTopbar.buttons)}`);
+      } else {
+        const heights = themeAndTopbar.buttons.map((b) => b.height);
+        const minH = Math.min(...heights);
+        const maxH = Math.max(...heights);
+        if (maxH - minH > 2) {
+          failures.push(`topbar action button heights must stay uniform within <= 2px (spread ${(maxH - minH).toFixed(2)}px): ${JSON.stringify(themeAndTopbar.buttons)}`);
+        }
+      }
+
+      // 3a. Idle layout: #viewerMeta is position: fixed & #stageWrap sits close below #topbar (<= 28px gap)
+      const idleLayout = await evalJs(`(() => {
+        const vm = document.getElementById('viewerMeta');
+        const st = document.getElementById('status');
+        const bar = document.getElementById('topbar').getBoundingClientRect();
+        const stage = document.getElementById('stageWrap').getBoundingClientRect();
+        const vmCs = getComputedStyle(vm);
+        const stCs = getComputedStyle(st);
+        return {
+          viewerMetaHidden: !!vm.hidden,
+          viewerMetaPos: vmCs.position,
+          topbarBottom: +bar.bottom.toFixed(2),
+          stageTop: +stage.top.toFixed(2),
+          stageGap: +(stage.top - bar.bottom).toFixed(2),
+          statusOpacity: stCs.opacity,
+          statusVisibility: stCs.visibility,
+        };
+      })()`);
+      if (idleLayout.viewerMetaHidden || idleLayout.viewerMetaPos !== 'fixed') {
+        failures.push(`idle #viewerMeta must be visible and position: fixed, got ${JSON.stringify(idleLayout)}`);
+      }
+      if (!(idleLayout.stageGap >= -1 && idleLayout.stageGap <= 28)) {
+        failures.push(`idle #stageWrap must sit within <= 28px below #topbar (proving reclaimed vertical band), got gap=${idleLayout.stageGap}px (${JSON.stringify(idleLayout)})`);
+      }
+
+      // 3b. Active slow mock API translation: #activityBar is position: fixed, #stageWrap.top shifts <= 1px, #status visually hidden
+      let releaseApi = null;
+      apiGate = new Promise((r) => { releaseApi = r; });
+      apiDelayMs = 0;
+      try {
+        await evalJs(`document.getElementById('btnTranslate').click()`);
+        await waitFor(`document.getElementById('activityBar')?.hidden === false`, 10000);
+        // Allow short CSS opacity/visibility transitions on #status to settle deterministically
+        try {
+          await waitFor(`(() => {
+            const st = document.getElementById('status');
+            if (!st) return false;
+            const cs = getComputedStyle(st);
+            return cs.opacity === '0' || cs.visibility === 'hidden';
+          })()`, 600);
+        } catch {}
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+        const activeLayout = await evalJs(`(() => {
+          const act = document.getElementById('activityBar');
+          const actCs = getComputedStyle(act);
+          const actRect = act.getBoundingClientRect();
+          const st = document.getElementById('status');
+          const stCs = getComputedStyle(st);
+          const stage = document.getElementById('stageWrap').getBoundingClientRect();
+          return {
+            actHidden: !!act.hidden,
+            actPos: actCs.position,
+            actW: +actRect.width.toFixed(2),
+            actH: +actRect.height.toFixed(2),
+            stageTop: +stage.top.toFixed(2),
+            statusOpacity: stCs.opacity,
+            statusVisibility: stCs.visibility,
+            statusText: st.textContent || '',
+            activityText: document.getElementById('activityText')?.textContent || '',
+          };
+        })()`);
+        if (activeLayout.actHidden || activeLayout.actW <= 0 || activeLayout.actH <= 0 || activeLayout.actPos !== 'fixed') {
+          failures.push(`active #activityBar must be visible and position: fixed, got ${JSON.stringify(activeLayout)}`);
+        }
+        const stageShift = Math.abs(activeLayout.stageTop - idleLayout.stageTop);
+        if (stageShift > 1) {
+          failures.push(`active #activityBar must cause <= 1px layout shift on #stageWrap.top (idle=${idleLayout.stageTop}, active=${activeLayout.stageTop}, shift=${stageShift.toFixed(2)}px)`);
+        }
+        if (!(activeLayout.statusOpacity === '0' || activeLayout.statusVisibility === 'hidden')) {
+          failures.push(`active #status must be visually hidden (opacity==='0' || visibility==='hidden') while #activityBar is visible, got ${JSON.stringify(activeLayout)}`);
+        }
+      } finally {
+        apiGate = null;
+        if (releaseApi) releaseApi();
+      }
+      await waitFor(`document.getElementById('activityBar')?.hidden === true && document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
+      try {
+        await waitFor(`(() => {
+          const cs = getComputedStyle(document.getElementById('status'));
+          return cs.opacity !== '0' && cs.visibility !== 'hidden';
+        })()`, 1000);
+      } catch {}
+      const postIdleStatus = await evalJs(`(() => {
+        const cs = getComputedStyle(document.getElementById('status'));
+        return { opacity: cs.opacity, visibility: cs.visibility };
+      })()`);
+      if (postIdleStatus.opacity === '0' || postIdleStatus.visibility === 'hidden') {
+        failures.push(`#status must become visible again after translation finishes, got ${JSON.stringify(postIdleStatus)}`);
+      }
+
+      // 4. Compact single-translation #popover & click-outside dismiss
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+      const translatedBlocks = await collectOverlayBlocks();
+      assert.ok(translatedBlocks.length >= 2, `ui-polish-outline.pdf must yield >= 2 translated blocks, got ${translatedBlocks.length}`);
+
+      await evalJs(`document.querySelector('#overlay .blk').click()`);
+      await waitFor(`document.getElementById('popover')?.hidden === false`, 5000);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      const popCheck = await evalJs(`(() => {
+        const pop = document.getElementById('popover');
+        const tr = document.getElementById('popTr');
+        const edit = document.getElementById('popEditTr');
+        const popR = pop.getBoundingClientRect();
+        const trR = tr.getBoundingClientRect();
+        const editR = edit.getBoundingClientRect();
+        const editCs = getComputedStyle(edit);
+        return {
+          popRect: { left: +popR.left.toFixed(2), top: +popR.top.toFixed(2), right: +popR.right.toFixed(2), bottom: +popR.bottom.toFixed(2), width: +popR.width.toFixed(2), height: +popR.height.toFixed(2) },
+          popTrHeight: +trR.height.toFixed(2),
+          popTrText: (tr.textContent || '').trim(),
+          editVisible: !edit.hidden && editR.width > 80 && editR.height >= 24 && editCs.display !== 'none' && editCs.visibility !== 'hidden',
+          editValue: (edit.value || '').trim(),
+        };
+      })()`);
+      if (!(popCheck.popTrText.length > 0 && popCheck.popTrHeight <= 2)) {
+        failures.push(`#popTr must preserve textContent while staying visually hidden (height <= 2px via .sr-only), got ${JSON.stringify(popCheck)}`);
+      }
+      if (!(popCheck.editVisible && popCheck.editValue.length > 0 && popCheck.editValue === popCheck.popTrText)) {
+        failures.push(`#popEditTr must be visible and populated with translation text, got ${JSON.stringify(popCheck)}`);
+      }
+      const pr = popCheck.popRect;
+      if (!(pr.left >= -0.5 && pr.top >= -0.5 && pr.right <= vw + 1 && pr.bottom <= vh + 1)) {
+        failures.push(`#popover must stay strictly inside ${vw}x${vh} viewport, got ${JSON.stringify(pr)}`);
+      }
+
+      // Click outside #popover using real CDP mouse event (covers pointerdown/mousedown/click handlers)
+      const outsidePt = await evalJs(`(() => {
+        const pop = document.getElementById('popover').getBoundingClientRect();
+        const bar = document.getElementById('topbar').getBoundingClientRect();
+        const candidates = [
+          { x: 16, y: Math.min(${vh} - 40, Math.round(bar.bottom + 60)) },
+          { x: ${vw} - 16, y: Math.min(${vh} - 40, Math.round(bar.bottom + 60)) },
+          { x: 16, y: Math.max(Math.round(bar.bottom + 20), ${vh} - 80) },
+          { x: ${vw} - 16, y: Math.max(Math.round(bar.bottom + 20), ${vh} - 80) },
+        ];
+        const insidePop = (pt) => pt.x >= pop.left - 4 && pt.x <= pop.right + 4 && pt.y >= pop.top - 4 && pt.y <= pop.bottom + 4;
+        return candidates.find((pt) => !insidePop(pt)) || candidates[0];
+      })()`);
+      await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: outsidePt.x, y: outsidePt.y, button: 'left', clickCount: 1 });
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: outsidePt.x, y: outsidePt.y, button: 'left', clickCount: 1 });
+      try {
+        await waitFor(`document.getElementById('popover')?.hidden === true`, 2500);
+      } catch {}
+      const popClosedAfterOutside = await evalJs(`document.getElementById('popover')?.hidden === true`);
+      if (!popClosedAfterOutside) {
+        failures.push(`clicking outside #popover at (${outsidePt.x}, ${outsidePt.y}) must hide #popover cleanly`);
+        await evalJs(`document.getElementById('btnClosePop')?.click()`);
+      }
+
+      // 1 & 5a. Open #drawer at 1280x860: zero horizontal overflow + custom <select> polish on all 7 selects
+      await evalJs(`document.getElementById('btnSettings').click()`);
+      await waitFor(`document.getElementById('drawer')?.hidden === false`, 5000);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      const drawerAndSelects = await evalJs(`(() => {
+        const drawer = document.getElementById('drawer');
+        const apiCfg = document.getElementById('apiConfig');
+        const ids = ['srcLang', 'dstLang', 'providerSel', 'presetSel', 'fontPref', 'exportMode', 'zoomSel'];
+        const selects = ids.map((id) => {
+          const el = document.getElementById(id);
+          if (!el) return { id, missing: true };
+          const r = el.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          return {
+            id,
+            visible: !el.hidden && r.width > 0 && r.height > 0 && el.clientWidth > 0,
+            appearance: cs.appearance || cs.webkitAppearance || '',
+            backgroundImage: cs.backgroundImage || '',
+            paddingRight: parseFloat(cs.paddingRight) || 0,
+            scrollWidth: el.scrollWidth,
+            clientWidth: el.clientWidth,
+          };
+        });
+        return {
+          drawerScrollW: drawer.scrollWidth,
+          drawerClientW: drawer.clientWidth,
+          apiConfigHidden: !!apiCfg?.hidden,
+          selects,
+        };
+      })()`);
+      if (drawerAndSelects.drawerScrollW > drawerAndSelects.drawerClientW + 2) {
+        failures.push(`#drawer must have zero horizontal overflow at ${vw}x${vh}: scrollWidth=${drawerAndSelects.drawerScrollW} > clientWidth=${drawerAndSelects.drawerClientW}`);
+      }
+      if (drawerAndSelects.apiConfigHidden) {
+        failures.push('#apiConfig should be visible in API mode so #presetSel is measured live');
+      }
+      for (const s of drawerAndSelects.selects) {
+        const minPadRight = s.id === 'zoomSel' ? 18 : 26;
+        if (s.missing || !s.visible) {
+          failures.push(`select #${s.id} must exist and be visible: ${JSON.stringify(s)}`);
+          continue;
+        }
+        if (s.appearance !== 'none') {
+          failures.push(`select #${s.id} must have appearance === 'none', got ${JSON.stringify(s.appearance)}`);
+        }
+        if (!/svg/i.test(s.backgroundImage)) {
+          failures.push(`select #${s.id} must have custom inline SVG chevron backgroundImage, got ${JSON.stringify(s.backgroundImage)}`);
+        }
+        if (s.paddingRight < minPadRight) {
+          failures.push(`select #${s.id} paddingRight must be >= ${minPadRight}px, got ${s.paddingRight}px`);
+        }
+        if (s.scrollWidth > s.clientWidth + 2) {
+          failures.push(`select #${s.id} must not overflow horizontally: scrollWidth=${s.scrollWidth} > clientWidth=${s.clientWidth}`);
+        }
+      }
+
+      await evalJs(`document.getElementById('btnCloseDrawer').click()`);
+      await waitFor(`document.getElementById('drawer')?.hidden === true`, 5000);
+
+      // 5b. Open #outlinePane and verify #outlineList button items wrap (whiteSpace !== 'nowrap')
+      await evalJs(`document.getElementById('btnOutline').click()`);
+      await waitFor(`document.getElementById('outlinePane')?.hidden === false`, 5000);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      const outlineAudit = await evalJs(`(() => {
+        const btns = [...document.querySelectorAll('#outlineList button')].map((el) => {
+          const cs = getComputedStyle(el);
+          const r = el.getBoundingClientRect();
+          return {
+            text: (el.textContent || '').trim(),
+            whiteSpace: cs.whiteSpace,
+            scrollW: el.scrollWidth,
+            clientW: el.clientWidth,
+            height: +r.height.toFixed(2),
+          };
+        });
+        return { count: btns.length, btns };
+      })()`);
+      if (outlineAudit.count < 2) {
+        failures.push(`expected >= 2 #outlineList button items from outlined PDF, got ${JSON.stringify(outlineAudit)}`);
+      }
+      for (const b of outlineAudit.btns) {
+        if (b.whiteSpace === 'nowrap') {
+          failures.push(`#outlineList button "${b.text}" must wrap cleanly (whiteSpace !== 'nowrap'), got ${JSON.stringify(b)}`);
+        }
+      }
+      await evalJs(`document.getElementById('btnCloseOutline').click()`);
+      await waitFor(`document.getElementById('outlinePane')?.hidden === true`, 5000);
+
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `Phase 9B UI/UX ergonomics regressions:\n- ${failures.join('\n- ')}`);
     });
   } finally {
     if (ws) ws.close();
