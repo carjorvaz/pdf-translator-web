@@ -462,12 +462,19 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
   }
 
   // Compute coordinated tier sizes for Latin prose blocks matching DOM overlay parity.
+  const getSplitBandHeight = (b, defaultH) => {
+    const split = b.bg?.splitBg;
+    if (!split) return defaultH;
+    const seamRatio = Math.max(0, Math.min(1, Number(split.seamRatio) || 0));
+    const textRegion = split.textRegion || 'bottom';
+    return Math.max(8, b.box.h * (textRegion === 'top' ? seamRatio : (1 - seamRatio)));
+  };
   const fittedById = new Map();
   const layouts = new Map();
   for (const b of latinBlocks) {
     if (b.kind !== 'prose') continue;
     const font = pickFont(fonts, b, fontPref);
-    const maxH = b.box.h + (slack.get(b.id) || 0);
+    const maxH = getSplitBandHeight(b, b.box.h + (slack.get(b.id) || 0));
     const fit = fitProseForPdf(b, font, maxH, wrapLines);
     fittedById.set(b.id, fit.size);
     layouts.set(b.id, { font, maxH, fit, coverH: b.box.h });
@@ -493,7 +500,7 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
   if (customPdfFont && vectorUnicodeBlocks.length) {
     for (const b of vectorUnicodeBlocks) {
       if (b.kind !== 'prose') continue;
-      const maxH = b.box.h + (slack.get(b.id) || 0);
+      const maxH = getSplitBandHeight(b, b.box.h + (slack.get(b.id) || 0));
       const fit = fitProseForPdf(b, customPdfFont, maxH, wrapUnicodeLines);
       vecFittedById.set(b.id, fit.size);
       vectorLayouts.set(b.id, { font: customPdfFont, maxH, fit, coverH: b.box.h });
@@ -567,14 +574,17 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
     const yTop = oy + pageH - b.box.y;
     const fg = toRgb(b.bg?.fg, [22, 22, 24]);
 
+    const split = b.bg?.splitBg;
+    const seamRatio = split ? Math.max(0, Math.min(1, Number(split.seamRatio) || 0)) : 0;
+    const textRegion = split ? (split.textRegion || 'bottom') : 'bottom';
+    const bandTopY = split && textRegion === 'bottom' ? (yTop - h * seamRatio) : yTop;
+    const bandH = split ? (textRegion === 'top' ? h * seamRatio : h * (1 - seamRatio)) : h;
+
     if (b.kind === 'label') {
       const text = cleanLabelFn(b.tr);
       if (!text) return;
       const font = fontOverride || pickFont(fonts, b, fontPref);
-      const split = b.bg?.splitBg;
-      const seamRatio = split ? Math.max(0, Math.min(1, Number(split.seamRatio) || 0)) : 0;
-      const topOffset = split ? h * seamRatio : 0;
-      const availH = Math.max(6, h - topOffset);
+      const availH = Math.max(6, bandH);
       const minLabelSize = 2.0;
       const maxW = Math.max(4, (w - 4) * 0.94);
       let size = Math.max(minLabelSize, Math.min((b.size || 10) * 1.05, availH * 0.84));
@@ -589,7 +599,7 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
       const drawX = x + Math.max(0, Math.min(w - tw, (w - tw) / 2));
       page.drawText(text, {
         x: drawX,
-        y: (yTop - topOffset) - availH / 2 - size * 0.34,
+        y: bandTopY - bandH / 2 - size * 0.34,
         size,
         font,
         color: fg,
@@ -599,8 +609,9 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
       if (!entry) return;
       const { font, fit, coverH } = entry;
       const { size, lines, lh, indent, innerW, pad } = fit;
-      let y = yTop - pad - size * 0.86;
-      const yFloor = yTop - coverH - 1;
+      const proseH = split ? bandH : coverH;
+      let y = bandTopY - pad - size * 0.86;
+      const yFloor = bandTopY - proseH - 1;
       for (let idx = 0; idx < lines.length; idx++) {
         if (idx > 0 && y < yFloor) break;
         const line = lines[idx];

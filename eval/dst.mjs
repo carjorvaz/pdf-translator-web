@@ -3442,6 +3442,176 @@ async function runLayoutSeed(seed, rng, violations) {
       );
     });
   });
+
+  // H-P8.10: Narrow-justified OCR with inline 1-letter words (1.15x–1.48x refH gaps) vs standalone ornaments & tables/choices
+  await runPart(violations, async () => {
+    const r = createRng('layout:p8-realdoc:ocr-narrow-oneletter', seed);
+    const pW = 595, pH = 842;
+    const sc = r.pick([1.5, 2.0]);
+    const canvasW = Math.round(pW * sc);
+    const canvasH = Math.round(pH * sc);
+    const toCx = (pt) => pt * (canvasW / pW);
+    const toCy = (pt) => pt * (canvasH / pH);
+
+    const [leftWord, oneLetter, rightWord, line2Word] = r.pick([
+      ['Tenez-vous', 'à', 'la', 'barre.'],
+      ['Restez-bien', 'à', 'le', 'bord.'],
+      ['Hold-tight', 'a', 'bar', 'now.'],
+      ['Allez-vite', 'y', 'un', 'pas.'],
+      ['Keep-calm', 'a', 'set', 'done.'],
+      ['Appuyez-en', 'à', 'ma', 'main.'],
+      ['Descendez', 'à', 'ce', 'point.'],
+      ['Move-back', 'a', 'bit', 'more.'],
+    ]);
+    const ornament = r.pick(['C', 'A', 'B', 'D', 'E', 'M', 'S', 'P']);
+    const pageNum = String(r.int(12, 580));
+
+    const refH = +r.float(13.0, 16.5).toFixed(2);
+    const hOne = +(refH * r.float(0.92, 1.0)).toFixed(2);
+    const hRight = +(refH * r.float(0.92, 1.0)).toFixed(2);
+    const gap1Factor = +r.float(1.15, 1.48).toFixed(3);
+    const gap2Factor = +r.float(0.75, 1.42).toFixed(3);
+    const gap1 = +(refH * gap1Factor).toFixed(2);
+    const gap2 = +(Math.max(hOne, hRight) * gap2Factor).toFixed(2);
+
+    const colX = +r.float(60, 110).toFixed(1);
+    const w1 = +r.float(86, 108).toFixed(1);
+    const wOne = +(refH * r.float(0.85, 1.08)).toFixed(1); // realistic DBNet unclipped width so h/w <= 1.35
+    const wRight = +r.float(16, 26).toFixed(1);
+    const xOne = +(colX + w1 + gap1).toFixed(2);
+    const xRight = +(xOne + wOne + gap2).toFixed(2);
+    const colW = +(xRight + wRight - colX).toFixed(2);
+
+    const line1Y = +r.float(128, 165).toFixed(1);
+    const linePitch = +(refH * r.float(1.16, 1.28)).toFixed(2);
+    const line1Mid = line1Y + refH / 2;
+    const jOne = r.float(-0.9, 0.9);
+    const jRight = r.float(-0.9, 0.9);
+
+    const ornH = +r.float(28, 38).toFixed(1);
+    const ornW = +(ornH * r.float(0.70, 0.90)).toFixed(1);
+    const ornY = +r.float(56, 86).toFixed(1);
+    const pgY = +r.float(772, 808).toFixed(1);
+
+    const raw = [
+      { text: ornament, score: r.float(0.95, 0.99), x0: toCx(colX), y0: toCy(ornY), x1: toCx(colX + ornW), y1: toCy(ornY + ornH) },
+      { text: leftWord, score: r.float(0.96, 0.999), x0: toCx(colX), y0: toCy(line1Y), x1: toCx(colX + w1), y1: toCy(line1Y + refH) },
+      { text: oneLetter, score: r.float(0.95, 0.999), x0: toCx(xOne), y0: toCy(line1Mid + jOne - hOne / 2), x1: toCx(xOne + wOne), y1: toCy(line1Mid + jOne + hOne / 2) },
+      { text: rightWord, score: r.float(0.95, 0.999), x0: toCx(xRight), y0: toCy(line1Mid + jRight - hRight / 2), x1: toCx(xRight + wRight), y1: toCy(line1Mid + jRight + hRight / 2) },
+      { text: line2Word, score: r.float(0.96, 0.999), x0: toCx(colX), y0: toCy(line1Y + linePitch), x1: toCx(colX + r.float(36, 54)), y1: toCy(line1Y + linePitch + refH) },
+      { text: `Gardez bien les coudes`, score: r.float(0.95, 0.99), x0: toCx(colX), y0: toCy(line1Y + linePitch * 2), x1: toCx(colX + colW), y1: toCy(line1Y + linePitch * 2 + refH) },
+      { text: `alignes sous vos epaules.`, score: r.float(0.95, 0.99), x0: toCx(colX), y0: toCy(line1Y + linePitch * 3), x1: toCx(colX + colW), y1: toCy(line1Y + linePitch * 3 + refH) },
+      { text: pageNum, score: r.float(0.95, 0.99), x0: toCx(colX), y0: toCy(pgY), x1: toCx(colX + 26), y1: toCy(pgY + 14) },
+      // Low-confidence single-letter ghost at far right margin must still drop
+      { text: 'x', score: r.float(0.35, 0.55), x0: toCx(520), y0: toCy(300), x1: toCx(534), y1: toCy(314) },
+    ];
+
+    const shuffled = r.shuffle(raw);
+    const blocks = groupOcrItems(shuffled, canvasW, canvasH, pW, pH);
+    const blocks2 = groupOcrItems(structuredClone(shuffled), canvasW, canvasH, pW, pH);
+    const ov = computePairwiseMaxOverlapArea(blocks);
+    const expectedLine = `${leftWord} ${oneLetter} ${rightWord}`;
+    const ctx = {
+      stage: 'p8-realdoc:ocr-narrow-oneletter', seed, sc, refH, gap1Factor, gap2Factor,
+      colW, expectedLine, ornament, pageNum, blockCount: blocks.length,
+    };
+
+    check(deepEqual(blocks, blocks2), 'layout.p8-oneletter-deterministic', 'groupOcrItems narrow-justified 1-letter output not deterministic', ctx);
+    checkBlockInvariants(blocks, pW, pH, ctx);
+    check(ov.maxArea <= 0.5, 'layout.p8-oneletter-zero-overlap', `narrow-justified 1-letter OCR overlap ${ov.maxArea} pt²`, { ...ctx, ov });
+
+    await runPart(violations, () => {
+      const hostBlk = blocks.find((b) => b.text.includes(leftWord));
+      check(Boolean(hostBlk), 'layout.p8-oneletter-host-present', `host block containing "${leftWord}" missing`, ctx);
+      check(
+        hostBlk.text.includes(expectedLine) && hostBlk.lines.length >= 2 && hostBlk.lines[0].w >= colW - 6,
+        'layout.p8-oneletter-merged-on-line',
+        `expected justified 1-letter line "${expectedLine}" spanning ~${colW}pt, got text="${hostBlk.text}" lines=${hostBlk.lines.length} w0=${hostBlk.lines[0]?.w}`,
+        { ...ctx, text: hostBlk.text, lines: hostBlk.lines }
+      );
+      check(
+        hostBlk.text.includes(line2Word),
+        'layout.p8-oneletter-line2-attached',
+        `closing word "${line2Word}" detached from justified line "${expectedLine}" (got "${hostBlk.text}")`,
+        { ...ctx, text: hostBlk.text }
+      );
+      check(
+        !blocks.some((b) => b.text.trim() === rightWord || b.text.trim() === oneLetter || b.text.trim().length <= 2),
+        'layout.p8-oneletter-no-orphan-block',
+        `trailing short word "${rightWord}" or 1-letter "${oneLetter}" split into orphan block`,
+        { ...ctx, texts: blocks.map((b) => b.text) }
+      );
+    });
+
+    await runPart(violations, () => {
+      check(
+        !blocks.some((b) => b.text.trim() === ornament),
+        'layout.p8-oneletter-ornament-dropped',
+        `standalone single-letter ornament "${ornament}" (${ornH}pt) leaked into blocks`,
+        { ...ctx, texts: blocks.map((b) => b.text) }
+      );
+      check(
+        !blocks.some((b) => b.text.includes(pageNum)),
+        'layout.p8-oneletter-pagenum-dropped',
+        `standalone numeric page number "${pageNum}" leaked into blocks`,
+        { ...ctx, texts: blocks.map((b) => b.text) }
+      );
+    });
+
+    // Anti-regression guard: 3-column OCR table (aligned gutters in 1.55x–2.20x refH band) & a)/b)/c) row stay separated
+    await runPart(violations, () => {
+      const tblH = +r.float(13.5, 16.0).toFixed(2);
+      const tblGap = +(tblH * r.float(1.55, 2.20)).toFixed(2);
+      const colW3 = 128;
+      const tblX0 = 56;
+      const tblRows = [
+        [`ColAlpha`, `ColBeta`, `ColGamma`],
+        [`ValA1s${seed}`, `ValB1s${seed}`, `ValC1s${seed}`],
+        [`ValA2s${seed}`, `ValB2s${seed}`, `ValC2s${seed}`],
+      ];
+      const guardRaw = [];
+      for (let ri = 0; ri < tblRows.length; ri++) {
+        const y0 = 140 + ri * (tblH * 2.1);
+        for (let ci = 0; ci < 3; ci++) {
+          const x0 = tblX0 + ci * (colW3 + tblGap);
+          guardRaw.push({
+            text: tblRows[ri][ci],
+            score: 0.97,
+            x0: toCx(x0),
+            y0: toCy(y0),
+            x1: toCx(x0 + colW3),
+            y1: toCy(y0 + tblH),
+          });
+        }
+      }
+      const mcGap = +(tblH * r.float(1.85, 2.10)).toFixed(2);
+      const mcW = 132;
+      const mcY = 380;
+      guardRaw.push({ text: `Quelle reponse convient pour ${seed} ?`, score: 0.97, x0: toCx(56), y0: toCy(mcY - tblH * 1.5), x1: toCx(520), y1: toCy(mcY - tblH * 0.5) });
+      guardRaw.push({ text: 'a) Option gauche', score: 0.97, x0: toCx(56), y0: toCy(mcY), x1: toCx(56 + mcW), y1: toCy(mcY + tblH) });
+      guardRaw.push({ text: 'b) Option centre', score: 0.97, x0: toCx(56 + mcW + mcGap), y0: toCy(mcY), x1: toCx(56 + mcW * 2 + mcGap), y1: toCy(mcY + tblH) });
+      guardRaw.push({ text: 'c) Option droite', score: 0.97, x0: toCx(56 + (mcW + mcGap) * 2), y0: toCy(mcY), x1: toCx(56 + mcW * 3 + mcGap * 2), y1: toCy(mcY + tblH) });
+
+      const gBlocks = groupOcrItems(r.shuffle(guardRaw), canvasW, canvasH, pW, pH);
+      const flatCells = tblRows.flat();
+      const merged = gBlocks.filter((b) => flatCells.filter((c) => b.text.includes(c)).length > 1);
+      check(merged.length === 0, 'layout.p8-oneletter-table-guard', `3-col OCR table cells merged under justified-stretch fix: "${merged[0]?.text}"`, { ...ctx, tblGap, tblH });
+      const cellIdxs = flatCells.map((c) => gBlocks.findIndex((b) => b.text === c));
+      check(cellIdxs.every((i) => i >= 0), 'layout.p8-oneletter-table-cells-present', `missing OCR table cell(s): ${JSON.stringify(cellIdxs)}`, { ...ctx, cellIdxs });
+      for (let i = 1; i < cellIdxs.length; i++) {
+        check(cellIdxs[i] > cellIdxs[i - 1], 'layout.p8-oneletter-table-row-major', `3-col OCR table lost row-major order: ${JSON.stringify(cellIdxs)}`, { ...ctx, cellIdxs });
+      }
+      const bA = gBlocks.find((b) => b.text.includes('Option gauche'));
+      const bB = gBlocks.find((b) => b.text.includes('Option centre'));
+      const bC = gBlocks.find((b) => b.text.includes('Option droite'));
+      check(
+        bA && bB && bC && new Set([bA.id, bB.id, bC.id]).size === 3 && !bA.text.includes('Quelle reponse'),
+        'layout.p8-oneletter-multichoice-guard',
+        'multi-choice a)/b)/c) row merged under justified-stretch fix',
+        { ...ctx, ids: [bA?.id, bB?.id, bC?.id], aText: bA?.text }
+      );
+    });
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -4248,6 +4418,146 @@ async function runBackgroundSeed(seed, rng, violations) {
       }
       const pgRes = sampleBlockColors(pg, w, h, box, { preferSides: false, lineBoxesPx: [lb] });
       check(pgRes.confident === false, 'bg.p8-tall-photogradient-unconfident', `tall (${boxH}px) bright photo-gradient falsely marked confident=true (bg=${JSON.stringify(pgRes.bg)})`, { seed, boxH, horizGrad, pgRes });
+    });
+  });
+
+  // --- Part H: Bidirectional splitBg top-text overhang banners (ratio ~0.72–0.88, 1-px AA seam) ---
+  await runPart(violations, async () => {
+    const r = createRng('bg:p8-split-overhang', seed);
+    const clampByte = (v) => Math.max(0, Math.min(255, Math.round(v)));
+    const colDist = (a, b) => Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
+
+    const w = r.int(156, 212);
+    const h = r.int(36, 52);
+    const boxW = r.int(92, w - 44);
+    const boxX = Math.floor((w - boxW) / 2);
+    const targetRatio = r.float(0.74, 0.86);
+    const topRows = Math.min(h - 4, Math.max(Math.round(h * 0.72), Math.round(h * targetRatio)));
+    const paperCol = [r.int(244, 255), r.int(242, 255), r.int(238, 254)];
+    const topCol = r.pick([
+      (() => { const g = r.int(136, 164); return [g, g + r.int(-2, 2), g + r.int(-2, 2)]; })(),
+      (() => { const g = r.int(72, 118); return [g, g + r.int(-3, 3), g + r.int(-3, 3)]; })(),
+      [r.int(116, 144), r.int(126, 152), r.int(142, 164)],
+    ]);
+    const aaAlpha = r.float(0.35, 0.65);
+    const aaCol = [
+      clampByte(topCol[0] * (1 - aaAlpha) + paperCol[0] * aaAlpha),
+      clampByte(topCol[1] * (1 - aaAlpha) + paperCol[1] * aaAlpha),
+      clampByte(topCol[2] * (1 - aaAlpha) + paperCol[2] * aaAlpha),
+    ];
+
+    const buf = makeSolidBuf(w, h, paperCol);
+    for (let y = 0; y < topRows; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        buf[o] = topCol[0]; buf[o + 1] = topCol[1]; buf[o + 2] = topCol[2];
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      const o = (topRows * w + x) * 4;
+      buf[o] = aaCol[0]; buf[o + 1] = aaCol[1]; buf[o + 2] = aaCol[2];
+    }
+    // Paint white uppercase label ink strokes inside top banner band only
+    const inkY0 = 3;
+    const inkY1 = Math.max(inkY0 + 6, topRows - 3);
+    const inkMid = Math.floor((inkY0 + inkY1) / 2);
+    for (let y = inkY0; y < inkY1; y++) {
+      for (let x = boxX + 4; x < boxX + boxW - 4; x++) {
+        if (x % 4 === 0 || (y === inkMid && x % 2 === 0)) {
+          const o = (y * w + x) * 4;
+          buf[o] = 250; buf[o + 1] = 250; buf[o + 2] = 248;
+        }
+      }
+    }
+
+    const box = { x: boxX, y: 0, w: boxW, h };
+    const lb = { x: boxX + 2, y: 2, w: boxW - 4, h: h - 4 };
+    const res1 = sampleBlockColors(buf, w, h, box, { preferSides: true, lineBoxesPx: [lb] });
+    const res2 = sampleBlockColors(buf, w, h, box, { preferSides: true, lineBoxesPx: [lb] });
+    const ctx = {
+      stage: 'p8-split-overhang', seed, w, h, topRows,
+      expectedRatio: +(topRows / h).toFixed(3), topCol, aaCol, paperCol, got: res1,
+    };
+
+    check(deepEqual(res1, res2), 'bg.p8-split-top-deterministic', 'sampleBlockColors top-text overhang banner not deterministic', ctx);
+    check(Boolean(res1.splitBg), 'bg.p8-split-top-detected', `top-text overhang banner (ratio=${ctx.expectedRatio}, 1-px AA seam) failed to detect splitBg`, ctx);
+    check(
+      res1.splitBg.textRegion === 'top',
+      'bg.p8-split-top-textRegion',
+      `expected splitBg.textRegion="top", got ${JSON.stringify(res1.splitBg)}`,
+      ctx
+    );
+    check(
+      res1.splitBg.seamRatio >= 0.70 && res1.splitBg.seamRatio <= 0.90 && Math.abs(res1.splitBg.seamRatio - topRows / h) <= 0.06,
+      'bg.p8-split-top-seamRatio',
+      `seamRatio ${res1.splitBg.seamRatio} drifted from expected ${ctx.expectedRatio}`,
+      ctx
+    );
+    check(
+      colDist(res1.splitBg.bottom, paperCol) <= 12 && res1.splitBg.bottom.every((v) => v >= 235),
+      'bg.p8-split-top-overhang-matches-paper',
+      `overhang splitBg.bottom=${JSON.stringify(res1.splitBg.bottom)} drifted from paper ${JSON.stringify(paperCol)}`,
+      ctx
+    );
+    const crTop = contrastRatio(res1.splitBg.top, res1.fg);
+    check(
+      crTop >= 3.4 && relLuminance(res1.fg) > relLuminance(res1.splitBg.top),
+      'bg.p8-split-top-contrast',
+      `top banner contrast ${crTop.toFixed(2)} < 3.4 or wrong ink polarity (top=${JSON.stringify(res1.splitBg.top)}, fg=${JSON.stringify(res1.fg)})`,
+      { ...ctx, crTop: +crTop.toFixed(2) }
+    );
+    check(
+      deepEqual(res1.bg, res1.splitBg.top),
+      'bg.p8-split-top-bg-synced',
+      `active res.bg=${JSON.stringify(res1.bg)} not synced with splitBg.top=${JSON.stringify(res1.splitBg.top)}`,
+      ctx
+    );
+
+    // Bottom-text split banner regression check (ratio ~0.22–0.44 -> textRegion === 'bottom')
+    await runPart(violations, () => {
+      const bh = r.int(30, 44);
+      const bTopRows = Math.max(5, Math.round(bh * r.float(0.24, 0.42)));
+      const bBuf = makeSolidBuf(w, bh, paperCol);
+      for (let y = 0; y < bTopRows; y++) {
+        for (let x = 0; x < w; x++) {
+          const o = (y * w + x) * 4;
+          bBuf[o] = topCol[0]; bBuf[o + 1] = topCol[1]; bBuf[o + 2] = topCol[2];
+        }
+      }
+      // Dark ink in bottom paper region
+      for (let y = bTopRows + 3; y < bh - 3; y++) {
+        for (let x = boxX + 4; x < boxX + boxW - 4; x++) {
+          if (x % 5 === 0) {
+            const o = (y * w + x) * 4;
+            bBuf[o] = 28; bBuf[o + 1] = 28; bBuf[o + 2] = 32;
+          }
+        }
+      }
+      const bRes = sampleBlockColors(bBuf, w, bh, { x: boxX, y: 0, w: boxW, h: bh }, {
+        preferSides: true,
+        lineBoxesPx: [{ x: boxX + 2, y: 2, w: boxW - 4, h: bh - 4 }],
+      });
+      const bCtx = { stage: 'p8-split-bottom-guard', seed, bh, bTopRows, got: bRes };
+      check(Boolean(bRes.splitBg), 'bg.p8-split-bottom-detected', 'bottom-text split banner failed to detect splitBg', bCtx);
+      check(bRes.splitBg.textRegion === 'bottom', 'bg.p8-split-bottom-textRegion', `expected textRegion="bottom", got ${JSON.stringify(bRes.splitBg)}`, bCtx);
+      check(contrastRatio(bRes.splitBg.bottom, bRes.fg) >= 4.5, 'bg.p8-split-bottom-wcag', 'bottom-text split banner contrast < 4.5', bCtx);
+    });
+
+    // Smooth vertical gradient guardrail: must NOT falsely trigger splitBg
+    await runPart(violations, () => {
+      const gBuf = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        const t = y / Math.max(1, h - 1);
+        const rv = clampByte(topCol[0] + (paperCol[0] - topCol[0]) * t);
+        const gv = clampByte(topCol[1] + (paperCol[1] - topCol[1]) * t);
+        const bv = clampByte(topCol[2] + (paperCol[2] - topCol[2]) * t);
+        for (let x = 0; x < w; x++) {
+          const o = (y * w + x) * 4;
+          gBuf[o] = rv; gBuf[o + 1] = gv; gBuf[o + 2] = bv; gBuf[o + 3] = 255;
+        }
+      }
+      const gRes = sampleBlockColors(gBuf, w, h, box, { preferSides: true, lineBoxesPx: [lb] });
+      check(!gRes.splitBg, 'bg.p8-split-gradient-rejected', `smooth vertical gradient falsely triggered splitBg=${JSON.stringify(gRes.splitBg)}`, { seed, topCol, paperCol, splitBg: gRes.splitBg });
     });
   });
 }
@@ -7951,6 +8261,112 @@ async function runExportSeed(seed, rng, violations) {
         );
       }
     });
+  });
+
+  // --- Part H: Bidirectional splitBg (textRegion: 'top' overhang & 'bottom') exportPdf roundtrip & band placement ---
+  await runPart(violations, async () => {
+    const r = createRng('export:p8-split-overhang', seed);
+    const pageW = 595, pageH = 842;
+    const baseDoc = await PDFDocument.create();
+    const baseFont = await baseDoc.embedFont(StandardFonts.Helvetica);
+    const basePage = baseDoc.addPage([pageW, pageH]);
+    basePage.drawText(`SplitBannerBase ${seed}`, { x: 36, y: pageH - 20, size: 9, font: baseFont, color: rgb(0.1, 0.1, 0.1) });
+    const baseBytes = await baseDoc.save();
+
+    const topSeam = +r.float(0.72, 0.88).toFixed(3);
+    const botSeam = +r.float(0.25, 0.42).toFixed(3);
+    const topBox = {
+      x: r.int(40, 260),
+      y: r.int(26, 96),
+      w: r.int(120, 240),
+      h: r.int(22, 34),
+    };
+    const botBox = {
+      x: r.int(40, 260),
+      y: topBox.y + 110,
+      w: r.int(120, 240),
+      h: r.int(24, 34),
+    };
+    const topLabel = r.pick(['EXERCISES', 'WARMUP PHASE', 'CHAPTER GUIDE', 'UPPER BODY', 'TRAINING PLAN']);
+    const botLabel = r.pick(['SECTION NOTE', 'FIGURE CAPTION', 'DETAIL VIEW', 'VARIANT ONE']);
+    const lblFontPref = r.pick(['auto', 'serif', 'sans']);
+
+    const splitBlocks = [
+      {
+        id: 0,
+        kind: 'label',
+        box: topBox,
+        size: +r.float(10, 14).toFixed(1),
+        align: 'center',
+        family: 'sans',
+        bold: true,
+        italic: false,
+        tr: topLabel,
+        bg: {
+          bg: [128, 130, 132],
+          fg: [255, 255, 255],
+          confident: true,
+          inverted: true,
+          splitBg: { top: [128, 130, 132], bottom: [252, 252, 252], seamRatio: topSeam, textRegion: 'top' },
+        },
+      },
+      {
+        id: 1,
+        kind: 'label',
+        box: botBox,
+        size: +r.float(10, 13).toFixed(1),
+        align: 'center',
+        family: 'sans',
+        bold: true,
+        italic: false,
+        tr: botLabel,
+        bg: {
+          bg: [255, 255, 255],
+          fg: [22, 22, 24],
+          confident: true,
+          inverted: false,
+          splitBg: { top: [156, 159, 161], bottom: [255, 255, 255], seamRatio: botSeam, textRegion: 'bottom' },
+        },
+      },
+    ];
+
+    for (const mode of ['overlay', 'spread']) {
+      const outBytes = await exportPdf(baseBytes, new Map([[1, splitBlocks]]), { mode, title: `Split Overhang ${seed}`, fontPref: lblFontPref });
+      check(outBytes instanceof Uint8Array && outBytes.byteLength > 100, 'export.p8-split-overhang-bytes', `${mode} splitBg export emitted invalid bytes`, { seed, mode });
+
+      const reloaded = await PDFDocument.load(outBytes);
+      check(reloaded.getPageCount() === 1, 'export.p8-split-overhang-reload', `${mode} splitBg PDF reload failed`, { seed, mode });
+      const sz = reloaded.getPage(0).getSize();
+      const expW = mode === 'spread' ? pageW * 2 : pageW;
+      check(Math.abs(sz.width - expW) < 0.01 && Math.abs(sz.height - pageH) < 0.01, 'export.p8-split-overhang-dims', `${mode} dims mismatch`, { seed, mode, sz, expW, pageH });
+
+      const pageOps = await inspectPdfPage(outBytes, 0);
+      check(pageOps.fillCount >= 4, 'export.p8-split-overhang-cover-rects', `${mode} expected >=4 cover rects (2 per splitBg block), got ${pageOps.fillCount}`, { seed, mode, fillCount: pageOps.fillCount });
+
+      const textOps = await extractPdfTextDrawOps(outBytes, 0);
+      const topMatch = textOps.find((op) => op.text === topLabel);
+      const botMatch = textOps.find((op) => op.text === botLabel);
+      const yTop0 = pageH - topBox.y;
+      const topSeamY0 = yTop0 - topBox.h * topSeam;
+      const yTop1 = pageH - botBox.y;
+      const botSeamY1 = yTop1 - botBox.h * botSeam;
+      const botFloorY1 = yTop1 - botBox.h;
+
+      check(Boolean(topMatch) && isFiniteNum(topMatch.y), 'export.p8-split-top-drawn', `${mode} top-text splitBg label "${topLabel}" missing from exported PDF`, { seed, mode, topLabel });
+      check(
+        topMatch.y > topSeamY0 && topMatch.y < yTop0,
+        'export.p8-split-top-band-placement',
+        `${mode} top-text splitBg label "${topLabel}" baseline y=${topMatch.y.toFixed(2)} fell outside top banner band (${topSeamY0.toFixed(2)}, ${yTop0.toFixed(2)})`,
+        { seed, mode, topSeam, topBox, drawY: +topMatch.y.toFixed(2), topSeamY0: +topSeamY0.toFixed(2), yTop0 }
+      );
+      check(Boolean(botMatch) && isFiniteNum(botMatch.y), 'export.p8-split-bottom-drawn', `${mode} bottom-text splitBg label "${botLabel}" missing from exported PDF`, { seed, mode, botLabel });
+      check(
+        botMatch.y > botFloorY1 && botMatch.y < botSeamY1,
+        'export.p8-split-bottom-band-placement',
+        `${mode} bottom-text splitBg label "${botLabel}" baseline y=${botMatch.y.toFixed(2)} fell outside bottom band (${botFloorY1.toFixed(2)}, ${botSeamY1.toFixed(2)})`,
+        { seed, mode, botSeam, botBox, drawY: +botMatch.y.toFixed(2), botFloorY1: +botFloorY1.toFixed(2), botSeamY1: +botSeamY1.toFixed(2) }
+      );
+    }
   });
 }
 

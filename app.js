@@ -36,7 +36,7 @@ const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const ZOOM_STEPS = [0.75, 1, 1.25, 1.5, 2];
 const API_CONCURRENCY = 5;
-const LAYOUT_CACHE_REV = 'v6';
+const LAYOUT_CACHE_REV = 'v7';
 const PAGE_CACHE_MAX = 24;
 const EXPORT_FONT_IDB_KEY = '__export_ttf__';
 
@@ -553,13 +553,22 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
   el.style.width = `${b.box.w * k}px`;
   el.style.height = `${b.box.h * k}px`;
   const split = b.bg?.splitBg;
+  const seamRatio = split ? Math.max(0, Math.min(1, Number(split.seamRatio) || 0)) : 0;
+  const textRegion = split ? (split.textRegion || 'bottom') : 'bottom';
   if (split) {
-    const pct = Math.round(split.seamRatio * 100);
-    el.style.background = `linear-gradient(to bottom, ${rgbCss(split.top)} 0%, ${rgbCss(split.top)} ${pct}%, ${rgbCss(split.bottom)} ${pct}%, ${rgbCss(split.bottom)} 100%)`;
-    el.style.paddingTop = `${Math.round(b.box.h * k * split.seamRatio)}px`;
+    const pct = +(seamRatio * 100).toFixed(1);
+    el.style.background = `linear-gradient(to bottom, ${rgbCss(split.top || [156, 159, 161])} 0%, ${rgbCss(split.top || [156, 159, 161])} ${pct}%, ${rgbCss(split.bottom || [255, 255, 255])} ${pct}%, ${rgbCss(split.bottom || [255, 255, 255])} 100%)`;
+    if (textRegion === 'top') {
+      el.style.paddingTop = '';
+      el.style.paddingBottom = `${Math.round(b.box.h * k * (1 - seamRatio))}px`;
+    } else {
+      el.style.paddingTop = `${Math.round(b.box.h * k * seamRatio)}px`;
+      el.style.paddingBottom = '';
+    }
   } else {
     el.style.background = rgbCss(b.bg?.bg || [252, 251, 248]);
     el.style.paddingTop = '';
+    el.style.paddingBottom = '';
   }
   el.style.color = rgbCss(b.bg?.fg || [22, 22, 24]);
   el.style.fontFamily = resolveFontStack(b);
@@ -575,11 +584,13 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
   el.title = b.text;
 
   const baseSize = forcedSizePt !== null ? forcedSizePt : (b.size || 10.5);
-  const availLabelH = split ? b.box.h * k * (1 - split.seamRatio) : b.box.h * k;
+  const availLabelH = split
+    ? b.box.h * k * (textRegion === 'top' ? seamRatio : (1 - seamRatio))
+    : b.box.h * k;
   const startPx = b.kind === 'label'
     ? Math.min((b.size || 10) * k * 1.08, availLabelH * 0.88)
     : baseSize * k;
-  const maxHPx = !isVertical && b.kind === 'prose' && slackPt > 0 ? (b.box.h + slackPt) * k : null;
+  const maxHPx = !isVertical && !split && b.kind === 'prose' && slackPt > 0 ? (b.box.h + slackPt) * k : null;
   const fittedPx = fitText(el, Math.max(6.5, startPx), 5.5, b.kind === 'label' && !isVertical, b.lineHeight || 1.24, maxHPx, { vertical: isVertical });
   return fittedPx / k;
 }
@@ -1511,14 +1522,23 @@ async function renderUnicodeBlockCanvas(block, spec = {}) {
     ctx.scale(scale, scale);
 
     const split = block.bg?.splitBg;
-    let topOffset = 0;
+    let textY0 = 0;
+    let textY1 = heightPt;
     if (split) {
       const seamRatio = Math.max(0, Math.min(1, Number(split.seamRatio) || 0));
-      topOffset = heightPt * seamRatio;
+      const seamY = heightPt * seamRatio;
+      const textRegion = split.textRegion || 'bottom';
       ctx.fillStyle = rgbCss(split.top || [156, 159, 161]);
-      ctx.fillRect(0, 0, widthPt, topOffset);
+      ctx.fillRect(0, 0, widthPt, seamY);
       ctx.fillStyle = rgbCss(split.bottom || [255, 255, 255]);
-      ctx.fillRect(0, topOffset, widthPt, Math.max(0, heightPt - topOffset));
+      ctx.fillRect(0, seamY, widthPt, Math.max(0, heightPt - seamY));
+      if (textRegion === 'top') {
+        textY0 = 0;
+        textY1 = seamY;
+      } else {
+        textY0 = seamY;
+        textY1 = heightPt;
+      }
     } else {
       ctx.fillStyle = rgbCss(block.bg?.bg || [252, 251, 248]);
       ctx.fillRect(0, 0, widthPt, heightPt);
@@ -1541,11 +1561,12 @@ async function renderUnicodeBlockCanvas(block, spec = {}) {
       const pad = 2;
       const lh = Math.max(1.1, Math.min(1.55, block.lineHeight || 1.24));
       drawVerticalCanvasText(ctx, block.tr, {
-        widthPt, heightPt, topOffset, size: block.size, lh, pad, makeFont,
+        widthPt, heightPt: textY1, topOffset: textY0, size: block.size, lh, pad, makeFont,
       });
     } else if (block.kind === 'label') {
       const text = String(block.tr).replace(/\s+/g, ' ').trim();
-      const availH = Math.max(6, heightPt - topOffset);
+      const bandH = Math.max(0, textY1 - textY0);
+      const availH = Math.max(6, bandH);
       const availW = Math.max(8, widthPt - 4);
       let size = Math.max(5.5, Math.min((block.size || 10) * 1.05, availH * 0.84));
       ctx.font = makeFont(size);
@@ -1555,11 +1576,11 @@ async function renderUnicodeBlockCanvas(block, spec = {}) {
       }
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(text, widthPt / 2, topOffset + availH / 2, availW);
+      ctx.fillText(text, widthPt / 2, textY0 + bandH / 2, availW);
     } else {
       const pad = 2;
       const innerW = Math.max(12, widthPt - pad * 2);
-      const availH = Math.max(8, heightPt - topOffset - pad * 2);
+      const availH = Math.max(8, textY1 - textY0 - pad * 2);
       const lh = Math.max(1.1, Math.min(1.55, block.lineHeight || 1.24));
       const indent = block.indent && block.indent > 0 && block.indent < innerW * 0.3 ? block.indent : 0;
       let size = Math.max(5.5, Math.min(48, Number.isFinite(block.size) && block.size > 0 ? block.size : 10.5));
@@ -1575,8 +1596,8 @@ async function renderUnicodeBlockCanvas(block, spec = {}) {
         ? (block.align === 'center' ? 'center' : 'right')
         : (block.align === 'center' || block.align === 'right' ? block.align : 'left');
       ctx.textAlign = align;
-      let y = topOffset + pad;
-      const yMax = heightPt - pad + 1;
+      let y = textY0 + pad;
+      const yMax = textY1 - pad + 1;
       for (let i = 0; i < lines.length; i++) {
         if (i > 0 && y + size * 0.7 > yMax) break;
         const lineIndent = i === 0 ? indent : 0;

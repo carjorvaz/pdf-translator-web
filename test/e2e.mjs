@@ -3657,6 +3657,75 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         }
       }
 
+      // 2b. Every visible child inside every .seg-group sits strictly inside its parent rect, and #pageInput height <= 26px
+      const segAudit = await evalJs(`(() => {
+        const groups = [...document.querySelectorAll('#topbar .seg-group')].map((grp, idx) => {
+          const gr = grp.getBoundingClientRect();
+          const children = [...grp.children].map((el) => {
+            const r = el.getBoundingClientRect();
+            const cs = getComputedStyle(el);
+            const visible = !el.hidden && r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+            return {
+              id: el.id || el.tagName.toLowerCase(),
+              visible,
+              left: +r.left.toFixed(2),
+              right: +r.right.toFixed(2),
+              top: +r.top.toFixed(2),
+              bottom: +r.bottom.toFixed(2),
+              width: +r.width.toFixed(2),
+              height: +r.height.toFixed(2),
+            };
+          });
+          return {
+            idx,
+            label: grp.getAttribute('aria-label') || '',
+            rect: {
+              left: +gr.left.toFixed(2),
+              right: +gr.right.toFixed(2),
+              top: +gr.top.toFixed(2),
+              bottom: +gr.bottom.toFixed(2),
+              width: +gr.width.toFixed(2),
+              height: +gr.height.toFixed(2),
+            },
+            children,
+          };
+        });
+        return { groups };
+      })()`);
+      if (segAudit.groups.length !== 2) {
+        failures.push(`expected exactly 2 #topbar .seg-group containers, got ${segAudit.groups.length}`);
+      }
+      const expectedSegChildIds = ['prev', 'pageInput', 'pageTotal', 'next', 'btnZoomOut', 'zoomSel', 'btnZoomIn'];
+      const seenSegChildIds = new Set();
+      for (const grp of segAudit.groups) {
+        const g = grp.rect;
+        for (const ch of grp.children) {
+          if (!ch.visible) continue;
+          seenSegChildIds.add(ch.id);
+          const inside =
+            ch.top >= g.top + 0.5 &&
+            ch.bottom <= g.bottom - 0.5 &&
+            ch.left >= g.left + 0.5 &&
+            ch.right <= g.right - 0.5;
+          if (!inside) {
+            failures.push(`.seg-group "${grp.label}" child #${ch.id} protrudes outside parent rect: child=${JSON.stringify(ch)}, group=${JSON.stringify(g)}`);
+          }
+          const topGap = ch.top - g.top;
+          const bottomGap = g.bottom - ch.bottom;
+          if (Math.abs(topGap - bottomGap) > 1.5) {
+            failures.push(`.seg-group "${grp.label}" child #${ch.id} not vertically centered (topGap=${topGap.toFixed(2)}, bottomGap=${bottomGap.toFixed(2)}): child=${JSON.stringify(ch)}, group=${JSON.stringify(g)}`);
+          }
+          if (ch.id === 'pageInput' && ch.height > 26) {
+            failures.push(`#pageInput height must be <= 26px (24px inside 30px .seg-group), got ${ch.height}px (${JSON.stringify(ch)})`);
+          }
+        }
+      }
+      for (const reqId of expectedSegChildIds) {
+        if (!seenSegChildIds.has(reqId)) {
+          failures.push(`expected visible .seg-group child #${reqId}, saw ${JSON.stringify([...seenSegChildIds])}`);
+        }
+      }
+
       // 3a. Idle layout: #viewerMeta is position: fixed & #stageWrap sits close below #topbar (<= 28px gap)
       const idleLayout = await evalJs(`(() => {
         const vm = document.getElementById('viewerMeta');
@@ -3682,7 +3751,8 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         failures.push(`idle #stageWrap must sit within <= 28px below #topbar (proving reclaimed vertical band), got gap=${idleLayout.stageGap}px (${JSON.stringify(idleLayout)})`);
       }
 
-      // 3b. Active slow mock API translation: #activityBar is position: fixed, #stageWrap.top shifts <= 1px, #status visually hidden
+      // 3b. Active slow mock API translation: #activityBar is fixed in bottom-right HUD, #stageWrap.top shifts <= 1px, #status visually hidden
+      let activeActRect = null;
       let releaseApi = null;
       apiGate = new Promise((r) => { releaseApi = r; });
       apiDelayMs = 0;
@@ -3712,6 +3782,14 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
             actPos: actCs.position,
             actW: +actRect.width.toFixed(2),
             actH: +actRect.height.toFixed(2),
+            actRect: {
+              left: +actRect.left.toFixed(2),
+              top: +actRect.top.toFixed(2),
+              right: +actRect.right.toFixed(2),
+              bottom: +actRect.bottom.toFixed(2),
+              width: +actRect.width.toFixed(2),
+              height: +actRect.height.toFixed(2),
+            },
             stageTop: +stage.top.toFixed(2),
             statusOpacity: stCs.opacity,
             statusVisibility: stCs.visibility,
@@ -3719,8 +3797,18 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
             activityText: document.getElementById('activityText')?.textContent || '',
           };
         })()`);
+        activeActRect = activeLayout.actRect;
         if (activeLayout.actHidden || activeLayout.actW <= 0 || activeLayout.actH <= 0 || activeLayout.actPos !== 'fixed') {
           failures.push(`active #activityBar must be visible and position: fixed, got ${JSON.stringify(activeLayout)}`);
+        }
+        if (!(activeLayout.actRect.bottom <= vh - 8 && activeLayout.actRect.bottom >= vh - 30)) {
+          failures.push(`active #activityBar must anchor near viewport bottom [${vh - 30}, ${vh - 8}], got ${JSON.stringify(activeLayout.actRect)}`);
+        }
+        if (!(activeLayout.actRect.right >= vw - 24 && activeLayout.actRect.right <= vw - 8)) {
+          failures.push(`active #activityBar must anchor near viewport right [${vw - 24}, ${vw - 8}], got ${JSON.stringify(activeLayout.actRect)}`);
+        }
+        if (!(activeLayout.actRect.top > idleLayout.stageTop + 100)) {
+          failures.push(`active #activityBar must sit well below top of PDF page (top=${activeLayout.actRect.top} must exceed stageTop+100=${(idleLayout.stageTop + 100).toFixed(2)}), got ${JSON.stringify(activeLayout.actRect)}`);
         }
         const stageShift = Math.abs(activeLayout.stageTop - idleLayout.stageTop);
         if (stageShift > 1) {
@@ -3741,11 +3829,21 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         })()`, 1000);
       } catch {}
       const postIdleStatus = await evalJs(`(() => {
-        const cs = getComputedStyle(document.getElementById('status'));
-        return { opacity: cs.opacity, visibility: cs.visibility };
+        const el = document.getElementById('status');
+        const cs = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return {
+          opacity: cs.opacity,
+          visibility: cs.visibility,
+          right: +r.right.toFixed(2),
+          bottom: +r.bottom.toFixed(2),
+        };
       })()`);
       if (postIdleStatus.opacity === '0' || postIdleStatus.visibility === 'hidden') {
         failures.push(`#status must become visible again after translation finishes, got ${JSON.stringify(postIdleStatus)}`);
+      }
+      if (activeActRect && (Math.abs(postIdleStatus.right - activeActRect.right) > 2 || Math.abs(postIdleStatus.bottom - activeActRect.bottom) > 2)) {
+        failures.push(`post-translation #status must share the same bottom-right HUD anchor as #activityBar: status=(${postIdleStatus.right},${postIdleStatus.bottom}) vs activity=(${activeActRect.right},${activeActRect.bottom})`);
       }
 
       // 4. Compact single-translation #popover & click-outside dismiss
@@ -3807,6 +3905,56 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         failures.push(`clicking outside #popover at (${outsidePt.x}, ${outsidePt.y}) must hide #popover cleanly`);
         await evalJs(`document.getElementById('btnClosePop')?.click()`);
       }
+
+      // 4b. Zero collision when #btnShowHidden and active #activityBar are both visible in bottom-right HUD
+      await evalJs(`document.querySelector('#overlay .blk')?.click()`);
+      await waitFor(`document.getElementById('popover')?.hidden === false`, 5000);
+      await evalJs(`document.getElementById('btnPopHide').click()`);
+      await waitFor(`document.getElementById('btnShowHidden')?.hidden === false`, 5000);
+
+      let releaseRetrApi = null;
+      apiGate = new Promise((r) => { releaseRetrApi = r; });
+      apiDelayMs = 0;
+      try {
+        await evalJs(`document.querySelector('#overlay .blk')?.click()`);
+        await waitFor(`document.getElementById('popover')?.hidden === false`, 5000);
+        await evalJs(`document.getElementById('btnRetranslate').click()`);
+        await waitFor(`document.getElementById('activityBar')?.hidden === false`, 10000);
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+        const hudStack = await evalJs(`(() => {
+          const act = document.getElementById('activityBar');
+          const btn = document.getElementById('btnShowHidden');
+          const st = document.getElementById('status');
+          const ar = act.getBoundingClientRect();
+          const br = btn.getBoundingClientRect();
+          const stCs = getComputedStyle(st);
+          return {
+            actHidden: !!act.hidden,
+            btnHidden: !!btn.hidden,
+            actRect: { left: +ar.left.toFixed(2), top: +ar.top.toFixed(2), right: +ar.right.toFixed(2), bottom: +ar.bottom.toFixed(2) },
+            btnRect: { left: +br.left.toFixed(2), top: +br.top.toFixed(2), right: +br.right.toFixed(2), bottom: +br.bottom.toFixed(2) },
+            statusOpacity: stCs.opacity,
+            statusVisibility: stCs.visibility,
+          };
+        })()`);
+        if (hudStack.actHidden || hudStack.btnHidden) {
+          failures.push(`both #activityBar and #btnShowHidden must stay visible during re-translate with hidden block: ${JSON.stringify(hudStack)}`);
+        } else {
+          if (hudStack.btnRect.bottom > hudStack.actRect.top - 2) {
+            failures.push(`#btnShowHidden collides with active #activityBar: btn=${JSON.stringify(hudStack.btnRect)}, act=${JSON.stringify(hudStack.actRect)}`);
+          }
+          if (Math.abs(hudStack.btnRect.right - hudStack.actRect.right) > 2) {
+            failures.push(`#btnShowHidden must right-align cleanly above #activityBar: btn.right=${hudStack.btnRect.right} vs act.right=${hudStack.actRect.right}`);
+          }
+        }
+      } finally {
+        apiGate = null;
+        if (releaseRetrApi) releaseRetrApi();
+      }
+      await waitFor(`document.getElementById('activityBar')?.hidden === true && !document.getElementById('btnShowHidden').disabled`, 10000);
+      await evalJs(`document.getElementById('btnShowHidden').click()`);
+      await waitFor(`document.getElementById('btnShowHidden')?.hidden === true`, 5000);
 
       // 1 & 5a. Open #drawer at 1280x860: zero horizontal overflow + custom <select> polish on all 7 selects
       await evalJs(`document.getElementById('btnSettings').click()`);

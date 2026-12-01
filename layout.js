@@ -12,6 +12,8 @@ const CJK_PUNCT_ONLY_RE = /^[\u3000-\u303F\uFE10-\uFE1F\uFE30-\uFE4F\uFF01-\uFF6
 const RTL_LETTER_RE = /(?=\p{L})[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Syriac}\p{Script=Thaana}]/gu;
 const DEHYPHEN_WORD_RE = /^[("'«“‘\[{¿¡]*(?:\p{L}+['’\-\u2010])*\p{L}{2,}[-\u00AD\u2010]$/u;
 const GUTTER_PUNCT_RE = /^[|\\/_·•\-–—.,:;~`'"]+$/;
+const OCR_INLINE_TOKEN_RE = /^[\p{L}\p{Nd}]+(?:['’][\p{L}\p{Nd}]*)?[.,;:!?»"')\]…]?$/u;
+const OCR_CHOICE_START_RE = /^(?:[a-zA-Z0-9]{1,2}[.)]|[-–—•▪▸])\s+/;
 
 const UNI_MATH_OPS_RE = /[\u2200-\u22FF\u2190-\u21FF\u27C0-\u27EF\u2980-\u2AFF\u{1D400}-\u{1D7FF}±×÷¬]/gu;
 const ASCII_MATH_OPS_RE = /(?:<=|>=|!=|==|:=|->|=>|\|\||\\(?:frac|sum|int|prod|sqrt|lim|log|exp|sin|cos|alpha|beta|gamma|theta|lambda|sigma|omega|infty|partial|nabla|cdot|times|leq|geq|approx|equiv)|[=<>^_])/g;
@@ -2790,13 +2792,14 @@ function estimateOcrSkew(items) {
   const maxEdgeDiff = (4 * Math.PI) / 180;
   const samples = [];
   for (const item of items) {
-    if (item.vertical) continue;
+    if (item.vertical || item.chunkNoise) continue;
     const pts = item.pts;
     if (!pts) continue;
     const dx0 = pts[1][0] - pts[0][0];
     const dy0 = pts[1][1] - pts[0][1];
     const len0 = Math.hypot(dx0, dy0);
-    if (dx0 <= 0 || len0 < 20) continue;
+    const h0 = Math.hypot(pts[3][0] - pts[0][0], pts[3][1] - pts[0][1]) || (item.ny1 - item.ny0);
+    if (dx0 <= 0 || len0 < Math.max(20, h0 * 1.5)) continue;
     const a0 = Math.atan2(dy0, dx0);
     if (Math.abs(a0) > maxSkewRad) continue;
     const dx1 = pts[2][0] - pts[3][0];
@@ -2844,13 +2847,20 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
     const nx0 = Math.min(rx0, rx1), nx1 = Math.max(rx0, rx1);
     const ny0 = Math.min(ry0, ry1), ny1 = Math.max(ry0, ry1);
     if (nx1 <= nx0 || ny1 <= ny0) continue;
+    const score = it.score ?? 1;
+    if (score < 0.65) continue;
     const text = String(it.text || '').replace(/\s+/g, ' ').trim();
-    if (isNoiseText(text, it.score ?? 1)) continue;
+    if (!text || URL_ONLY_RE.test(text) || GUTTER_PUNCT_RE.test(text)) continue;
+    const chunkNoise = isNoiseText(text, score);
+    // Defer dropping high-confidence single-letter/short alphanumeric tokens (e.g. "à", "a", "I", "2")
+    // until after horizontal row joining so justified OCR lines never lose 1-letter words mid-sentence.
+    if (chunkNoise && !(score >= 0.75 && OCR_INLINE_TOKEN_RE.test(text))) continue;
     const vertical = isVerticalPoly({ ...it, x0: nx0, y0: ny0, x1: nx1, y1: ny1 });
     // Encoding 4: keep vertical CJK OCR boxes; strictly drop vertical Latin margin stamps.
-    if (vertical && !isCjkVerticalText(text)) continue;
+    if (vertical && (chunkNoise || !isCjkVerticalText(text))) continue;
     const dark = (!vertical && isDarkFn) ? !!isDarkFn({ x: nx0, y: ny0, w: nx1 - nx0, h: ny1 - ny0 }) : false;
-    parsed.push({ text, nx0, ny0, nx1, ny1, dark, vertical, pts: getPolyPoints(it.poly) });
+    if (dark && chunkNoise) continue;
+    parsed.push({ text, nx0, ny0, nx1, ny1, dark, vertical, chunkNoise, pts: getPolyPoints(it.poly) });
   }
 
   if (!parsed.length) return [];
@@ -2978,19 +2988,124 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
     }
   }
 
-  const lines = [...darkLines];
   for (const r of rows) {
     r.chunks.sort((a, b) => (a.x0 - b.x0) || (a.x1 - b.x1) || a.text.localeCompare(b.text));
-    const groups = [[r.chunks[0]]];
+    r.candGaps = [];
     for (let i = 1; i < r.chunks.length; i++) {
+      const prev = r.chunks[i - 1];
       const cur = r.chunks[i];
-      const grp = groups.at(-1);
-      const prev = grp.at(-1);
       const refH = Math.max(prev.h, cur.h);
       const gap = cur.x0 - prev.x1;
-      const maxChunkGap = Math.max(refH * 1.08, 8);
-      if (gap >= -refH * 0.35 && gap <= maxChunkGap) grp.push(cur);
-      else groups.push([cur]);
+      if (gap > Math.max(refH * 1.08, 8)) {
+        r.candGaps.push({ idx: i, x0: prev.x1, x1: cur.x0, w: gap });
+      }
+    }
+  }
+
+  const hasAlignedOcrGutter = (ri, r, gapX0, gapX1, refH) => {
+    const minOv = Math.max(refH * 0.4, 4);
+    let aligned = 0;
+    let bandMinY = r.cy;
+    let bandMaxY = r.cy;
+    let chanX0 = gapX0;
+    let chanX1 = gapX1;
+    for (let oj = 0; oj < rows.length; oj++) {
+      if (oj === ri) continue;
+      const other = rows[oj];
+      if (!other.candGaps.length) continue;
+      const maxH = Math.max(r.medH, other.medH);
+      const minH = Math.min(r.medH, other.medH);
+      if (Math.abs(other.cy - r.cy) > maxH * 7) continue;
+      if (maxH / Math.max(1, minH) > 1.35) continue;
+      const match = other.candGaps.find((og) => Math.min(gapX1, og.x1) - Math.max(gapX0, og.x0) >= minOv);
+      if (match) {
+        aligned++;
+        if (other.cy < bandMinY) bandMinY = other.cy;
+        if (other.cy > bandMaxY) bandMaxY = other.cy;
+        chanX0 = Math.max(chanX0, match.x0);
+        chanX1 = Math.min(chanX1, match.x1);
+      }
+    }
+    if (aligned < 1) return false;
+    const cutX = chanX1 > chanX0 ? (chanX0 + chanX1) / 2 : (gapX0 + gapX1) / 2;
+    for (let oj = 0; oj < rows.length; oj++) {
+      if (oj === ri) continue;
+      const other = rows[oj];
+      if (other.cy <= bandMinY + 1 || other.cy >= bandMaxY - 1) continue;
+      const maxH = Math.max(r.medH, other.medH);
+      const minH = Math.min(r.medH, other.medH);
+      if (maxH / Math.max(1, minH) > 1.35) continue;
+      for (const ch of other.chunks) {
+        if (ch.x0 < cutX - 0.5 && ch.x1 > cutX + 0.5) return false;
+      }
+    }
+    return true;
+  };
+
+  const hasAlignedCrossingSpan = (ri, r, gapX0, gapX1, spanX0, spanX1, refH) => {
+    for (let oj = 0; oj < rows.length; oj++) {
+      if (oj === ri) continue;
+      const other = rows[oj];
+      const maxH = Math.max(r.medH, other.medH);
+      const minH = Math.min(r.medH, other.medH);
+      if (Math.abs(other.cy - r.cy) > maxH * 4.2) continue;
+      if (maxH / Math.max(1, minH) > 1.35) continue;
+      const tol = Math.max(12, maxH * 1.8);
+      for (const ch of other.chunks) {
+        if (ch.x0 < gapX0 - 1 && ch.x1 > gapX1 + 1) {
+          if (Math.abs(ch.x0 - spanX0) <= tol && Math.abs(ch.x1 - spanX1) <= tol) {
+            if (other.cy < r.cy && /[?:]\s*$/.test(ch.text) && (gapX1 - gapX0) > refH * 1.6) continue;
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  const lines = [...darkLines];
+  for (let ri = 0; ri < rows.length; ri++) {
+    const r = rows[ri];
+    // Partition into coarse runs bounded by hardGap so justified-column span bounds stay column-local.
+    const runs = [[r.chunks[0]]];
+    for (let i = 1; i < r.chunks.length; i++) {
+      const prev = r.chunks[i - 1];
+      const cur = r.chunks[i];
+      const refH = Math.max(prev.h, cur.h);
+      const gap = cur.x0 - prev.x1;
+      const hardGap = Math.max(refH * 2.35, 24);
+      if (gap >= -refH * 0.35 && gap <= hardGap) runs.at(-1).push(cur);
+      else runs.push([cur]);
+    }
+    const groups = [];
+    for (const run of runs) {
+      const spanX0 = run[0].x0;
+      const spanX1 = Math.max(...run.map((c) => c.x1));
+      const runGroups = [[run[0]]];
+      for (let i = 1; i < run.length; i++) {
+        const cur = run[i];
+        const grp = runGroups.at(-1);
+        const prev = grp.at(-1);
+        const refH = Math.max(prev.h, cur.h);
+        const gap = cur.x0 - prev.x1;
+        const safeGap = Math.max(refH * 1.08, 8);
+        let join = gap >= -refH * 0.35 && gap <= safeGap;
+        if (
+          !join &&
+          gap > safeGap &&
+          !OCR_CHOICE_START_RE.test(cur.text) &&
+          !hasAlignedOcrGutter(ri, r, prev.x1, cur.x0, refH)
+        ) {
+          const crossingOk = hasAlignedCrossingSpan(ri, r, prev.x1, cur.x0, spanX0, spanX1, refH);
+          const startsLower = /^\p{Ll}/u.test(cur.text);
+          const shortWord = !/\s/.test(cur.text) && cur.text.length <= 4 && /^\p{L}/u.test(cur.text);
+          const contOk = gap <= Math.max(refH * 1.55, 14) && !SENTENCE_END_RE.test(prev.text) && (startsLower || shortWord);
+          if (crossingOk || contOk) join = true;
+        }
+        if (join) grp.push(cur);
+        else runGroups.push([cur]);
+      }
+      groups.push(...runGroups);
     }
     for (const grp of groups) {
       let line;
@@ -3011,6 +3126,7 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
         const standalone = isShortHeading(text) && (w < pageW * 0.48 || h >= 22);
         line = { text, x0, y0, x1, y1, h, by: midY, dark: false, standalone };
       }
+      if (isNoiseText(line.text)) continue;
       if (isEdgeScannerUrlLine(line, pageH, 1, 18)) continue;
       lines.push(line);
     }

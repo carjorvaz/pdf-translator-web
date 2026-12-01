@@ -1438,8 +1438,8 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.18 Phase 8B: Real-book OCR clustering, scanner-URL & wide dark brushstroke regressions (12 pts)
-  cases.push(await runCase('layout.realbook-ocr-regressions', 'Real-book OCR regressions (tight-leading 10-line para, h=14pt edge scanner URL & wide dark brushstroke prose)', 12, (() => {
+  // 1.18 Phase 8B+: Real-book OCR clustering, scanner-URL, dark brushstroke & narrow-justified 1-letter word regressions (12 pts)
+  cases.push(await runCase('layout.realbook-ocr-regressions', 'Real-book OCR regressions (tight-leading para, h=14pt scanner URL, wide dark brushstroke & narrow-justified 1-letter OCR)', 12, (() => {
     const ocr8 = makePhase8RealBookOcrFixtures();
     const maxPairOverlap = (blocks) => {
       let worst = 0;
@@ -1451,7 +1451,7 @@ async function evalLayout() {
       return worst;
     };
     return [
-      ['tightly-leaded 10-line OCR paragraph (h=18pt, pitch=15pt, 3pt overlap) clusters into 1 dehyphenated block while keeping a)/b)/c) rows separate', 4, () => {
+      ['tightly-leaded 10-line OCR paragraph (h=18pt, pitch=15pt, 3pt overlap) clusters into 1 dehyphenated block while keeping a)/b)/c) rows separate', 3, () => {
         const fx = ocr8.tightLeadingOcr;
         const blocks = groupOcrItems(fx.items, fx.canvasW, fx.canvasH, fx.pageW, fx.pageH);
         const bad = [];
@@ -1479,7 +1479,7 @@ async function evalLayout() {
         if (ov > 0.5) bad.push(`maxOverlap=${ov.toFixed(1)}`);
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['OCR extreme-edge (h=14pt, cy=0.989*H) scanner-URL footer is dropped without dropping body prose or mid-page URLs', 4, () => {
+      ['OCR extreme-edge (h=14pt, cy=0.989*H) scanner-URL footer is dropped without dropping body prose or mid-page URLs', 3, () => {
         const fxBody = ocr8.ocrScannerUrlWithBody;
         const fxEdge = ocr8.ocrScannerUrlEdgeOnly;
         const bBody = groupOcrItems(fxBody.items, fxBody.canvasW, fxBody.canvasH, fxBody.pageW, fxBody.pageH);
@@ -1491,7 +1491,7 @@ async function evalLayout() {
         if (bEdge.length !== 0) bad.push(`edge-only scanner URLs leaked ${bEdge.length} block(s)`);
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['wide (w > 0.45*pageW) 4-line stacked dark brushstroke OCR callout clusters into 1 dark prose block while narrow POSITION BASSE stays label', 4, () => {
+      ['wide (w > 0.45*pageW) 4-line stacked dark brushstroke OCR callout clusters into 1 dark prose block while narrow POSITION BASSE stays label', 3, () => {
         const fx = ocr8.wideDarkBrushstroke;
         const blocks = groupOcrItems(fx.items, fx.canvasW, fx.canvasH, fx.pageW, fx.pageH, fx.isDarkFn);
         const bad = [];
@@ -1514,6 +1514,78 @@ async function evalLayout() {
         if (!body || body.kind !== 'prose') bad.push('white-paper body prose missing or wrong kind');
         const ov = maxPairOverlap(blocks);
         if (ov > 0.5) bad.push(`maxOverlap=${ov.toFixed(1)}`);
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['narrow-justified OCR with 1-letter word (1.15x–1.45x refH gap) merges intact while dropping standalone 1-letter ornament & page number', 3, () => {
+        const canvasW = 900, canvasH = 1274, pageW = 595, pageH = 842;
+        const toCx = (pt) => pt * (canvasW / pageW);
+        const toCy = (pt) => pt * (canvasH / pageH);
+        const bad = [];
+
+        const casesSpec = [
+          {
+            name: 'fr-narrow',
+            ornament: 'C',
+            pageNum: '440',
+            expectedLine: 'Tenez-vous à la',
+            expectedTextRe: /Tenez-vous à la barre\./,
+            orphanWord: 'la',
+            raw: [
+              { text: 'C', score: 0.99, x0: toCx(87), y0: toCy(70), x1: toCx(113), y1: toCy(104) },
+              { text: 'Tenez-vous', score: 0.99, x0: toCx(87), y0: toCy(140), x1: toCx(190), y1: toCy(155) },
+              { text: 'à', score: 0.98, x0: toCx(209.5), y0: toCy(140.25), x1: toCx(223.5), y1: toCy(154.75) },
+              { text: 'la', score: 0.98, x0: toCx(241), y0: toCy(140.25), x1: toCx(257), y1: toCy(154.75) },
+              { text: 'barre.', score: 0.99, x0: toCx(87), y0: toCy(158), x1: toCx(132), y1: toCy(173) },
+              { text: 'Gardez toujours les coudes', score: 0.98, x0: toCx(87), y0: toCy(176), x1: toCx(257), y1: toCy(191) },
+              { text: 'alignés sous vos épaules.', score: 0.98, x0: toCx(87), y0: toCy(194), x1: toCx(257), y1: toCy(209) },
+              { text: '440', score: 0.99, x0: toCx(87), y0: toCy(790), x1: toCx(114), y1: toCy(804) },
+            ],
+          },
+          {
+            name: 'en-narrow',
+            ornament: 'M',
+            pageNum: '128',
+            expectedLine: 'Hold-tight a bar',
+            expectedTextRe: /Hold-tight a bar firmly\./,
+            orphanWord: 'bar',
+            raw: [
+              { text: 'M', score: 0.99, x0: toCx(87), y0: toCy(70), x1: toCx(113), y1: toCy(104) },
+              { text: 'Hold-tight', score: 0.99, x0: toCx(87), y0: toCy(140), x1: toCx(182), y1: toCy(155) },
+              { text: 'a', score: 0.98, x0: toCx(203), y0: toCy(140.25), x1: toCx(216), y1: toCy(154.75) },
+              { text: 'bar', score: 0.98, x0: toCx(234), y0: toCy(140.25), x1: toCx(257), y1: toCy(154.75) },
+              { text: 'firmly.', score: 0.99, x0: toCx(87), y0: toCy(158), x1: toCx(136), y1: toCy(173) },
+              { text: 'Keep your elbows aligned', score: 0.98, x0: toCx(87), y0: toCy(176), x1: toCx(257), y1: toCy(191) },
+              { text: 'directly below shoulders.', score: 0.98, x0: toCx(87), y0: toCy(194), x1: toCx(257), y1: toCy(209) },
+              { text: '128', score: 0.99, x0: toCx(87), y0: toCy(790), x1: toCx(114), y1: toCy(804) },
+            ],
+          },
+        ];
+
+        for (const sc of casesSpec) {
+          const blocks = groupOcrItems(sc.raw, canvasW, canvasH, pageW, pageH);
+          const first = blocks.find((b) => b.text.includes(sc.expectedLine));
+          if (!first) {
+            bad.push(`${sc.name}: missing joined line "${sc.expectedLine}" (got ${JSON.stringify(blocks.map((b) => b.text.slice(0, 28)))})`);
+          } else {
+            if (!sc.expectedTextRe.test(first.text)) {
+              bad.push(`${sc.name}: sentence broken "${first.text.slice(0, 48)}"`);
+            }
+            if (first.lines.length !== 2 || !(first.lines[0].w >= 165)) {
+              bad.push(`${sc.name}: line1 not merged across 170pt col (lines=${first.lines.length}, w0=${first.lines[0]?.w})`);
+            }
+          }
+          if (blocks.some((b) => b.text.trim() === sc.orphanWord || b.text.trim().length <= 2)) {
+            bad.push(`${sc.name}: orphan trailing short-word block emitted`);
+          }
+          if (blocks.some((b) => b.text.trim() === sc.ornament)) {
+            bad.push(`${sc.name}: standalone ornament "${sc.ornament}" leaked`);
+          }
+          if (blocks.some((b) => b.text.includes(sc.pageNum))) {
+            bad.push(`${sc.name}: page number "${sc.pageNum}" leaked`);
+          }
+          const ov = maxPairOverlap(blocks);
+          if (ov > 0.5) bad.push(`${sc.name}: maxOverlap=${ov.toFixed(1)}`);
+        }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
     ];
@@ -1669,9 +1741,9 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.5 Inverted polarity, split banner seam & edge-of-image safety (13 pts)
-  cases.push(await runCase('color.inverted-polarity-and-split-banner', 'Inverted mid-gray polarity, split banner & image-edge bounds', 13, [
-    ['preserves white-on-mid-gray inverted label polarity with >= 3.4 contrast', 5, () => {
+  // 2.5 Inverted polarity, bidirectional split banner seams & edge-of-image safety (13 pts)
+  cases.push(await runCase('color.inverted-polarity-and-split-banner', 'Inverted mid-gray polarity, bidirectional split banners & image-edge bounds', 13, [
+    ['preserves white-on-mid-gray inverted label polarity with >= 3.4 contrast', 3, () => {
       const img = makeSolidRgba(120, 60, [152, 155, 157]);
       paintStripes(img, 120, 60, { x: 16, y: 20, w: 88, h: 20 }, [248, 249, 248], 4, 1);
       const r = sampleBlockColors(img, 120, 60, { x: 12, y: 16, w: 96, h: 28 }, {
@@ -1682,7 +1754,7 @@ async function evalColor() {
       const ok = r.inverted && r.fg[0] > 240 && r.bg[0] < 150 && cr >= 3.4;
       return { pass: ok, detail: ok ? '' : `inv=${r.inverted} bg=${r.bg} fg=${r.fg} cr=${cr.toFixed(2)}` };
     }],
-    ['detects split top-banner / bottom-paper seam ratio and colors accurately', 5, () => {
+    ['detects split top-banner / bottom-paper seam ratio and colors accurately', 4, () => {
       const img = makeSolidRgba(160, 70, [255, 255, 255]);
       paintRect(img, 160, 70, { x: 0, y: 0, w: 160, h: 28 }, [156, 159, 161]);
       const r = sampleBlockColors(img, 160, 70, { x: 40, y: 18, w: 80, h: 30 }, {
@@ -1695,7 +1767,54 @@ async function evalColor() {
         channelMaxDiff(r.splitBg.bottom, [255, 255, 255]) <= 8;
       return { pass: ok, detail: ok ? '' : `splitBg=${JSON.stringify(r.splitBg)}` };
     }],
-    ['handles box touching all image edges (0 ring pixels) without NaN or low contrast', 3, () => {
+    ['detects top-text split banner with 1-px AA bottom overhang (textRegion=top/bottom, contrast >= 3.4) & rejects smooth gradients', 4, () => {
+      const bad = [];
+      const topCases = [
+        { name: 'aa-196', topRgb: [158, 158, 158], aaRgb: [196, 196, 196], botRgb: [252, 252, 252] },
+        { name: 'aa-mid', topRgb: [154, 154, 154], aaRgb: [203, 203, 203], botRgb: [252, 252, 252] },
+      ];
+      for (const tc of topCases) {
+        const img = makeSolidRgba(180, 36, tc.botRgb);
+        paintRect(img, 180, 36, { x: 0, y: 0, w: 180, h: 28 }, tc.topRgb);
+        paintRect(img, 180, 36, { x: 0, y: 28, w: 180, h: 1 }, tc.aaRgb);
+        paintStripes(img, 180, 36, { x: 36, y: 4, w: 108, h: 20 }, [250, 250, 250], 4, 1);
+        const r = sampleBlockColors(img, 180, 36, { x: 30, y: 0, w: 120, h: 36 }, {
+          preferSides: true,
+          lineBoxesPx: [{ x: 32, y: 2, w: 116, h: 32 }],
+        });
+        if (!r.splitBg) {
+          bad.push(`${tc.name}: splitBg=null`);
+          continue;
+        }
+        const cr = contrastRatio(r.splitBg.top, r.fg);
+        if (r.splitBg.textRegion !== 'top') bad.push(`${tc.name}: textRegion=${r.splitBg.textRegion}`);
+        if (!(r.splitBg.seamRatio >= 0.72 && r.splitBg.seamRatio <= 0.86)) bad.push(`${tc.name}: seamRatio=${r.splitBg.seamRatio}`);
+        if (!r.splitBg.bottom.every((v) => v >= 235)) bad.push(`${tc.name}: bottom=${JSON.stringify(r.splitBg.bottom)}`);
+        if (cr < 3.4 || r.fg[0] <= 220) bad.push(`${tc.name}: fg=${JSON.stringify(r.fg)} top=${JSON.stringify(r.splitBg.top)} cr=${cr.toFixed(2)}`);
+      }
+      // Verify bottom-text split banner yields textRegion === 'bottom'
+      const botImg = makeSolidRgba(160, 70, [255, 255, 255]);
+      paintRect(botImg, 160, 70, { x: 0, y: 0, w: 160, h: 28 }, [156, 159, 161]);
+      const botR = sampleBlockColors(botImg, 160, 70, { x: 40, y: 18, w: 80, h: 30 }, {
+        preferSides: true,
+        lineBoxesPx: [{ x: 42, y: 20, w: 76, h: 26 }],
+      });
+      if (!botR.splitBg || botR.splitBg.textRegion !== 'bottom') {
+        bad.push(`bottom-text textRegion=${botR.splitBg?.textRegion}`);
+      }
+      // Guardrail: smooth multi-row gradient must NOT falsely trigger splitBg
+      const gradImg = makeSolidRgba(180, 36, [0, 0, 0]);
+      paintVerticalGradient(gradImg, 180, 36, [120, 120, 120], [250, 250, 250]);
+      const gradR = sampleBlockColors(gradImg, 180, 36, { x: 30, y: 0, w: 120, h: 36 }, {
+        preferSides: true,
+        lineBoxesPx: [{ x: 32, y: 2, w: 116, h: 32 }],
+      });
+      if (gradR.splitBg) {
+        bad.push(`smooth gradient falsely produced splitBg=${JSON.stringify(gradR.splitBg)}`);
+      }
+      return { pass: bad.length === 0, detail: bad.join('; ') };
+    }],
+    ['handles box touching all image edges (0 ring pixels) without NaN or low contrast', 2, () => {
       const img = makeSolidRgba(40, 20, [235, 232, 226]);
       const r = sampleBlockColors(img, 40, 20, { x: 0, y: 0, w: 40, h: 20 });
       const validRgb = (c) => Array.isArray(c) && c.length === 3 && c.every((v) => Number.isFinite(v) && v >= 0 && v <= 255);
