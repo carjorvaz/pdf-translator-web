@@ -14,7 +14,7 @@ Your PDF files never leave your browser.
 - **Reader-First UX & Native Book Typography**:
   - In-place overlay matching original font size, real inter-line pitch, sampled background (gutter shadows, split banners, textured dark brushstroke bars) & ink color (WCAG >= 4.5:1), stroke weight, alignment (`left`/`center`/`right`/`justify` with hyphenation), first-line indent, RTL (`dir="rtl"`), vertical CJK (`writing-mode: vertical-rl`), marginalia, two-up spreads, overlap-free box packing, and font family (`Auto` / `Book Serif` / `Clean Sans`).
   - **Math & Code Preservation**: Default-on preservation (`Preserve math equations & code blocks`) keeps display equations and monospace code listings intact at zero translation token cost.
-  - **Non-blocking page navigation**, content-addressed SHA-256 cache reuse across renamed files and repeated headers/labels, quiet background `page+1` prefetch, **Zoom controls** (`Fit width`, `Fit page`, `75%–200%`), **Side-by-side** view (`S`), **Hold `Space`** to peek at original, block popover (Original + Translation / inline edit & hide/restore persisted in IndexedDB and respected on export / Copy / Re-translate), slide-over Settings/Glossary/Batch drawer, keyboard shortcuts (`?`), and PDF outline sidebar.
+  - **Non-blocking page navigation**, content-addressed SHA-256 cache reuse across renamed files and repeated headers/labels, **per-document reading session resume** (restoring last page, zoom mode, and side-by-side view automatically on re-open), fast accent-insensitive **local search (`⌘/Ctrl+F`)** across cached translated and original pages with highlighted jump-to-block pulse, quiet background `page+1` prefetch, **Zoom controls** (`Fit width`, `Fit page`, `75%–200%`), **Side-by-side** view (`S`), **Hold `Space`** to peek at original, block popover (Original + Translation / inline edit & hide/restore persisted in IndexedDB and respected on export / Copy / Re-translate), slide-over Settings/Glossary/Batch drawer, keyboard shortcuts (`?`), and PDF outline sidebar.
   - Per-document optional **Glossary** (`source = target` lines, NFD accent-insensitive matching) with one-click **Suggest terms** auto-glossary mining for recurring labels/headings, instant 0 ms fast-path for short labels, and conditional terminology injection for prose.
 - **Lossless Non-Destructive PDF Export**:
   - Draws background-sampled vector plates and translated text directly onto the original PDF via vendored `pdf-lib` (`PDFDocument.load`), preserving native page sizes, math/code regions, and original compressed scan images with near-zero size overhead (~0.6 s for a 500-page book).
@@ -42,11 +42,11 @@ Open `http://127.0.0.1:8765` and drop or select any local PDF.
 
 | File | Responsibility |
 |---|---|
-| `index.html`, `style.css`, `app.js` | Reader chrome, `state.js` lifecycle, `v6` layout cache, IndexedDB restore, RTL/`vertical-rl` overlays, `#chkPreserveTech`, `#exportFontFile`, popover inline edit/hide & restore, auto-glossary suggestions, peek/side-by-side/batch/outline |
-| `layout.js` | Pure native-PDF-point extraction: digital `pdf.js` grouping, invisible `3 Tr` OCR-layer detection, OCR clustering, overlap resolution, arXiv math/code preservation, vertical CJK/marginalia/two-up spreads, de-hyphenation, rotated/noise guards |
+| `index.html`, `style.css`, `app.js` | Reader chrome, `state.js` lifecycle, `v8` layout cache, IndexedDB session resume & restore, `⌘/Ctrl+F` local search modal, RTL/`vertical-rl` overlays, `#chkPreserveTech`, `#exportFontFile`, popover inline edit/hide & restore, auto-glossary suggestions, peek/side-by-side/batch/outline |
+| `layout.js` | Pure native-PDF-point extraction: digital `pdf.js` grouping, invisible `3 Tr` OCR-layer detection, OCR clustering, narrow-column zero-gap paragraph & semicolon-bullet splitting, overlap resolution, arXiv math/code preservation, vertical CJK/marginalia/two-up spreads, de-hyphenation, rotated/noise guards |
 | `background.js` | Pure perimeter-ring median/inlier background sampler, adaptive scan `preprocessForOcr`, gutter-shadow & dark brushstroke interior recovery, WCAG contrast ink picker |
 | `prompt.js` | Language catalog (incl. RTL/non-Latin), API presets, NFD glossary matcher & recurring-term miner, prompt & batch protocol builder, refusal/meta sanitizer |
-| `state.js` | Content-addressed SHA-256 `computeDocId`, bounded LRU page cache, pure immutable reader state machine, guards & per-block edit/hide overrides |
+| `state.js` | Content-addressed SHA-256 `computeDocId`, bounded LRU page cache, pure immutable reader state machine, guards, per-block edit/hide overrides, session resume helpers & NFD local search |
 | `truetype.js` | Zero-dependency pure-JS Type0/CIDFontType2 TrueType subsetter for selectable non-Latin vector PDF export |
 | `ocr.js` | Prioritized/cancellable serial OCR queue, `predict()` param sanitizer, and lazy PP-OCRv6 wrapper (`@paddleocr/paddleocr-js@0.4.2`, `ortOptions.backend = 'auto'`) |
 | `translator.js`, `workers/translate.worker.js` | Bounded concurrent worker pool, `preserve`/`hidden` 0-token skip, and two-provider client (WebGPU worker + OpenAI-compatible `fetch`) |
@@ -58,17 +58,17 @@ Heavy ML runtimes (`@huggingface/transformers@4.3.2` and `@paddleocr/paddleocr-j
 
 ## Tests
 
-Pure core invariants (`layout`, `background`, `prompt`, `state`, `truetype`, `export`, `ocr`, `translator`) and bounded DST (**28** Node tests), seeded Deterministic Simulation Testing (`eval/dst.mjs`, 1400 runs), the deterministic 0–1000 reward scoreboard (`eval/scoreboard.mjs`), and the **19-subtest** headless browser E2E harness (enforcing the exact `_headers` CSP across digital, PP-OCRv6 scan, RTL, arXiv LaTeX/tables/math/code, vertical CJK, selectable vector `.ttf` export, exported-PDF roundtrip parity & label fit safety, inline edit/hide persistence, `>30p` auto-glossary suggestions, and UI/UX visual ergonomics invariants) run with Node's built-in test runner and zero npm dependencies:
+Pure core invariants (`layout`, `background`, `prompt`, `state`, `truetype`, `export`, `ocr`, `translator`) and bounded DST (**34** Node tests), seeded Deterministic Simulation Testing (`eval/dst.mjs`, 1400 runs), the deterministic 0–1000 reward scoreboard (`eval/scoreboard.mjs`), and the **20-subtest** headless browser E2E harness (enforcing the exact `_headers` CSP across digital, PP-OCRv6 scan, RTL, arXiv LaTeX/tables/math/code, vertical CJK, selectable vector `.ttf` export, exported-PDF roundtrip parity & label fit safety, inline edit/hide persistence, `>30p` auto-glossary suggestions, UI/UX visual ergonomics invariants, and per-doc session resume & `⌘/Ctrl+F` local search) run with Node's built-in test runner and zero npm dependencies:
 
 ```bash
-# Fast pure unit + bounded DST tests (28 tests, ~1-2 s, offline)
+# Fast pure unit + bounded DST tests (34 tests, ~1-2 s, offline)
 node --test test/core.test.mjs test/dst.test.mjs
 
 # Deterministic 0-1000 reward scoreboard & 7-suite seeded DST (1400 runs)
 node eval/scoreboard.mjs
 node eval/dst.mjs --seeds 200
 
-# 19-subtest headless Brave/Chromium E2E invariants under exact _headers CSP
+# 20-subtest headless Brave/Chromium E2E invariants under exact _headers CSP
 node test/e2e.mjs
 
 # Full suite

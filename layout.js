@@ -4,6 +4,12 @@
 const URL_ONLY_RE = /^(?:https?:\/\/|www\.)\S+$/i;
 const URL_ANY_RE = /(?:https?:\/\/|www\.)\S+/i;
 const SENTENCE_END_RE = /[.!?»"')\]…]$/;
+const ZERO_GAP_SENT_END_RE = /(?:[.!?…。！？][»"'”’」』)\]]*|[»"'”’」』])$/;
+const ZERO_GAP_SEMI_END_RE = /;$/;
+const HARD_ABBREV_END_RE = /(?:\b(?:M|Mme|Mlle|Dr|Pr|Mr|Mrs|Ms|St)\.$|\b(?:cf|vs|e\.g|i\.e)\.$)/;
+const SOFT_ABBREV_END_RE = /\b(?:M|Mme|Mlle|Dr|Pr|Mr|Mrs|Ms|St|Jr|Sr|Fig|Tab|Eq|Ref|Ch|Vol|No|Nr|cf|vs|etc|al|e\.g|i\.e|p|pp)\.$/i;
+const NEW_PARA_START_RE = /^(?:[\p{Lu}\p{Nd}«"“‘'(•▪▸\-–—]|[a-z]{1,2}[.)]\s)/u;
+const CJK_START_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 
 const CJK_SINGLE_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]$/u;
 const CJK_LETTER_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
@@ -1104,6 +1110,125 @@ function hasSameRowHorizontalSibling(line, allLines) {
   return false;
 }
 
+function estimatePeerColumnRight(ordered, first, cur, refH, lineHasRowSibling, isSemicolon) {
+  if (lineHasRowSibling.get(first) || lineHasRowSibling.get(cur)) return null;
+  const firstLeft = first.dropCapLeft ?? first.x0;
+  const peers = [];
+  for (const o of ordered) {
+    if (o === first || o === cur) continue;
+    if (o.standalone || o.tableId != null) continue;
+    if ((o.techKind || null) !== (first.techKind || null)) continue;
+    if (Boolean(o.dark) !== Boolean(first.dark)) continue;
+    if (lineHasRowSibling.get(o)) continue;
+    const hMax = Math.max(o.h, refH);
+    const hMin = Math.min(o.h, refH);
+    if (hMax / Math.max(1, hMin) > 1.25) continue;
+    const oLeft = o.dropCapLeft ?? o.x0;
+    // Allow list/bullet indent up to ~2.2em right of surrounding body prose.
+    if (oLeft < firstLeft - refH * 2.2 || oLeft > firstLeft + refH * 1.2) continue;
+    if (Math.abs(o.by - first.by) > refH * 12) continue;
+    peers.push(o);
+  }
+  if (!peers.length) return null;
+
+  const widePeers = peers.filter((o) => o.x1 > first.x1 + refH * 1.2);
+  if (!widePeers.length) return null;
+
+  const wideXs = widePeers.map((o) => o.x1).sort((a, b) => a - b);
+  const colRight = wideXs[Math.min(wideXs.length - 1, Math.floor(wideXs.length * 0.85))];
+
+  // Anti-figure-contour guard: if nearby lines align tightly to first.x1 while stopping well short
+  // of colRight (and no nearby narrow line breaks past first.x1), first sits beside a figure edge.
+  let alignedToFirst = Math.abs(cur.x1 - first.x1) <= refH * 0.75 ? 1 : 0;
+  let narrowExceedsFirst = false;
+  for (const o of peers) {
+    if (colRight - o.x1 <= refH * 2.5) continue;
+    if (Math.abs(o.x1 - first.x1) <= refH * 0.75) alignedToFirst++;
+    if (Math.abs(o.by - first.by) <= refH * 6 && o.x1 > first.x1 + refH * 0.9) narrowExceedsFirst = true;
+  }
+  if (alignedToFirst >= 2 && !narrowExceedsFirst) return null;
+
+  const hasAbove = widePeers.some((o) => o.by < first.by && (first.by - o.by) <= refH * 8 && o.x1 >= colRight - refH * 2.0);
+  const hasBelow = widePeers.some((o) => o.by > cur.by && (o.by - cur.by) <= refH * 8 && o.x1 >= colRight - refH * 2.0);
+  const consistentWide = widePeers.filter((o) => Math.abs(o.x1 - colRight) <= refH * 1.5).length;
+
+  if ((hasAbove && hasBelow) || consistentWide >= 2 || (isSemicolon && (hasAbove || hasBelow) && alignedToFirst === 0)) {
+    return colRight;
+  }
+  return null;
+}
+
+// Typesetting-proof zero-gap paragraph & bullet-list separation ("Next-Word-Fits" invariant):
+// if prev ends with terminal punctuation/semicolon and cur's first word clearly would have fit
+// before the column's established right edge, the typesetter deliberately ended the paragraph/item.
+function shouldBreakZeroGapParagraph({ b, last, cur, bx0, bx1, refH, source, regionW, centered, ordered, lineHasRowSibling }) {
+  const prevText = last.text.trim();
+  const curText = cur.text.trim();
+  if (!prevText || !curText) return false;
+
+  const isSemicolon = ZERO_GAP_SEMI_END_RE.test(prevText);
+  const isSentenceEnd = !isSemicolon && ZERO_GAP_SENT_END_RE.test(prevText);
+  if (!isSemicolon && !isSentenceEnd) return false;
+
+  // Never split centered headings/callouts or centered closing lines.
+  if (centered) return false;
+  if (b.lines.length >= 2 && inferAlign(b.lines, regionW) === 'center') return false;
+  if (inferAlign([...b.lines, cur], regionW) === 'center') return false;
+  if (
+    b.lines.length >= 2 &&
+    (last.x0 - bx0) > refH * 0.8 &&
+    Math.abs((last.x0 + last.x1) / 2 - (bx0 + bx1) / 2) < Math.max(16, refH * 1.8)
+  ) {
+    return false;
+  }
+
+  // Never split mid-sentence on common abbreviations.
+  if (HARD_ABBREV_END_RE.test(prevText)) return false;
+  if (SOFT_ABBREV_END_RE.test(prevText) && /^[\p{Ll}\p{Nd}(]/u.test(curText)) return false;
+
+  const minColRatio = source === 'ocr' ? 7.8 : 10;
+  const firstLeft = b.lines[0].dropCapLeft ?? b.lines[0].x0;
+  let colRight = 0;
+  let colW = 0;
+
+  if (b.lines.length >= 2) {
+    // If last already reaches b's own right edge, do not inflate colRight across a figure-contour widening.
+    if (last.x1 >= bx1 - refH * 0.5) return false;
+    colRight = cur.x1 <= bx1 + refH * 1.0 ? Math.max(bx1, cur.x1) : bx1;
+    colW = colRight - bx0;
+  } else {
+    // Single-line block: require flush-left alignment with cur (guards centered titles & indented openings).
+    if (Math.abs(cur.x0 - firstLeft) > Math.max(10, refH * 0.9)) return false;
+    const peerRight = estimatePeerColumnRight(ordered, last, cur, refH, lineHasRowSibling, isSemicolon);
+    const candRight = Math.max(cur.x1, peerRight || 0);
+    if (candRight <= last.x1 + refH * 1.2) return false;
+    colRight = candRight;
+    colW = colRight - Math.min(firstLeft, cur.x0);
+  }
+
+  if (colW < refH * minColRatio) return false;
+
+  const rightGap = colRight - last.x1;
+  const minGap = isSemicolon
+    ? Math.max(refH * 1.35, colW * 0.08)
+    : Math.max(refH * 1.35, colW * 0.12);
+  if (rightGap < minGap) return false;
+
+  // Guard wrapped OCR typo periods mid-sentence: require uppercase/digit/quote/list-marker start
+  // unless rightGap is a genuinely huge short-line break (>= 2.5*refH). Semicolon bullets allow lowercase.
+  if (!isSemicolon && !NEW_PARA_START_RE.test(curText) && rightGap < refH * 2.5) return false;
+
+  const firstWord = curText.split(/\s+/)[0] || '';
+  if (!firstWord) return false;
+  const curW = Math.max(0, cur.x1 - cur.x0);
+  const charW = curW / Math.max(curText.length, 1);
+  const spaceW = Math.max(charW * 1.1, refH * 0.25);
+  const needed = CJK_START_RE.test(firstWord)
+    ? charW * 1.2
+    : firstWord.length * charW + spaceW;
+  return needed <= rightGap * 0.88;
+}
+
 function clusterHorizontalLines(lines, pageW, pageH, { source, maxGapFactor, skew = null, regionX0 = 0, regionW = pageW }) {
   if (!lines.length) return { blocks: [], rawBoxes: [], droppedObstacles: [] };
   const ordered = sortReadingOrder(lines, regionW, 0, regionX0);
@@ -1214,9 +1339,11 @@ function clusterHorizontalLines(lines, pageW, pageH, { source, maxGapFactor, ske
       // always starts a distinct block. In OCR, allow shorter lowercase closing lines to stay attached.
       const normalGap = b.gaps.length ? median(b.gaps, refH * 0.25) : refH * 0.25;
       const flushLeftCont = Math.abs(l.x0 - bx0) < refH * 1.2 && gap <= normalGap + 4;
+      const ocrLowerCont = source === 'ocr' && flushLeftCont &&
+        !SENTENCE_END_RE.test(last.text.trim()) && /^\p{Ll}/u.test(l.text.trim());
       const maxHeightRatio = source === 'pdf'
         ? 1.18
-        : ((flushLeftCont && l.h < blockMedH) ? 1.52 : 1.30);
+        : ((flushLeftCont && l.h < blockMedH) ? 1.52 : (ocrLowerCont ? 1.38 : 1.30));
       if (refH / Math.max(1, minH) > maxHeightRatio) continue;
 
       if (sameDropCap) {
@@ -1248,11 +1375,11 @@ function clusterHorizontalLines(lines, pageW, pageH, { source, maxGapFactor, ske
         if (gap > Math.max(refH * 0.68, estGap + refH * 0.22)) continue;
         if ((first.x1 - firstLeft) < regionW * 0.62 && gap > Math.max(refH * 0.50, estGap + refH * 0.18)) continue;
         if (SENTENCE_END_RE.test(first.text.trim()) && gap > Math.max(refH * 0.52, estGap + refH * 0.18)) continue;
+        if (shouldBreakZeroGapParagraph({ b, last, cur: l, bx0, bx1, refH, source, regionW, centered, ordered, lineHasRowSibling })) continue;
       }
       if (b.lines.length >= 2) {
         if (gap > Math.max(refH * 0.55, normalGap + refH * 0.42)) continue;
-        const prevShort = bW > refH * 10 && (bx1 - last.x1) > Math.max(refH * 2.5, bW * 0.16);
-        if (!centered && prevShort && SENTENCE_END_RE.test(last.text.trim())) continue;
+        if (shouldBreakZeroGapParagraph({ b, last, cur: l, bx0, bx1, refH, source, regionW, centered, ordered, lineHasRowSibling })) continue;
         const bodyLeft = first.dropCapLeft != null
           ? first.dropCapLeft
           : median(b.lines.slice(1).map((x) => x.x0), bx0);

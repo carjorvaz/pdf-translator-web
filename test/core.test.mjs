@@ -14,6 +14,9 @@ import { runConcurrentPool, cancelActive, isLocalWorkerReady, resetWorker, trans
 import {
   OCR_MODEL_CACHE_NAME, shouldReuseOcrEngine, hasCachedOcrModels, createCachedOcrFetch,
 } from '../ocr.js';
+import {
+  ALLOWED_ZOOM_MODES, resolveInitialPage, resolveInitialView, searchDocumentPages,
+} from '../state.js';
 import { exportPdf, winAnsi } from '../export.js';
 
 // Helper: identity PDF top-left viewport transform for a page of size (W, H).
@@ -1016,4 +1019,161 @@ test('warm local worker Cancel preserves ready worker while cold Cancel terminat
     if (hasPrevWorker) globalThis.Worker = prevWorker;
     else delete globalThis.Worker;
   }
+});
+
+test('narrow-column zero-gap OCR paragraphs and semicolon bullets split cleanly while wrapped lines and abbreviations stay unified', () => {
+  const canvasW = 900, canvasH = 1274, pageW = 595, pageH = 842;
+  const toCx = (pt) => pt * (canvasW / pageW);
+  const toCy = (pt) => pt * (canvasH / pageH);
+  const mkLine = (text, x0, y0, x1, h) => ({
+    text,
+    score: 0.98,
+    x0: toCx(x0),
+    y0: toCy(y0),
+    x1: toCx(x1),
+    y1: toCy(y0 + h),
+  });
+
+  // 1. Narrow column (w=166pt, refH=17pt -> w/refH=9.76 < 10) with zero extra paragraph gap:
+  // closing line leaves rightGap=32pt (< 2.5*refH=42.5pt), next line's short first word ("Les" / "Un") fits -> must split into 3 paragraphs.
+  const narrowColRaw = [
+    mkLine('Positionnez vos mains fermement', 87, 120.0, 253, 17.0),
+    mkLine('sur le bord stable du support et', 87, 139.5, 253, 17.0),
+    mkLine('au-dessus de la barre.', 87, 159.0, 221, 17.0),
+    mkLine('Les coudes restent toujours proches du', 87, 178.5, 253, 17.0),
+    mkLine('corps en fin de série.', 87, 198.0, 210, 17.0),
+    mkLine('Un rythme lent et maîtrisé améliore', 87, 217.5, 253, 17.0),
+    mkLine('nettement la posture globale.', 87, 237.0, 225, 17.0),
+  ];
+  const narrowBlocks = groupOcrItems(narrowColRaw, canvasW, canvasH, pageW, pageH);
+  assert.equal(narrowBlocks.length, 3, `expected 3 narrow-column zero-gap paragraphs, got ${narrowBlocks.length}: ${JSON.stringify(narrowBlocks.map((b) => b.text))}`);
+  assert.match(narrowBlocks[0].text, /^Positionnez.*au-dessus de la barre\.$/);
+  assert.match(narrowBlocks[1].text, /^Les coudes.*corps en fin de série\.$/);
+  assert.match(narrowBlocks[2].text, /^Un rythme.*posture globale\.$/);
+
+  // 2. Semicolon-terminated OCR bullet items (where "•" was omitted by OCR) with zero vertical gap and lowercase starts -> must split into 3 items.
+  const bulletRaw = [
+    mkLine('inspirez calmement lors de la descente', 87, 120, 297, 15.0),
+    mkLine('sans cambrer le dos ;', 87, 138, 222, 15.0),
+    mkLine('en gardant les épaules basses durant la', 87, 156, 297, 15.0),
+    mkLine('phase de poussée ;', 87, 174, 212, 15.0),
+    mkLine('puis revenez lentement en position haute', 87, 192, 297, 15.0),
+    mkLine('sans bloquer les articulations.', 87, 210, 245, 15.0),
+  ];
+  const bulletBlocks = groupOcrItems(bulletRaw, canvasW, canvasH, pageW, pageH);
+  assert.equal(bulletBlocks.length, 3, `expected 3 separate semicolon bullet items, got ${bulletBlocks.length}: ${JSON.stringify(bulletBlocks.map((b) => b.text))}`);
+  assert.match(bulletBlocks[0].text, /sans cambrer le dos ;$/);
+  assert.match(bulletBlocks[1].text, /^en gardant.*phase de poussée ;$/);
+  assert.match(bulletBlocks[2].text, /^puis revenez.*articulations\.$/);
+
+  // 3. Anti-false-split guard 1: wrapped mid-paragraph sentence ending in "." where next line's first word ("Progressivement") does NOT fit in rightGap -> stays 1 block.
+  const wrappedRaw = [
+    mkLine('Les exercices doivent être réalisés', 87, 120.0, 257, 16.5),
+    mkLine('avec une technique irréprochable.', 87, 139.0, 230, 16.5),
+    mkLine('Progressivement augmentez le nombre', 87, 158.0, 257, 16.5),
+    mkLine('de répétitions à chaque séance.', 87, 177.0, 224, 16.5),
+  ];
+  const wrappedBlocks = groupOcrItems(wrappedRaw, canvasW, canvasH, pageW, pageH);
+  assert.equal(wrappedBlocks.length, 1, `wrapped mid-paragraph line whose first word cannot fit must stay unified, got ${wrappedBlocks.length}: ${JSON.stringify(wrappedBlocks.map((b) => b.text))}`);
+  assert.equal(wrappedBlocks[0].lines.length, 4);
+
+  // 4. Anti-false-split guard 2: common abbreviations (p., Dr., cf., M.) followed by lowercase/number continuation stay unified even when rightGap fits next token.
+  const abbrevRaw = [
+    mkLine('Consultez les recommandations détaillées', 87, 120.0, 297, 15.0),
+    mkLine('dans le manuel pratique p.', 87, 137.5, 266, 15.0),
+    mkLine('42 selon les travaux menés par le Dr.', 87, 155.0, 266, 15.0),
+    mkLine('de la clinique sportive locale cf.', 87, 172.5, 266, 15.0),
+    mkLine('le protocole décrit par M.', 87, 190.0, 266, 15.0),
+    mkLine('et ses collègues en annexe finale.', 87, 207.5, 245, 15.0),
+  ];
+  const abbrevBlocks = groupOcrItems(abbrevRaw, canvasW, canvasH, pageW, pageH);
+  assert.equal(abbrevBlocks.length, 1, `abbreviations (p., Dr., cf., M.) followed by lowercase/number must stay unified, got ${abbrevBlocks.length}: ${JSON.stringify(abbrevBlocks.map((b) => b.text))}`);
+  assert.equal(abbrevBlocks[0].lines.length, 6);
+});
+
+test('session resume helpers (resolveInitialPage, resolveInitialView) and accent-insensitive searchDocumentPages', () => {
+  // 1. ALLOWED_ZOOM_MODES
+  assert.deepEqual([...ALLOWED_ZOOM_MODES], ['fit-width', 'fit-page', '0.75', '1', '1.25', '1.5', '2']);
+  assert.equal(Object.isFrozen(ALLOWED_ZOOM_MODES), true);
+
+  // 2. resolveInitialPage
+  assert.equal(resolveInitialPage(3, 7, 10), 3, 'explicit page wins over saved page');
+  assert.equal(resolveInitialPage('4', 7, 10), 4, 'numeric string explicit page is accepted');
+  assert.equal(resolveInitialPage(99, 7, 10), 10, 'explicit page clamps to totalPages');
+  assert.equal(resolveInitialPage(2.9, 7, 10), 2, 'fractional explicit page truncates');
+  assert.equal(resolveInitialPage(null, 6, 10), 6, 'null explicit falls back to saved page');
+  assert.equal(resolveInitialPage(undefined, 15, 10), 10, 'saved page clamps to totalPages');
+  assert.equal(resolveInitialPage('', '5', 10), 5, 'empty string explicit falls back to saved page');
+  assert.equal(resolveInitialPage(0, 6, 10), 6, 'non-positive explicit falls back to saved page');
+  assert.equal(resolveInitialPage(-3, 6, 10), 6, 'negative explicit falls back to saved page');
+  assert.equal(resolveInitialPage(NaN, 6, 10), 6, 'NaN explicit falls back to saved page');
+  assert.equal(resolveInitialPage(null, 0, 10), 1, 'non-positive saved falls back to 1');
+  assert.equal(resolveInitialPage(null, null, 10), 1, 'missing both falls back to 1');
+  assert.equal(resolveInitialPage(3, 5, 0), 1, 'invalid totalPages=0 returns 1');
+  assert.equal(resolveInitialPage(3, 5, -4), 1, 'negative totalPages returns 1');
+  assert.equal(resolveInitialPage(3, 5, NaN), 1, 'NaN totalPages returns 1');
+
+  // 3. resolveInitialView
+  for (const z of ALLOWED_ZOOM_MODES) {
+    assert.deepEqual(resolveInitialView({ zoomMode: z, sideBySide: true }), { zoomMode: z, sideBySide: true });
+  }
+  assert.deepEqual(resolveInitialView({ zoomMode: '1.25', sideBySide: false }), { zoomMode: '1.25', sideBySide: false });
+  assert.deepEqual(resolveInitialView({ zoomMode: 1.5, sideBySide: 1 }), { zoomMode: '1.5', sideBySide: true });
+  assert.deepEqual(resolveInitialView({ zoomMode: '3.0', sideBySide: true }), { zoomMode: 'fit-width', sideBySide: true });
+  assert.deepEqual(resolveInitialView({ zoomMode: 'invalid' }), { zoomMode: 'fit-width', sideBySide: false });
+  assert.deepEqual(resolveInitialView(null), { zoomMode: 'fit-width', sideBySide: false });
+  assert.deepEqual(resolveInitialView(undefined), { zoomMode: 'fit-width', sideBySide: false });
+
+  // 4. searchDocumentPages: NFD accent-insensitive match, tr-over-src priority, hidden skip, ascending page order, exact snippet slice, Map vs Array
+  const pagesMap = new Map([
+    [5, {
+      blocks: [
+        { id: 0, text: 'Gardez les épaules détendues en bas.', tr: 'Keep your shoulders relaxed at the bottom.' },
+        { id: 1, text: 'Bloc masqué sur les épaules.', tr: 'Hidden block mentioning epaule.', hidden: true },
+      ],
+    }],
+    [1, {
+      blocks: [
+        { id: 2, text: 'Texte original avec épaules alignées.', tr: 'Translated text about épaules alignment.' },
+      ],
+    }],
+    [3, {
+      blocks: [
+        {
+          id: 4,
+          text: 'Introduction très longue avant le mot clé afin de vérifier le fenêtrage du texte autour des épaules pendant la montée complète de exercice.',
+          tr: 'Very long translated sentence without the French keyword here.',
+        },
+      ],
+    }],
+  ]);
+
+  assert.deepEqual(searchDocumentPages(pagesMap, ''), []);
+  assert.deepEqual(searchDocumentPages(pagesMap, '   \t\n '), []);
+
+  const hits = searchDocumentPages(pagesMap, 'epaule', { contextChars: 24 });
+  assert.equal(hits.length, 3, `expected 3 non-hidden hits across pages 1, 3, 5, got ${hits.length}: ${JSON.stringify(hits)}`);
+  assert.deepEqual(hits.map((h) => h.page), [1, 3, 5], 'hits must be sorted ascending by page number');
+
+  // Page 1: both tr & text match -> prefers tr (1 hit only)
+  assert.equal(hits[0].blockId, 2);
+  assert.equal(hits[0].field, 'tr');
+  assert.equal(hits[0].fullText, 'Translated text about épaules alignment.');
+  assert.equal(hits[0].snippet.slice(hits[0].matchStart, hits[0].matchEnd), 'épaule');
+
+  // Page 3: tr does not match, falls back to src with windowed snippet & exact slice indices
+  assert.equal(hits[1].blockId, 4);
+  assert.equal(hits[1].field, 'src');
+  assert.equal(hits[1].snippet.slice(hits[1].matchStart, hits[1].matchEnd), 'épaule');
+  assert.ok(hits[1].snippet.startsWith('…') && hits[1].snippet.endsWith('…'), `long match should be windowed with ellipses, got ${JSON.stringify(hits[1].snippet)}`);
+
+  // Page 5: block 1 is hidden (skipped), block 0 falls back to src
+  assert.equal(hits[2].blockId, 0);
+  assert.equal(hits[2].field, 'src');
+  assert.equal(hits[2].snippet.slice(hits[2].matchStart, hits[2].matchEnd), 'épaule');
+
+  // Array input produces identical results & maxResults caps output
+  const pagesArr = [...pagesMap.entries()].map(([page, entry]) => ({ page, blocks: entry.blocks }));
+  assert.deepEqual(searchDocumentPages(pagesArr, 'ÉPAULE', { contextChars: 24 }), hits);
+  assert.equal(searchDocumentPages(pagesArr, 'epaule', { maxResults: 2 }).length, 2);
 });

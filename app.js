@@ -28,6 +28,7 @@ import {
   computeDocId, createReaderState, transition,
   canLoadDoc, canStartBatch, canStartExport, isNavCurrent, createPageCache,
   createBlockOverrides, overrideKey, applyBlockOverride, applyOverridesToBlocks, countOverrides,
+  resolveInitialPage, resolveInitialView, searchDocumentPages,
 } from './state.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.js', import.meta.url).href;
@@ -36,7 +37,7 @@ const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const ZOOM_STEPS = [0.75, 1, 1.25, 1.5, 2];
 const API_CONCURRENCY = 5;
-const LAYOUT_CACHE_REV = 'v7';
+const LAYOUT_CACHE_REV = 'v8';
 const PAGE_CACHE_MAX = 24;
 const EXPORT_FONT_IDB_KEY = '__export_ttf__';
 
@@ -80,6 +81,15 @@ let hasTranslatedPages = false;
 let customExportFont = null; // { name: string, bytes: Uint8Array } | null
 let blockOverrides = createBlockOverrides();
 let suggestingGlossary = false;
+let metaSaveChain = Promise.resolve();
+let searchIndexMap = null;
+let searchIndexPromise = null;
+let searchBuildSeq = 0;
+let searchIndexing = false;
+let searchHits = [];
+let activeSearchIdx = 0;
+let searchHitTimer = null;
+let searchHitEl = null;
 
 function sanitizeOverrides(raw) {
   const base = createBlockOverrides();
@@ -379,23 +389,36 @@ function updateChrome() {
   if (suggestBtn) {
     suggestBtn.disabled = !loaded || reader.translating || !canLoadDoc(reader) || suggestingGlossary;
   }
+  const searchBtn = $('btnSearch');
+  if (searchBtn) {
+    searchBtn.disabled = !loaded;
+    if (!loaded && !$('searchModal')?.hidden) closeSearchModal();
+  }
 }
 
-async function saveDocMetaNow(extra = {}) {
-  if (!reader.docId) return;
-  try {
-    const cur = (await getDocMeta(reader.docId)) || {};
-    await setDocMeta(reader.docId, {
-      ...cur,
-      lastPage: reader.currentPage,
-      forceOcr: cfg.forceOcr,
-      preserveTechnical: cfg.preserveTechnical,
-      fontPref: cfg.fontPref,
-      glossaryText: glossaryRaw,
-      overrides: blockOverrides,
-      ...extra,
-    });
-  } catch {}
+function saveDocMetaNow(extra = {}) {
+  const docId = reader.docId;
+  if (!docId) return Promise.resolve();
+  const snapshot = {
+    lastPage: reader.currentPage,
+    zoomMode,
+    sideBySide,
+    forceOcr: cfg.forceOcr,
+    preserveTechnical: cfg.preserveTechnical,
+    fontPref: cfg.fontPref,
+    glossaryText: glossaryRaw,
+    overrides: blockOverrides,
+    ...extra,
+  };
+  const run = async () => {
+    try {
+      const cur = (await getDocMeta(docId)) || {};
+      await setDocMeta(docId, { ...cur, ...snapshot });
+    } catch {}
+  };
+  const next = metaSaveChain.then(run, run);
+  metaSaveChain = next;
+  return next;
 }
 
 // Book-wide cache key (page-agnostic) so repeated headers/captions/labels reuse instantly across pages.
@@ -665,6 +688,259 @@ function showPopover(block, ev) {
 function hidePopover() {
   activePopoverBlock = null;
   $('popover').hidden = true;
+}
+
+function clearSearchHitHighlight() {
+  if (searchHitTimer) {
+    clearTimeout(searchHitTimer);
+    searchHitTimer = null;
+  }
+  if (searchHitEl) {
+    searchHitEl.classList.remove('search-hit');
+    searchHitEl = null;
+  }
+}
+
+function findOverlayBlockEl(blockId) {
+  const layer = $('overlay');
+  if (!layer) return null;
+  const targetId = String(blockId);
+  for (const node of layer.querySelectorAll('.blk')) {
+    if (node.dataset.blockId === targetId) return node;
+  }
+  return null;
+}
+
+function highlightBlockElement(blockId) {
+  clearSearchHitHighlight();
+  const el = findOverlayBlockEl(blockId);
+  if (!el) return false;
+  void el.offsetWidth;
+  el.classList.add('search-hit');
+  searchHitEl = el;
+  try {
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  } catch {
+    el.scrollIntoView();
+  }
+  searchHitTimer = setTimeout(() => {
+    if (searchHitEl === el) {
+      el.classList.remove('search-hit');
+      searchHitEl = null;
+    }
+    searchHitTimer = null;
+  }, 1800);
+  return true;
+}
+
+function setActiveSearchIndex(nextIdx, { scroll = true } = {}) {
+  const resultsEl = $('searchResults');
+  if (!resultsEl || !searchHits.length) return;
+  const len = searchHits.length;
+  activeSearchIdx = ((nextIdx % len) + len) % len;
+  const items = resultsEl.querySelectorAll('.search-hit-item');
+  items.forEach((btn, idx) => {
+    const isActive = idx === activeSearchIdx;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    if (isActive && scroll) {
+      try { btn.scrollIntoView({ block: 'nearest' }); } catch {}
+    }
+  });
+}
+
+function renderSearchResults() {
+  const resultsEl = $('searchResults');
+  const metaEl = $('searchMeta');
+  const inputEl = $('searchInput');
+  if (!resultsEl || !metaEl || !inputEl) return;
+
+  const rawQuery = inputEl.value || '';
+  const pageCount = searchIndexMap ? searchIndexMap.size : 0;
+  const pageWord = pageCount === 1 ? 'cached page' : 'cached pages';
+
+  if (searchIndexing && pageCount === 0) {
+    metaEl.textContent = 'Indexing cached pages…';
+    resultsEl.replaceChildren();
+    searchHits = [];
+    activeSearchIdx = 0;
+    return;
+  }
+
+  const hits = searchIndexMap ? searchDocumentPages(searchIndexMap, rawQuery) : [];
+  searchHits = hits;
+  activeSearchIdx = 0;
+
+  if (!rawQuery.trim()) {
+    metaEl.textContent = pageCount > 0
+      ? `Type to search ${pageCount} ${pageWord}`
+      : 'No cached pages yet — translate a page to index it';
+    resultsEl.replaceChildren();
+    return;
+  }
+
+  if (!hits.length) {
+    metaEl.textContent = searchIndexing
+      ? 'Searching cached pages…'
+      : `No matches in ${pageCount} ${pageWord}`;
+    resultsEl.replaceChildren();
+    return;
+  }
+
+  const hitWord = hits.length === 1 ? 'hit' : 'hits';
+  metaEl.textContent = `${hits.length} ${hitWord} · ${pageCount} ${pageWord}`;
+
+  const frag = document.createDocumentFragment();
+  hits.forEach((hit, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `search-hit-item${idx === 0 ? ' active' : ''}`;
+    btn.setAttribute('role', 'option');
+    btn.setAttribute('aria-selected', idx === 0 ? 'true' : 'false');
+    btn.dataset.page = String(hit.page);
+    btn.dataset.blockId = String(hit.blockId);
+
+    const top = document.createElement('span');
+    top.className = 'search-hit-top';
+
+    const pagePill = document.createElement('span');
+    pagePill.className = 'search-hit-page';
+    pagePill.textContent = `Page ${hit.page}`;
+
+    const badge = document.createElement('span');
+    badge.className = `search-hit-badge ${hit.field === 'tr' ? 'is-tr' : 'is-src'}`;
+    badge.textContent = hit.field === 'tr' ? 'TR' : 'ORIG';
+
+    top.append(pagePill, badge);
+
+    const snip = document.createElement('span');
+    snip.className = 'search-hit-snippet';
+    const before = hit.snippet.slice(0, hit.matchStart);
+    const matched = hit.snippet.slice(hit.matchStart, hit.matchEnd);
+    const after = hit.snippet.slice(hit.matchEnd);
+    if (before) snip.appendChild(document.createTextNode(before));
+    const mark = document.createElement('mark');
+    mark.textContent = matched;
+    snip.appendChild(mark);
+    if (after) snip.appendChild(document.createTextNode(after));
+
+    btn.append(top, snip);
+    btn.addEventListener('mouseenter', () => setActiveSearchIndex(idx, { scroll: false }));
+    btn.addEventListener('click', () => jumpToSearchHit(hit));
+    frag.appendChild(btn);
+  });
+  resultsEl.replaceChildren(frag);
+}
+
+function refreshSearchIndex() {
+  if (!doc || !reader.docId) {
+    searchIndexMap = new Map();
+    searchIndexing = false;
+    searchIndexPromise = Promise.resolve(searchIndexMap);
+    renderSearchResults();
+    return searchIndexPromise;
+  }
+  const activeDocId = reader.docId;
+  const modeKey = modeCacheKey();
+  const seq = ++searchBuildSeq;
+  searchIndexing = true;
+
+  // Immediately seed from in-memory pageState so active pages match on frame 0.
+  const seed = new Map();
+  for (const p of [...pageState.keys()]) {
+    const mem = pageState.get(p);
+    if (!mem?.blocks?.length) continue;
+    seed.set(p, { blocks: applyOverridesToBlocks(mem.blocks, p, blockOverrides) });
+  }
+  searchIndexMap = seed;
+  renderSearchResults();
+
+  const p = (async () => {
+    try {
+      const merged = new Map();
+      const storedPages = await getAllPageBlocks(activeDocId, modeKey).catch(() => null);
+      if (seq !== searchBuildSeq || reader.docId !== activeDocId || !doc) return merged;
+
+      if (storedPages instanceof Map) {
+        const pageNums = [...storedPages.keys()].sort((a, b) => a - b);
+        for (const pageNum of pageNums) {
+          if (seq !== searchBuildSeq || reader.docId !== activeDocId || !doc) return merged;
+          if (pageState.has(pageNum)) continue;
+          const st = storedPages.get(pageNum);
+          if (!st?.blocks?.length) continue;
+          const restored = await restoreCachedTranslations(st.blocks, pageNum);
+          if (seq !== searchBuildSeq || reader.docId !== activeDocId || !doc) return merged;
+          merged.set(pageNum, { blocks: restored.blocks });
+        }
+      }
+
+      for (const pageNum of [...pageState.keys()]) {
+        const mem = pageState.get(pageNum);
+        if (!mem?.blocks?.length) continue;
+        merged.set(pageNum, { blocks: applyOverridesToBlocks(mem.blocks, pageNum, blockOverrides) });
+      }
+
+      if (seq !== searchBuildSeq || reader.docId !== activeDocId || !doc) return merged;
+      searchIndexMap = merged;
+      searchIndexing = false;
+      renderSearchResults();
+      return merged;
+    } catch {
+      if (seq === searchBuildSeq) {
+        searchIndexing = false;
+        renderSearchResults();
+      }
+      return searchIndexMap || new Map();
+    }
+  })();
+
+  searchIndexPromise = p;
+  return p;
+}
+
+function closeSearchModal() {
+  const modal = $('searchModal');
+  if (modal) modal.hidden = true;
+  const btn = $('btnSearch');
+  if (btn) {
+    btn.classList.remove('active');
+    btn.setAttribute('aria-expanded', 'false');
+  }
+  const input = $('searchInput');
+  if (input && document.activeElement === input) input.blur();
+}
+
+function openSearchModal() {
+  if (!doc || !reader.docId) return;
+  closeDrawer();
+  const help = $('helpModal');
+  if (help) help.hidden = true;
+  hidePopover();
+  const modal = $('searchModal');
+  if (modal) modal.hidden = false;
+  const btn = $('btnSearch');
+  if (btn) {
+    btn.classList.add('active');
+    btn.setAttribute('aria-expanded', 'true');
+  }
+  const input = $('searchInput');
+  if (input) {
+    input.focus();
+    input.select();
+  }
+  refreshSearchIndex();
+}
+
+async function jumpToSearchHit(hit) {
+  if (!hit || !doc || !reader.docId) return;
+  closeSearchModal();
+  const alreadyOnPage = reader.currentPage === hit.page;
+  const existingEl = alreadyOnPage ? findOverlayBlockEl(hit.blockId) : null;
+  if (!alreadyOnPage || !existingEl) {
+    await showPage(hit.page, { allowAuto: false });
+  }
+  if (reader.currentPage !== hit.page) return;
+  highlightBlockElement(hit.blockId);
 }
 
 async function hasCachedLocalWeights() {
@@ -1144,6 +1420,7 @@ async function showPage(n, { allowAuto = true } = {}) {
   if (!doc || !reader.docId || !canLoadDoc(reader)) return;
   cancelPrefetch();
   hidePopover();
+  clearSearchHitHighlight();
   if (reader.translating) {
     pageCancel = true;
     abortActiveTranslate();
@@ -1191,7 +1468,8 @@ async function showPage(n, { allowAuto = true } = {}) {
       if (restoredHits > 0) drawOverlay(res.blocks);
     }
 
-    saveDocMetaNow().catch(() => {});
+    await saveDocMetaNow();
+    if (!isNavCurrent(reader, myNav)) return;
     if (restoredHits > 0) {
       setStatus(`Page ${targetPage} / ${reader.totalPages} · ${(stored.mode || '').toUpperCase()} · ${restoredHits} cached`, 'ok');
     } else {
@@ -1299,6 +1577,15 @@ async function loadPdfBytes(bytes, name, startPage = null) {
   pinnedPage = null;
   hasTranslatedPages = false;
   blockOverrides = createBlockOverrides();
+  closeSearchModal();
+  clearSearchHitHighlight();
+  searchIndexMap = null;
+  searchIndexPromise = null;
+  searchBuildSeq++;
+  searchIndexing = false;
+  searchHits = [];
+  activeSearchIdx = 0;
+  if ($('searchInput')) $('searchInput').value = '';
   if ($('glossarySuggestions')) {
     $('glossarySuggestions').innerHTML = '';
     $('glossarySuggestions').hidden = true;
@@ -1324,8 +1611,12 @@ async function loadPdfBytes(bytes, name, startPage = null) {
 
     const meta = (await getDocMeta(nextDocId).catch(() => null)) || {};
     if (!isNavCurrent(reader, loadNav)) return;
-    const target = startPage || meta.lastPage || 1;
-    dispatch({ type: 'LOAD_DOC', docId: nextDocId, totalPages: numPages, startPage: target });
+    const view = resolveInitialView(meta);
+    zoomMode = view.zoomMode;
+    if ($('zoomSel')) $('zoomSel').value = zoomMode;
+    sideBySide = view.sideBySide;
+    const initPage = resolveInitialPage(startPage, meta?.lastPage, numPages);
+    dispatch({ type: 'LOAD_DOC', docId: nextDocId, totalPages: numPages, startPage: initPage });
 
     glossaryRaw = meta.glossaryText || '';
     glossaryEntries = parseGlossary(glossaryRaw);
@@ -1706,6 +1997,11 @@ function invalidateTranslations(refresh = true, { clearEdits = false } = {}) {
   pageState.clear();
   pinnedPage = null;
   hasTranslatedPages = false;
+  searchIndexMap = null;
+  searchIndexPromise = null;
+  searchBuildSeq++;
+  searchIndexing = false;
+  if (!$('searchModal')?.hidden) refreshSearchIndex();
   if (refresh && doc) return showPage(reader.currentPage, { allowAuto: false });
   $('overlay').innerHTML = '';
   updateChrome();
@@ -1864,6 +2160,7 @@ function stepZoom(dir) {
   zoomMode = String(next);
   $('zoomSel').value = zoomMode;
   applyZoomSizing();
+  saveDocMetaNow().catch(() => {});
 }
 
 async function handleFileSelect(f) {
@@ -1919,7 +2216,11 @@ function bindEvents() {
   $('next').onclick = () => showPage(reader.currentPage + 1);
   $('pageInput').onchange = (e) => showPage(parseInt(e.target.value, 10) || 1);
 
-  $('zoomSel').onchange = (e) => { zoomMode = e.target.value; applyZoomSizing(); };
+  $('zoomSel').onchange = (e) => {
+    zoomMode = e.target.value;
+    applyZoomSizing();
+    saveDocMetaNow().catch(() => {});
+  };
   $('btnZoomIn').onclick = () => stepZoom(1);
   $('btnZoomOut').onclick = () => stepZoom(-1);
 
@@ -1945,7 +2246,42 @@ function bindEvents() {
   $('btnSettings').onclick = () => ($('drawer').hidden ? openDrawer() : closeDrawer());
   $('btnCloseDrawer').onclick = closeDrawer;
   $('drawerBackdrop').onclick = closeDrawer;
-  $('btnHelp').onclick = () => { $('helpModal').hidden = !$('helpModal').hidden; };
+  if ($('btnSearch')) {
+    $('btnSearch').onclick = () => ($('searchModal').hidden ? openSearchModal() : closeSearchModal());
+  }
+  if ($('btnCloseSearch')) {
+    $('btnCloseSearch').onclick = closeSearchModal;
+  }
+  if ($('searchInput')) {
+    $('searchInput').addEventListener('input', () => {
+      if (!searchIndexMap && !searchIndexing) refreshSearchIndex();
+      else renderSearchResults();
+    });
+    $('searchInput').addEventListener('keydown', async (e) => {
+      if (e.key === 'ArrowDown') {
+        if (!searchHits.length) return;
+        e.preventDefault();
+        setActiveSearchIndex(activeSearchIdx + 1);
+      } else if (e.key === 'ArrowUp') {
+        if (!searchHits.length) return;
+        e.preventDefault();
+        setActiveSearchIndex(activeSearchIdx - 1);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        if (searchIndexing && searchIndexPromise) {
+          await searchIndexPromise;
+          if ($('searchModal')?.hidden) return;
+        }
+        const hit = searchHits[activeSearchIdx];
+        if (hit) jumpToSearchHit(hit);
+      }
+    });
+  }
+  $('btnHelp').onclick = () => {
+    const nextHidden = !$('helpModal').hidden;
+    if (!nextHidden) closeSearchModal();
+    $('helpModal').hidden = nextHidden;
+  };
   $('btnCloseHelp').onclick = () => { $('helpModal').hidden = true; };
 
   $('btnTranslate').onclick = () => runTranslateCurrentPage();
@@ -1969,6 +2305,7 @@ function bindEvents() {
 
   $('btnView').onclick = () => {
     sideBySide = !sideBySide;
+    saveDocMetaNow().catch(() => {});
     showPage(reader.currentPage, { allowAuto: false });
   };
 
@@ -1995,6 +2332,9 @@ function bindEvents() {
     if (!$('popover').hidden && !target.closest('#popover') && !target.closest('.blk')) {
       hidePopover();
     }
+    if (!$('searchModal').hidden && !target.closest('#searchModal') && !target.closest('#btnSearch')) {
+      closeSearchModal();
+    }
     if (!$('helpModal').hidden && !target.closest('#helpModal') && !target.closest('#btnHelp')) {
       $('helpModal').hidden = true;
     }
@@ -2005,21 +2345,34 @@ function bindEvents() {
       if (pendingNoticeCancel) pendingNoticeCancel();
       closeDrawer();
       hidePopover();
+      closeSearchModal();
       $('helpModal').hidden = true;
       return;
     }
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === 'f' || e.key === 'F')) {
+      if (doc && reader.docId) {
+        e.preventDefault();
+        openSearchModal();
+        return;
+      }
+    }
     if (/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
-    if (e.key === '?') { $('helpModal').hidden = !$('helpModal').hidden; return; }
+    if (e.key === '?') {
+      const nextHidden = !$('helpModal').hidden;
+      if (!nextHidden) closeSearchModal();
+      $('helpModal').hidden = nextHidden;
+      return;
+    }
     if (!doc) return;
     if (e.code === 'Space') { e.preventDefault(); setPeek(true); }
     else if (e.key === 'ArrowLeft') showPage(reader.currentPage - 1);
     else if (e.key === 'ArrowRight') showPage(reader.currentPage + 1);
     else if (e.key === 't' || e.key === 'T') runTranslateCurrentPage();
-    else if (e.key === 's' || e.key === 'S') { sideBySide = !sideBySide; showPage(reader.currentPage, { allowAuto: false }); }
+    else if (e.key === 's' || e.key === 'S') { sideBySide = !sideBySide; saveDocMetaNow().catch(() => {}); showPage(reader.currentPage, { allowAuto: false }); }
     else if (e.key === 'g' || e.key === 'G' || e.key === '/') { e.preventDefault(); $('pageInput').focus(); $('pageInput').select(); }
     else if (e.key === '+' || e.key === '=') stepZoom(1);
     else if (e.key === '-') stepZoom(-1);
-    else if (e.key === '0') { zoomMode = 'fit-width'; $('zoomSel').value = zoomMode; applyZoomSizing(); }
+    else if (e.key === '0') { zoomMode = 'fit-width'; $('zoomSel').value = zoomMode; applyZoomSizing(); saveDocMetaNow().catch(() => {}); }
   });
   window.addEventListener('keyup', (e) => {
     if (e.code === 'Space') setPeek(false);
@@ -2401,7 +2754,7 @@ function bindEvents() {
   });
 
   const pdfUrl = params.get('pdf');
-  const start = params.get('page') ? (Number(params.get('page')) || null) : null;
+  const start = params.get('page');
   if (pdfUrl) {
     try {
       startActivity('Fetching PDF…');

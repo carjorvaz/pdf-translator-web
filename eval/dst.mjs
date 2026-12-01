@@ -3612,6 +3612,198 @@ async function runLayoutSeed(seed, rng, violations) {
       );
     });
   });
+
+  // H-P10: Narrow-column zero-gap OCR paragraphs + semicolon bullets + wrapped-line & abbreviation anti-split
+  await runPart(violations, async () => {
+    const r = createRng('layout:p10-zerogap-ocr', seed);
+    const pW = 595, pH = 842;
+    const sc = r.pick([1.5, 2.0]);
+    const canvasW = Math.round(pW * sc);
+    const canvasH = Math.round(pH * sc);
+    const toCx = (pt) => pt * (canvasW / pW);
+    const toCy = (pt) => pt * (canvasH / pH);
+    const mk = (text, x0, y0, x1, h) => ({
+      text,
+      score: r.float(0.94, 0.995),
+      x0: toCx(x0),
+      y0: toCy(y0),
+      x1: toCx(x1),
+      y1: toCy(y0 + h),
+    });
+
+    // 1. Narrow-column (w=164..182pt, refH=15.5..17.4pt) zero-gap OCR paragraphs split cleanly when next first word fits
+    await runPart(violations, () => {
+      const colX = +r.float(64, 110).toFixed(1);
+      const colW = +r.float(164, 182).toFixed(1);
+      const refH = +r.float(15.5, 17.4).toFixed(2);
+      const lineGap = +(refH * r.float(0.14, 0.24)).toFixed(2);
+      const pitch = +(refH + lineGap).toFixed(2);
+      const shortStarts = ['Un', 'Le', 'La', 'En', 'Du', 'Au', 'Les', 'Des', 'Sur', 'Par'];
+      const raw = [];
+      const paraMeta = [];
+      let curY = +r.float(96, 130).toFixed(1);
+
+      for (let p = 0; p < 3; p++) {
+        const nLines = r.int(2, 3);
+        const startTag = `zp${p}a${seed}`;
+        const endTag = `zp${p}b${seed}`;
+        const term = r.pick(['.', '!', '?']);
+        paraMeta.push({ p, startTag, endTag });
+        for (let li = 0; li < nLines; li++) {
+          const isFirst = li === 0;
+          const isLast = li === nLines - 1;
+          let text;
+          let lineW;
+          if (isLast) {
+            const rightGap = +Math.max(refH * r.float(1.75, 2.35), colW * r.float(0.19, 0.24)).toFixed(1);
+            lineW = +(colW - rightGap).toFixed(1);
+            text = `fin ${endTag} ${r.pick(LATIN_WORDS)}${term}`;
+          } else {
+            const sw = isFirst ? r.pick(shortStarts) : r.pick(['sur', 'dans', 'pour', 'avec']);
+            const body = `${sw} ${isFirst ? startTag : r.pick(LATIN_WORDS)} ${r.pick(LATIN_WORDS)} ${r.pick(LATIN_WORDS)} ${r.pick(LATIN_WORDS)}`;
+            text = body.length >= 36 ? body : `${body} ${r.pick(LATIN_WORDS)}`.padEnd(37, 'x');
+            lineW = +(colW * r.float(0.99, 1.0)).toFixed(1);
+          }
+          raw.push(mk(text, colX, curY, colX + lineW, refH));
+          curY += pitch;
+        }
+      }
+
+      const shuffled = r.shuffle(raw);
+      const blocks = groupOcrItems(shuffled, canvasW, canvasH, pW, pH);
+      const blocks2 = groupOcrItems(structuredClone(shuffled), canvasW, canvasH, pW, pH);
+      const ov = computePairwiseMaxOverlapArea(blocks);
+      const ctx = { stage: 'p10-narrow-zerogap', seed, colW, refH, ratio: +(colW / refH).toFixed(2), blockCount: blocks.length };
+
+      check(deepEqual(blocks, blocks2), 'layout.p10-narrow-zerogap-deterministic', 'narrow zero-gap OCR output not deterministic', ctx);
+      checkBlockInvariants(blocks, pW, pH, ctx);
+      check(ov.maxArea <= 0.5, 'layout.p10-narrow-zerogap-zero-overlap', `narrow zero-gap OCR overlap ${ov.maxArea} pt²`, { ...ctx, ov });
+
+      const indices = paraMeta.map(({ startTag, endTag }) => {
+        const iStart = blocks.findIndex((b) => b.text.includes(startTag));
+        const iEnd = blocks.findIndex((b) => b.text.includes(endTag));
+        check(iStart >= 0 && iStart === iEnd, 'layout.p10-narrow-zerogap-para-cohesive', `paragraph tags ${startTag}/${endTag} split or missing (start=${iStart}, end=${iEnd})`, { ...ctx, startTag, endTag, texts: blocks.map((b) => b.text.slice(0, 32)) });
+        return iStart;
+      });
+      check(
+        new Set(indices).size === 3 && indices[0] < indices[1] && indices[1] < indices[2],
+        'layout.p10-narrow-zerogap-split',
+        `expected 3 distinct narrow-column zero-gap paragraphs in order, got indices ${JSON.stringify(indices)}`,
+        { ...ctx, indices, texts: blocks.map((b) => b.text.slice(0, 36)) }
+      );
+    });
+
+    // 2. Semicolon-terminated OCR bullet items (omitted bullet glyph, lowercase starts, zero gap) split cleanly
+    await runPart(violations, () => {
+      const colX = +r.float(68, 112).toFixed(1);
+      const colW = +r.float(185, 240).toFixed(1);
+      const refH = +r.float(13.5, 16.5).toFixed(2);
+      const lineGap = +(refH * r.float(0.14, 0.24)).toFixed(2);
+      const pitch = +(refH + lineGap).toFixed(2);
+      const lowerStarts = ['en', 'de', 'le', 'la', 'un', 'du', 'sur', 'par', 'les', 'des'];
+      const raw = [];
+      const itemMeta = [];
+      let curY = +r.float(100, 140).toFixed(1);
+
+      for (let i = 0; i < 3; i++) {
+        const aTag = `sb${i}a${seed}`;
+        const bTag = `sb${i}b${seed}`;
+        itemMeta.push({ i, aTag, bTag });
+        const line0Base = `${r.pick(lowerStarts)} ${aTag} ${r.pick(LATIN_WORDS)} ${r.pick(LATIN_WORDS)} ${r.pick(LATIN_WORDS)}`;
+        const line0 = line0Base.length >= 38 ? line0Base : `${line0Base} ${r.pick(LATIN_WORDS)}`.padEnd(39, 'e');
+        const rightGap = +Math.max(refH * r.float(2.2, 3.3), colW * r.float(0.24, 0.36)).toFixed(1);
+        const line1 = `${bTag} ${r.pick(LATIN_WORDS)}${i < 2 ? ' ;' : '.'}`;
+        raw.push(mk(line0, colX, curY, colX + colW * r.float(0.97, 1.0), refH));
+        curY += pitch;
+        raw.push(mk(line1, colX, curY, colX + Math.max(colW * 0.45, colW - rightGap), refH));
+        curY += pitch;
+      }
+
+      const blocks = groupOcrItems(r.shuffle(raw), canvasW, canvasH, pW, pH);
+      const ov = computePairwiseMaxOverlapArea(blocks);
+      const ctx = { stage: 'p10-semicolon-bullets', seed, colW, refH, blockCount: blocks.length };
+
+      checkBlockInvariants(blocks, pW, pH, ctx);
+      check(ov.maxArea <= 0.5, 'layout.p10-semicolon-zero-overlap', `semicolon bullet overlap ${ov.maxArea} pt²`, { ...ctx, ov });
+
+      const indices = itemMeta.map(({ aTag, bTag }) => {
+        const ia = blocks.findIndex((b) => b.text.includes(aTag));
+        const ib = blocks.findIndex((b) => b.text.includes(bTag));
+        check(ia >= 0 && ia === ib, 'layout.p10-semicolon-item-cohesive', `semicolon bullet ${aTag}/${bTag} shattered or missing (ia=${ia}, ib=${ib})`, { ...ctx, aTag, bTag });
+        return ia;
+      });
+      check(
+        new Set(indices).size === 3 && indices[0] < indices[1] && indices[1] < indices[2],
+        'layout.p10-semicolon-bullets-split',
+        `expected 3 distinct semicolon bullet items in order, got indices ${JSON.stringify(indices)}`,
+        { ...ctx, indices, texts: blocks.map((b) => b.text.slice(0, 36)) }
+      );
+    });
+
+    // 3. Anti-false-split guard 1: wrapped mid-paragraph line whose first word does NOT fit in rightGap stays unified
+    await runPart(violations, () => {
+      const colX = +r.float(68, 108).toFixed(1);
+      const colW = +r.float(165, 210).toFixed(1);
+      const refH = +r.float(14.0, 17.0).toFixed(2);
+      const lineGap = +(refH * r.float(0.14, 0.24)).toFixed(2);
+      const pitch = +(refH + lineGap).toFixed(2);
+      const longWord = r.pick([
+        'Progressivement', 'Systématiquement', 'Fondamentalement',
+        'Particulièrement', 'Extraordinairement', 'Professionnellement',
+      ]);
+      const rightGap = +Math.min(refH * 2.15, Math.max(refH * r.float(1.40, 1.85), colW * r.float(0.13, 0.17))).toFixed(1);
+      const y0 = +r.float(100, 150).toFixed(1);
+      const raw = [
+        mk(`Wrp0s${seed} maintenez toujours la posture`, colX, y0, colX + colW, refH),
+        mk(`wrp1s${seed} avec technique fiable.`, colX, y0 + pitch, colX + colW - rightGap, refH),
+        mk(`${longWord} wrp2s${seed} avance`, colX, y0 + pitch * 2, colX + colW, refH),
+        mk(`wrp3s${seed} dans chaque serie.`, colX, y0 + pitch * 3, colX + colW * 0.72, refH),
+      ];
+      const blocks = groupOcrItems(r.shuffle(raw), canvasW, canvasH, pW, pH);
+      const ctx = { stage: 'p10-wrapped-anti-split', seed, colW, refH, rightGap, longWord, blockCount: blocks.length };
+      checkBlockInvariants(blocks, pW, pH, ctx);
+      check(
+        blocks.length === 1 && blocks[0].lines.length === 4,
+        'layout.p10-wrapped-stays-unified',
+        `wrapped mid-paragraph line with un-fittable "${longWord}" falsely split into ${blocks.length} blocks`,
+        { ...ctx, texts: blocks.map((b) => b.text.slice(0, 42)) }
+      );
+    });
+
+    // 4. Anti-false-split guard 2: common abbreviations (p., cf., Dr., M., pp., Fig.) + lowercase/digit continuation stay unified
+    await runPart(violations, () => {
+      const colX = +r.float(68, 108).toFixed(1);
+      const colW = +r.float(180, 230).toFixed(1);
+      const refH = +r.float(14.0, 16.5).toFixed(2);
+      const lineGap = +(refH * r.float(0.14, 0.24)).toFixed(2);
+      const pitch = +(refH + lineGap).toFixed(2);
+      const [abbr, nextStart] = r.pick([
+        ['p.', '42 pour consulter le tableau complet'],
+        ['cf.', 'le guide complet en fin de chapitre'],
+        ['Dr.', 'de la clinique sportive regionale'],
+        ['M.', 'et son assistant technique principal'],
+        ['pp.', '18 a 24 du manuel de reference'],
+        ['Fig.', '3 montre clairement la trajectoire'],
+      ]);
+      const rightGap = +Math.min(refH * 2.15, Math.max(refH * r.float(1.50, 2.00), colW * r.float(0.14, 0.18))).toFixed(1);
+      const y0 = +r.float(100, 150).toFixed(1);
+      const raw = [
+        mk(`Abr0s${seed} consultez les indications exactes`, colX, y0, colX + colW, refH),
+        mk(`abr1s${seed} dans le manuel ${abbr}`, colX, y0 + pitch, colX + colW - rightGap, refH),
+        mk(`${nextStart} abr2s${seed}`, colX, y0 + pitch * 2, colX + colW, refH),
+        mk(`abr3s${seed} sans couper le paragraphe.`, colX, y0 + pitch * 3, colX + colW * 0.78, refH),
+      ];
+      const blocks = groupOcrItems(r.shuffle(raw), canvasW, canvasH, pW, pH);
+      const ctx = { stage: 'p10-abbrev-anti-split', seed, colW, refH, rightGap, abbr, blockCount: blocks.length };
+      checkBlockInvariants(blocks, pW, pH, ctx);
+      check(
+        blocks.length === 1 && blocks[0].lines.length === 4,
+        'layout.p10-abbrev-stays-unified',
+        `abbreviation "${abbr}" followed by lowercase/digit falsely split into ${blocks.length} blocks`,
+        { ...ctx, texts: blocks.map((b) => b.text.slice(0, 42)) }
+      );
+    });
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -10862,6 +11054,204 @@ async function runStateSeed(seed, rng, violations) {
       replayed = applyBlockOverride(replayed, t.pageNum, t.blockId, t.patch);
     }
     check(deepEqual(replayed, overrides), 'state.overrides-deterministic-replay', 'replaying 100-step override sequence produced different state', { seed });
+  });
+
+  // --- Part E: Phase 10 Session Resume (resolveInitialPage, resolveInitialView) & Local Search (searchDocumentPages) ---
+  await runPart(violations, () => {
+    const ALLOWED_ZOOM_MODES = stateMod?.ALLOWED_ZOOM_MODES;
+    const resolveInitialPage = stateMod?.resolveInitialPage;
+    const resolveInitialView = stateMod?.resolveInitialView;
+    const searchDocumentPages = stateMod?.searchDocumentPages;
+
+    check(
+      Array.isArray(ALLOWED_ZOOM_MODES) &&
+      typeof resolveInitialPage === 'function' &&
+      typeof resolveInitialView === 'function' &&
+      typeof searchDocumentPages === 'function',
+      'state.p10-exports',
+      'state.js missing one or more Phase 10 exports (ALLOWED_ZOOM_MODES, resolveInitialPage, resolveInitialView, searchDocumentPages)',
+      { seed }
+    );
+
+    const EXPECTED_ZOOMS = ['fit-width', 'fit-page', '0.75', '1', '1.25', '1.5', '2'];
+    check(
+      deepEqual([...ALLOWED_ZOOM_MODES], EXPECTED_ZOOMS) && Object.isFrozen(ALLOWED_ZOOM_MODES),
+      'state.p10-allowed-zoom-modes',
+      `ALLOWED_ZOOM_MODES mismatch or unfrozen: ${JSON.stringify(ALLOWED_ZOOM_MODES)}`,
+      { seed }
+    );
+
+    const r = createRng('state:p10-resume-search', seed);
+    const refFold = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+    // E1: Randomized resolveInitialPage oracle verification
+    const refResolvePage = (explicitPage, savedPage, totalPages) => {
+      if (!(Number.isFinite(Number(totalPages)) && Math.trunc(Number(totalPages)) > 0)) return 1;
+      const maxP = Math.trunc(Number(totalPages));
+      const validPos = (v) => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) && Math.trunc(Number(v)) >= 1;
+      if (validPos(explicitPage)) return Math.max(1, Math.min(maxP, Math.trunc(Number(explicitPage))));
+      if (validPos(savedPage)) return Math.max(1, Math.min(maxP, Math.trunc(Number(savedPage))));
+      return 1;
+    };
+    const pickPageArg = (maxP) => r.pick([
+      null, undefined, '', 0, -1, -r.int(2, 20), NaN, Infinity, 'abc',
+      r.int(1, Math.max(2, maxP + 15)),
+      String(r.int(1, Math.max(2, maxP + 10))),
+      +(r.float(1, Math.max(2, maxP + 5))).toFixed(2),
+    ]);
+    for (let i = 0; i < 30; i++) {
+      const totalPages = i < 4 ? r.pick([0, -5, NaN, null, undefined, 'bad']) : r.int(1, 200);
+      const explicitPage = pickPageArg(typeof totalPages === 'number' && totalPages > 0 ? totalPages : 10);
+      const savedPage = pickPageArg(typeof totalPages === 'number' && totalPages > 0 ? totalPages : 10);
+      const got = resolveInitialPage(explicitPage, savedPage, totalPages);
+      const exp = refResolvePage(explicitPage, savedPage, totalPages);
+      check(
+        got === exp && Number.isInteger(got) && got >= 1,
+        'state.p10-resolveInitialPage-oracle',
+        `resolveInitialPage(${JSON.stringify(explicitPage)}, ${JSON.stringify(savedPage)}, ${JSON.stringify(totalPages)}) = ${got}, expected ${exp}`,
+        { seed, i, explicitPage, savedPage, totalPages, got, exp }
+      );
+    }
+
+    // E2: Randomized resolveInitialView oracle verification
+    const zoomCandidates = [...EXPECTED_ZOOMS, 1, 1.25, 1.5, 2, '0.5', '3', 'auto', '', null, undefined];
+    const sideCandidates = [true, false, 1, 0, 'yes', '', null, undefined];
+    for (let i = 0; i < 24; i++) {
+      const meta = i < 3
+        ? r.pick([null, undefined, {}])
+        : { zoomMode: r.pick(zoomCandidates), sideBySide: r.pick(sideCandidates) };
+      const got = resolveInitialView(meta);
+      const expZoom = EXPECTED_ZOOMS.includes(String(meta?.zoomMode)) ? String(meta.zoomMode) : 'fit-width';
+      const expSide = Boolean(meta?.sideBySide);
+      check(
+        got && got.zoomMode === expZoom && got.sideBySide === expSide && EXPECTED_ZOOMS.includes(got.zoomMode) && typeof got.sideBySide === 'boolean',
+        'state.p10-resolveInitialView-oracle',
+        `resolveInitialView(${JSON.stringify(meta)}) = ${JSON.stringify(got)}, expected ${JSON.stringify({ zoomMode: expZoom, sideBySide: expSide })}`,
+        { seed, i, meta, got }
+      );
+    }
+
+    // E3: Randomized searchDocumentPages invariants (accents NFC/NFD, tr-over-src, hidden skip, Map vs Array, sorting, exact snippet slice)
+    const ACCENT_PAIRS = [
+      { query: 'epaule', accented: 'épaule', forms: ['épaules', 'Épaule', 'e\u0301paules', 'epaule'] },
+      { query: 'repetition', accented: 'répétition', forms: ['répétitions', 'Répétition', 're\u0301pe\u0301titions', 'repetition'] },
+      { query: 'seance', accented: 'séance', forms: ['séance', 'Séances', 'se\u0301ance', 'seance'] },
+      { query: 'facade', accented: 'façade', forms: ['façade', 'Façades', 'fac\u0327ade', 'facade'] },
+      { query: 'naive', accented: 'naïve', forms: ['naïve', 'Naïve', 'nai\u0308ve', 'naive'] },
+    ];
+    const targetPair = r.pick(ACCENT_PAIRS);
+    const numPages = r.int(3, 8);
+    // Distinct unsorted page numbers
+    const distinctPages = r.shuffle([...new Set(Array.from({ length: numPages }, (_, idx) => (idx + 1) * r.int(1, 3)))]);
+    const pageEntriesArr = [];
+    const pageEntriesMap = new Map();
+    const expectedHits = [];
+
+    const filler = (n) => Array.from({ length: n }, () => r.pick(LATIN_WORDS)).join(' ');
+    for (const pg of distinctPages) {
+      const nBlocks = r.int(2, 5);
+      const blocks = [];
+      for (let bi = 0; bi < nBlocks; bi++) {
+        const hidden = r.bool(0.22);
+        const matchMode = r.int(0, 3); // 0=none, 1=tr+src, 2=src-only, 3=tr-only
+        const pre = r.bool(0.5) ? `${filler(r.int(4, 10))} ` : '';
+        const post = r.bool(0.5) ? ` ${filler(r.int(4, 10))}` : '';
+        const formSrc = r.pick(targetPair.forms);
+        const formTr = r.pick(targetPair.forms);
+        const text = (matchMode === 1 || matchMode === 2)
+          ? `${pre}${formSrc}${post}`
+          : `${filler(r.int(3, 6))} p${pg}b${bi}`;
+        const tr = (matchMode === 1 || matchMode === 3)
+          ? `${pre}${formTr}${post}`
+          : (r.bool(0.7) ? `${filler(r.int(3, 6))} tr${pg}b${bi}` : '');
+        const blk = { id: bi, text };
+        if (tr) blk.tr = tr;
+        if (hidden) blk.hidden = true;
+        blocks.push(blk);
+
+        if (!hidden) {
+          const qFold = refFold(targetPair.query).trim();
+          const trMatches = typeof blk.tr === 'string' && blk.tr.length > 0 && refFold(blk.tr).includes(qFold);
+          const srcMatches = typeof blk.text === 'string' && refFold(blk.text).includes(qFold);
+          if (trMatches) expectedHits.push({ page: pg, blockId: bi, field: 'tr', fullText: blk.tr });
+          else if (srcMatches) expectedHits.push({ page: pg, blockId: bi, field: 'src', fullText: blk.text });
+        }
+      }
+      pageEntriesArr.push({ page: pg, blocks });
+      pageEntriesMap.set(pg, { blocks });
+    }
+    expectedHits.sort((a, b) => a.page - b.page || a.blockId - b.blockId);
+
+    const arrSnap = structuredClone(pageEntriesArr);
+    const contextChars = r.int(16, 40);
+    const queryVariant = r.pick([
+      targetPair.query,
+      targetPair.query.toUpperCase(),
+      `  ${targetPair.query}  `,
+      targetPair.accented,
+      targetPair.accented.toUpperCase(),
+      targetPair.accented.normalize('NFD'),
+    ]);
+    const qFolded = refFold(queryVariant).trim();
+
+    const hitsMap = searchDocumentPages(pageEntriesMap, queryVariant, { contextChars });
+    const hitsArr = searchDocumentPages(pageEntriesArr, queryVariant, { contextChars });
+    const hitsArrReplay = searchDocumentPages(pageEntriesArr, queryVariant, { contextChars });
+
+    const sCtx = { seed, queryVariant, expectedCount: expectedHits.length, gotCount: hitsMap.length };
+    check(deepEqual(pageEntriesArr, arrSnap), 'state.p10-search-no-mutate', 'searchDocumentPages mutated input pages array', sCtx);
+    check(deepEqual(hitsMap, hitsArr), 'state.p10-search-map-array-equiv', 'searchDocumentPages diverged between Map and Array inputs', { ...sCtx, mapLen: hitsMap.length, arrLen: hitsArr.length });
+    check(deepEqual(hitsArr, hitsArrReplay), 'state.p10-search-deterministic', 'searchDocumentPages is non-deterministic', sCtx);
+
+    // Empty & whitespace query must return []
+    check(deepEqual(searchDocumentPages(pageEntriesMap, ''), []) && deepEqual(searchDocumentPages(pageEntriesArr, '  \t '), []), 'state.p10-search-empty-query', 'empty/whitespace query did not return []', sCtx);
+
+    // Exact oracle match (respecting default maxResults=60)
+    const expCapped = expectedHits.slice(0, 60);
+    check(hitsMap.length === expCapped.length, 'state.p10-search-hit-count', `hit count=${hitsMap.length} != expected=${expCapped.length}`, sCtx);
+
+    const seenPairs = new Set();
+    for (let i = 0; i < hitsMap.length; i++) {
+      const h = hitsMap[i];
+      const exp = expCapped[i];
+      const pairKey = `${h.page}:${h.blockId}`;
+      check(!seenPairs.has(pairKey), 'state.p10-search-at-most-one-per-block', `duplicate hit for ${pairKey}`, { ...sCtx, i, h });
+      seenPairs.add(pairKey);
+      if (i > 0) {
+        check(h.page >= hitsMap[i - 1].page, 'state.p10-search-ascending-page', `pages not sorted ascending: ${hitsMap[i - 1].page} -> ${h.page}`, { ...sCtx, i });
+      }
+      check(
+        h.page === exp.page && h.blockId === exp.blockId && h.field === exp.field && h.fullText === exp.fullText,
+        'state.p10-search-oracle-parity',
+        `hit[${i}] mismatch: got (${h.page},${h.blockId},${h.field}), expected (${exp.page},${exp.blockId},${exp.field})`,
+        { ...sCtx, i, h, exp }
+      );
+      check(
+        typeof h.snippet === 'string' &&
+        Number.isInteger(h.matchStart) && Number.isInteger(h.matchEnd) &&
+        h.matchStart >= 0 && h.matchEnd > h.matchStart && h.matchEnd <= h.snippet.length,
+        'state.p10-search-slice-bounds',
+        `invalid match bounds [${h.matchStart}, ${h.matchEnd}) in snippet len=${h.snippet?.length}`,
+        { ...sCtx, i, h }
+      );
+      const sliced = h.snippet.slice(h.matchStart, h.matchEnd);
+      check(
+        refFold(sliced) === qFolded,
+        'state.p10-search-exact-highlight-slice',
+        `snippet slice "${sliced}" folded to "${refFold(sliced)}" != "${qFolded}" (snippet="${h.snippet}")`,
+        { ...sCtx, i, sliced, qFolded, snippet: h.snippet }
+      );
+    }
+
+    // maxResults cap + malformed entries resilience
+    const cap = r.int(1, 4);
+    const capped = searchDocumentPages([...pageEntriesArr, null, {}, { page: -1, blocks: null }], queryVariant, { maxResults: cap, contextChars });
+    check(
+      capped.length === Math.min(cap, expCapped.length) && deepEqual(capped, hitsMap.slice(0, cap)),
+      'state.p10-search-maxResults-and-malformed',
+      `maxResults=${cap} or malformed entry handling failed (got len=${capped.length})`,
+      { ...sCtx, cap, gotLen: capped.length }
+    );
   });
 }
 

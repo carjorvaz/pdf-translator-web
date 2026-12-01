@@ -505,3 +505,195 @@ export function countOverrides(overrides, pageNum = null) {
   }
   return { editedCount, hiddenCount };
 }
+
+export const ALLOWED_ZOOM_MODES = Object.freeze(['fit-width', 'fit-page', '0.75', '1', '1.25', '1.5', '2']);
+
+export function resolveInitialPage(explicitPage, savedPage, totalPages) {
+  if (!(Number.isFinite(Number(totalPages)) && Math.trunc(Number(totalPages)) > 0)) {
+    return 1;
+  }
+  const maxP = Math.trunc(Number(totalPages));
+  if (
+    explicitPage !== null &&
+    explicitPage !== undefined &&
+    explicitPage !== '' &&
+    typeof explicitPage !== 'boolean' &&
+    Number.isFinite(Number(explicitPage)) &&
+    Math.trunc(Number(explicitPage)) >= 1
+  ) {
+    return Math.max(1, Math.min(maxP, Math.trunc(Number(explicitPage))));
+  }
+  if (
+    savedPage !== null &&
+    savedPage !== undefined &&
+    savedPage !== '' &&
+    typeof savedPage !== 'boolean' &&
+    Number.isFinite(Number(savedPage)) &&
+    Math.trunc(Number(savedPage)) >= 1
+  ) {
+    return Math.max(1, Math.min(maxP, Math.trunc(Number(savedPage))));
+  }
+  return 1;
+}
+
+export function resolveInitialView(savedMeta) {
+  const rawZoom = savedMeta && typeof savedMeta === 'object' ? savedMeta.zoomMode : undefined;
+  const zoomStr = rawZoom !== undefined && rawZoom !== null ? String(rawZoom) : '';
+  const zoomMode = ALLOWED_ZOOM_MODES.includes(zoomStr) ? zoomStr : 'fit-width';
+  const sideBySide = Boolean(savedMeta?.sideBySide);
+  return { zoomMode, sideBySide };
+}
+
+function foldForSearch(str) {
+  return String(str).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+}
+
+function buildFoldedWithMap(raw) {
+  const src = String(raw);
+  let folded = '';
+  const starts = [];
+  const ends = [];
+  const len = src.length;
+  let i = 0;
+
+  while (i < len) {
+    const clusterStart = i;
+    const cp = src.codePointAt(i);
+    i += cp > 0xffff ? 2 : 1;
+    // Group any trailing NFD Latin combining marks with their base character so match spans
+    // stay intact on both NFC and NFD inputs.
+    while (i < len) {
+      const nextCode = src.charCodeAt(i);
+      if (nextCode >= 0x0300 && nextCode <= 0x036f) {
+        i++;
+      } else {
+        break;
+      }
+    }
+    const clusterEnd = i;
+    const piece = foldForSearch(src.slice(clusterStart, clusterEnd));
+    for (let j = 0; j < piece.length; j++) {
+      folded += piece[j];
+      starts.push(clusterStart);
+      ends.push(clusterEnd);
+    }
+  }
+
+  return { folded, starts, ends };
+}
+
+function matchFoldedText(raw, foldedQuery, contextChars) {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  const { folded, starts, ends } = buildFoldedWithMap(raw);
+  const idx = folded.indexOf(foldedQuery);
+  if (idx < 0) return null;
+
+  const origStart = starts[idx];
+  const origEnd = ends[idx + foldedQuery.length - 1];
+
+  let winStart = Math.max(0, origStart - contextChars);
+  let winEnd = Math.min(raw.length, origEnd + contextChars);
+
+  // Avoid splitting UTF-16 surrogate pairs or starting on a stray combining mark.
+  if (winStart > 0) {
+    while (winStart > 0 && raw.charCodeAt(winStart) >= 0x0300 && raw.charCodeAt(winStart) <= 0x036f) {
+      winStart--;
+    }
+    if (winStart > 0) {
+      const c = raw.charCodeAt(winStart);
+      if (c >= 0xdc00 && c <= 0xdfff) winStart--;
+    }
+  }
+  if (winEnd < raw.length && winEnd > 0) {
+    const prev = raw.charCodeAt(winEnd - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) winEnd++;
+    while (winEnd < raw.length && raw.charCodeAt(winEnd) >= 0x0300 && raw.charCodeAt(winEnd) <= 0x036f) {
+      winEnd++;
+    }
+  }
+
+  const prefix = winStart > 0 ? '…' : '';
+  const suffix = winEnd < raw.length ? '…' : '';
+  const snippet = prefix + raw.slice(winStart, winEnd) + suffix;
+  const matchStart = origStart - winStart + prefix.length;
+  const matchEnd = origEnd - winStart + prefix.length;
+
+  return { snippet, matchStart, matchEnd, fullText: raw };
+}
+
+function parseValidPageNum(rawPage) {
+  if (rawPage === null || rawPage === undefined || rawPage === '' || typeof rawPage === 'boolean') return null;
+  const pageNum = Number(rawPage);
+  return Number.isInteger(pageNum) && pageNum >= 1 ? pageNum : null;
+}
+
+export function searchDocumentPages(pagesInput, query, opts = {}) {
+  if (typeof query !== 'string') return [];
+  const foldedQuery = foldForSearch(query).trim();
+  if (!foldedQuery) return [];
+
+  const maxResults = opts?.maxResults !== undefined && Number.isFinite(Number(opts.maxResults))
+    ? Math.max(0, Math.trunc(Number(opts.maxResults)))
+    : 60;
+  if (maxResults === 0) return [];
+
+  const contextChars = opts?.contextChars !== undefined && Number.isFinite(Number(opts.contextChars))
+    ? Math.max(0, Math.trunc(Number(opts.contextChars)))
+    : 36;
+
+  const entries = [];
+  if (pagesInput instanceof Map) {
+    for (const [rawPage, val] of pagesInput.entries()) {
+      const pageNum = parseValidPageNum(rawPage);
+      if (pageNum === null) continue;
+      const blocks = Array.isArray(val) ? val : val?.blocks;
+      if (!Array.isArray(blocks) || blocks.length === 0) continue;
+      entries.push({ page: pageNum, blocks });
+    }
+  } else if (Array.isArray(pagesInput)) {
+    for (const item of pagesInput) {
+      if (!item || typeof item !== 'object') continue;
+      const pageNum = parseValidPageNum(item.page);
+      if (pageNum === null) continue;
+      if (!Array.isArray(item.blocks) || item.blocks.length === 0) continue;
+      entries.push({ page: pageNum, blocks: item.blocks });
+    }
+  } else {
+    return [];
+  }
+
+  entries.sort((a, b) => a.page - b.page);
+
+  const hits = [];
+  for (const entry of entries) {
+    for (const block of entry.blocks) {
+      if (!block || typeof block !== 'object' || block.hidden === true) continue;
+
+      let match = null;
+      let field = null;
+      if (typeof block.tr === 'string' && block.tr.length > 0) {
+        match = matchFoldedText(block.tr, foldedQuery, contextChars);
+        if (match) field = 'tr';
+      }
+      if (!match && typeof block.text === 'string' && block.text.length > 0) {
+        match = matchFoldedText(block.text, foldedQuery, contextChars);
+        if (match) field = 'src';
+      }
+
+      if (match) {
+        hits.push({
+          page: entry.page,
+          blockId: block.id,
+          field,
+          snippet: match.snippet,
+          matchStart: match.matchStart,
+          matchEnd: match.matchEnd,
+          fullText: match.fullText,
+        });
+        if (hits.length >= maxResults) return hits;
+      }
+    }
+  }
+
+  return hits;
+}
