@@ -610,9 +610,9 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.11 Frontier: Sparse born-digital pages vs scan-only margin stamps & full-page image override (15 pts)
-  cases.push(await runCase('layout.sparse-digital-vs-scan-heuristic', 'Sparse born-digital title pages vs scan stamps & image override', 15, [
-    ['recognizes short born-digital cover/chapter/dedication pages (4-39 alpha chars) as digital', 5, () => {
+  // 1.11 Frontier: Sparse born-digital pages vs scan-only margin stamps & full-page image override (12 pts)
+  cases.push(await runCase('layout.sparse-digital-vs-scan-heuristic', 'Sparse born-digital title pages vs scan stamps & image override', 12, [
+    ['recognizes short born-digital cover/chapter/dedication pages (4-39 alpha chars) as digital', 4, () => {
       const pages = [
         {
           name: 'chapter-cover',
@@ -656,7 +656,7 @@ async function evalLayout() {
       }
       return { pass: bad.length === 0, detail: bad.join('; ') };
     }],
-    ['discriminates interior sparse digital text from tiny <=10pt top/bottom 8% edge scan stamps', 5, () => {
+    ['discriminates interior sparse digital text from tiny <=10pt top/bottom 8% edge scan stamps', 4, () => {
       const vp = topLeftViewport(595, 842);
       // Scan with <=10pt stamps only in top/bottom 8% margin edges + URL + page number (29 alpha chars)
       const scanRes = extractDigitalBlocks({
@@ -681,7 +681,7 @@ async function evalLayout() {
         detail: (scanOk && digOk) ? '' : `scan=(isDigital=${scanRes.isDigital},blocks=${scanRes.blocks.length}) dig=(isDigital=${digRes.isDigital},blocks=${digRes.blocks.length})`,
       };
     }],
-    ['honors { hasFullPageImage: true } override on <40-char pages while keeping >=40-char digital pages', 5, () => {
+    ['honors { hasFullPageImage: true } override on <40-char pages while keeping >=40-char digital pages', 4, () => {
       const vp = topLeftViewport(612, 792);
       const sparseTc = {
         items: [
@@ -707,15 +707,15 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.12 Frontier: PDF operator-list full-page image detection & CTM stack fidelity (16 pts)
+  // 1.12 Frontier: PDF operator-list full-page image detection & CTM stack fidelity (12 pts)
   const detectFullPageImage = layoutMod.detectFullPageImage;
   const missingDetectMsg = 'detectFullPageImage not exported from layout.js';
-  cases.push(await runCase('layout.detect-full-page-image', 'PDF CTM stack full-page scan image detection & extractDigitalBlocks integration', 16, (() => {
+  cases.push(await runCase('layout.detect-full-page-image', 'PDF CTM stack full-page scan image detection & extractDigitalBlocks integration', 12, (() => {
     const pageW = 612;
     const pageH = 792;
     const fx = makeFullPageImageOpLists(pageW, pageH, DEFAULT_PDF_OPS);
     return [
-      ['detects full-page scaled, nested-CTM, 90°/270° rotated, inline/mask/repeat & custom-OPS scans (>=65%)', 4, () => {
+      ['detects full-page scaled, nested-CTM, 90°/270° rotated, inline/mask/repeat & custom-OPS scans (>=65%)', 3, () => {
         if (typeof detectFullPageImage !== 'function') return { pass: false, detail: missingDetectMsg };
         const mustBeTrue = [
           ['fullScaled', fx.fullScaled],
@@ -745,7 +745,7 @@ async function evalLayout() {
         }
         return { pass: failed.length === 0, detail: failed.length ? `failed: ${failed.join(', ')}` : '' };
       }],
-      ['rejects 20% logos, 4x22% multi-image pages, restored-CTM traps, 64% threshold & text-only pages', 4, () => {
+      ['rejects 20% logos, 4x22% multi-image pages, restored-CTM traps, 64% threshold & text-only pages', 3, () => {
         if (typeof detectFullPageImage !== 'function') return { pass: false, detail: missingDetectMsg };
         const mustBeFalse = [
           ['smallLogo20Pct', fx.smallLogo20Pct],
@@ -761,7 +761,7 @@ async function evalLayout() {
         }
         return { pass: failed.length === 0, detail: failed.length ? `false positives: ${failed.join(', ')}` : '' };
       }],
-      ['handles empty, malformed, unmatched restore & non-positive page dimensions safely without throwing', 4, () => {
+      ['handles empty, malformed, unmatched restore & non-positive page dimensions safely without throwing', 3, () => {
         if (typeof detectFullPageImage !== 'function') return { pass: false, detail: missingDetectMsg };
         const badCases = [];
         const expectFalse = [
@@ -785,7 +785,7 @@ async function evalLayout() {
         }
         return { pass: badCases.length === 0, detail: badCases.join(', ') };
       }],
-      ['integrates with extractDigitalBlocks({ hasFullPageImage }) to route scans-with-stamp to OCR while keeping sparse covers digital', 4, () => {
+      ['integrates with extractDigitalBlocks({ hasFullPageImage }) to route scans-with-stamp to OCR while keeping sparse covers digital', 3, () => {
         if (typeof detectFullPageImage !== 'function') return { pass: false, detail: missingDetectMsg };
         const vp = topLeftViewport(pageW, pageH);
         const sparseScanStampTc = {
@@ -826,9 +826,9 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.13 Frontier (Phase 5): Real-world ugly PDF archetypes (tables, footnotes, drop-caps, skewed OCR) (20 pts)
-  cases.push(await runCase('layout.realworld-archetypes', 'Real-world ugly PDF archetypes (3x4 tables, footnotes, drop-caps & 3.5-deg skewed OCR)', 20, [
-    ['3x4 digital table with narrow 14-18pt gaps keeps all 12 cells separate in strict row-major order', 5, () => {
+  // 1.13 Frontier (Phase 5): Real-world ugly PDF archetypes (tables, footnotes, drop-caps, skewed OCR) (16 pts)
+  cases.push(await runCase('layout.realworld-archetypes', 'Real-world ugly PDF archetypes (3x4 tables, footnotes, drop-caps & 3.5-deg skewed OCR)', 16, [
+    ['3x4 digital table with narrow 14-18pt gaps keeps all 12 cells separate in strict row-major order', 4, () => {
       const fx = makeTable3x4Fixture();
       const res = extractDigitalBlocks(fx.textContent, fx.viewport);
       if (!res.isDigital) return { pass: false, detail: 'table page misclassified as scan' };
@@ -865,7 +865,7 @@ async function evalLayout() {
         detail: maxOverlap <= 0.5 ? '' : `table cell boxes overlap by ${maxOverlap.toFixed(1)} pt^2`,
       };
     }],
-    ['dense 8.0pt & 8.5pt footnotes tightly below 11pt body column stay separate with smaller size', 5, () => {
+    ['dense 8.0pt & 8.5pt footnotes tightly below 11pt body column stay separate with smaller size', 4, () => {
       const fx = makeDenseFootnoteFixture();
       const failures = [];
       for (const [label, sub] of [['8.0pt', fx.tight8pt], ['8.5pt', fx.tight85pt]]) {
@@ -892,7 +892,7 @@ async function evalLayout() {
       }
       return { pass: failures.length === 0, detail: failures.join('; ') };
     }],
-    ['2-line and 3-line ornamental drop-caps merge cleanly into opening word with zero orphan 1-char block', 5, () => {
+    ['2-line and 3-line ornamental drop-caps merge cleanly into opening word with zero orphan 1-char block', 4, () => {
       const fx = makeDropCapFixture();
       const failures = [];
       for (const [label, sub] of [['2-line', fx.twoLine], ['3-line', fx.threeLine]]) {
@@ -919,7 +919,7 @@ async function evalLayout() {
       }
       return { pass: failures.length === 0, detail: failures.join('; ') };
     }],
-    ['3.5-degree skewed OCR scans (+3.5 deg chunked 2-para & -3.5 deg full-line) cluster intact without shattering', 5, () => {
+    ['3.5-degree skewed OCR scans (+3.5 deg chunked 2-para & -3.5 deg full-line) cluster intact without shattering', 4, () => {
       const fx = makeSkewedOcrScanFixture(3.5);
       const failures = [];
 
@@ -1152,10 +1152,10 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.16 Phase 6 Frontier 2: Vertical CJK, Side-Margin Marginalia & Two-Up Spreads (14 pts)
+  // 1.16 Phase 6 Frontier 2: Vertical CJK, Side-Margin Marginalia & Two-Up Spreads (13 pts)
   const isCjkVerticalText = layoutMod.isCjkVerticalText;
   const resolveOverlayWritingMode = layoutMod.resolveOverlayWritingMode;
-  cases.push(await runCase('layout.vertical-cjk-marginalia-spreads', 'Vertical CJK (4 encodings), upright marginalia vs watermarks & two-up spreads', 14, (() => {
+  cases.push(await runCase('layout.vertical-cjk-marginalia-spreads', 'Vertical CJK (4 encodings), upright marginalia vs watermarks & two-up spreads', 13, (() => {
     const cjk = makeVerticalCjkAndSpreadFixtures();
     return [
       ['all 4 vertical CJK encodings extract writingMode=vertical-rl in right-to-left order while dropping rotated Latin watermarks', 5, () => {
@@ -1224,7 +1224,7 @@ async function evalLayout() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['landscape two-up spreads assign spreadHalf in LTR/vertical-rl order & resolveOverlayWritingMode chooses axis cleanly', 5, () => {
+      ['landscape two-up spreads assign spreadHalf in LTR/vertical-rl order & resolveOverlayWritingMode chooses axis cleanly', 4, () => {
         if (typeof resolveOverlayWritingMode !== 'function') {
           return { pass: false, detail: 'resolveOverlayWritingMode not exported from layout.js' };
         }
@@ -1585,6 +1585,101 @@ async function evalLayout() {
           }
           const ov = maxPairOverlap(blocks);
           if (ov > 0.5) bad.push(`${sc.name}: maxOverlap=${ov.toFixed(1)}`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+    ];
+  })()));
+
+  // 1.19 Phase 10: Narrow-column zero-gap OCR paragraphs, semicolon bullet lists & anti-false-split guards (12 pts)
+  cases.push(await runCase('layout.narrow-ocr-zerogap-paragraphs', 'Narrow-column zero-gap OCR paragraph breaks, semicolon bullet separation & wrapped-line/abbreviation guards', 12, (() => {
+    const canvasW = 900, canvasH = 1274, pageW = 595, pageH = 842;
+    const toCx = (pt) => pt * (canvasW / pageW);
+    const toCy = (pt) => pt * (canvasH / pageH);
+    const mk = (text, x0, y0, x1, h) => ({
+      text,
+      score: 0.98,
+      x0: toCx(x0),
+      y0: toCy(y0),
+      x1: toCx(x1),
+      y1: toCy(y0 + h),
+    });
+    const maxPairOverlap = (blocks) => {
+      let worst = 0;
+      for (let i = 0; i < blocks.length; i++) {
+        for (let j = i + 1; j < blocks.length; j++) {
+          worst = Math.max(worst, boxOverlapArea(blocks[i].box, blocks[j].box));
+        }
+      }
+      return worst;
+    };
+    return [
+      ['narrow-column (w=166pt, refH=17pt) zero-gap OCR paragraphs split cleanly when next first word fits in rightGap', 4, () => {
+        const raw = [
+          mk('Positionnez vos mains fermement', 87, 120.0, 253, 17.0),
+          mk('sur le bord stable du support et', 87, 139.5, 253, 17.0),
+          mk('au-dessus de la barre.', 87, 159.0, 221, 17.0),
+          mk('Les coudes restent toujours proches du', 87, 178.5, 253, 17.0),
+          mk('corps en fin de série.', 87, 198.0, 210, 17.0),
+          mk('Un rythme lent et maîtrisé améliore', 87, 217.5, 253, 17.0),
+          mk('nettement la posture globale.', 87, 237.0, 225, 17.0),
+        ];
+        const blocks = groupOcrItems(raw, canvasW, canvasH, pageW, pageH);
+        const ov = maxPairOverlap(blocks);
+        const ok = blocks.length === 3 &&
+          ov <= 0.5 &&
+          /^Positionnez.*au-dessus de la barre\.$/.test(blocks[0].text) &&
+          /^Les coudes.*corps en fin de série\.$/.test(blocks[1].text) &&
+          /^Un rythme.*posture globale\.$/.test(blocks[2].text);
+        return {
+          pass: ok,
+          detail: ok ? '' : `blocks=${blocks.length} ov=${ov.toFixed(1)} texts=${JSON.stringify(blocks.map((b) => b.text.slice(0, 32)))}`,
+        };
+      }],
+      ['semicolon-terminated OCR bullet items (omitted bullet glyph, zero gap, lowercase starts) separate cleanly', 4, () => {
+        const raw = [
+          mk('inspirez calmement lors de la descente', 87, 120, 297, 15.0),
+          mk('sans cambrer le dos ;', 87, 138, 222, 15.0),
+          mk('en gardant les épaules basses durant la', 87, 156, 297, 15.0),
+          mk('phase de poussée ;', 87, 174, 212, 15.0),
+          mk('puis revenez lentement en position haute', 87, 192, 297, 15.0),
+          mk('sans bloquer les articulations.', 87, 210, 245, 15.0),
+        ];
+        const blocks = groupOcrItems(raw, canvasW, canvasH, pageW, pageH);
+        const ov = maxPairOverlap(blocks);
+        const ok = blocks.length === 3 &&
+          ov <= 0.5 &&
+          /sans cambrer le dos ;$/.test(blocks[0].text) &&
+          /^en gardant.*phase de poussée ;$/.test(blocks[1].text) &&
+          /^puis revenez.*articulations\.$/.test(blocks[2].text);
+        return {
+          pass: ok,
+          detail: ok ? '' : `blocks=${blocks.length} ov=${ov.toFixed(1)} texts=${JSON.stringify(blocks.map((b) => b.text.slice(0, 32)))}`,
+        };
+      }],
+      ['anti-false-split guards keep wrapped mid-paragraph lines & Dr./M./p./cf. abbreviations unified', 4, () => {
+        const bad = [];
+        const wrappedRaw = [
+          mk('Les exercices doivent être réalisés', 87, 120.0, 257, 16.5),
+          mk('avec une technique irréprochable.', 87, 139.0, 230, 16.5),
+          mk('Progressivement augmentez le nombre', 87, 158.0, 257, 16.5),
+          mk('de répétitions à chaque séance.', 87, 177.0, 224, 16.5),
+        ];
+        const wrappedBlocks = groupOcrItems(wrappedRaw, canvasW, canvasH, pageW, pageH);
+        if (wrappedBlocks.length !== 1 || wrappedBlocks[0].lines.length !== 4) {
+          bad.push(`wrapped split into ${wrappedBlocks.length} blocks`);
+        }
+        const abbrevRaw = [
+          mk('Consultez les recommandations détaillées', 87, 120.0, 297, 15.0),
+          mk('dans le manuel pratique p.', 87, 137.5, 266, 15.0),
+          mk('42 selon les travaux menés par le Dr.', 87, 155.0, 266, 15.0),
+          mk('de la clinique sportive locale cf.', 87, 172.5, 266, 15.0),
+          mk('le protocole décrit par M.', 87, 190.0, 266, 15.0),
+          mk('et ses collègues en annexe finale.', 87, 207.5, 245, 15.0),
+        ];
+        const abbrevBlocks = groupOcrItems(abbrevRaw, canvasW, canvasH, pageW, pageH);
+        if (abbrevBlocks.length !== 1 || abbrevBlocks[0].lines.length !== 6) {
+          bad.push(`abbreviations split into ${abbrevBlocks.length} blocks`);
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
@@ -5012,17 +5107,22 @@ async function evalState() {
   const applyBlockOverride = stateMod?.applyBlockOverride;
   const applyOverridesToBlocks = stateMod?.applyOverridesToBlocks;
   const countOverrides = stateMod?.countOverrides;
+  const ALLOWED_ZOOM_MODES = stateMod?.ALLOWED_ZOOM_MODES;
+  const resolveInitialPage = stateMod?.resolveInitialPage;
+  const resolveInitialView = stateMod?.resolveInitialView;
+  const searchDocumentPages = stateMod?.searchDocumentPages;
 
   const missingStateMsg = 'state.js not implemented yet';
   const missingCacheMsg = 'createPageCache not exported from state.js';
   const missingOverridesMsg = 'block-override exports missing from state.js';
+  const missingP10StateMsg = 'Phase 10 resume/search exports missing from state.js';
   const HEX64_RE = /^[0-9a-f]{64}$/;
 
   const freezeStep = (st, ev) => transition(Object.freeze({ ...st }), ev);
 
-  // 6.1 Content-addressed docId hashing (20 pts)
-  cases.push(await runCase('state.content-addressed-doc-id', 'Content-addressed SHA-256 docId over length + head/mid/tail slices', 20, [
-    ['computeDocId returns sync deterministic 64-char hex SHA-256 across Uint8Array, ArrayBuffer, subviews & empty input', 7, () => {
+  // 6.1 Content-addressed docId hashing (17 pts)
+  cases.push(await runCase('state.content-addressed-doc-id', 'Content-addressed SHA-256 docId over length + head/mid/tail slices', 17, [
+    ['computeDocId returns sync deterministic 64-char hex SHA-256 across Uint8Array, ArrayBuffer, subviews & empty input', 6, () => {
       if (typeof computeDocId !== 'function') return { pass: false, detail: missingStateMsg };
       const buf = new Uint8Array(4096);
       for (let i = 0; i < buf.length; i++) buf[i] = (i * 31 + 7) & 0xff;
@@ -5049,7 +5149,7 @@ async function evalState() {
         detail: ok ? '' : `id1=${String(id1).slice(0, 20)} match=${id1 === id2 && id2 === id3} emptyMatch=${empty1 === empty2}`,
       };
     }],
-    ['computeDocId incorporates byteLength so equal-content different-size buffers never collide', 6, () => {
+    ['computeDocId incorporates byteLength so equal-content different-size buffers never collide', 5, () => {
       if (typeof computeDocId !== 'function') return { pass: false, detail: missingStateMsg };
       const a = computeDocId(new Uint8Array(65536));
       const b = computeDocId(new Uint8Array(65537));
@@ -5057,7 +5157,7 @@ async function evalState() {
       const ok = HEX64_RE.test(a) && HEX64_RE.test(b) && HEX64_RE.test(c) && a !== b && b !== c && a !== c;
       return { pass: ok, detail: ok ? '' : `collision across lengths: a=${a.slice(0, 12)} b=${b.slice(0, 12)} c=${c.slice(0, 12)}` };
     }],
-    ['computeDocId detects single-byte edits across head, centered middle & tail 16KB slices of large buffers', 7, () => {
+    ['computeDocId detects single-byte edits across head, centered middle & tail 16KB slices of large buffers', 6, () => {
       if (typeof computeDocId !== 'function') return { pass: false, detail: missingStateMsg };
       const len = 131072; // 128 KB (> 3 * 16 KB)
       const baseBytes = new Uint8Array(len);
@@ -5086,9 +5186,9 @@ async function evalState() {
     }],
   ]));
 
-  // 6.2 Core reader state lifecycle, clamping & mutual-exclusion guards (22 pts)
-  cases.push(await runCase('state.reader-transitions-and-guards', 'Pure reader state transitions, clamping & batch/export exclusion guards', 22, [
-    ['createReaderState returns exact initial shape and pure guards match initial & loaded states', 6, () => {
+  // 6.2 Core reader state lifecycle, clamping & mutual-exclusion guards (18 pts)
+  cases.push(await runCase('state.reader-transitions-and-guards', 'Pure reader state transitions, clamping & batch/export exclusion guards', 18, [
+    ['createReaderState returns exact initial shape and pure guards match initial & loaded states', 5, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function' ||
         typeof canLoadDoc !== 'function' || typeof canStartExport !== 'function' ||
         typeof canStartBatch !== 'function' || typeof isNavCurrent !== 'function') {
@@ -5113,7 +5213,7 @@ async function evalState() {
 
       return { pass: keysMatch && g0 && loadedOk, detail: (keysMatch && g0 && loadedOk) ? '' : `keys=${keysMatch} g0=${g0} loaded=${loadedOk}` };
     }],
-    ['NAVIGATE clamps page bounds, bumps navSeq, clears active translate/prefetch & never mutates input', 6, () => {
+    ['NAVIGATE clamps page bounds, bumps navSeq, clears active translate/prefetch & never mutates input', 5, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -5136,7 +5236,7 @@ async function evalState() {
         detail: ok ? '' : `sHigh=(p=${sHigh.currentPage},seq=${sHigh.navSeq},tr=${sHigh.translating},pf=${sHigh.prefetchingPage}) sLow=(p=${sLow.currentPage})`,
       };
     }],
-    ['batchRunning and exporting enforce strict mutual exclusion and block LOAD_DOC', 5, () => {
+    ['batchRunning and exporting enforce strict mutual exclusion and block LOAD_DOC', 4, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function' ||
         typeof canLoadDoc !== 'function' || typeof canStartExport !== 'function' || typeof canStartBatch !== 'function') {
         return { pass: false, detail: missingStateMsg };
@@ -5168,7 +5268,7 @@ async function evalState() {
         afterFinishExport.exporting === false && canStartBatch(afterFinishExport) && canStartExport(afterFinishExport);
       return { pass: ok, detail: ok ? '' : 'batch/export mutual exclusion or LOAD_DOC block failed' };
     }],
-    ['CANCEL_ACTIVE and INVALIDATE_TRANSLATIONS bump navSeq, clear translate/prefetch & bump pageVersion', 5, () => {
+    ['CANCEL_ACTIVE and INVALIDATE_TRANSLATIONS bump navSeq, clear translate/prefetch & bump pageVersion', 4, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -5195,9 +5295,9 @@ async function evalState() {
     }],
   ]));
 
-  // 6.3 Stale navSeq & race-condition resistance (19 pts)
-  cases.push(await runCase('state.stale-nav-and-race-resistance', 'Stale navSeq rejection & adversarial interleaved event invariants', 19, [
-    ['stale navSeq START_TRANSLATE and FINISH_TRANSLATE events are strictly ignored', 7, () => {
+  // 6.3 Stale navSeq & race-condition resistance (16 pts)
+  cases.push(await runCase('state.stale-nav-and-race-resistance', 'Stale navSeq rejection & adversarial interleaved event invariants', 16, [
+    ['stale navSeq START_TRANSLATE and FINISH_TRANSLATE events are strictly ignored', 6, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -5220,7 +5320,7 @@ async function evalState() {
         detail: ok ? '' : `staleStart=${afterStaleStart.translating} validStart=${afterValidStart.translating} staleFin=${afterStaleFinish.translating} validFin=${afterValidFinish.translating}`,
       };
     }],
-    ['stale navSeq START_PREFETCH is ignored and FINISH_PREFETCH clears prefetch state cleanly', 6, () => {
+    ['stale navSeq START_PREFETCH is ignored and FINISH_PREFETCH clears prefetch state cleanly', 5, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -5243,7 +5343,7 @@ async function evalState() {
         detail: ok ? '' : `staleStart=${afterStalePrefetch.prefetchingPage} validStart=${afterValidPrefetch.prefetchingPage} staleFin=${afterStaleFinish.prefetchingPage} validFin=${afterValidFinish.prefetchingPage}`,
       };
     }],
-    ['unknown events and adversarial 24-step interleaved trace preserve all safety invariants', 6, () => {
+    ['unknown events and adversarial 24-step interleaved trace preserve all safety invariants', 5, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -5300,9 +5400,9 @@ async function evalState() {
     }],
   ]));
 
-  // 6.4 Frontier: Bounded LRU page cache with active-page pinning & eviction telemetry (21 pts)
-  cases.push(await runCase('state.bounded-lru-page-cache', 'Bounded LRU page cache (500-page stream, touch-on-get, pin/unpin & stats)', 21, [
-    ['500-page batch & reading simulation enforces size() <= 24 at every step with exact evictions & stats()', 6, () => {
+  // 6.4 Frontier: Bounded LRU page cache with active-page pinning & eviction telemetry (18 pts)
+  cases.push(await runCase('state.bounded-lru-page-cache', 'Bounded LRU page cache (500-page stream, touch-on-get, pin/unpin & stats)', 18, [
+    ['500-page batch & reading simulation enforces size() <= 24 at every step with exact evictions & stats()', 5, () => {
       if (typeof createPageCache !== 'function') return { pass: false, detail: missingCacheMsg };
       const evicted = [];
       const cache = createPageCache(24, { onEvict: (k, v) => evicted.push([k, v]) });
@@ -5391,7 +5491,7 @@ async function evalState() {
         detail: ok ? '' : `evAfterUpdate=${evAfterUpdate} evKeys=[${evKeys}] g3=${g3} stats=${JSON.stringify(st)}`,
       };
     }],
-    ['pin/unpin protects active reader page across 50-page batch and falls back cleanly when all keys are pinned', 5, () => {
+    ['pin/unpin protects active reader page across 50-page batch and falls back cleanly when all keys are pinned', 4, () => {
       if (typeof createPageCache !== 'function') return { pass: false, detail: missingCacheMsg };
       // A. Active page 1 pinned across 50-page batch in cap-5 cache
       const evicted = [];
@@ -5439,7 +5539,7 @@ async function evalState() {
         detail: allOk ? '' : `all-pinned fallback failed: size=${cAll.size()} keys=${JSON.stringify(Array.from(cAll.keys()))} evAll=${JSON.stringify(evAll)}`,
       };
     }],
-    ['clamps maxEntries >= 1, defaults to 24, and supports delete/clear/keys cleanly without spurious evictions', 5, () => {
+    ['clamps maxEntries >= 1, defaults to 24, and supports delete/clear/keys cleanly without spurious evictions', 4, () => {
       if (typeof createPageCache !== 'function') return { pass: false, detail: missingCacheMsg };
       const def = createPageCache();
       if (def.stats().maxEntries !== 24 || def.size() !== 0 || Array.from(def.keys()).length !== 0) {
@@ -5476,14 +5576,14 @@ async function evalState() {
     }],
   ]));
 
-  // 6.5 Phase 7: Pure immutable per-block edit & hide overrides (20 pts)
+  // 6.5 Phase 7: Pure immutable per-block edit & hide overrides (17 pts)
   const freezeOv = (ov) => {
     if (!ov || typeof ov !== 'object') return ov;
     if (ov.edited && typeof ov.edited === 'object') Object.freeze(ov.edited);
     if (ov.hidden && typeof ov.hidden === 'object') Object.freeze(ov.hidden);
     return Object.freeze(ov);
   };
-  cases.push(await runCase('state.block-overrides', 'Pure immutable block edit/hide overrides, shallow-clone application & doc/page counts', 20, [
+  cases.push(await runCase('state.block-overrides', 'Pure immutable block edit/hide overrides, shallow-clone application & doc/page counts', 17, [
     ['createBlockOverrides & overrideKey return fresh JSON-serializable shape and exact page:block keys', 5, () => {
       if (typeof createBlockOverrides !== 'function' || typeof overrideKey !== 'function') {
         return { pass: false, detail: missingOverridesMsg };
@@ -5501,7 +5601,7 @@ async function evalState() {
         detail: (shapeOk && keysOk) ? '' : `shapeOk=${shapeOk} keys=[${overrideKey(1, 0)},${overrideKey(12, 7)},${overrideKey(3, 'blk-a')}]`,
       };
     }],
-    ['applyBlockOverride enforces strict immutability, trimming, whitespace/null clear & hide/unhide semantics', 5, () => {
+    ['applyBlockOverride enforces strict immutability, trimming, whitespace/null clear & hide/unhide semantics', 4, () => {
       if (typeof createBlockOverrides !== 'function' || typeof applyBlockOverride !== 'function') {
         return { pass: false, detail: missingOverridesMsg };
       }
@@ -5542,7 +5642,7 @@ async function evalState() {
       }
       return { pass: bad.length === 0, detail: bad.join('; ') };
     }],
-    ['applyOverridesToBlocks shallow-clones non-mutatingly, applies userEdited/hidden & omits unset flags', 5, () => {
+    ['applyOverridesToBlocks shallow-clones non-mutatingly, applies userEdited/hidden & omits unset flags', 4, () => {
       if (typeof createBlockOverrides !== 'function' || typeof applyBlockOverride !== 'function' ||
         typeof applyOverridesToBlocks !== 'function') {
         return { pass: false, detail: missingOverridesMsg };
@@ -5588,7 +5688,7 @@ async function evalState() {
       }
       return { pass: bad.length === 0, detail: bad.join('; ') };
     }],
-    ['countOverrides reports exact doc-wide & per-page counts without prefix collision (page 1 vs 10/11)', 5, () => {
+    ['countOverrides reports exact doc-wide & per-page counts without prefix collision (page 1 vs 10/11)', 4, () => {
       if (typeof createBlockOverrides !== 'function' || typeof applyBlockOverride !== 'function' ||
         typeof countOverrides !== 'function') {
         return { pass: false, detail: missingOverridesMsg };
@@ -5622,6 +5722,122 @@ async function evalState() {
       return {
         pass: ok,
         detail: ok ? '' : `doc=${JSON.stringify(cDoc)} p1=${JSON.stringify(cP1)} p10=${JSON.stringify(cP10)} doc2=${JSON.stringify(cDoc2)}`,
+      };
+    }],
+  ]));
+
+  // 6.6 Phase 10: Per-document session resume & accent-insensitive local document search (16 pts)
+  cases.push(await runCase('state.session-resume-and-search', 'Per-doc session resume (resolveInitialPage/resolveInitialView) & accent-insensitive searchDocumentPages', 16, [
+    ['resolveInitialPage prioritizes valid explicit page over saved page, clamps bounds & rejects invalid inputs', 4, () => {
+      if (typeof resolveInitialPage !== 'function') return { pass: false, detail: missingP10StateMsg };
+      const checks = [
+        [resolveInitialPage(3, 7, 10), 3],
+        [resolveInitialPage('4', 7, 10), 4],
+        [resolveInitialPage(99, 7, 10), 10],
+        [resolveInitialPage(2.8, 7, 10), 2],
+        [resolveInitialPage(null, 6, 10), 6],
+        [resolveInitialPage(undefined, 15, 10), 10],
+        [resolveInitialPage('', '5', 10), 5],
+        [resolveInitialPage(0, 6, 10), 6],
+        [resolveInitialPage(-3, 6, 10), 6],
+        [resolveInitialPage(NaN, 6, 10), 6],
+        [resolveInitialPage(null, 0, 10), 1],
+        [resolveInitialPage(null, null, 10), 1],
+        [resolveInitialPage(3, 5, 0), 1],
+        [resolveInitialPage(3, 5, -2), 1],
+      ];
+      const bad = checks.filter(([got, exp]) => got !== exp);
+      return {
+        pass: bad.length === 0,
+        detail: bad.length ? `mismatches: ${bad.map(([g, e]) => `${g}!=${e}`).join(', ')}` : '',
+      };
+    }],
+    ['resolveInitialView validates zoomMode against ALLOWED_ZOOM_MODES & coerces sideBySide safely', 4, () => {
+      if (!Array.isArray(ALLOWED_ZOOM_MODES) || typeof resolveInitialView !== 'function') {
+        return { pass: false, detail: missingP10StateMsg };
+      }
+      const expectedModes = ['fit-width', 'fit-page', '0.75', '1', '1.25', '1.5', '2'];
+      const modesOk = ALLOWED_ZOOM_MODES.length === expectedModes.length &&
+        expectedModes.every((m, i) => ALLOWED_ZOOM_MODES[i] === m) &&
+        Object.isFrozen(ALLOWED_ZOOM_MODES);
+      const bad = [];
+      if (!modesOk) bad.push(`ALLOWED_ZOOM_MODES=${JSON.stringify(ALLOWED_ZOOM_MODES)}`);
+      for (const z of expectedModes) {
+        const v = resolveInitialView({ zoomMode: z, sideBySide: true });
+        if (v?.zoomMode !== z || v?.sideBySide !== true) bad.push(`valid(${z})=${JSON.stringify(v)}`);
+      }
+      const vNum = resolveInitialView({ zoomMode: 1.5, sideBySide: 0 });
+      if (vNum?.zoomMode !== '1.5' || vNum?.sideBySide !== false) bad.push(`num=${JSON.stringify(vNum)}`);
+      const vInv = resolveInitialView({ zoomMode: '3.5', sideBySide: true });
+      if (vInv?.zoomMode !== 'fit-width' || vInv?.sideBySide !== true) bad.push(`invalid=${JSON.stringify(vInv)}`);
+      const vNull = resolveInitialView(null);
+      if (vNull?.zoomMode !== 'fit-width' || vNull?.sideBySide !== false) bad.push(`null=${JSON.stringify(vNull)}`);
+      return { pass: bad.length === 0, detail: bad.join('; ') };
+    }],
+    ['searchDocumentPages matches NFD accent-insensitively with exact snippet slice indices, tr-over-src priority & hidden skip', 4, () => {
+      if (typeof searchDocumentPages !== 'function') return { pass: false, detail: missingP10StateMsg };
+      const pages = new Map([
+        [4, {
+          blocks: [
+            { id: 0, text: 'Gardez vos épaules basses.', tr: 'Keep your shoulders low.' },
+            { id: 1, text: 'Bloc masqué sur épaules.', tr: 'Hidden epaule hit.', hidden: true },
+          ],
+        }],
+        [2, {
+          blocks: [
+            { id: 3, text: 'Alignez les épaules calmement.', tr: 'Align your épaules calmly.' },
+            {
+              id: 5,
+              text: 'Texte très long avant le mot afin de vérifier les ellipses autour des épaules durant toute la montée du mouvement.',
+              tr: 'Unrelated long translated block without keyword.',
+            },
+          ],
+        }],
+      ]);
+      const hits = searchDocumentPages(pages, 'epaule', { contextChars: 22 });
+      const bad = [];
+      if (hits.length !== 3) {
+        bad.push(`expected 3 hits, got ${hits.length}`);
+      } else {
+        if (hits.map((h) => h.page).join(',') !== '2,2,4') bad.push(`pageOrder=${hits.map((h) => h.page).join(',')}`);
+        if (hits[0].blockId !== 3 || hits[0].field !== 'tr' || hits[0].fullText !== 'Align your épaules calmly.') {
+          bad.push(`tr priority wrong: ${JSON.stringify(hits[0])}`);
+        }
+        if (hits[1].blockId !== 5 || hits[1].field !== 'src' || !hits[1].snippet.startsWith('…') || !hits[1].snippet.endsWith('…')) {
+          bad.push(`windowed src hit wrong: ${JSON.stringify(hits[1])}`);
+        }
+        if (hits[2].blockId !== 0 || hits[2].field !== 'src') {
+          bad.push(`hidden skip / page 4 wrong: ${JSON.stringify(hits[2])}`);
+        }
+        for (const h of hits) {
+          const slice = h.snippet.slice(h.matchStart, h.matchEnd);
+          if (slice !== 'épaule') bad.push(`exact slice mismatch: got "${slice}" in "${h.snippet}"`);
+        }
+      }
+      return { pass: bad.length === 0, detail: bad.join('; ') };
+    }],
+    ['searchDocumentPages supports Map & Array inputs, ascending page sort, maxResults cap & empty query safety', 4, () => {
+      if (typeof searchDocumentPages !== 'function') return { pass: false, detail: missingP10StateMsg };
+      const entries = [
+        { page: 9, blocks: [{ id: 1, text: 'Dernière répétition.', tr: 'Last repetition.' }] },
+        { page: 1, blocks: [{ id: 0, text: 'Première répétition.', tr: 'First repetition.' }] },
+        { page: 5, blocks: [{ id: 2, text: 'Cinquième répétition.', tr: 'Fifth repetition.' }] },
+      ];
+      const mapInput = new Map(entries.map((e) => [e.page, { blocks: e.blocks }]));
+      const rArr = searchDocumentPages(entries, 'REPETITION');
+      const rMap = searchDocumentPages(mapInput, 'repetition');
+      const rCap = searchDocumentPages(entries, 'repetition', { maxResults: 2 });
+      const rEmpty1 = searchDocumentPages(entries, '');
+      const rEmpty2 = searchDocumentPages(entries, '   ');
+      const ok = JSON.stringify(rArr) === JSON.stringify(rMap) &&
+        rArr.map((h) => h.page).join(',') === '1,5,9' &&
+        rCap.length === 2 &&
+        rCap.map((h) => h.page).join(',') === '1,5' &&
+        Array.isArray(rEmpty1) && rEmpty1.length === 0 &&
+        Array.isArray(rEmpty2) && rEmpty2.length === 0;
+      return {
+        pass: ok,
+        detail: ok ? '' : `arrLen=${rArr.length} mapEq=${JSON.stringify(rArr) === JSON.stringify(rMap)} capLen=${rCap.length}`,
       };
     }],
   ]));

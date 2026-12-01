@@ -57,6 +57,12 @@
         <span>Settings</span>
         <span id="cfgPill" class="cfg-pill">FR→EN · WebGPU</span>
       </button>
+      <button id="btnSearch" type="button" class="icon-btn" aria-label="Search cached pages" title="Search cached pages (⌘/Ctrl+F)" aria-expanded="false" disabled>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7"/>
+          <line x1="20" y1="20" x2="16.2" y2="16.2"/>
+        </svg>
+      </button>
       <button id="btnHelp" class="icon-btn" title="Keyboard shortcuts (?)">?</button>
     </div>
     <div id="progressTrack" hidden><div id="progressFill"></div></div>
@@ -285,6 +291,21 @@
   </div>
 </div>
 
+<div id="searchModal" hidden role="dialog" aria-label="Search cached pages">
+  <div class="search-head">
+    <div class="search-input-wrap">
+      <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="7"/>
+        <line x1="20" y1="20" x2="16.2" y2="16.2"/>
+      </svg>
+      <input id="searchInput" type="text" placeholder="Search translated &amp; original pages…" aria-label="Search cached pages" autocomplete="off" spellcheck="false">
+    </div>
+    <button id="btnCloseSearch" type="button" class="small close-btn" title="Close (Esc)" aria-label="Close search">✕</button>
+  </div>
+  <div id="searchMeta" class="search-meta" aria-live="polite"></div>
+  <div id="searchResults" class="search-results" role="listbox" aria-label="Search results"></div>
+</div>
+
 <div id="helpModal" hidden role="dialog" aria-label="Keyboard shortcuts">
   <div class="pop-head">
     <strong>Keyboard Shortcuts</strong>
@@ -295,6 +316,7 @@
     <div><dt><kbd>Space</kbd></dt><dd>Hold to peek at untouched original</dd></div>
     <div><dt><kbd>T</kbd></dt><dd>Translate current page</dd></div>
     <div><dt><kbd>S</kbd></dt><dd>Toggle side-by-side view</dd></div>
+    <div><dt><kbd>⌘/Ctrl</kbd>+<kbd>F</kbd></dt><dd>Search cached pages</dd></div>
     <div><dt><kbd>G</kbd> or <kbd>/</kbd></dt><dd>Jump to page number</dd></div>
     <div><dt><kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd></dt><dd>Zoom in / out / fit width</dd></div>
     <div><dt><kbd>Click</kbd></dt><dd>Inspect, edit, or hide block</dd></div>

@@ -1694,7 +1694,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
           '.brand-title', '#docTitle', '.file-btn', '#btnOutline',
           '#prev', '#pageInput', '#pageTotal', '#next',
           '#btnZoomOut', '#zoomSel', '#btnZoomIn',
-          '#btnTranslate', '#btnView', '#btnPeek', '#btnExport', '#btnSettings', '#btnHelp',
+          '#btnTranslate', '#btnView', '#btnPeek', '#btnExport', '#btnSettings', '#btnSearch', '#btnHelp',
         ];
         const items = [];
         for (const sel of selectors) {
@@ -1722,6 +1722,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         return { items, overlaps, barBottom: bar.bottom, barHeight: bar.height, stTop: st.top, stWidth: st.width };
       })()`);
       assert.deepEqual(geom.overlaps, [], `topbar overlap at ${vw}x${vh}: ${JSON.stringify(geom.overlaps)}`);
+      assert.ok(geom.items.some((it) => it.sel === '#btnSearch'), `#btnSearch must be visible in #topbar at ${vw}x${vh}`);
       for (const it of geom.items) {
         assert.ok(it.left >= -0.5 && it.right <= vw + 0.5, `${it.sel} overflows viewport at ${vw}x${vh}: [${it.left}, ${it.right}]`);
         if (it.sel === '#docTitle') {
@@ -3729,7 +3730,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       // 2. Dark color-scheme & uniform topbar action button heights (<= 2px spread)
       const themeAndTopbar = await evalJs(`(() => {
         const rootColorScheme = getComputedStyle(document.documentElement).colorScheme || '';
-        const btnSelectors = ['.file-btn', '#btnOutline', '#btnTranslate', '#btnView', '#btnPeek', '#btnExport', '#btnSettings', '#btnHelp'];
+        const btnSelectors = ['.file-btn', '#btnOutline', '#btnTranslate', '#btnView', '#btnPeek', '#btnExport', '#btnSettings', '#btnSearch', '#btnHelp'];
         const buttons = [];
         for (const sel of btnSelectors) {
           const el = document.querySelector('#topbar ' + sel);
@@ -3744,8 +3745,8 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       if (!String(themeAndTopbar.rootColorScheme).toLowerCase().includes('dark')) {
         failures.push(`documentElement colorScheme must include "dark", got ${JSON.stringify(themeAndTopbar.rootColorScheme)}`);
       }
-      if (themeAndTopbar.buttons.length < 8) {
-        failures.push(`expected all 8 topbar action buttons visible on outlined PDF, got ${JSON.stringify(themeAndTopbar.buttons)}`);
+      if (themeAndTopbar.buttons.length < 9) {
+        failures.push(`expected all 9 topbar action buttons (incl. #btnSearch) visible on outlined PDF, got ${JSON.stringify(themeAndTopbar.buttons)}`);
       } else {
         const heights = themeAndTopbar.buttons.map((b) => b.height);
         const minH = Math.min(...heights);
@@ -4147,6 +4148,244 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
       assert.deepEqual(failures, [], `Phase 9B UI/UX ergonomics regressions:\n- ${failures.join('\n- ')}`);
+    });
+
+    // --- 24. Phase 10 Per-Doc Session Resume & Local Translated-Page Search (Cmd/Ctrl+F) ---
+    await t.test('24. per-doc session resume & local translated-page search (Cmd/Ctrl+F)', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      apiGate = null;
+      const failures = [];
+      mockTranslate = makeBatchAwareMock((seg) => {
+        const s = String(seg || '').trim();
+        if (/CHAPITRE UN/i.test(s)) return 'CHAPTER ONE: VISUAL ERGONOMICS';
+        if (/Premier paragraphe/i.test(s)) return 'First sample paragraph checking calm layout speed.';
+        if (/Deuxi[eè]me paragraphe/i.test(s)) return 'Second paragraph checking compact popover and click dismiss.';
+        if (/CHAPITRE DEUX/i.test(s)) return 'CHAPTER TWO: TECHNICAL APPENDIX';
+        if (/Contenu secondaire/i.test(s)) return 'Secondary appendix content verifying outline navigation and search resume.';
+        return `[EN] ${s}`;
+      });
+
+      const vw = 1280;
+      const vh = 860;
+      const docUrlBase = `${base}/?pdf=/fixtures/ui-polish-outline.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`;
+      try {
+        await cdp('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: 1, mobile: false });
+        await clearIdb();
+
+        // 1. Open 2-page PDF, translate page 1 & page 2, set zoom='1.25' and sideBySide=true on page 2
+        await navigateAndWait(
+          docUrlBase,
+          `document.getElementById('docTitle')?.textContent === 'ui-polish-outline.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 2') && !document.getElementById('btnTranslate').disabled`
+        );
+        await evalJs(`document.getElementById('btnTranslate').click()`);
+        await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
+
+        await evalJs(`document.getElementById('next').click()`);
+        await waitFor(`document.getElementById('status')?.textContent.includes('Page 2 / 2') && document.getElementById('pageInput')?.value === '2' && !document.getElementById('btnTranslate').disabled`);
+        await evalJs(`document.getElementById('btnTranslate').click()`);
+        await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
+
+        await evalJs(`(() => {
+          const z = document.getElementById('zoomSel');
+          z.value = '1.25';
+          z.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await evalJs(`document.getElementById('btnView').click()`);
+        await waitFor(`document.getElementById('origPane')?.hidden === false`, 5000);
+
+        // Wait until IndexedDB docs metadata reflects lastPage=2, zoomMode='1.25', sideBySide=true
+        const tMeta0 = Date.now();
+        let metaSaved = false;
+        while (Date.now() - tMeta0 < 8000) {
+          metaSaved = await evalJs(`new Promise((res) => {
+            const req = indexedDB.open('pdf-translator-v2');
+            req.onsuccess = () => {
+              const db = req.result;
+              const tx = db.transaction('docs', 'readonly');
+              const g = tx.objectStore('docs').getAll();
+              g.onsuccess = () => {
+                const all = g.result || [];
+                db.close();
+                res(all.some((m) => m && m.lastPage === 2 && m.zoomMode === '1.25' && m.sideBySide === true));
+              };
+              g.onerror = () => { db.close(); res(false); };
+            };
+            req.onerror = () => res(false);
+          })`);
+          if (metaSaved) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        if (!metaSaved) {
+          failures.push('IndexedDB docs metadata did not persist lastPage=2, zoomMode="1.25", sideBySide=true');
+        }
+
+        // 2. Re-open same PDF WITHOUT ?page= -> must resume automatically at page 2, zoom '1.25', sideBySide=true
+        await navigateAndWait(
+          docUrlBase,
+          `document.getElementById('docTitle')?.textContent === 'ui-polish-outline.pdf' && document.getElementById('status')?.textContent.includes('Page 2 / 2') && !document.getElementById('btnTranslate').disabled`
+        );
+        const resumed = await evalJs(`({
+          pageVal: document.getElementById('pageInput')?.value || '',
+          status: document.getElementById('status')?.textContent || '',
+          zoomVal: document.getElementById('zoomSel')?.value || '',
+          origPaneHidden: Boolean(document.getElementById('origPane')?.hidden),
+        })`);
+        if (resumed.pageVal !== '2' || !resumed.status.includes('Page 2 / 2')) {
+          failures.push(`re-opening PDF without ?page= must resume at page 2, got ${JSON.stringify(resumed)}`);
+        }
+        if (resumed.zoomVal !== '1.25') {
+          failures.push(`re-opening PDF must restore zoomMode='1.25', got ${JSON.stringify(resumed)}`);
+        }
+        if (resumed.origPaneHidden !== false) {
+          failures.push(`re-opening PDF must restore sideBySide=true (#origPane visible), got ${JSON.stringify(resumed)}`);
+        }
+
+        // 3. Re-open same PDF WITH explicit ?page=1 -> must override saved page 2
+        await navigateAndWait(
+          `${docUrlBase}&page=1`,
+          `document.getElementById('docTitle')?.textContent === 'ui-polish-outline.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 2') && !document.getElementById('btnTranslate').disabled`
+        );
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        const explicitP1 = await evalJs(`({
+          pageVal: document.getElementById('pageInput')?.value || '',
+          status: document.getElementById('status')?.textContent || '',
+          stageTop: +document.getElementById('stageWrap').getBoundingClientRect().top.toFixed(2),
+        })`);
+        if (explicitP1.pageVal !== '1' || !explicitP1.status.includes('Page 1 / 2')) {
+          failures.push(`explicit ?page=1 must override saved page 2, got ${JSON.stringify(explicitP1)}`);
+        }
+
+        // 4. Open #searchModal via real Ctrl+F keydown -> assert fixed positioning, <= 1px shift & viewport containment
+        await evalJs(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }))`);
+        await waitFor(`document.getElementById('searchModal')?.hidden === false`, 5000);
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+        const modalLayout = await evalJs(`(() => {
+          const m = document.getElementById('searchModal');
+          const mr = m.getBoundingClientRect();
+          const mcs = getComputedStyle(m);
+          const sr = document.getElementById('stageWrap').getBoundingClientRect();
+          return {
+            position: mcs.position,
+            rect: { left: +mr.left.toFixed(2), top: +mr.top.toFixed(2), right: +mr.right.toFixed(2), bottom: +mr.bottom.toFixed(2), width: +mr.width.toFixed(2), height: +mr.height.toFixed(2) },
+            stageTop: +sr.top.toFixed(2),
+          };
+        })()`);
+        if (modalLayout.position !== 'fixed') {
+          failures.push(`#searchModal must use position: fixed, got ${JSON.stringify(modalLayout)}`);
+        }
+        const stageShift = Math.abs(modalLayout.stageTop - explicitP1.stageTop);
+        if (stageShift > 1) {
+          failures.push(`opening #searchModal caused >1px layout shift on #stageWrap.top (before=${explicitP1.stageTop}, after=${modalLayout.stageTop}, shift=${stageShift.toFixed(2)}px)`);
+        }
+        const mr = modalLayout.rect;
+        if (!(mr.width > 100 && mr.height > 40 && mr.left >= -0.5 && mr.top >= -0.5 && mr.right <= vw + 1 && mr.bottom <= vh + 1)) {
+          failures.push(`#searchModal must stay strictly contained inside ${vw}x${vh} viewport, got ${JSON.stringify(mr)}`);
+        }
+
+        // 5a. Accent-insensitive search matching original French text ("demonstration" -> "démonstration")
+        await evalJs(`(() => {
+          const inp = document.getElementById('searchInput');
+          inp.focus();
+          inp.value = 'demonstration';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await waitFor(`document.querySelectorAll('#searchResults .search-hit-item').length >= 1`, 5000);
+        const accentHits = await evalJs(`(() => {
+          return [...document.querySelectorAll('#searchResults .search-hit-item')].map((el) => ({
+            text: (el.textContent || '').trim(),
+            marks: [...el.querySelectorAll('mark')].map((m) => m.textContent || ''),
+          }));
+        })()`);
+        if (!accentHits.some((h) => h.marks.some((m) => /^d[eé]monstration$/i.test(m) && m.includes('é')))) {
+          failures.push(`accent-insensitive query "demonstration" must match and <mark> original French "démonstration", got ${JSON.stringify(accentHits)}`);
+        }
+
+        // 5b. Translated page-2 search ("appendix") -> click / Enter jumps to Page 2 & highlights .blk.search-hit
+        await evalJs(`(() => {
+          window.__seenSearchHit = null;
+          const ov = document.getElementById('overlay');
+          const check = () => {
+            const el = ov?.querySelector('.blk.search-hit');
+            if (el) window.__seenSearchHit = { blockId: el.dataset.blockId || '', text: (el.textContent || '').trim() };
+          };
+          check();
+          window.__searchHitObs?.disconnect?.();
+          window.__searchHitObs = new MutationObserver(check);
+          window.__searchHitObs.observe(ov, { subtree: true, childList: true, attributes: true, attributeFilter: ['class'] });
+
+          const inp = document.getElementById('searchInput');
+          inp.focus();
+          inp.value = 'appendix';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await waitFor(`(() => {
+          const items = [...document.querySelectorAll('#searchResults .search-hit-item')];
+          return items.length >= 1 && items.some((el) => /appendix/i.test(el.textContent || '') && el.querySelector('mark'));
+        })()`, 5000);
+
+        const trHits = await evalJs(`(() => ({
+          meta: (document.getElementById('searchMeta')?.textContent || '').trim(),
+          items: [...document.querySelectorAll('#searchResults .search-hit-item')].map((el) => ({
+            text: (el.textContent || '').trim(),
+            marks: [...el.querySelectorAll('mark')].map((m) => m.textContent || ''),
+          })),
+        }))()`);
+        if (trHits.items.length < 1 || !trHits.items.some((h) => h.marks.some((m) => /^appendix$/i.test(m)))) {
+          failures.push(`translated page-2 query "appendix" must return >= 1 hit with <mark>, got ${JSON.stringify(trHits)}`);
+        }
+
+        // Click the first page-2 hit (or press Enter) -> must jump to Page 2 and highlight .blk.search-hit
+        await evalJs(`(() => {
+          const items = [...document.querySelectorAll('#searchResults .search-hit-item')];
+          const p2 = items.find((el) => /2/.test(el.textContent || '')) || items[0];
+          p2?.click();
+        })()`);
+        await waitFor(`document.getElementById('pageInput')?.value === '2' && document.getElementById('status')?.textContent.includes('Page 2 / 2')`, 10000);
+        await waitFor(`Boolean(window.__seenSearchHit || document.querySelector('#overlay .blk.search-hit'))`, 5000);
+
+        const jumpedHit = await evalJs(`(() => {
+          const live = document.querySelector('#overlay .blk.search-hit');
+          const res = window.__seenSearchHit || (live ? { blockId: live.dataset.blockId || '', text: (live.textContent || '').trim() } : null);
+          window.__searchHitObs?.disconnect?.();
+          return res;
+        })()`);
+        if (!jumpedHit || !jumpedHit.blockId || !/appendix/i.test(jumpedHit.text)) {
+          failures.push(`jumping to page-2 search hit must highlight .blk.search-hit with data-block-id and matching text, got ${JSON.stringify(jumpedHit)}`);
+        }
+
+        // 6. Re-open via #btnSearch -> Escape closes #searchModal
+        await evalJs(`document.getElementById('btnSearch').click()`);
+        await waitFor(`document.getElementById('searchModal')?.hidden === false`, 5000);
+        await evalJs(`document.getElementById('searchInput').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+        await waitFor(`document.getElementById('searchModal')?.hidden === true`, 5000);
+
+        // 7. Re-open via #btnSearch -> outside click closes #searchModal
+        await evalJs(`document.getElementById('btnSearch').click()`);
+        await waitFor(`document.getElementById('searchModal')?.hidden === false`, 5000);
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        const outsideSearchPt = await evalJs(`(() => {
+          const m = document.getElementById('searchModal').getBoundingClientRect();
+          const bar = document.getElementById('topbar').getBoundingClientRect();
+          const candidates = [
+            { x: 24, y: Math.min(${vh} - 40, Math.round(bar.bottom + 80)) },
+            { x: 24, y: Math.max(Math.round(bar.bottom + 40), ${vh} - 80) },
+          ];
+          const inside = (pt) => pt.x >= m.left - 4 && pt.x <= m.right + 4 && pt.y >= m.top - 4 && pt.y <= m.bottom + 4;
+          return candidates.find((pt) => !inside(pt)) || candidates[0];
+        })()`);
+        await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: outsideSearchPt.x, y: outsideSearchPt.y, button: 'left', clickCount: 1 });
+        await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: outsideSearchPt.x, y: outsideSearchPt.y, button: 'left', clickCount: 1 });
+        await waitFor(`document.getElementById('searchModal')?.hidden === true`, 5000);
+      } finally {
+        mockTranslate = defaultMockTranslate;
+        await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+      }
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `Phase 10 session resume & search E2E regressions:\n- ${failures.join('\n- ')}`);
     });
   } finally {
     if (ws) ws.close();
