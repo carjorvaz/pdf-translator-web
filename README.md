@@ -7,16 +7,18 @@ Your PDF files never leave your browser.
 
 ## Features
 
-- **Unified Digital + Scan Pipeline**: Automatically extracts clean text via vendored `pdf.js` on digital PDFs (real item widths, baseline grouping, PDF font/bold/italic hints, column-aware de-hyphenation) and switches automatically to direct-canvas scale-1.5 **PP-OCRv6** (48 Latin languages + CJK/Japanese, WebGPU/WASM) on image-only scans—or whenever **Force OCR** is enabled.
+- **Unified Digital + Scan Pipeline**: Automatically extracts clean text via vendored `pdf.js` (`fontExtraProperties`, real item widths, baseline grouping, PDF font/bold/italic/monospace hints, column-aware de-hyphenation) and detects both image-only scans and invisible `3 Tr` OCR-layer PDFs, switching automatically to direct-canvas scale-1.5 **PP-OCRv6** (48 Latin languages + CJK/Japanese, WebGPU/WASM) with adaptive scan preprocessing (`preprocessForOcr`)—or whenever **Force OCR** is enabled.
 - **Two Clean Translation Providers**:
   - **Local Browser (WebGPU, Free, Private)**: `TranslateGemma-4B` (`q4` weights / FP32 activations) via Transformers.js v4 in a dedicated Web Worker (~3.0 GB one-time download, cached in browser) with live `TextStreamer` token streaming into page overlays (~1–3 s TTFT), dynamic `max_new_tokens`, inline download confirmation, single-click Cancel, and 120 s stall recovery.
-  - **OpenAI-Compatible API (BYOK / Local Server)**: 5× concurrent worker pool with presets for DeepSeek V4 Flash (`thinking` disabled automatically), OpenAI, OpenRouter, Local / Ollama, and Custom endpoints. API keys are kept in `sessionStorage` only.
+  - **OpenAI-Compatible API (BYOK / Local Server)**: Context-aware batched translation over a 5× concurrent worker pool with selective per-block fallback and presets for DeepSeek V4 Flash (`thinking` disabled automatically), OpenAI, OpenRouter, Local / Ollama, and Custom endpoints. API keys are kept in `sessionStorage` only.
 - **Reader-First UX & Native Book Typography**:
-  - In-place overlay matching original font size, real inter-line pitch, sampled background & ink color (WCAG >= 4.5:1), stroke weight, alignment (`left`/`center`/`right`/`justify` with hyphenation), first-line indent, and font family (`Auto` / `Book Serif` / `Clean Sans`).
-  - **Non-blocking page navigation**, automatic book-wide cache reuse for repeated headers/labels, quiet background `page+1` prefetch, **Zoom controls** (`Fit width`, `Fit page`, `75%–200%`), **Side-by-side** view (`S`), **Hold `Space`** to peek at original, block popover (Original + Translation / Copy / Re-translate), slide-over Settings/Glossary/Batch drawer, keyboard shortcuts (`?`), and PDF outline sidebar.
+  - In-place overlay matching original font size, real inter-line pitch, sampled background (gutter shadows, split banners, textured dark brushstroke bars) & ink color (WCAG >= 4.5:1), stroke weight, alignment (`left`/`center`/`right`/`justify` with hyphenation), first-line indent, RTL (`dir="rtl"`), vertical CJK (`writing-mode: vertical-rl`), marginalia, two-up spreads, overlap-free box packing, and font family (`Auto` / `Book Serif` / `Clean Sans`).
+  - **Math & Code Preservation**: Default-on preservation (`Preserve math equations & code blocks`) keeps display equations and monospace code listings intact at zero translation token cost.
+  - **Non-blocking page navigation**, content-addressed SHA-256 cache reuse across renamed files and repeated headers/labels, quiet background `page+1` prefetch, **Zoom controls** (`Fit width`, `Fit page`, `75%–200%`), **Side-by-side** view (`S`), **Hold `Space`** to peek at original, block popover (Original + Translation / Copy / Re-translate), slide-over Settings/Glossary/Batch drawer, keyboard shortcuts (`?`), and PDF outline sidebar.
   - Per-document optional **Glossary** (`source = target` lines, NFD accent-insensitive matching): instant 0 ms fast-path for short labels and conditional terminology injection for prose.
 - **Lossless Non-Destructive PDF Export**:
-  - Draws background-sampled vector plates and translated text directly onto the original PDF via vendored `pdf-lib` (`PDFDocument.load`), preserving native page sizes and original compressed scan images with near-zero size overhead (~0.6 s for a 500-page book).
+  - Draws background-sampled vector plates and translated text directly onto the original PDF via vendored `pdf-lib` (`PDFDocument.load`), preserving native page sizes, math/code regions, and original compressed scan images with near-zero size overhead (~0.6 s for a 500-page book).
+  - **Selectable Non-Latin Vector Export**: Load any local TrueType (`.ttf`/`.ttc`) font (`Load export .ttf`) to embed a zero-dependency pure-JS Type0/CIDFontType2 subset in-browser for selectable, resolution-independent CJK/Cyrillic/Greek PDFs, with automatic 2× offscreen canvas PNG plates for vertical CJK, complex RTL/Indic scripts, or zero-font fallback.
   - Supports both **In-place PDF** and **Side-by-side Spread PDF** (sharing the original page XObject, zero PNG rasterization), with a JPEG (`q=0.82`) catch fallback if an input PDF cannot be parsed by `pdf-lib`.
 
 ## Run Locally
@@ -40,27 +42,33 @@ Open `http://127.0.0.1:8765` and drop or select any local PDF.
 
 | File | Responsibility |
 |---|---|
-| `index.html`, `style.css`, `app.js` | Minimal reader UI, state, IndexedDB restore, peek/side-by-side/batch/outline |
-| `layout.js` | Pure native-PDF-point extraction: digital `pdf.js` grouping, OCR paragraph/label clustering, de-hyphenation, rotated/noise guards |
-| `background.js` | Pure perimeter-ring median/inlier background sampler + WCAG contrast ink picker |
-| `prompt.js` | Language catalog, API presets, NFD glossary matcher, prompt builder, refusal/meta sanitizer |
-| `ocr.js` | Lazy PP-OCRv6 wrapper (`@paddleocr/paddleocr-js@0.4.2`, `ortOptions.backend = 'auto'`) |
-| `translator.js`, `workers/translate.worker.js` | Two-provider client (WebGPU worker + OpenAI-compatible `fetch`) |
-| `cache.js` | IndexedDB stores (`translations`, `pages`, `docs`) |
-| `export.js` | Non-destructive `pdf-lib` in-place & spread export + WinAnsi sanitizer + JPEG fallback |
+| `index.html`, `style.css`, `app.js` | Reader chrome, `state.js` lifecycle, `v6` layout cache, IndexedDB restore, RTL/`vertical-rl` overlays, `#chkPreserveTech`, `#exportFontFile`, peek/side-by-side/batch/outline |
+| `layout.js` | Pure native-PDF-point extraction: digital `pdf.js` grouping, invisible `3 Tr` OCR-layer detection, OCR clustering, overlap resolution, arXiv math/code preservation, vertical CJK/marginalia/two-up spreads, de-hyphenation, rotated/noise guards |
+| `background.js` | Pure perimeter-ring median/inlier background sampler, adaptive scan `preprocessForOcr`, gutter-shadow & dark brushstroke interior recovery, WCAG contrast ink picker |
+| `prompt.js` | Language catalog (incl. RTL/non-Latin), API presets, NFD glossary matcher, prompt & batch protocol builder, refusal/meta sanitizer |
+| `state.js` | Content-addressed SHA-256 `computeDocId`, bounded LRU page cache, pure immutable reader state machine & guards |
+| `truetype.js` | Zero-dependency pure-JS Type0/CIDFontType2 TrueType subsetter for selectable non-Latin vector PDF export |
+| `ocr.js` | Prioritized/cancellable serial OCR queue, `predict()` param sanitizer, and lazy PP-OCRv6 wrapper (`@paddleocr/paddleocr-js@0.4.2`, `ortOptions.backend = 'auto'`) |
+| `translator.js`, `workers/translate.worker.js` | Bounded concurrent worker pool, `preserve` 0-token skip, and two-provider client (WebGPU worker + OpenAI-compatible `fetch`) |
+| `cache.js` | Self-healing IndexedDB stores (`translations`, `pages`, `docs`) |
+| `export.js` | Non-destructive `pdf-lib` in-place & spread export, selectable subsetted TTF vector Unicode, 2× PNG plates, WinAnsi sanitizer & JPEG fallback |
 | `vendor/` | Vendored `pdfjs-dist@6.5.438` (`pdf.js`, `pdf.worker.js`) and `pdf-lib@1.17.1` (`pdf-lib.esm.min.js`) |
 
 Heavy ML runtimes (`@huggingface/transformers@4.3.2` and `@paddleocr/paddleocr-js@0.4.2`) are lazy-loaded only when local WebGPU or OCR is used.
 
 ## Tests
 
-Pure core invariants (`layout`, `background`, `prompt`, `export`) and the deterministic headless browser E2E harness (enforcing the exact `_headers` CSP against synthetic US Letter digital and 0-text-layer JPEG scan PDFs) run with Node's built-in test runner and zero npm dependencies:
+Pure core invariants (`layout`, `background`, `prompt`, `state`, `truetype`, `export`, `ocr`, `translator`), seeded Deterministic Simulation Testing (`eval/dst.mjs`), the deterministic 0–1000 reward scoreboard (`eval/scoreboard.mjs`), and the 14-subtest headless browser E2E harness (enforcing the exact `_headers` CSP across digital, PP-OCRv6 scan, RTL, math/code, vertical CJK, and selectable vector `.ttf` export) run with Node's built-in test runner and zero npm dependencies:
 
 ```bash
-# Fast pure unit tests (~200 ms)
-node --test test/core.test.mjs
+# Fast pure unit + bounded DST tests (~1-2 s, offline)
+node --test test/core.test.mjs test/dst.test.mjs
 
-# Headless Brave/Chromium E2E invariants (digital, PP-OCRv6 scan, CSP, lossless export, resume)
+# Deterministic 0-1000 reward scoreboard & 7-suite seeded DST (1400 runs)
+node eval/scoreboard.mjs
+node eval/dst.mjs --seeds 200
+
+# 14-subtest headless Brave/Chromium E2E invariants under exact _headers CSP
 node test/e2e.mjs
 
 # Full suite

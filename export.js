@@ -5,7 +5,13 @@ import {
   PDFDocument, StandardFonts, rgb, degrees,
   pushGraphicsState, popGraphicsState, concatTransformationMatrix,
 } from './vendor/pdf-lib.esm.min.js';
-import { computeSafeSlack, coordinateTierSizes } from './layout.js';
+import * as layoutMod from './layout.js';
+import {
+  isSupportedTrueType,
+  parseTrueType,
+  canUseVectorUnicodeFont,
+  embedSubsetTrueType,
+} from './truetype.js';
 
 const WINANSI_EXTRA = new Set([
   0x20AC, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
@@ -150,6 +156,118 @@ function wrapLines(text, font, size, maxW, firstIndent = 0, { breakWords = false
   return { lines: out, overflowed };
 }
 
+const KINSOKU_NO_LINE_START = new Set([
+  '。', '、', '．', '，', '！', '？', '）', '」', '』', '】', '》', '〉',
+  '・', 'ー', '々', ':', ';', ',', '.', '!', '?', ')', ']', '}', '»', '”', '’',
+]);
+const CJK_BREAKABLE_RE = /[\u3040-\u30FF\u3400-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]/;
+
+function sanitizeUnicodeForPdf(text) {
+  return String(text || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/[\u00AD\u200B\u200C\u200D\uFEFF]/g, '')
+    .replace(/[\t\r\n]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function splitUnicodeToken(token, font, size, maxW) {
+  const chars = [...token];
+  const chunks = [];
+  let cur = '';
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    const cand = cur + ch;
+    if (cur && font.widthOfTextAtSize(cand, size) > maxW) {
+      if (KINSOKU_NO_LINE_START.has(ch) && [...cur].length >= 2) {
+        const curChars = [...cur];
+        const pulled = curChars.pop();
+        const trimmed = curChars.join('');
+        if (trimmed) {
+          chunks.push(trimmed);
+          cur = pulled + ch;
+          continue;
+        }
+      }
+      chunks.push(cur);
+      cur = ch;
+    } else {
+      cur = cand;
+    }
+  }
+  if (cur) chunks.push(cur);
+  return chunks;
+}
+
+function wrapUnicodeLines(text, font, size, maxW, firstIndent = 0, { breakWords = false } = {}) {
+  const clean = sanitizeUnicodeForPdf(text);
+  if (!clean) return { lines: [], overflowed: false };
+  const words = clean.split(' ').filter(Boolean);
+  const out = [];
+  let cur = '';
+  let overflowed = false;
+  for (const w of words) {
+    const avail = out.length === 0 ? Math.max(24, maxW - firstIndent) : maxW;
+    const cand = cur ? `${cur} ${w}` : w;
+    if (font.widthOfTextAtSize(cand, size) <= avail) {
+      cur = cand;
+      continue;
+    }
+    if (cur) out.push(cur);
+    const nextAvail = out.length === 0 ? Math.max(24, maxW - firstIndent) : maxW;
+    if (font.widthOfTextAtSize(w, size) > nextAvail) {
+      if (breakWords || CJK_BREAKABLE_RE.test(w)) {
+        const parts = splitUnicodeToken(w, font, size, nextAvail);
+        for (let i = 0; i < parts.length - 1; i++) out.push(parts[i]);
+        cur = parts.at(-1) || '';
+        continue;
+      }
+      overflowed = true;
+    }
+    cur = w;
+  }
+  if (cur) out.push(cur);
+  return { lines: out, overflowed };
+}
+
+function resolveWritingMode(block, targetLang = 'en') {
+  if (typeof layoutMod.resolveOverlayWritingMode === 'function') {
+    return layoutMod.resolveOverlayWritingMode(block, targetLang);
+  }
+  if (block?.writingMode !== 'vertical-rl') return 'horizontal-tb';
+  const lang = String(targetLang || '').trim().toLowerCase();
+  if (/^(?:ja|zh)(?:$|[-_])/.test(lang)) return 'vertical-rl';
+  const w = Number(block?.box?.w) || 0;
+  const h = Number(block?.box?.h) || 0;
+  const sz = Number(block?.size) || 11;
+  return (h > w * 2.5 && w < Math.max(44, sz * 3.5)) ? 'vertical-rl' : 'horizontal-tb';
+}
+
+function createCustomFontSession(pdfDoc, customFontBytes) {
+  let parsed = null;
+  let pdfFontPromise = null;
+  if (customFontBytes && isSupportedTrueType(customFontBytes)) {
+    try {
+      parsed = parseTrueType(customFontBytes);
+    } catch {
+      parsed = null;
+    }
+  }
+  return {
+    canEncode(text) {
+      if (!parsed) return false;
+      return canUseVectorUnicodeFont(parsed, text);
+    },
+    async getPdfFont() {
+      if (!parsed) return null;
+      if (!pdfFontPromise) {
+        pdfFontPromise = embedSubsetTrueType(pdfDoc, customFontBytes);
+      }
+      return await pdfFontPromise;
+    },
+  };
+}
+
 function clampByte(v, fb) {
   const n = Number(v);
   if (!Number.isFinite(n)) return fb;
@@ -218,82 +336,130 @@ function drawJustifiedLine(page, line, { x, y, width, size, font, color }) {
   }
 }
 
-function fitProseForPdf(b, font, maxH) {
+function fitProseForPdf(b, font, maxH, wrapFn = wrapLines) {
   const pad = 2;
   const innerW = Math.max(12, (b.box?.w || 0) - pad * 2);
   const lh = Math.max(1.1, Math.min(1.55, b.lineHeight || 1.24));
   const indent = b.indent && b.indent > 0 && b.indent < innerW * 0.3 ? b.indent : 0;
   const rawSize = Number.isFinite(b.size) && b.size > 0 ? b.size : 10.5;
   let size = Math.max(MIN_PROSE_SIZE, Math.min(MAX_PROSE_SIZE, rawSize));
-  let wrapped = wrapLines(b.tr, font, size, innerW, indent);
+  let wrapped = wrapFn(b.tr, font, size, innerW, indent);
   while (size > MIN_PROSE_SIZE) {
     const fitsVert = wrapped.lines.length * size * lh <= maxH - pad + 1;
     if (fitsVert && !wrapped.overflowed) break;
     size = Math.max(MIN_PROSE_SIZE, +(size - 0.4).toFixed(2));
-    wrapped = wrapLines(b.tr, font, size, innerW, indent);
+    wrapped = wrapFn(b.tr, font, size, innerW, indent);
   }
   if (wrapped.overflowed) {
-    wrapped = wrapLines(b.tr, font, size, innerW, indent, { breakWords: true });
+    wrapped = wrapFn(b.tr, font, size, innerW, indent, { breakWords: true });
   }
   return { size, lines: wrapped.lines, lh, indent, innerW, pad };
 }
 
-async function drawBlockOverlays(pdfDoc, page, blocks, { ox, oy, pageH, fonts, fontPref = 'auto', mode = 'overlay', pageIndex = 0, renderUnicodeBlock = null }) {
+async function drawBlockOverlays(pdfDoc, page, blocks, {
+  ox,
+  oy,
+  pageH,
+  fonts,
+  fontPref = 'auto',
+  mode = 'overlay',
+  pageIndex = 0,
+  renderUnicodeBlock = null,
+  customFontSession = null,
+  targetLang = 'en',
+}) {
   // Ensure every block has a unique key so missing b.id never collides in slack/layout maps.
   const normBlocks = (blocks || []).map((b, idx) =>
     (b && b.id !== undefined && b.id !== null) ? b : { ...b, id: `__exp_${idx}` }
   );
   if (!normBlocks.length) return;
 
-  // Compute safe vertical slack across all blocks on the page before separating Latin vs Unicode plates.
-  const slack = computeSafeSlack(normBlocks, pageH);
+  // Compute safe vertical slack across ALL blocks (including preserve:true math/code blocks
+  // so adjacent prose cover boxes stop cleanly before preserved original regions).
+  const slack = layoutMod.computeSafeSlack(normBlocks, pageH);
 
-  // Separate WinAnsi-representable blocks from non-Latin Unicode blocks.
-  // When needsUnicodePlate(b.tr) is true:
-  // - If renderUnicodeBlock returns valid PNG bytes, embed as Image XObject over the cover box.
-  // - Otherwise skip non-destructively (0 cover rects, 0 Image XObjects — never erase originals).
+  // Classify blocks into:
+  // 1) preserve:true -> skip completely (0 cover rects, 0 text, 0 plates).
+  // 2) effectiveWM === 'vertical-rl' -> route to renderUnicodeBlock with writingMode:'vertical-rl'
+  //    (or -90° rotated WinAnsi text if renderUnicodeBlock is absent and text is WinAnsi Latin).
+  // 3) needsUnicodePlate(b.tr) -> selectable subsetted TrueType vector text if customFontSession
+  //    can encode without complex shaping; otherwise fall back per-block to renderUnicodeBlock PNG
+  //    plate (or skip non-destructively if absent/null).
+  // 4) WinAnsi Latin -> standard vector font overlays.
   const latinBlocks = [];
+  const vectorUnicodeBlocks = [];
+  const verticalWinAnsiBlocks = [];
   const unicodePlates = [];
+  let customPdfFont = null;
+
+  const tryBuildUnicodePlate = async (b, boxW, boxH, writingMode) => {
+    if (typeof renderUnicodeBlock !== 'function') return false;
+    const maxH = boxH + (b.kind === 'prose' && writingMode !== 'vertical-rl' ? (slack.get(b.id) || 0) : 0);
+    const spec = {
+      width: boxW,
+      height: boxH,
+      coverH: boxH,
+      maxH,
+      mode,
+      fontPref,
+      pageIndex,
+      bg: b.bg || null,
+      size: b.size,
+      lineHeight: b.lineHeight,
+      align: b.align,
+      indent: b.indent || 0,
+      family: b.family,
+      bold: !!b.bold,
+      italic: !!b.italic,
+      kind: b.kind,
+      writingMode,
+    };
+    const rawPng = await renderUnicodeBlock(b, spec);
+    const pngBytes = rawPng instanceof Uint8Array
+      ? rawPng
+      : (rawPng instanceof ArrayBuffer ? new Uint8Array(rawPng) : null);
+    if (!pngBytes || pngBytes.byteLength === 0) return false;
+    const image = await pdfDoc.embedPng(pngBytes);
+    unicodePlates.push({ block: b, image, width: boxW, height: boxH });
+    return true;
+  };
+
   for (const b of normBlocks) {
+    if (b?.preserve) continue;
     if (!b?.tr || !String(b.tr).trim()) continue;
     const boxW = Number(b.box?.w);
     const boxH = Number(b.box?.h);
     if (!(boxW > 0) || !(boxH > 0)) continue;
 
+    const effWM = resolveWritingMode(b, targetLang);
+    if (effWM === 'vertical-rl') {
+      if (typeof renderUnicodeBlock === 'function') {
+        await tryBuildUnicodePlate(b, boxW, boxH, 'vertical-rl');
+      } else if (!needsUnicodePlate(b.tr) && winAnsi(b.tr).trim().length > 0) {
+        verticalWinAnsiBlocks.push(b);
+      }
+      continue;
+    }
+
     if (needsUnicodePlate(b.tr)) {
-      if (typeof renderUnicodeBlock !== 'function') continue;
-      const maxH = boxH + (b.kind === 'prose' ? (slack.get(b.id) || 0) : 0);
-      const spec = {
-        width: boxW,
-        height: boxH,
-        coverH: boxH,
-        maxH,
-        mode,
-        fontPref,
-        pageIndex,
-        bg: b.bg || null,
-        size: b.size,
-        lineHeight: b.lineHeight,
-        align: b.align,
-        indent: b.indent || 0,
-        family: b.family,
-        bold: !!b.bold,
-        italic: !!b.italic,
-        kind: b.kind,
-      };
-      const rawPng = await renderUnicodeBlock(b, spec);
-      const pngBytes = rawPng instanceof Uint8Array
-        ? rawPng
-        : (rawPng instanceof ArrayBuffer ? new Uint8Array(rawPng) : null);
-      if (!pngBytes || pngBytes.byteLength === 0) continue;
-      const image = await pdfDoc.embedPng(pngBytes);
-      unicodePlates.push({ block: b, image, width: boxW, height: boxH });
+      if (customFontSession && customFontSession.canEncode(b.tr)) {
+        if (!customPdfFont) {
+          customPdfFont = await customFontSession.getPdfFont();
+        }
+        if (customPdfFont && sanitizeUnicodeForPdf(b.tr).length > 0) {
+          vectorUnicodeBlocks.push(b);
+          continue;
+        }
+      }
+      await tryBuildUnicodePlate(b, boxW, boxH, 'horizontal-tb');
     } else if (winAnsi(b.tr).trim().length > 0) {
       latinBlocks.push(b);
     }
   }
 
-  if (!latinBlocks.length && !unicodePlates.length) return;
+  if (!latinBlocks.length && !vectorUnicodeBlocks.length && !verticalWinAnsiBlocks.length && !unicodePlates.length) {
+    return;
+  }
 
   // Compute coordinated tier sizes for Latin prose blocks matching DOM overlay parity.
   const fittedById = new Map();
@@ -302,11 +468,11 @@ async function drawBlockOverlays(pdfDoc, page, blocks, { ox, oy, pageH, fonts, f
     if (b.kind !== 'prose') continue;
     const font = pickFont(fonts, b, fontPref);
     const maxH = b.box.h + (slack.get(b.id) || 0);
-    const fit = fitProseForPdf(b, font, maxH);
+    const fit = fitProseForPdf(b, font, maxH, wrapLines);
     fittedById.set(b.id, fit.size);
     layouts.set(b.id, { font, maxH, fit, coverH: b.box.h });
   }
-  const coordinated = coordinateTierSizes(latinBlocks, fittedById, 0.82);
+  const coordinated = layoutMod.coordinateTierSizes(latinBlocks, fittedById, 0.82);
   for (const b of latinBlocks) {
     if (b.kind !== 'prose') continue;
     const entry = layouts.get(b.id);
@@ -318,6 +484,33 @@ async function drawBlockOverlays(pdfDoc, page, blocks, { ox, oy, pageH, fonts, f
         wrapped = wrapLines(b.tr, entry.font, target, innerW, indent, { breakWords: true });
       }
       entry.fit = { size: target, lines: wrapped.lines, lh, indent, innerW, pad };
+    }
+  }
+
+  // Fit selectable vector Unicode prose blocks with the subsetted TrueType font.
+  const vecFittedById = new Map();
+  const vectorLayouts = new Map();
+  if (customPdfFont && vectorUnicodeBlocks.length) {
+    for (const b of vectorUnicodeBlocks) {
+      if (b.kind !== 'prose') continue;
+      const maxH = b.box.h + (slack.get(b.id) || 0);
+      const fit = fitProseForPdf(b, customPdfFont, maxH, wrapUnicodeLines);
+      vecFittedById.set(b.id, fit.size);
+      vectorLayouts.set(b.id, { font: customPdfFont, maxH, fit, coverH: b.box.h });
+    }
+    const vecCoord = layoutMod.coordinateTierSizes(vectorUnicodeBlocks, vecFittedById, 0.82);
+    for (const b of vectorUnicodeBlocks) {
+      if (b.kind !== 'prose') continue;
+      const entry = vectorLayouts.get(b.id);
+      const target = vecCoord.get(b.id);
+      if (entry && target !== undefined && Math.abs(target - entry.fit.size) > 0.05) {
+        const { pad, innerW, lh, indent } = entry.fit;
+        let wrapped = wrapUnicodeLines(b.tr, entry.font, target, innerW, indent);
+        if (wrapped.overflowed) {
+          wrapped = wrapUnicodeLines(b.tr, entry.font, target, innerW, indent, { breakWords: true });
+        }
+        entry.fit = { size: target, lines: wrapped.lines, lh, indent, innerW, pad };
+      }
     }
   }
 
@@ -349,12 +542,25 @@ async function drawBlockOverlays(pdfDoc, page, blocks, { ox, oy, pageH, fonts, f
     }
     drawCover(b, coverH);
   }
+  for (const b of vectorUnicodeBlocks) {
+    let coverH = b.box.h;
+    const entry = vectorLayouts.get(b.id);
+    if (entry) {
+      const neededH = entry.fit.lines.length * entry.fit.size * entry.fit.lh + entry.fit.pad * 2;
+      if (neededH > b.box.h) coverH = Math.min(entry.maxH, neededH);
+      entry.coverH = coverH;
+    }
+    drawCover(b, coverH);
+  }
+  for (const b of verticalWinAnsiBlocks) {
+    drawCover(b, b.box.h);
+  }
   for (const plate of unicodePlates) {
     drawCover(plate.block, plate.height);
   }
 
-  // Phase 2: draw fitted vector text & embedded Unicode PNG plates on top.
-  for (const b of latinBlocks) {
+  // Helper to draw horizontal vector block (shared by WinAnsi Latin & subsetted TrueType Unicode).
+  const drawHorizontalVectorBlock = (b, layoutMap, fontOverride, cleanLabelFn) => {
     const x = ox + b.box.x;
     const w = b.box.w;
     const h = b.box.h;
@@ -362,9 +568,9 @@ async function drawBlockOverlays(pdfDoc, page, blocks, { ox, oy, pageH, fonts, f
     const fg = toRgb(b.bg?.fg, [22, 22, 24]);
 
     if (b.kind === 'label') {
-      const text = winAnsi(b.tr).replace(/\s+/g, ' ').trim();
-      if (!text) continue;
-      const font = pickFont(fonts, b, fontPref);
+      const text = cleanLabelFn(b.tr);
+      if (!text) return;
+      const font = fontOverride || pickFont(fonts, b, fontPref);
       const split = b.bg?.splitBg;
       const seamRatio = split ? Math.max(0, Math.min(1, Number(split.seamRatio) || 0)) : 0;
       const topOffset = split ? h * seamRatio : 0;
@@ -382,7 +588,9 @@ async function drawBlockOverlays(pdfDoc, page, blocks, { ox, oy, pageH, fonts, f
         color: fg,
       });
     } else {
-      const { font, fit, coverH } = layouts.get(b.id);
+      const entry = layoutMap.get(b.id);
+      if (!entry) return;
+      const { font, fit, coverH } = entry;
       const { size, lines, lh, indent, innerW, pad } = fit;
       let y = yTop - pad - size * 0.86;
       const yFloor = yTop - coverH - 1;
@@ -391,7 +599,7 @@ async function drawBlockOverlays(pdfDoc, page, blocks, { ox, oy, pageH, fonts, f
         const line = lines[idx];
         const lineIndent = idx === 0 ? indent : 0;
         const lw = font.widthOfTextAtSize(line, size);
-        if (b.align === 'justify' && idx < lines.length - 1) {
+        if (b.align === 'justify' && idx < lines.length - 1 && line.includes(' ')) {
           drawJustifiedLine(page, line, {
             x: x + pad + lineIndent,
             y,
@@ -409,6 +617,40 @@ async function drawBlockOverlays(pdfDoc, page, blocks, { ox, oy, pageH, fonts, f
         y -= size * lh;
       }
     }
+  };
+
+  // Phase 2: draw fitted vector text & embedded Unicode PNG plates on top.
+  const cleanWinAnsiLabel = (s) => winAnsi(s).replace(/\s+/g, ' ').trim();
+  for (const b of latinBlocks) {
+    if (b.kind === 'label' && !cleanWinAnsiLabel(b.tr)) continue;
+    drawHorizontalVectorBlock(b, layouts, null, cleanWinAnsiLabel);
+  }
+  for (const b of vectorUnicodeBlocks) {
+    if (b.kind === 'label' && !sanitizeUnicodeForPdf(b.tr)) continue;
+    drawHorizontalVectorBlock(b, vectorLayouts, customPdfFont, sanitizeUnicodeForPdf);
+  }
+  for (const b of verticalWinAnsiBlocks) {
+    const text = cleanWinAnsiLabel(b.tr);
+    if (!text) continue;
+    const x = ox + b.box.x;
+    const w = b.box.w;
+    const h = b.box.h;
+    const yTop = oy + pageH - b.box.y;
+    const fg = toRgb(b.bg?.fg, [22, 22, 24]);
+    const font = pickFont(fonts, b, fontPref);
+    const pad = 2;
+    let size = Math.max(5.5, Math.min(b.size || 10, Math.max(6, w - pad * 2) * 0.85));
+    while (size > 5 && font.widthOfTextAtSize(text, size) > Math.max(8, h - pad * 2)) {
+      size = Math.max(5, +(size - 0.4).toFixed(2));
+    }
+    page.drawText(text, {
+      x: x + Math.max(pad, w / 2 - size * 0.34),
+      y: yTop - pad,
+      size,
+      font,
+      color: fg,
+      rotate: degrees(-90),
+    });
   }
 
   for (const { block: b, image, width, height } of unicodePlates) {
@@ -435,9 +677,30 @@ function pageHasContents(page) {
   return true;
 }
 
-async function drawRotatedOverlay(pdfDoc, page, blocks, { box, angle, fonts, fontPref, mode = 'overlay', pageIndex = 0, renderUnicodeBlock = null }) {
+async function drawRotatedOverlay(pdfDoc, page, blocks, {
+  box,
+  angle,
+  fonts,
+  fontPref,
+  mode = 'overlay',
+  pageIndex = 0,
+  renderUnicodeBlock = null,
+  customFontSession = null,
+  targetLang = 'en',
+}) {
   if (angle === 0) {
-    await drawBlockOverlays(pdfDoc, page, blocks, { ox: box.x, oy: box.y, pageH: box.height, fonts, fontPref, mode, pageIndex, renderUnicodeBlock });
+    await drawBlockOverlays(pdfDoc, page, blocks, {
+      ox: box.x,
+      oy: box.y,
+      pageH: box.height,
+      fonts,
+      fontPref,
+      mode,
+      pageIndex,
+      renderUnicodeBlock,
+      customFontSession,
+      targetLang,
+    });
     return;
   }
   const { x: ox, y: oy, width: w, height: h } = box;
@@ -448,7 +711,18 @@ async function drawRotatedOverlay(pdfDoc, page, blocks, { box, angle, fonts, fon
   else ctm = [0, -1, 1, 0, ox, oy + h];
   page.pushOperators(pushGraphicsState(), concatTransformationMatrix(...ctm));
   try {
-    await drawBlockOverlays(pdfDoc, page, blocks, { ox: 0, oy: 0, pageH: visH, fonts, fontPref, mode, pageIndex, renderUnicodeBlock });
+    await drawBlockOverlays(pdfDoc, page, blocks, {
+      ox: 0,
+      oy: 0,
+      pageH: visH,
+      fonts,
+      fontPref,
+      mode,
+      pageIndex,
+      renderUnicodeBlock,
+      customFontSession,
+      targetLang,
+    });
   } finally {
     page.pushOperators(popGraphicsState());
   }
@@ -456,13 +730,25 @@ async function drawRotatedOverlay(pdfDoc, page, blocks, { box, angle, fonts, fon
 
 // Primary non-destructive vector overlay (or side-by-side spread sharing the original page XObject).
 // Falls back to JPEG (q=0.82) rasterization only if PDFDocument.load fails on encrypted/corrupt PDFs.
-export async function exportPdf(originalBytes, pageMap, { mode = 'overlay', title = '', fontPref = 'auto', renderFallbackPage = null, pageCount = 0, renderUnicodeBlock = null } = {}) {
+export async function exportPdf(originalBytes, pageMap, {
+  mode = 'overlay',
+  title = '',
+  fontPref = 'auto',
+  renderFallbackPage = null,
+  pageCount = 0,
+  renderUnicodeBlock = null,
+  customFontBytes = null,
+  targetLang = 'en',
+} = {}) {
   try {
     const srcDoc = await PDFDocument.load(originalBytes);
-    if (mode === 'spread') return await buildSpread(srcDoc, pageMap, title, fontPref, renderUnicodeBlock);
+    if (mode === 'spread') {
+      return await buildSpread(srcDoc, pageMap, title, fontPref, renderUnicodeBlock, customFontBytes, targetLang);
+    }
 
     if (title) srcDoc.setTitle(winAnsi(title));
     const fonts = await embedFontSet(srcDoc);
+    const customFontSession = createCustomFontSession(srcDoc, customFontBytes);
     const pages = srcDoc.getPages();
     for (let i = 0; i < pages.length; i++) {
       const blocks = getPageBlocksFor(pageMap, i + 1);
@@ -470,12 +756,30 @@ export async function exportPdf(originalBytes, pageMap, { mode = 'overlay', titl
       const page = pages[i];
       const box = page.getCropBox() || page.getMediaBox();
       const angle = normalizeRotation(page);
-      await drawRotatedOverlay(srcDoc, page, blocks, { box, angle, fonts, fontPref, mode: 'overlay', pageIndex: i, renderUnicodeBlock });
+      await drawRotatedOverlay(srcDoc, page, blocks, {
+        box,
+        angle,
+        fonts,
+        fontPref,
+        mode: 'overlay',
+        pageIndex: i,
+        renderUnicodeBlock,
+        customFontSession,
+        targetLang,
+      });
     }
     return await srcDoc.save();
   } catch (err) {
     if (!renderFallbackPage || !pageCount) throw err;
-    return await exportJpegFallback(pageCount, pageMap, { mode, title, fontPref, renderFallbackPage, renderUnicodeBlock });
+    return await exportJpegFallback(pageCount, pageMap, {
+      mode,
+      title,
+      fontPref,
+      renderFallbackPage,
+      renderUnicodeBlock,
+      customFontBytes,
+      targetLang,
+    });
   }
 }
 
@@ -493,10 +797,11 @@ function drawSpreadEmbeddedPage(page, ep, offsetX, angle) {
   }
 }
 
-async function buildSpread(srcDoc, pageMap, title, fontPref, renderUnicodeBlock = null) {
+async function buildSpread(srcDoc, pageMap, title, fontPref, renderUnicodeBlock = null, customFontBytes = null, targetLang = 'en') {
   const out = await PDFDocument.create();
   if (title) out.setTitle(winAnsi(title));
   const fonts = await embedFontSet(out);
+  const customFontSession = createCustomFontSession(out, customFontBytes);
   const srcPages = srcDoc.getPages();
 
   // Embed only pages with a non-empty /Contents stream (blank separator pages stay blank without crashing).
@@ -529,16 +834,36 @@ async function buildSpread(srcDoc, pageMap, title, fontPref, renderUnicodeBlock 
     }
     const blocks = getPageBlocksFor(pageMap, i + 1);
     if (blocks?.length) {
-      await drawBlockOverlays(out, page, blocks, { ox: visW, oy: 0, pageH: visH, fonts, fontPref, mode: 'spread', pageIndex: i, renderUnicodeBlock });
+      await drawBlockOverlays(out, page, blocks, {
+        ox: visW,
+        oy: 0,
+        pageH: visH,
+        fonts,
+        fontPref,
+        mode: 'spread',
+        pageIndex: i,
+        renderUnicodeBlock,
+        customFontSession,
+        targetLang,
+      });
     }
   }
   return out.save();
 }
 
-async function exportJpegFallback(pageCount, pageMap, { mode = 'overlay', title, fontPref, renderFallbackPage, renderUnicodeBlock = null }) {
+async function exportJpegFallback(pageCount, pageMap, {
+  mode = 'overlay',
+  title,
+  fontPref,
+  renderFallbackPage,
+  renderUnicodeBlock = null,
+  customFontBytes = null,
+  targetLang = 'en',
+}) {
   const out = await PDFDocument.create();
   if (title) out.setTitle(winAnsi(title));
   const fonts = await embedFontSet(out);
+  const customFontSession = createCustomFontSession(out, customFontBytes);
   const isSpread = mode === 'spread';
 
   for (let n = 1; n <= pageCount; n++) {
@@ -551,7 +876,18 @@ async function exportJpegFallback(pageCount, pageMap, { mode = 'overlay', title,
     }
     const blocks = getPageBlocksFor(pageMap, n);
     if (blocks?.length) {
-      await drawBlockOverlays(out, page, blocks, { ox: isSpread ? width : 0, oy: 0, pageH: height, fonts, fontPref, mode, pageIndex: n - 1, renderUnicodeBlock });
+      await drawBlockOverlays(out, page, blocks, {
+        ox: isSpread ? width : 0,
+        oy: 0,
+        pageH: height,
+        fonts,
+        fontPref,
+        mode,
+        pageIndex: n - 1,
+        renderUnicodeBlock,
+        customFontSession,
+        targetLang,
+      });
     }
   }
   return out.save();

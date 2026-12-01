@@ -17,6 +17,7 @@ import {
   extractDigitalBlocks, groupOcrItems, measureTypography, harmonizeTiers,
   harmonizeBlockWeights, computeSafeSlack, coordinateTierSizes, dehyphenate, isNoiseText,
 } from '../layout.js';
+import * as backgroundMod from '../background.js';
 import {
   relLuminance, contrastRatio, pickInk, sampleInkAndWeight, sampleBlockColors, rgbCss,
 } from '../background.js';
@@ -34,6 +35,7 @@ import { exportPdf, winAnsi } from '../export.js';
 // Defensively load optional frontier modules so DST runs cleanly before implementation.
 const ocrMod = await import('../ocr.js').catch(() => null);
 const stateMod = await import('../state.js').catch(() => null);
+const truetypeMod = await import('../truetype.js').catch(() => null);
 
 export const SUITES = ['layout', 'background', 'prompt', 'pool', 'export', 'ocr', 'state'];
 
@@ -425,6 +427,13 @@ const DEFAULT_PDF_OPS = {
   save: 10,
   restore: 11,
   transform: 12,
+  beginText: 31,
+  endText: 32,
+  setTextRenderingMode: 38,
+  showText: 44,
+  showSpacedText: 45,
+  nextLineShowText: 46,
+  nextLineSetSpacingShowText: 47,
   paintImageXObject: 85,
   paintInlineImageXObject: 86,
   paintImageMaskXObject: 83,
@@ -432,6 +441,141 @@ const DEFAULT_PDF_OPS = {
 };
 
 const BENIGN_PDF_OPS = [1, 13, 14, 15, 21, 31, 44, 59, 91];
+const TEXT_BENIGN_PDF_OPS = [1, 13, 14, 15, 21, 59, 91];
+
+function computePairwiseMaxOverlapArea(blocks) {
+  let maxArea = 0;
+  let worstPair = null;
+  for (let i = 0; i < blocks.length; i++) {
+    const a = blocks[i]?.box;
+    if (!a) continue;
+    for (let j = i + 1; j < blocks.length; j++) {
+      const b = blocks[j]?.box;
+      if (!b) continue;
+      const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+      const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+      if (ox > 0 && oy > 0) {
+        const area = ox * oy;
+        if (area > maxArea) {
+          maxArea = area;
+          worstPair = {
+            aId: blocks[i].id,
+            bId: blocks[j].id,
+            ox: +ox.toFixed(2),
+            oy: +oy.toFixed(2),
+            area: +area.toFixed(2),
+            aText: String(blocks[i].text || '').slice(0, 32),
+            bText: String(blocks[j].text || '').slice(0, 32),
+          };
+        }
+      }
+    }
+  }
+  return { maxArea: +maxArea.toFixed(3), worstPair };
+}
+
+function refEvalInvisibleOcrLayer(opList, ops = DEFAULT_PDF_OPS) {
+  if (!opList || !Array.isArray(opList.fnArray) || !Array.isArray(opList.argsArray)) {
+    return { isInvisible: false, totalTextOps: 0, invisibleTextOps: 0 };
+  }
+  const textOps = new Set([
+    ops.showText,
+    ops.showSpacedText,
+    ops.nextLineShowText,
+    ops.nextLineSetSpacingShowText,
+  ]);
+  const stack = [];
+  let trMode = 0;
+  let totalTextOps = 0;
+  let invisibleTextOps = 0;
+
+  for (let i = 0; i < opList.fnArray.length; i++) {
+    const fn = opList.fnArray[i];
+    if (fn === ops.save) {
+      stack.push(trMode);
+    } else if (fn === ops.restore) {
+      trMode = stack.length > 0 ? stack.pop() : 0;
+    } else if (fn === ops.setTextRenderingMode) {
+      const args = opList.argsArray[i];
+      if (Array.isArray(args) && isFiniteNum(args[0])) trMode = args[0];
+    } else if (textOps.has(fn)) {
+      totalTextOps++;
+      if (trMode === 3) invisibleTextOps++;
+    }
+  }
+  return {
+    isInvisible: totalTextOps > 0 && (invisibleTextOps / totalTextOps) >= 0.85,
+    totalTextOps,
+    invisibleTextOps,
+  };
+}
+
+function generateRandomInvisibleOcrOpList(rng, ops, mode) {
+  const fnArray = [];
+  const argsArray = [];
+  const textOpChoices = [
+    ops.showText,
+    ops.showSpacedText,
+    ops.nextLineShowText,
+    ops.nextLineSetSpacingShowText,
+  ];
+  const emit = (fn, args = []) => { fnArray.push(fn); argsArray.push(args); };
+  const emitBenign = () => emit(rng.pick(TEXT_BENIGN_PDF_OPS), [rng.int(0, 50)]);
+  const emitText = () => emit(rng.pick(textOpChoices), [['glyph']]);
+
+  if (rng.bool(0.5)) {
+    for (let k = 0; k < rng.int(1, 2); k++) emit(ops.restore, []);
+  }
+
+  if (mode === 'no-text') {
+    emit(ops.save, []);
+    emit(ops.setTextRenderingMode, [3]);
+    emitBenign();
+    emit(ops.restore, []);
+    return { fnArray, argsArray };
+  }
+
+  const totalGroups = rng.int(10, 22);
+  // mode === 'invisible' -> >= 90% invisible; mode === 'visible' -> <= 70% invisible
+  const targetInvis = mode === 'invisible'
+    ? rng.int(Math.ceil(totalGroups * 0.90), totalGroups)
+    : rng.int(0, Math.floor(totalGroups * 0.70));
+  const flags = Array.from({ length: totalGroups }, (_, i) => i < targetInvis);
+  const shuffledFlags = rng.shuffle(flags);
+
+  for (const wantInvis of shuffledFlags) {
+    if (rng.bool(0.35)) emitBenign();
+    if (wantInvis) {
+      const depth = rng.int(1, 3);
+      for (let d = 0; d < depth; d++) emit(ops.save, []);
+      emit(ops.setTextRenderingMode, [3]);
+      if (rng.bool(0.35)) {
+        // Nested visible override that restores back to 3 before text
+        emit(ops.save, []);
+        emit(ops.setTextRenderingMode, [rng.pick([0, 1, 2])]);
+        emitBenign();
+        emit(ops.restore, []);
+      }
+      emitText();
+      for (let d = 0; d < depth; d++) emit(ops.restore, []);
+    } else {
+      // Visible text, sometimes preceded by a decoy save(3 Tr) -> restore
+      if (rng.bool(0.45)) {
+        emit(ops.save, []);
+        emit(ops.setTextRenderingMode, [3]);
+        emitBenign();
+        emit(ops.restore, []);
+      }
+      emit(ops.save, []);
+      if (rng.bool(0.5)) emit(ops.setTextRenderingMode, [rng.pick([0, 1, 2, 4])]);
+      emitText();
+      emit(ops.restore, []);
+    }
+  }
+
+  if (rng.bool(0.4)) emit(ops.restore, []);
+  return { fnArray, argsArray };
+}
 
 function refMulCtm(m1, m2) {
   return [
@@ -1786,6 +1930,739 @@ async function runLayoutSeed(seed, rng, violations) {
       );
     }
   });
+
+  // --- Part H1: Phase 6 Invisible OCR Layer Detection (detectInvisibleOcrLayer) ---
+  await runPart(violations, () => {
+    const detectInvisibleOcrLayer = layoutMod?.detectInvisibleOcrLayer;
+    check(
+      typeof detectInvisibleOcrLayer === 'function',
+      'layout.detectInvisibleOcrLayer-exported',
+      'layout.js does not export detectInvisibleOcrLayer(opList, OPS?)',
+      { seed }
+    );
+
+    const r = createRng('layout:p6-invis-ocr', seed);
+    for (const mode of ['invisible', 'visible', 'no-text']) {
+      const opList = generateRandomInvisibleOcrOpList(r, DEFAULT_PDF_OPS, mode);
+      const snap = structuredClone(opList);
+      const ref = refEvalInvisibleOcrLayer(opList, DEFAULT_PDF_OPS);
+      const got1 = detectInvisibleOcrLayer(opList);
+      const got2 = detectInvisibleOcrLayer(opList, DEFAULT_PDF_OPS);
+      const ctx = { seed, mode, opsLen: opList.fnArray.length, expected: ref.isInvisible, totalTextOps: ref.totalTextOps, invisibleTextOps: ref.invisibleTextOps, got: got1 };
+      check(typeof got1 === 'boolean', 'layout.invis-ocr-boolean', `detectInvisibleOcrLayer(${mode}) returned non-boolean`, ctx);
+      check(got1 === got2, 'layout.invis-ocr-deterministic', `detectInvisibleOcrLayer(${mode}) not deterministic`, ctx);
+      check(deepEqual(opList, snap), 'layout.invis-ocr-no-mutate', `detectInvisibleOcrLayer(${mode}) mutated opList`, ctx);
+      check(got1 === ref.isInvisible, 'layout.invis-ocr-matches-oracle', `detectInvisibleOcrLayer(${mode}) returned ${got1}, expected ${ref.isInvisible}`, ctx);
+    }
+
+    // Custom OPS mapping as 2nd argument
+    const customOps = {
+      save: 210,
+      restore: 211,
+      setTextRenderingMode: 238,
+      showText: 244,
+      showSpacedText: 245,
+      nextLineShowText: 246,
+      nextLineSetSpacingShowText: 247,
+    };
+    const customMode = r.bool(0.5) ? 'invisible' : 'visible';
+    const customOpList = generateRandomInvisibleOcrOpList(r, customOps, customMode);
+    const customRef = refEvalInvisibleOcrLayer(customOpList, customOps);
+    const customGot = detectInvisibleOcrLayer(customOpList, customOps);
+    check(
+      customGot === customRef.isInvisible,
+      'layout.invis-ocr-custom-ops',
+      `detectInvisibleOcrLayer(customOps) returned ${customGot}, expected ${customRef.isInvisible}`,
+      { seed, customMode, customGot, expected: customRef.isInvisible }
+    );
+
+    // Exact 0.85 boundary: 17/20 === 0.85 -> true, 16/20 === 0.80 -> false
+    const makeBoundaryOpList = (invisN, visN) => {
+      const fnArray = [10, 38];
+      const argsArray = [[], [3]];
+      for (let i = 0; i < invisN; i++) { fnArray.push(44); argsArray.push([['a']]); }
+      fnArray.push(11); argsArray.push([]);
+      for (let i = 0; i < visN; i++) { fnArray.push(45); argsArray.push([['b']]); }
+      return { fnArray, argsArray };
+    };
+    check(detectInvisibleOcrLayer(makeBoundaryOpList(17, 3)) === true, 'layout.invis-ocr-threshold-inclusive', '17/20 (0.85) invisible text ops must return true', { seed });
+    check(detectInvisibleOcrLayer(makeBoundaryOpList(16, 4)) === false, 'layout.invis-ocr-threshold-below', '16/20 (0.80) invisible text ops must return false', { seed });
+
+    // Malformed / empty safety
+    for (const bad of [null, undefined, {}, { fnArray: [], argsArray: [] }, { fnArray: null, argsArray: null }, { fnArray: [38, 44], argsArray: [null, null] }, { fnArray: [11, 11, 44], argsArray: [[], [], [['x']]] }]) {
+      check(detectInvisibleOcrLayer(bad) === false, 'layout.invis-ocr-malformed-safe', `malformed opList returned non-false`, { seed, bad });
+    }
+
+    // End-to-end routing with extractDigitalBlocks
+    if (digAlphaChars >= 40) {
+      const routedOcr = extractDigitalBlocks(tc, viewport, { hasFullPageImage: true, hasInvisibleOcrLayer: true });
+      check(
+        routedOcr.isDigital === false && routedOcr.blocks.length === 0,
+        'layout.invis-ocr-routes-to-ocr',
+        'full-page image with invisible 3-Tr OCR layer must route to OCR (isDigital=false, blocks=[])',
+        { seed, routedOcr }
+      );
+      const keepDigitalNoImg = extractDigitalBlocks(tc, viewport, { hasFullPageImage: false, hasInvisibleOcrLayer: true });
+      check(
+        keepDigitalNoImg.isDigital === true && keepDigitalNoImg.blocks.length > 0,
+        'layout.invis-ocr-requires-full-image',
+        'hasInvisibleOcrLayer without hasFullPageImage must not blank a digital page',
+        { seed, isDigital: keepDigitalNoImg.isDigital, count: keepDigitalNoImg.blocks.length }
+      );
+      const keepDigitalVis = extractDigitalBlocks(tc, viewport, { hasFullPageImage: true, hasInvisibleOcrLayer: false });
+      check(
+        keepDigitalVis.isDigital === true && keepDigitalVis.blocks.length > 0,
+        'layout.invis-ocr-visible-stays-digital',
+        'visible text over full-page image must stay digital',
+        { seed, isDigital: keepDigitalVis.isDigital, count: keepDigitalVis.blocks.length }
+      );
+    }
+  });
+
+  // --- Part H2a: Phase 6 Real-Book Narrow Justified Column (0 overlap, no word-salad shred) ---
+  await runPart(violations, () => {
+    const r = createRng('layout:p6-narrow-just', seed);
+    const rawW = 595, rawH = 842;
+    const sc = r.pick([1, 1.5]);
+    const vp = { width: rawW * sc, height: rawH * sc, scale: sc, transform: [sc, 0, 0, -sc, 0, rawH * sc] };
+    const colX = r.float(38, 52);
+    const colW = r.float(138, 176);
+    const sz = r.float(9.6, 10.6);
+    const pitch = sz * r.float(1.20, 1.32);
+    const lineCount = r.int(6, 9);
+    const njItems = [];
+    const lineTags = [];
+    let yTop = r.float(80, 130);
+
+    for (let li = 0; li < lineCount; li++) {
+      const tag = `njl${li}x`;
+      lineTags.push(tag);
+      const words = [
+        li === 0 ? `Maintenez ${tag}` : tag,
+        r.pick(LATIN_WORDS),
+        r.pick(LATIN_WORDS),
+        li === lineCount - 1 ? `${r.pick(LATIN_WORDS)}.` : r.pick(LATIN_WORDS),
+      ];
+      // Deliberately distribute justified inter-word gaps (0.90..1.25 * sz) across the narrow column,
+      // aligning gap #1 on lines 1 and 2 to replicate the 1-neighbor false column-split defect.
+      const yPdf = rawH - (yTop + sz * 0.88);
+      const gapAlignX = colX + colW * 0.34;
+      const gapW = (li === 1 || li === 2) ? sz * r.float(0.95, 1.22) : sz * r.float(0.45, 1.15);
+      const w0 = Math.max(24, gapAlignX - colX);
+      const remW = Math.max(40, colW - w0 - gapW);
+      const innerGap = sz * r.float(0.50, 0.95);
+      const w1 = Math.max(18, (remW - innerGap * 2) * 0.34);
+      const w2 = Math.max(18, (remW - innerGap * 2) * 0.33);
+      const w3 = Math.max(18, remW - w1 - w2 - innerGap * 2);
+      const spans = [
+        { str: words[0], x: colX, w: w0 },
+        { str: words[1], x: colX + w0 + gapW, w: w1 },
+        { str: words[2], x: colX + w0 + gapW + w1 + innerGap, w: w2 },
+        { str: words[3], x: colX + w0 + gapW + w1 + w2 + innerGap * 2, w: w3 },
+      ];
+      for (const sp of spans) {
+        njItems.push({
+          str: sp.str,
+          width: sp.w,
+          fontName: 'Times-Roman',
+          transform: [sz, 0, 0, sz, sp.x, yPdf],
+        });
+      }
+      yTop += pitch;
+    }
+
+    const res = extractDigitalBlocks({ items: r.shuffle(njItems), styles }, vp);
+    const ov = computePairwiseMaxOverlapArea(res.blocks);
+    const ctx = { stage: 'p6-narrow-just', seed, colW: +colW.toFixed(1), sz: +sz.toFixed(2), blockCount: res.blocks.length, ov };
+    check(res.isDigital === true && res.blocks.length >= 1, 'layout.narrow-just-digital', 'narrow justified column returned no blocks', ctx);
+    checkBlockInvariants(res.blocks, vp.width, vp.height, ctx);
+    check(ov.maxArea <= 0.5, 'layout.narrow-just-zero-overlap', `narrow justified column has pairwise overlap ${ov.maxArea} pt²`, ctx);
+    check(res.blocks.length <= 2, 'layout.narrow-just-not-shredded', `narrow justified paragraph shredded into ${res.blocks.length} fragments`, { ...ctx, texts: res.blocks.map((b) => b.text.slice(0, 40)) });
+    const joined = res.blocks.map((b) => b.text).join(' ');
+    let prevPos = -1;
+    for (const tag of lineTags) {
+      const pos = joined.indexOf(tag);
+      check(pos > prevPos, 'layout.narrow-just-reading-order', `line tag "${tag}" missing or out of order in narrow column`, { ...ctx, tag, pos, prevPos });
+      prevPos = pos;
+    }
+  });
+
+  // --- Part H2b: Phase 6 Real-Book OCR Multi-Choice Row + Stacked Display Headlines (HN Stage 3) ---
+  await runPart(violations, () => {
+    const r = createRng('layout:p6-realbook-ocr', seed);
+    const canvasW = 900, canvasH = 1274, pW = 595, pH = 842;
+    const raw = [];
+
+    // 1. Stacked overlapping display cover headlines (raw polygons overlap by > 8pt on both X and Y!)
+    const h1Y0 = r.int(56, 84);
+    const h1H = r.int(52, 66);
+    const overlapY = r.int(18, 28); // ~11.9..18.5 pt (> 8pt!)
+    const h2Y0 = h1Y0 + h1H - overlapY;
+    const h2H = r.int(48, 62);
+    const hl1 = `METHODE RAPIDE ${seed}`;
+    const hl2 = `GUIDE COMPLET ${seed}`;
+    raw.push({ text: hl1, score: 0.97, x0: 255, y0: h1Y0, x1: 635, y1: h1Y0 + h1H });
+    raw.push({ text: hl2, score: 0.96, x0: 270, y0: h2Y0, x1: 620, y1: h2Y0 + h2H });
+
+    // 2. Full-width question prompt directly above a 3-choice inline row a) / b) / c)
+    const qY0 = r.int(340, 420);
+    const lineH = r.int(22, 26);
+    const rowGap = r.int(8, 12); // ~5.3..7.9 pt (< 0.50*h)
+    const qText = `Quelle posture choisissez vous pour ce mouvement numero ${seed} ?`;
+    const cA = `a) Dos bien droit`;
+    const cB = `b) Genoux flechis`;
+    const cC = `c) Bras tendus haut`;
+    raw.push({ text: qText, score: 0.96, x0: 66, y0: qY0, x1: 834, y1: qY0 + lineH });
+    const cY0 = qY0 + lineH + rowGap;
+    raw.push({ text: cA, score: 0.95, x0: 66, y0: cY0, x1: 274, y1: cY0 + lineH });
+    raw.push({ text: cB, score: 0.95, x0: 332, y0: cY0, x1: 540, y1: cY0 + lineH });
+    raw.push({ text: cC, score: 0.95, x0: 598, y0: cY0, x1: 816, y1: cY0 + lineH });
+
+    // 3. Single-punctuation gutter noise
+    raw.push({ text: '\\', score: 0.92, x0: 40, y0: qY0 + 10, x1: 50, y1: qY0 + 32 });
+    raw.push({ text: '|', score: 0.91, x0: 42, y0: cY0 + 40, x1: 50, y1: cY0 + 62 });
+
+    const blocks = groupOcrItems(r.shuffle(raw), canvasW, canvasH, pW, pH);
+    const ov = computePairwiseMaxOverlapArea(blocks);
+    const ctx = { stage: 'p6-realbook-ocr', seed, overlapY, blockCount: blocks.length, ov };
+
+    checkBlockInvariants(blocks, pW, pH, ctx);
+    check(ov.maxArea <= 0.5, 'layout.realbook-ocr-zero-overlap', `stacked headlines / multi-choice row has pairwise overlap ${ov.maxArea} pt²`, ctx);
+
+    const bH1 = blocks.find((b) => b.text.includes(hl1));
+    const bH2 = blocks.find((b) => b.text.includes(hl2));
+    check(bH1 && bH2 && bH1.id !== bH2.id, 'layout.stacked-headlines-preserved', 'stacked display headlines lost or collapsed during overlap resolution', { ...ctx, texts: blocks.map((b) => b.text) });
+
+    const bA = blocks.find((b) => b.text.includes('Dos bien droit'));
+    const bB = blocks.find((b) => b.text.includes('Genoux flechis'));
+    const bC = blocks.find((b) => b.text.includes('Bras tendus haut'));
+    check(bA && bB && bC, 'layout.multichoice-all-preserved', 'one or more multi-choice items dropped', { ...ctx, texts: blocks.map((b) => b.text) });
+    check(
+      bA.id !== bB.id && bB.id !== bC.id && bA.id !== bC.id,
+      'layout.multichoice-distinct-blocks',
+      'multi-choice items merged into same block',
+      { ...ctx, ids: [bA?.id, bB?.id, bC?.id] }
+    );
+    check(
+      !bA.text.includes('Quelle posture'),
+      'layout.multichoice-no-question-swallow',
+      'question prompt swallowed choice a) causing row bounding-box collision',
+      { ...ctx, aText: bA?.text }
+    );
+  });
+
+  // --- Part H2c: Phase 6 Real-Book Generous Leading (No 1-Line Shatter) ---
+  await runPart(violations, () => {
+    const r = createRng('layout:p6-generous-leading', seed);
+    const rawW = 595, rawH = 842;
+    const sc = r.pick([1, 1.5]);
+    const vp = { width: rawW * sc, height: rawH * sc, scale: sc, transform: [sc, 0, 0, -sc, 0, rawH * sc] };
+    const sz = r.float(8.2, 9.2);
+    // Intra-paragraph visual gap = 0.76..0.92 * sz (above legacy 0.68 threshold!)
+    const intraGap = sz * r.float(0.76, 0.92);
+    const intraPitch = sz * 1.10 + intraGap;
+    const paraBreakPitch = sz * 1.10 + sz * r.float(2.15, 2.65);
+    const colX = 62, colW = 468;
+    const glItems = [];
+    const p1Tags = [];
+    const p2Tags = [];
+
+    let yTop = r.float(90, 140);
+    const n1 = r.int(4, 5);
+    for (let li = 0; li < n1; li++) {
+      const tag = `Glp1l${li}x`;
+      p1Tags.push(tag);
+      const sent = makeSentence(r, 7, tag);
+      const txt = li === n1 - 1 ? `${sent.replace(/[.,;!?]$/, '')}.` : sent.replace(/[.,;!?]$/, '');
+      glItems.push({
+        str: txt,
+        width: colW * (li === n1 - 1 ? 0.62 : 0.95),
+        fontName: 'Times-Roman',
+        transform: [sz, 0, 0, sz, colX, rawH - (yTop + sz * 0.88)],
+      });
+      yTop += li === n1 - 1 ? paraBreakPitch : intraPitch;
+    }
+    const n2 = r.int(3, 5);
+    for (let li = 0; li < n2; li++) {
+      const tag = `Glp2l${li}x`;
+      p2Tags.push(tag);
+      const sent = makeSentence(r, 7, tag);
+      const txt = li === n2 - 1 ? `${sent.replace(/[.,;!?]$/, '')}.` : sent.replace(/[.,;!?]$/, '');
+      glItems.push({
+        str: txt,
+        width: colW * (li === n2 - 1 ? 0.58 : 0.94),
+        fontName: 'Times-Roman',
+        transform: [sz, 0, 0, sz, colX, rawH - (yTop + sz * 0.88)],
+      });
+      yTop += intraPitch;
+    }
+
+    const res = extractDigitalBlocks({ items: r.shuffle(glItems), styles }, vp);
+    const ov = computePairwiseMaxOverlapArea(res.blocks);
+    const ctx = { stage: 'p6-generous-leading', seed, sz: +sz.toFixed(2), gapRatio: +(intraGap / sz).toFixed(2), blockCount: res.blocks.length };
+    check(res.isDigital === true, 'layout.generous-leading-digital', 'generous-leading page not digital', ctx);
+    checkBlockInvariants(res.blocks, vp.width, vp.height, ctx);
+    check(ov.maxArea <= 0.5, 'layout.generous-leading-zero-overlap', `overlap ${ov.maxArea} pt²`, { ...ctx, ov });
+
+    const owners1 = new Set(p1Tags.map((t) => res.blocks.findIndex((b) => b.text.includes(t))));
+    const owners2 = new Set(p2Tags.map((t) => res.blocks.findIndex((b) => b.text.includes(t))));
+    check(owners1.size === 1 && ![...owners1].includes(-1), 'layout.generous-leading-no-shatter', `generous-leading paragraph 1 shattered across ${owners1.size} blocks`, { ...ctx, owners1: [...owners1] });
+    check(owners2.size === 1 && ![...owners2].includes(-1), 'layout.generous-leading-para2-intact', `generous-leading paragraph 2 shattered across ${owners2.size} blocks`, { ...ctx, owners2: [...owners2] });
+    const idx1 = [...owners1][0], idx2 = [...owners2][0];
+    check(idx1 !== idx2 && idx1 < idx2, 'layout.generous-leading-para-break', `distinct generous-leading paragraphs merged or misordered (${idx1}, ${idx2})`, { ...ctx, idx1, idx2 });
+  });
+
+  // --- Part H2d: Phase 6 Real-Book Edge Scanner-URL Footer Stripped ---
+  await runPart(violations, () => {
+    const r = createRng('layout:p6-scanner-url', seed);
+    const rawW = 595, rawH = 842;
+    const vp = { width: rawW, height: rawH, scale: 1, transform: [1, 0, 0, -1, 0, rawH] };
+    const footerText = r.pick([
+      'www.scanpapyrus.com - Scan document to PDF',
+      'https://scan-utility.example/app - Scanned PDF copy',
+      'Created by www.pdfscanner.test - Evaluation version',
+    ]);
+    const isBottom = r.bool(0.75);
+    const footSize = r.float(7.2, 8.8);
+    const footYTop = isBottom ? rawH * r.float(0.972, 0.986) : rawH * r.float(0.010, 0.022);
+    const footerItem = {
+      str: footerText,
+      width: 210,
+      fontName: 'Helvetica',
+      transform: [footSize, 0, 0, footSize, 180, rawH - (footYTop + footSize * 0.85)],
+    };
+
+    // 1. Body page with edge scanner-URL footer -> body preserved, footer stripped
+    const bodyItems = [
+      { str: `Corps principal page ${seed} avec texte authentique et complet.`, width: 390, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 65, rawH - 120] },
+      { str: 'La respiration reste fluide pendant chaque mouvement naturel.', width: 375, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 65, rawH - 135] },
+      footerItem,
+    ];
+    const bodyRes = extractDigitalBlocks({ items: r.shuffle(bodyItems), styles }, vp);
+    check(bodyRes.isDigital === true && bodyRes.blocks.length >= 1, 'layout.scanner-url-body-kept', 'body text lost alongside scanner footer', { seed });
+    const leaked = bodyRes.blocks.some((b) => /(?:scanpapyrus|scan-utility|pdfscanner)/i.test(b.text));
+    check(!leaked, 'layout.scanner-url-footer-filtered', `edge scanner-URL footer leaked into blocks: "${footerText}"`, { seed, footerText, isBottom });
+
+    // 2. Figure-only page whose ONLY text is edge scanner-URL footer + page number -> triggers OCR
+    const scanOnly = extractDigitalBlocks({
+      items: [
+        footerItem,
+        { str: String(r.int(1, 500)), width: 16, fontName: 'Helvetica', transform: [9, 0, 0, 9, 540, 20] },
+      ],
+      styles,
+    }, vp);
+    check(
+      scanOnly.isDigital === false && scanOnly.blocks.length === 0,
+      'layout.scanner-url-only-triggers-ocr',
+      `scanner-URL-only page falsely treated as digital (${scanOnly.blocks.length} blocks)`,
+      { seed, footerText, scanOnly }
+    );
+  });
+
+  // --- Part H2e: Phase 6 Real-Book OCR 3-Column Table Kept Tabular ---
+  await runPart(violations, () => {
+    const r = createRng('layout:p6-ocr-table', seed);
+    const canvasW = 900, canvasH = 1274, pW = 595, pH = 842;
+    const rows = r.int(4, 6);
+    const cols = 3;
+    const colStarts = [64, 344, 624];
+    const colW = 210;
+    const rowH = r.int(22, 26);
+    const rowGap = r.int(10, 14);
+    const ocrItems = [];
+    const cells = [];
+    let cy = r.int(140, 220);
+
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < cols; col++) {
+        const tag = `otbl${row}c${col}x`;
+        const w1 = r.pick(LATIN_WORDS);
+        const text = `${w1[0].toUpperCase()}${w1.slice(1)} ${tag}`;
+        const x0 = colStarts[col] + r.int(-2, 2);
+        const x1 = x0 + Math.round(colW * r.float(0.68, 0.92));
+        const y0 = cy + r.int(-1, 1);
+        const y1 = y0 + rowH;
+        ocrItems.push({ text, score: r.float(0.88, 0.99), x0, y0, x1, y1 });
+        cells.push({ row, col, tag });
+      }
+      cy += rowH + rowGap;
+    }
+
+    const blocks = groupOcrItems(r.shuffle(ocrItems), canvasW, canvasH, pW, pH);
+    const ov = computePairwiseMaxOverlapArea(blocks);
+    const ctx = { stage: 'p6-ocr-table', seed, rows, cols, blockCount: blocks.length, ov };
+
+    checkBlockInvariants(blocks, pW, pH, ctx);
+    check(ov.maxArea <= 0.5, 'layout.ocr-table-zero-overlap', `OCR table has pairwise overlap ${ov.maxArea} pt²`, ctx);
+
+    const ownerByKey = new Map();
+    for (let bi = 0; bi < blocks.length; bi++) {
+      const b = blocks[bi];
+      const hits = cells.filter((c) => b.text.includes(c.tag));
+      if (!hits.length) continue;
+      const dCols = new Set(hits.map((c) => c.col));
+      const dRows = new Set(hits.map((c) => c.row));
+      check(dCols.size === 1, 'layout.ocr-table-no-col-merge', `OCR table block merged columns ${JSON.stringify([...dCols])}`, { ...ctx, text: b.text.slice(0, 70) });
+      check(dRows.size === 1, 'layout.ocr-table-no-row-flatten', `OCR table block flattened rows ${JSON.stringify([...dRows])} into run-on prose`, { ...ctx, text: b.text.slice(0, 70) });
+      for (const c of hits) ownerByKey.set(`${c.row},${c.col}`, bi);
+    }
+    for (const c of cells) {
+      check(ownerByKey.has(`${c.row},${c.col}`), 'layout.ocr-table-cell-preserved', `OCR table cell (${c.row},${c.col}) dropped`, { ...ctx, c });
+    }
+    let prevIdx = -1;
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < cols; col++) {
+        const cur = ownerByKey.get(`${row},${col}`);
+        check(cur > prevIdx, 'layout.ocr-table-row-major', `OCR table cell (${row},${col}) at index ${cur} out of row-major order after ${prevIdx}`, { ...ctx, row, col, cur, prevIdx });
+        prevIdx = cur;
+      }
+    }
+  });
+
+  // --- Part H3: Phase 6 Frontier 1 — arXiv Technical Paper Mode (Math & Code Preservation) ---
+  await runPart(violations, () => {
+    const parseFontHints = layoutMod?.parseFontHints;
+    const classifyTechnicalLine = layoutMod?.classifyTechnicalLine;
+    const classifyTechnicalBlock = layoutMod?.classifyTechnicalBlock;
+    check(
+      typeof parseFontHints === 'function' &&
+      typeof classifyTechnicalLine === 'function' &&
+      typeof classifyTechnicalBlock === 'function',
+      'layout.tech-exports',
+      'layout.js must export parseFontHints, classifyTechnicalLine, and classifyTechnicalBlock',
+      { seed }
+    );
+
+    const r = createRng('layout:p6-tech', seed);
+    const prefix = () => Array.from({ length: 6 }, () => String.fromCharCode(65 + r.int(0, 25))).join('') + '+';
+
+    // 1. parseFontHints contract
+    const mathFontName = r.pick(['CMMI10', 'CMSY10', 'STIXTwoMath-Regular', 'CambriaMath', 'LatinModernMath-Regular', 'MSBM10']);
+    const mh = parseFontHints(`${prefix()}${mathFontName}`, { fontFamily: 'serif' });
+    check(mh && mh.isMathFont === true, 'layout.tech-parseFontHints-math', `math font ${mathFontName} not detected`, { seed, mathFontName, mh });
+
+    const monoFontName = r.pick(['CMTT10', 'Courier-Bold', 'NimbusMonL-Regu', 'JetBrainsMono-Regular', 'Consolas']);
+    const mo = parseFontHints(`${prefix()}${monoFontName}`, { fontFamily: 'monospace', isMonospace: true });
+    check(mo && mo.family === 'mono' && mo.isMathFont === false, 'layout.tech-parseFontHints-mono', `mono font ${monoFontName} misclassified`, { seed, monoFontName, mo });
+
+    const normFont = parseFontHints('Times-BoldItalic', { fontFamily: 'serif' });
+    check(normFont && normFont.isMathFont === false && normFont.family !== 'mono' && normFont.bold === true && normFont.italic === true, 'layout.tech-parseFontHints-normal', 'normal serif bold-italic misclassified', { seed, normFont });
+
+    const vertHint = parseFontHints('Ryumin-Light', { fontFamily: 'serif', vertical: true });
+    check(vertHint && vertHint.vertical === true, 'layout.tech-parseFontHints-vertical', 'vertical style flag lost in parseFontHints', { seed, vertHint });
+
+    // 2. End-to-end arXiv technical page with math, code, inline math, Greek prose, and Courier prose
+    const rawW = 595, rawH = 842;
+    const sc = r.pick([1, 1.5]);
+    const vp = { width: rawW * sc, height: rawH * sc, scale: sc, transform: [sc, 0, 0, -sc, 0, rawH * sc] };
+    const techStyles = {
+      ...styles,
+      fSerif: { fontFamily: 'serif', fontName: 'Times-Roman' },
+      fMath: { fontFamily: 'serif', fontName: `${prefix()}${mathFontName}` },
+      fMono: { fontFamily: 'monospace', fontName: `${prefix()}${monoFontName}`, isMonospace: true },
+      fCourierProse: { fontFamily: 'monospace', fontName: 'Courier-Bold', isMonospace: true },
+    };
+
+    const mathExpr = r.pick([
+      'Attention(Q, K, V) = softmax(QK^T / √d_k) V',
+      '∑_{i=1}^n x_i ≥ ∫_0^∞ f(t) dt',
+      '∇_θ L(θ) = E[||y - f_θ(x)||^2] ≤ ε',
+    ]);
+    const codeLines = r.pick([
+      ['# compute scaled attention weights', 'def forward(q, k, v):', '    return softmax(q @ k.T) @ v'],
+      ['// update model parameters', 'export function step(x, lr) {', '  return x - lr * grad(x);', '}'],
+      ['// deterministic hash fold', 'const mix = (a, b) => (a ^ b) >>> 0;', 'return table[mix(idx, seed)];'],
+    ]);
+    const greekProse = 'Ελληνικά κείμενα για επιβεβαίωση της μετάφρασης χωρίς εξισώσεις.';
+    const courierProse = `Maintenez le dos droit pendant chaque mouvement naturel de base.`;
+    const inlineMathProse = `We set λ = 0.01 and train the model for 100 epochs with decay.`;
+
+    const items = [];
+    let y = 72;
+    const pushLine = (str, fontName, sz = 10.5, x = 56, w = 440) => {
+      items.push({ str, width: w, fontName, transform: [sz, 0, 0, sz, x, rawH - (y + sz * 0.88)] });
+      y += sz * 1.30;
+    };
+
+    // Prose with inline math (MUST remain translatable)
+    pushLine(`IntroTag${seed} ${inlineMathProse}`, 'fSerif', 10.5, 56, 460);
+    pushLine('The convergence remains smooth across diverse evaluation benchmarks.', 'fSerif', 10.5, 56, 440);
+    y += 4; // Tight display skip — pre-clustering barrier must still isolate math!
+
+    // Display math equation (MUST be preserved as 'math')
+    pushLine(mathExpr, 'fMath', 11.0, 96, 360);
+    y += 4;
+
+    // Following prose (MUST stay separate & translatable)
+    pushLine(`AfterMath${seed} Each layer applies residual normalization before projection.`, 'fSerif', 10.5, 56, 450);
+    pushLine('This architecture scales efficiently to long multi-column manuscripts.', 'fSerif', 10.5, 56, 445);
+    y += 14;
+
+    // Code block (MUST be preserved as 'code', joined with '\n')
+    for (const cl of codeLines) pushLine(cl, 'fMono', 9.5, 64, 380);
+    y += 16;
+
+    // Greek prose (anti-false-positive guard: NEVER math!)
+    pushLine(greekProse, 'fSerif', 10.5, 56, 450);
+    pushLine('Οι παράγραφοι διατηρούν τη φυσική ροή του κειμένου στη σελίδα.', 'fSerif', 10.5, 56, 445);
+    y += 18;
+
+    // Courier prose (anti-false-positive guard: NEVER code!)
+    pushLine(`CourierProse${seed} ${courierProse}`, 'fCourierProse', 10.5, 56, 460);
+    pushLine('La respiration reste lente et régulière durant toute la séance.', 'fCourierProse', 10.5, 56, 445);
+
+    const techTc = { items: r.shuffle(items), styles: techStyles };
+    const res1 = extractDigitalBlocks(techTc, vp, { preserveTechnical: true });
+    const res2 = extractDigitalBlocks(structuredClone(techTc), vp, { preserveTechnical: true });
+    const ov = computePairwiseMaxOverlapArea(res1.blocks);
+    const ctx = { stage: 'p6-tech', seed, blockCount: res1.blocks.length };
+
+    check(deepEqual(res1, res2), 'layout.tech-deterministic', 'extractDigitalBlocks(preserveTechnical) not deterministic', ctx);
+    check(res1.isDigital === true, 'layout.tech-digital', 'technical page misclassified as scan', ctx);
+    checkBlockInvariants(res1.blocks, vp.width, vp.height, ctx);
+    check(ov.maxArea <= 0.5, 'layout.tech-zero-overlap', `technical page overlap ${ov.maxArea} pt²`, { ...ctx, ov });
+
+    const mathBlk = res1.blocks.find((b) => b.text.includes(mathExpr.slice(0, 12)));
+    check(mathBlk && mathBlk.preserve === true && mathBlk.preserveReason === 'math', 'layout.tech-math-preserved', `display math block not preserved as math`, { ...ctx, mathBlk });
+    check(!mathBlk.text.includes(`IntroTag${seed}`) && !mathBlk.text.includes(`AfterMath${seed}`), 'layout.tech-math-isolated', 'display math merged with adjacent prose', { ...ctx, text: mathBlk?.text });
+
+    const codeBlk = res1.blocks.find((b) => b.text.includes(codeLines[1].trim()));
+    check(codeBlk && codeBlk.preserve === true && codeBlk.preserveReason === 'code', 'layout.tech-code-preserved', `code listing not preserved as code`, { ...ctx, codeBlk });
+    check(codeBlk.text.includes('\n'), 'layout.tech-code-newlines', 'code block lines were not joined with newline', { ...ctx, text: codeBlk?.text });
+
+    const inlineBlk = res1.blocks.find((b) => b.text.includes(`IntroTag${seed}`));
+    check(inlineBlk && !inlineBlk.preserve, 'layout.tech-inline-math-translatable', 'prose with inline math falsely marked preserve=true', { ...ctx, inlineBlk });
+
+    const greekBlk = res1.blocks.find((b) => b.text.includes('Ελληνικά'));
+    check(greekBlk && !greekBlk.preserve, 'layout.tech-greek-prose-not-math', 'Greek prose falsely flagged as math!', { ...ctx, greekBlk });
+
+    const courBlk = res1.blocks.find((b) => b.text.includes(`CourierProse${seed}`));
+    check(courBlk && !courBlk.preserve, 'layout.tech-courier-prose-not-code', 'Courier French/English prose falsely flagged as code!', { ...ctx, courBlk });
+
+    // Slack isolation: preserve blocks get slack=0 and block prose above from expanding onto them
+    const withBg = res1.blocks.map((b) => ({ ...b, bg: { confident: true, inkRatio: 0.25 } }));
+    const slack = computeSafeSlack(withBg, vp.height);
+    check(slack.get(mathBlk.id) === 0 && slack.get(codeBlk.id) === 0, 'layout.tech-preserve-zero-slack', 'preserved technical block received non-zero slack', { ...ctx, mathSlack: slack.get(mathBlk.id), codeSlack: slack.get(codeBlk.id) });
+    const aboveBottom = inlineBlk.box.y + inlineBlk.box.h + (slack.get(inlineBlk.id) || 0);
+    check(aboveBottom <= mathBlk.box.y + 1e-6, 'layout.tech-slack-respects-preserve-obstacle', 'prose above display math expanded into preserved equation', { ...ctx, aboveBottom, mathTop: mathBlk.box.y });
+
+    // preserveTechnical: false disables preservation
+    const resOff = extractDigitalBlocks(techTc, vp, { preserveTechnical: false });
+    check(resOff.blocks.every((b) => !b.preserve), 'layout.tech-toggle-off', 'preserveTechnical:false still marked blocks as preserve', { seed });
+  });
+
+  // --- Part H4: Phase 6 Frontier 2 — Vertical CJK (4 Encodings), Marginalia & Two-Up Spreads ---
+  await runPart(violations, () => {
+    const isCjkVerticalText = layoutMod?.isCjkVerticalText;
+    const resolveOverlayWritingMode = layoutMod?.resolveOverlayWritingMode;
+    check(
+      typeof isCjkVerticalText === 'function' && typeof resolveOverlayWritingMode === 'function',
+      'layout.frontier2-exports',
+      'layout.js must export isCjkVerticalText and resolveOverlayWritingMode',
+      { seed }
+    );
+
+    const r = createRng('layout:p6-frontier2', seed);
+
+    // H4a: Direct helper invariants
+    check(isCjkVerticalText('吾輩は猫である。') === true && isCjkVerticalText('東京の春は美しい。') === true, 'layout.vcjk-helper-true', 'isCjkVerticalText missed CJK text', { seed });
+    check(isCjkVerticalText('SIDEBAR') === false && isCjkVerticalText('12345') === false && isCjkVerticalText('مرحبا') === false, 'layout.vcjk-helper-false', 'isCjkVerticalText false positive on non-CJK', { seed });
+    check(resolveOverlayWritingMode({ writingMode: 'vertical-rl', box: { w: 120, h: 200 }, size: 12 }, 'ja') === 'vertical-rl', 'layout.vcjk-resolve-ja', 'vertical-rl -> ja should stay vertical-rl', { seed });
+    check(resolveOverlayWritingMode({ writingMode: 'vertical-rl', box: { w: 120, h: 200 }, size: 12 }, 'zh-CN') === 'vertical-rl', 'layout.vcjk-resolve-zh', 'vertical-rl -> zh-CN should stay vertical-rl', { seed });
+    check(resolveOverlayWritingMode({ writingMode: 'vertical-rl', box: { w: 120, h: 200 }, size: 12 }, 'en') === 'horizontal-tb', 'layout.vcjk-resolve-en-wide', 'wide vertical-rl -> en should become horizontal-tb', { seed });
+    check(resolveOverlayWritingMode({ writingMode: 'vertical-rl', box: { w: 22, h: 180 }, size: 12 }, 'en') === 'vertical-rl', 'layout.vcjk-resolve-en-strip', 'narrow vertical strip -> en should stay vertical-rl', { seed });
+    check(resolveOverlayWritingMode({ box: { w: 22, h: 180 }, size: 12 }, 'ja') === 'horizontal-tb', 'layout.vcjk-resolve-horiz', 'horizontal block must stay horizontal-tb', { seed });
+
+    // H4b: Rotate across all 4 vertical CJK encodings deterministically every seed
+    const enc = (seed - 1) % 4;
+    const rawW = 595, rawH = 842;
+    const sc = r.pick([1, 1.5]);
+    const vp = { width: rawW * sc, height: rawH * sc, scale: sc, transform: [sc, 0, 0, -sc, 0, rawH * sc] };
+    const colTexts = ['東風が静かに吹く朝。', '京の町に光が差す。', '春の花が穏やかに咲く。'];
+
+    if (enc === 0) {
+      // Encoding 1: Native PDF WMode = 1 (style.vertical = true, dir = 'ttb')
+      const vStyles = { fVert: { fontFamily: 'serif', vertical: true, ascent: 0.85, descent: -0.15 }, fLat: { fontFamily: 'sans-serif' } };
+      const colW = 14, colPitch = 22;
+      const vItems = [
+        { str: `VERTLATIN${seed}`, width: 90, fontName: 'fLat', transform: [0, 12, -12, 0, 20, 420] },
+      ];
+      for (let c = 0; c < 3; c++) {
+        const x = 490 - c * colPitch;
+        const txt = colTexts[c];
+        vItems.push({ str: txt, width: colW, height: txt.length * colW, dir: 'ttb', fontName: 'fVert', transform: [colW, 0, 0, colW, x, rawH - 110] });
+      }
+      const res = extractDigitalBlocks({ items: r.shuffle(vItems), styles: vStyles }, vp);
+      check(res.isDigital === true && res.blocks.length >= 1, 'layout.vcjk-enc1-extracted', 'WMode=1 vertical CJK extracted 0 blocks', { seed, res });
+      checkBlockInvariants(res.blocks, vp.width, vp.height, { stage: 'p6-vcjk-enc1', seed });
+      const vBlk = res.blocks.find((b) => b.writingMode === 'vertical-rl');
+      check(Boolean(vBlk), 'layout.vcjk-enc1-writingMode', 'WMode=1 CJK missing writingMode=vertical-rl', { seed, blocks: res.blocks });
+      const allTxt = res.blocks.map((b) => b.text).join('');
+      check(allTxt.indexOf('東風') >= 0 && allTxt.indexOf('京の町') > allTxt.indexOf('東風') && allTxt.indexOf('春の花') > allTxt.indexOf('京の町'), 'layout.vcjk-enc1-rtl-order', 'WMode=1 vertical CJK not in right-to-left column order', { seed, allTxt });
+      check(!allTxt.includes(`VERTLATIN${seed}`), 'layout.vcjk-rotated-latin-dropped', 'rotated Latin watermark leaked into vertical CJK page', { seed, allTxt });
+    } else if (enc === 1) {
+      // Encoding 2: ±90°-rotated CJK spans alongside rotated Latin watermark
+      const downward = r.bool(0.5);
+      const colW = 14, colPitch = 22;
+      const vItems = [
+        { str: `ROTATEDSTAMP${seed}`, width: 90, fontName: 'Helvetica', transform: [0, 12, -12, 0, 24, 380] },
+      ];
+      for (let c = 0; c < 3; c++) {
+        const x = 490 - c * colPitch;
+        const txt = colTexts[c];
+        const runH = txt.length * colW;
+        const yTop = 110;
+        const transform = downward
+          ? [0, -colW, colW, 0, x, rawH - yTop]
+          : [0, colW, -colW, 0, x, rawH - (yTop + runH)];
+        vItems.push({ str: txt, width: runH, fontName: 'Times-Roman', transform });
+      }
+      const res = extractDigitalBlocks({ items: r.shuffle(vItems), styles }, vp);
+      check(res.isDigital === true && res.blocks.length >= 1, 'layout.vcjk-enc2-extracted', '±90°-rotated vertical CJK extracted 0 blocks', { seed, downward });
+      checkBlockInvariants(res.blocks, vp.width, vp.height, { stage: 'p6-vcjk-enc2', seed, downward });
+      check(res.blocks.some((b) => b.writingMode === 'vertical-rl'), 'layout.vcjk-enc2-writingMode', '±90°-rotated CJK missing writingMode=vertical-rl', { seed, downward });
+      const allTxt = res.blocks.map((b) => b.text).join('');
+      check(allTxt.indexOf('東風') >= 0 && allTxt.indexOf('京の町') > allTxt.indexOf('東風') && allTxt.indexOf('春の花') > allTxt.indexOf('京の町'), 'layout.vcjk-enc2-rtl-order', '±90°-rotated vertical CJK not in right-to-left order', { seed, downward, allTxt });
+      check(!allTxt.includes(`ROTATEDSTAMP${seed}`), 'layout.vcjk-rotated-latin-dropped', 'rotated Latin watermark leaked alongside rotated CJK', { seed, allTxt });
+    } else if (enc === 2) {
+      // Encoding 3: Upright single-glyph stacked CJK columns + horizontal CJK control block
+      const colW = 14, colPitch = 26;
+      const vItems = [];
+      for (let c = 0; c < 2; c++) {
+        const chars = [...colTexts[c]];
+        const x = 490 - c * colPitch;
+        for (let i = 0; i < chars.length; i++) {
+          const yTop = 100 + i * (colW + 2.5);
+          vItems.push({ str: chars[i], width: colW, fontName: 'Times-Roman', transform: [colW, 0, 0, colW, x, rawH - (yTop + colW * 0.88)] });
+        }
+      }
+      // Horizontal CJK control at bottom (adjacent chars with 0.5pt gap -> MUST stay horizontal-tb!)
+      const hChars = [...'水平日本語の文章です。'];
+      for (let i = 0; i < hChars.length; i++) {
+        vItems.push({ str: hChars[i], width: colW, fontName: 'Times-Roman', transform: [colW, 0, 0, colW, 70 + i * (colW + 0.5), rawH - 680] });
+      }
+      const res = extractDigitalBlocks({ items: r.shuffle(vItems), styles }, vp);
+      check(res.isDigital === true && res.blocks.length >= 2, 'layout.vcjk-enc3-extracted', 'stacked vertical CJK + horizontal control failed', { seed, count: res.blocks.length });
+      checkBlockInvariants(res.blocks, vp.width, vp.height, { stage: 'p6-vcjk-enc3', seed });
+      const vBlk = res.blocks.find((b) => b.text.includes('東風'));
+      const hBlk = res.blocks.find((b) => b.text.includes('水平日本'));
+      check(vBlk && vBlk.writingMode === 'vertical-rl', 'layout.vcjk-enc3-stacked-vertical', 'stacked single-glyph CJK not tagged vertical-rl', { seed, vBlk });
+      check(hBlk && hBlk.writingMode !== 'vertical-rl', 'layout.vcjk-enc3-horiz-control', 'horizontal CJK falsely tagged vertical-rl', { seed, hBlk });
+    } else {
+      // Encoding 4: OCR vertical CJK boxes + vertical Latin noise stamp
+      const canvasW = 900, canvasH = 1274;
+      const ocrRaw = [
+        { text: colTexts[0], score: 0.96, x0: 740, y0: 120, x1: 768, y1: 440, poly: [[740, 120], [740, 440], [768, 440], [768, 120]] },
+        { text: colTexts[1], score: 0.96, x0: 696, y0: 120, x1: 724, y1: 440, poly: [[696, 120], [696, 440], [724, 440], [724, 120]] },
+        { text: `OCRLATINVERT${seed}`, score: 0.99, x0: 20, y0: 140, x1: 46, y1: 430, poly: [[20, 140], [20, 430], [46, 430], [46, 140]] },
+      ];
+      const blocks = groupOcrItems(r.shuffle(ocrRaw), canvasW, canvasH, rawW, rawH);
+      checkBlockInvariants(blocks, rawW, rawH, { stage: 'p6-vcjk-enc4', seed });
+      const vBlk = blocks.find((b) => b.writingMode === 'vertical-rl');
+      check(Boolean(vBlk), 'layout.vcjk-enc4-ocr-vertical', 'OCR vertical CJK not preserved as vertical-rl', { seed, blocks });
+      const allTxt = blocks.map((b) => b.text).join('');
+      check(allTxt.indexOf('東風') >= 0 && allTxt.indexOf('京の町') > allTxt.indexOf('東風'), 'layout.vcjk-enc4-rtl-order', 'OCR vertical CJK not ordered right-to-left', { seed, allTxt });
+      check(!allTxt.includes(`OCRLATINVERT${seed}`), 'layout.vcjk-rotated-latin-dropped', 'OCR vertical Latin stamp leaked alongside vertical CJK', { seed, allTxt });
+    }
+
+    // H4c: Upright outer-left marginalia (incl. 1-line singleton) vs rotated/diagonal/180° Latin watermarks
+    const margLines = r.bool(0.5) ? 1 : r.int(2, 3);
+    const margItems = [];
+    let my = 120;
+    for (let li = 0; li < 6; li++) {
+      margItems.push({
+        str: `${li === 0 ? `BODYMAIN${seed}` : 'Main'} ${makeSentence(r, 6)}`,
+        width: 345,
+        fontName: 'Times-Roman',
+        transform: [11, 0, 0, 11, 195, rawH - (my + 11 * 0.88)],
+      });
+      my += 14.5;
+    }
+    let mNoteY = 148;
+    for (let li = 0; li < margLines; li++) {
+      margItems.push({
+        str: `${li === 0 ? `MARGNOTE${seed}` : 'Note'} ${makeSentence(r, 2)}`,
+        width: 108,
+        fontName: 'Times-Italic',
+        transform: [9.2, 0, 0, 9.2, 26, rawH - (mNoteY + 9.2 * 0.88)],
+      });
+      mNoteY += 12;
+    }
+    // Rotated 90° / 45° / 180° Latin watermarks (MUST all be dropped!)
+    margItems.push({ str: `ARXIVSTAMP${seed}`, width: 95, fontName: 'Helvetica', transform: [0, 11, -11, 0, 10, 340] });
+    margItems.push({ str: `DIAGWATERMARK${seed}`, width: 120, fontName: 'Helvetica', transform: [12, 12, -12, 12, 140, 360] });
+    margItems.push({ str: `UPSIDEDOWN${seed}`, width: 100, fontName: 'Helvetica', transform: [-10, 0, 0, -10, 360, 790] });
+
+    const margRes = extractDigitalBlocks({ items: r.shuffle(margItems), styles }, vp);
+    const margOv = computePairwiseMaxOverlapArea(margRes.blocks);
+    const margCtx = { stage: 'p6-marginalia', seed, margLines, blockCount: margRes.blocks.length };
+    checkBlockInvariants(margRes.blocks, vp.width, vp.height, margCtx);
+    check(margOv.maxArea <= 0.5, 'layout.marginalia-zero-overlap', `marginalia page overlap ${margOv.maxArea} pt²`, { ...margCtx, margOv });
+    const bodyIdx = margRes.blocks.findIndex((b) => b.text.includes(`BODYMAIN${seed}`));
+    const margIdx = margRes.blocks.findIndex((b) => b.text.includes(`MARGNOTE${seed}`));
+    check(bodyIdx >= 0 && margIdx >= 0 && bodyIdx !== margIdx, 'layout.marginalia-separated', `marginalia (${margIdx}) not cleanly separated from main body (${bodyIdx})`, { ...margCtx, bodyIdx, margIdx });
+    check(margRes.blocks[margIdx].role === 'marginalia', 'layout.marginalia-role-tagged', `outer margin note missing role="marginalia"`, { ...margCtx, block: margRes.blocks[margIdx] });
+    check(bodyIdx < margIdx, 'layout.marginalia-after-body', `outer-left marginalia (${margIdx}) appeared before main body (${bodyIdx})`, { ...margCtx, bodyIdx, margIdx });
+    const margJoined = margRes.blocks.map((b) => b.text).join(' ');
+    check(
+      !margJoined.includes(`ARXIVSTAMP${seed}`) && !margJoined.includes(`DIAGWATERMARK${seed}`) && !margJoined.includes(`UPSIDEDOWN${seed}`),
+      'layout.marginalia-watermarks-dropped',
+      'rotated/diagonal/180° Latin watermark leaked into marginalia page',
+      { ...margCtx, margJoined: margJoined.slice(0, 120) }
+    );
+
+    // H4d: Landscape two-up spread (LTR left->right vs RTL right->left)
+    const [spW, spH] = r.pick([[842, 595], [792, 612]]);
+    const spVp = { width: spW, height: spH, scale: 1, transform: [1, 0, 0, -1, 0, spH] };
+    const isRtlSpread = r.bool(0.5);
+    const spItems = [];
+    const leftX = 44, rightX = Math.round(spW * 0.56);
+    const halfW = Math.round(spW * 0.37);
+
+    const buildHalf = (baseX, prefixTxt, isArabic) => {
+      let hy = 86;
+      for (let p = 0; p < 2; p++) {
+        for (let li = 0; li < 3; li++) {
+          const text = isArabic
+            ? (p === 0 && li === 0
+              ? `${prefixTxt} مرحبا بكم في اختبار ترجمة المستندات العربية بالكامل.`
+              : 'تتم ترجمة الفقرات بدقة مع الحفاظ على تنسيق الصفحة الكامل.')
+            : `${li === 0 ? `${prefixTxt}P${p}` : 'Spread'} ${makeSentence(r, 5)}`;
+          spItems.push({ str: text, width: halfW, fontName: 'Times-Roman', transform: [10.5, 0, 0, 10.5, baseX, spH - (hy + 9.2)] });
+          hy += 14;
+        }
+        hy += 24;
+      }
+    };
+    const leftMarker = isRtlSpread ? 'اليسار' : `SPREADL${seed}`;
+    const rightMarker = isRtlSpread ? 'اليمين' : `SPREADR${seed}`;
+    buildHalf(leftX, leftMarker, isRtlSpread);
+    buildHalf(rightX, rightMarker, isRtlSpread);
+
+    const spRes = extractDigitalBlocks({ items: r.shuffle(spItems), styles }, spVp);
+    const spOv = computePairwiseMaxOverlapArea(spRes.blocks);
+    const spCtx = { stage: 'p6-spread', seed, spW, spH, isRtlSpread, blockCount: spRes.blocks.length };
+    checkBlockInvariants(spRes.blocks, spW, spH, spCtx);
+    check(spOv.maxArea <= 0.5, 'layout.spread-zero-overlap', `spread page overlap ${spOv.maxArea} pt²`, { ...spCtx, spOv });
+    const leftBlks = spRes.blocks.map((b, i) => ({ b, i })).filter(({ b }) => b.spreadHalf === 'left');
+    const rightBlks = spRes.blocks.map((b, i) => ({ b, i })).filter(({ b }) => b.spreadHalf === 'right');
+    check(leftBlks.length >= 2 && rightBlks.length >= 2, 'layout.spread-halves-tagged', `expected >=2 blocks per spreadHalf, got left=${leftBlks.length}, right=${rightBlks.length}`, spCtx);
+    check(
+      !spRes.blocks.some((b) => b.text.includes(leftMarker) && b.text.includes(rightMarker)),
+      'layout.spread-no-spine-merge',
+      'block merged across two-up spread spine',
+      spCtx
+    );
+    const maxLeftIdx = Math.max(...leftBlks.map((x) => x.i));
+    const minLeftIdx = Math.min(...leftBlks.map((x) => x.i));
+    const maxRightIdx = Math.max(...rightBlks.map((x) => x.i));
+    const minRightIdx = Math.min(...rightBlks.map((x) => x.i));
+    if (isRtlSpread) {
+      check(maxRightIdx < minLeftIdx, 'layout.spread-rtl-reading-order', `RTL two-up spread did not order right-half before left-half`, { ...spCtx, maxRightIdx, minLeftIdx });
+    } else {
+      check(maxLeftIdx < minRightIdx, 'layout.spread-ltr-reading-order', `LTR two-up spread did not order left-half before right-half`, { ...spCtx, maxLeftIdx, minRightIdx });
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2181,6 +3058,276 @@ async function runBackgroundSeed(seed, rng, violations) {
       `shadowed scan local bg error too high: got ${JSON.stringify(res1.bg)} vs trueBg ${JSON.stringify(trueBg)} (MAE=${mae.toFixed(1)}, maxErr=${maxErr}, confident=${res1.confident})`,
       { ...sCtx, gotBg: res1.bg, mae: +mae.toFixed(2), maxErr, confident: res1.confident }
     );
+  });
+
+  // --- Part E1: Phase 6 HN Stage 0 Adaptive OCR Scan Preprocessing (preprocessForOcr) ---
+  await runPart(violations, () => {
+    const preprocessForOcr = backgroundMod?.preprocessForOcr;
+    check(
+      typeof preprocessForOcr === 'function',
+      'bg.preprocessForOcr-exported',
+      'background.js does not export preprocessForOcr(rgba, w, h, opts?)',
+      { seed }
+    );
+
+    const r = createRng('background:p6-preprocess', seed);
+    const clampByte = (v) => Math.max(0, Math.min(255, Math.round(v)));
+    const lumPercentiles = (buf, w, h) => {
+      const lums = [];
+      for (let i = 0; i < w * h; i++) {
+        const o = i * 4;
+        lums.push(0.299 * buf[o] + 0.587 * buf[o + 1] + 0.114 * buf[o + 2]);
+      }
+      lums.sort((a, b) => a - b);
+      const p5 = lums[Math.floor(lums.length * 0.05)] ?? 0;
+      const p95 = lums[Math.min(lums.length - 1, Math.floor(lums.length * 0.95))] ?? 0;
+      return { p5, p95, range: p95 - p5 };
+    };
+    const tileBgSpread = (buf, w, h) => {
+      const cols = 4, rows = 4;
+      const tileP80 = [];
+      for (let ty = 0; ty < rows; ty++) {
+        for (let tx = 0; tx < cols; tx++) {
+          const x0 = Math.floor((tx * w) / cols), x1 = Math.floor(((tx + 1) * w) / cols);
+          const y0 = Math.floor((ty * h) / rows), y1 = Math.floor(((ty + 1) * h) / rows);
+          const vals = [];
+          for (let y = y0; y < y1; y++) {
+            for (let x = x0; x < x1; x++) {
+              const o = (y * w + x) * 4;
+              vals.push(0.299 * buf[o] + 0.587 * buf[o + 1] + 0.114 * buf[o + 2]);
+            }
+          }
+          if (vals.length) {
+            vals.sort((a, b) => a - b);
+            tileP80.push(vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.80))]);
+          }
+        }
+      }
+      return tileP80.length ? (Math.max(...tileP80) - Math.min(...tileP80)) : 0;
+    };
+
+    const pw = r.int(80, 120);
+    const ph = r.int(64, 96);
+
+    // 1. Faded low-contrast scan
+    const paperL = r.int(168, 194);
+    const fadedInkL = paperL - r.int(42, 66);
+    const faded = new Uint8ClampedArray(pw * ph * 4);
+    for (let y = 0; y < ph; y++) {
+      for (let x = 0; x < pw; x++) {
+        const isStroke = (y % 9 >= 2 && y % 9 <= 6) && (x % 5 === 0 || (y % 9 === 4 && x % 3 === 0));
+        const base = isStroke ? fadedInkL : paperL;
+        const j = r.int(-3, 3);
+        const o = (y * pw + x) * 4;
+        faded[o] = clampByte(base + j);
+        faded[o + 1] = clampByte(base + j - 2);
+        faded[o + 2] = clampByte(base + j - 6);
+        faded[o + 3] = 255;
+      }
+    }
+    const fadedSnap = new Uint8ClampedArray(faded);
+    const fRes1 = preprocessForOcr(faded, pw, ph);
+    const fRes2 = preprocessForOcr(faded, pw, ph);
+    check(deepEqual(fRes1, fRes2), 'bg.preprocess-deterministic', 'preprocessForOcr not deterministic', { seed });
+    check(deepEqual(faded, fadedSnap), 'bg.preprocess-no-mutate', 'preprocessForOcr mutated input buffer', { seed });
+    check(
+      fRes1 && fRes1.data instanceof Uint8ClampedArray && fRes1.data.length === faded.length &&
+      fRes1.width === pw && fRes1.height === ph && typeof fRes1.applied === 'boolean' &&
+      fRes1.metrics && isFiniteNum(fRes1.metrics.p5) && isFiniteNum(fRes1.metrics.p95) &&
+      isFiniteNum(fRes1.metrics.dynamicRange) && isFiniteNum(fRes1.metrics.illumSpread),
+      'bg.preprocess-shape',
+      'preprocessForOcr returned invalid shape/metrics',
+      { seed, metrics: fRes1?.metrics }
+    );
+    check(fRes1.applied === true, 'bg.preprocess-applied-faded', 'preprocessForOcr did not activate on faded low-contrast scan', { seed, paperL, fadedInkL, metrics: fRes1.metrics });
+    const inPct = lumPercentiles(faded, pw, ph);
+    const outPct = lumPercentiles(fRes1.data, pw, ph);
+    check(
+      outPct.range > inPct.range + 30,
+      'bg.preprocess-boosts-contrast',
+      `faded contrast barely changed: in=${inPct.range.toFixed(1)} -> out=${outPct.range.toFixed(1)}`,
+      { seed, inRange: +inPct.range.toFixed(1), outRange: +outPct.range.toFixed(1) }
+    );
+    for (let i = 3; i < fRes1.data.length; i += 4) {
+      check(fRes1.data[i] === 255, 'bg.preprocess-preserves-alpha', 'preprocessForOcr altered alpha channel', { seed, i, a: fRes1.data[i] });
+    }
+
+    // 2. Uneven directional gutter-shadowed scan
+    const sDelta = r.int(72, 112);
+    const sBright = r.int(232, 248);
+    const horiz = r.bool(0.5);
+    const shadowed = new Uint8ClampedArray(pw * ph * 4);
+    for (let y = 0; y < ph; y++) {
+      for (let x = 0; x < pw; x++) {
+        const t = horiz ? x / Math.max(1, pw - 1) : y / Math.max(1, ph - 1);
+        const bgL = (sBright - sDelta) + sDelta * t;
+        const isStroke = (y % 10 >= 2 && y % 10 <= 6) && (x % 6 === 0);
+        const l = isStroke ? Math.max(12, bgL - 95) : bgL;
+        const o = (y * pw + x) * 4;
+        shadowed[o] = clampByte(l);
+        shadowed[o + 1] = clampByte(l);
+        shadowed[o + 2] = clampByte(l - 4);
+        shadowed[o + 3] = 255;
+      }
+    }
+    const sRes = preprocessForOcr(shadowed, pw, ph);
+    const inSpread = tileBgSpread(shadowed, pw, ph);
+    const outSpread = tileBgSpread(sRes.data, pw, ph);
+    check(sRes.applied === true, 'bg.preprocess-applied-shadowed', 'preprocessForOcr did not activate on uneven gutter-shadowed scan', { seed, sDelta, inSpread: +inSpread.toFixed(1) });
+    check(
+      outSpread < inSpread * 0.75,
+      'bg.preprocess-flattens-shadow',
+      `shadow illumination spread not flattened: in=${inSpread.toFixed(1)} -> out=${outSpread.toFixed(1)}`,
+      { seed, sDelta, inSpread: +inSpread.toFixed(1), outSpread: +outSpread.toFixed(1) }
+    );
+
+    // 3. Crisp high-contrast clean page -> pass-through (applied: false)
+    const crisp = new Uint8ClampedArray(pw * ph * 4);
+    for (let y = 0; y < ph; y++) {
+      for (let x = 0; x < pw; x++) {
+        const isStroke = (y % 9 >= 2 && y % 9 <= 6) && (x % 5 === 0);
+        const v = isStroke ? r.int(12, 24) : r.int(248, 255);
+        const o = (y * pw + x) * 4;
+        crisp[o] = v; crisp[o + 1] = v; crisp[o + 2] = v; crisp[o + 3] = 255;
+      }
+    }
+    const cRes = preprocessForOcr(crisp, pw, ph);
+    check(cRes.applied === false, 'bg.preprocess-skips-crisp', `preprocessForOcr needlessly mutated crisp page`, { seed, metrics: cRes.metrics });
+    check(deepEqual(cRes.data, crisp), 'bg.preprocess-crisp-passthrough', 'crisp page bytes altered when applied=false', { seed });
+
+    // 4. Empty / zero-dim resilience
+    const emptyRes = preprocessForOcr(new Uint8ClampedArray(0), 0, 0);
+    check(emptyRes && emptyRes.applied === false, 'bg.preprocess-empty-safe', 'empty buffer preprocessForOcr failed', { seed });
+  });
+
+  // --- Part E2: Phase 6 Real-Book Textured Dark Brushstroke Recovery + Checkerboard/Photo-Gradient Guards ---
+  await runPart(violations, () => {
+    const r = createRng('background:p6-brushstroke', seed);
+    const clampByte = (v) => Math.max(0, Math.min(255, Math.round(v)));
+    const w = 148, h = 112;
+    const outerPaper = [r.int(240, 252), r.int(238, 250), r.int(234, 248)];
+    const darkPalette = r.pick([
+      [r.int(16, 38), r.int(66, 94), r.int(80, 108)],  // dark teal cover
+      [r.int(74, 102), r.int(18, 38), r.int(68, 98)],  // dark purple/magenta brushstroke
+      [r.int(24, 46), r.int(34, 58), r.int(72, 102)],  // deep navy cover
+    ]);
+    const buf = makeSolidBuf(w, h, outerPaper);
+
+    // Paint textured dark brushstroke with ragged edges straddling ALL 4 perimeter sides (h=60 > 46px)
+    // so both outer ring and side strips mix white paper & textured dark brush (reproducing fem-clean p.1/p.21).
+    const box = { x: 20, y: 26, w: 108, h: 60 };
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const topWave = box.y - 2 + Math.round(6 * Math.sin(x * 0.21 + seed));
+        const botWave = box.y + box.h + 2 + Math.round(6 * Math.cos(x * 0.17 + seed));
+        const leftWave = box.x - 2 + Math.round(6 * Math.sin(y * 0.28 + seed));
+        const rightWave = box.x + box.w + 2 + Math.round(6 * Math.cos(y * 0.24 + seed));
+        if (y >= topWave && y <= botWave && x >= leftWave && x <= rightWave) {
+          const tex = r.int(-14, 14);
+          const o = (y * w + x) * 4;
+          buf[o] = clampByte(darkPalette[0] + tex);
+          buf[o + 1] = clampByte(darkPalette[1] + tex);
+          buf[o + 2] = clampByte(darkPalette[2] + tex);
+        }
+      }
+    }
+
+    // Paint white text strokes (~18% density) inside lineBoxesPx
+    const lb = { x: box.x + 8, y: box.y + 10, w: box.w - 16, h: box.h - 20 };
+    for (let y = lb.y + 3; y < lb.y + lb.h - 3; y++) {
+      for (let x = lb.x + 2; x < lb.x + lb.w - 2; x++) {
+        if (x % 5 === 0 || (y === lb.y + Math.floor(lb.h / 2) && x % 4 === 0)) {
+          const o = (y * w + x) * 4;
+          buf[o] = 250; buf[o + 1] = 250; buf[o + 2] = 248;
+        }
+      }
+    }
+
+    const preferSides = r.bool(0.5);
+    const res = sampleBlockColors(buf, w, h, box, { preferSides, lineBoxesPx: [lb] });
+    const cr = contrastRatio(res.bg, res.fg);
+    const ctx = { stage: 'p6-brushstroke', seed, darkPalette, preferSides, got: res, cr: +cr.toFixed(2) };
+    check(res.confident === true, 'bg.brushstroke-confident', `textured dark brushstroke fell back to confident=false (bg=${JSON.stringify(res.bg)})`, ctx);
+    check(res.dark === true && relLuminance(res.bg) < 0.22, 'bg.brushstroke-dark-bg', `textured dark brushstroke punched bright bg=${JSON.stringify(res.bg)} instead of recovering dark interior`, ctx);
+    check(cr >= 4.5 && relLuminance(res.fg) > relLuminance(res.bg), 'bg.brushstroke-wcag-white-ink', `textured dark brushstroke failed WCAG >= 4.5 or white-ink polarity`, ctx);
+
+    // Anti-regression guard 1: Chaotic checkerboard MUST stay confident: false
+    const cb = new Uint8ClampedArray(w * h * 4);
+    const tile = r.pick([2, 3, 4]);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const darkCell = ((Math.floor(x / tile) + Math.floor(y / tile)) & 1) === 0;
+        const v = darkCell ? 16 : 240;
+        const o = (y * w + x) * 4;
+        cb[o] = v; cb[o + 1] = v; cb[o + 2] = v; cb[o + 3] = 255;
+      }
+    }
+    const cbRes = sampleBlockColors(cb, w, h, box, { preferSides: false, lineBoxesPx: [lb] });
+    check(cbRes.confident === false, 'bg.checkerboard-still-unconfident', `chaotic checkerboard falsely marked confident=true (bg=${JSON.stringify(cbRes.bg)})`, { seed, tile, cbRes });
+
+    // Anti-regression guard 2: High-chroma bright photo-gradient [25,55,175]->[240,195,45] MUST stay confident: false
+    const pg = new Uint8ClampedArray(w * h * 4);
+    const cA = [25 + r.int(-5, 5), 55 + r.int(-5, 5), 175 + r.int(-5, 5)];
+    const cB = [240 + r.int(-5, 5), 195 + r.int(-5, 5), 45 + r.int(-5, 5)];
+    const horizGrad = r.bool(0.5);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const t = horizGrad ? x / (w - 1) : y / (h - 1);
+        const o = (y * w + x) * 4;
+        pg[o] = clampByte(cA[0] + (cB[0] - cA[0]) * t);
+        pg[o + 1] = clampByte(cA[1] + (cB[1] - cA[1]) * t);
+        pg[o + 2] = clampByte(cA[2] + (cB[2] - cA[2]) * t);
+        pg[o + 3] = 255;
+      }
+    }
+    const pgRes = sampleBlockColors(pg, w, h, box, { preferSides: false, lineBoxesPx: [lb] });
+    check(pgRes.confident === false, 'bg.photogradient-still-unconfident', `high-chroma photo-gradient falsely marked confident=true (bg=${JSON.stringify(pgRes.bg)})`, { seed, horizGrad, pgRes });
+  });
+
+  // --- Part E3: Phase 6 Real-Book Thin-Stroke Dark-Ink Saturation on Neutral Light Scans ---
+  await runPart(violations, () => {
+    const r = createRng('background:p6-thin-ink', seed);
+    const w = 130, h = 76;
+    const paper = [r.int(242, 254), r.int(240, 252), r.int(236, 250)];
+    const buf = makeSolidBuf(w, h, paper);
+    const box = { x: 14, y: 14, w: 102, h: 48 };
+    const lb = { x: 18, y: 20, w: 94, h: 36 };
+
+    // Paint anti-aliased thin neutral strokes: ~80% washed gray [102..118] + ~20% slightly darker core [92..108]
+    for (let y = lb.y + 4; y < lb.y + lb.h - 4; y++) {
+      for (let x = lb.x + 2; x < lb.x + lb.w - 2; x++) {
+        const mod = x % 6;
+        if (mod === 0 || mod === 1) {
+          const base = mod === 0 ? r.int(94, 108) : r.int(106, 118);
+          const o = (y * w + x) * 4;
+          buf[o] = base + r.int(-3, 3);
+          buf[o + 1] = base + r.int(-3, 3);
+          buf[o + 2] = base + r.int(-3, 3);
+        }
+      }
+    }
+
+    const res = sampleBlockColors(buf, w, h, box, { preferSides: false, lineBoxesPx: [lb] });
+    const fgLuma = 0.299 * res.fg[0] + 0.587 * res.fg[1] + 0.114 * res.fg[2];
+    const cr = contrastRatio(res.bg, res.fg);
+    const ctx = { stage: 'p6-thin-ink', seed, paper, got: res, fgLuma: +fgLuma.toFixed(1), cr: +cr.toFixed(2) };
+    check(res.inverted === false && cr >= 4.5, 'bg.thin-ink-wcag', 'thin-stroke scan failed WCAG >= 4.5 or inverted', ctx);
+    check(fgLuma <= 70, 'bg.thin-ink-crisp-dark', `thin-stroke neutral ink stayed washed-out gray fg=${JSON.stringify(res.fg)} (luma=${fgLuma.toFixed(1)} > 70)`, ctx);
+
+    // Chromatic colored ink (e.g. blue/crimson heading) must preserve its hue (not snap to black!)
+    const colorBuf = makeSolidBuf(w, h, paper);
+    const coloredInk = r.bool(0.5) ? [22, 54, 168] : [156, 22, 34];
+    for (let y = lb.y + 4; y < lb.y + lb.h - 4; y++) {
+      for (let x = lb.x + 2; x < lb.x + lb.w - 2; x++) {
+        if (x % 4 === 0) {
+          const o = (y * w + x) * 4;
+          colorBuf[o] = coloredInk[0]; colorBuf[o + 1] = coloredInk[1]; colorBuf[o + 2] = coloredInk[2];
+        }
+      }
+    }
+    const cRes = sampleBlockColors(colorBuf, w, h, box, { preferSides: false, lineBoxesPx: [lb] });
+    const fgChroma = Math.max(...cRes.fg) - Math.min(...cRes.fg);
+    check(fgChroma >= 45 && contrastRatio(cRes.bg, cRes.fg) >= 4.5, 'bg.thin-ink-preserves-chromatic-hue', `chromatic ink ${JSON.stringify(coloredInk)} lost hue -> fg=${JSON.stringify(cRes.fg)}`, { seed, coloredInk, gotFg: cRes.fg });
   });
 }
 
@@ -3799,6 +4946,140 @@ async function runPoolSeed(seed, rng, violations) {
       globalThis.fetch = origFetch;
     }
   });
+
+  // --- Part E: Phase 6 Technical Preserve Skip in translateBatch (0 fetches, 0 glossary lookups) ---
+  await runPart(violations, async () => {
+    const translateBatch = translatorMod?.translateBatch;
+    check(
+      typeof translateBatch === 'function',
+      'pool.batch-preserve-exported',
+      'translator.js must export translateBatch(blocks, cfg, glossary?, opts?)',
+      { seed }
+    );
+
+    const r = createRng('pool:p6-preserve', seed);
+    const origFetch = globalThis.fetch;
+    const baseCfg = {
+      provider: 'api',
+      preset: 'openai',
+      endpoint: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+      apiKey: 'sk-dst-preserve',
+      sourceLang: 'fr',
+      targetLang: 'en',
+      timeoutMs: 2000,
+    };
+
+    const n = r.int(6, 12);
+    const idxs = r.shuffle(Array.from({ length: n }, (_, i) => i));
+    const nPreserve = r.int(2, Math.max(2, Math.floor(n / 3)));
+    const nGloss = r.int(1, Math.min(2, n - nPreserve - 2));
+    const preserveSet = new Set(idxs.slice(0, nPreserve));
+    const glossSet = new Set(idxs.slice(nPreserve, nPreserve + nGloss));
+    const preserveGlossIdx = [...preserveSet][0]; // Preserved block whose text ALSO matches a glossary key!
+
+    const glossLines = [];
+    const blocks = [];
+    const expected = [];
+    const preservedTokens = [];
+
+    for (let i = 0; i < n; i++) {
+      if (preserveSet.has(i)) {
+        const reason = i % 2 === 0 ? 'math' : 'code';
+        const tok = `PRESERVE_${seed}_${i}`;
+        preservedTokens.push(tok);
+        const text = i === preserveGlossIdx
+          ? `softmax(${tok})`
+          : (reason === 'math' ? `∑ ${tok} = ∫ f(x) dx` : `def fn_${tok}(x): return x + 1`);
+        if (i === preserveGlossIdx) {
+          glossLines.push(`${text} = MUST_NOT_MATCH_PRESERVED`);
+        }
+        blocks.push({ id: i, text, preserve: true, preserveReason: reason });
+        expected.push('');
+      } else if (glossSet.has(i)) {
+        const src = `terme exact ${seed} ${i}`;
+        const dst = `GLOSS_${seed}_${i}`;
+        glossLines.push(`${src} = ${dst}`);
+        blocks.push({ id: i, text: src });
+        expected.push(dst);
+      } else {
+        blocks.push({ id: i, text: `Prose block PBLK_${seed}_${i} to translate cleanly.` });
+        expected.push(`PTR_${seed}_${i}`);
+      }
+    }
+    const glossary = parseGlossary(glossLines.join('\n'));
+    const tokRe = new RegExp(`PBLK_${seed}_(\\d+)`);
+
+    const runOnce = async () => {
+      let fetchCalls = 0;
+      let leakedPreserved = null;
+      const doneCalls = new Map();
+      globalThis.fetch = async (_url, opts) => {
+        fetchCalls++;
+        const body = JSON.parse(opts?.body || '{}');
+        const userMsg = (body.messages || []).find((m) => m.role === 'user')?.content || '';
+        for (const pt of preservedTokens) {
+          if (userMsg.includes(pt)) leakedPreserved = pt;
+        }
+        const markers = [...userMsg.matchAll(/<<<(\d+)>>>/g)];
+        let content;
+        if (markers.length >= 1) {
+          content = markers.map((m, k) => {
+            const start = m.index + m[0].length;
+            const end = k + 1 < markers.length ? markers[k + 1].index : userMsg.length;
+            const seg = userMsg.slice(start, end);
+            const tm = seg.match(tokRe);
+            return `<<<${m[1]}>>>\nPTR_${seed}_${tm ? tm[1] : 'ERR'}`;
+          }).join('\n');
+        } else {
+          const tm = userMsg.match(tokRe);
+          content = `PTR_${seed}_${tm ? tm[1] : 'ERR'}`;
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      };
+      const out = await translateBatch(blocks, baseCfg, glossary, {
+        timeoutMs: 2000,
+        onBlockDone: (idx, tr) => { doneCalls.set(idx, tr); },
+      });
+      return { out, fetchCalls, leakedPreserved, doneCalls };
+    };
+
+    try {
+      const r1 = await runOnce();
+      const r2 = await runOnce();
+      const ctx = { seed, n, nPreserve, nGloss, fetchCalls: r1.fetchCalls };
+
+      check(deepEqual(r1.out, r2.out), 'pool.batch-preserve-deterministic', 'translateBatch with preserve blocks not deterministic', ctx);
+      check(r1.leakedPreserved === null, 'pool.batch-preserve-zero-fetch', `preserve:true token "${r1.leakedPreserved}" leaked to API fetch`, { ...ctx, leaked: r1.leakedPreserved });
+      check(
+        Array.isArray(r1.out) && r1.out.length === n && deepEqual(r1.out, expected),
+        'pool.batch-preserve-aligned',
+        'translateBatch with preserve:true blocks returned wrong value or shifted indices',
+        { ...ctx, got: r1.out, expected }
+      );
+      for (const pi of preserveSet) {
+        check(r1.out[pi] === '', 'pool.batch-preserve-empty', `preserve:true block ${pi} returned ${JSON.stringify(r1.out[pi])}, expected ""`, { ...ctx, pi });
+        check(!r1.doneCalls.has(pi) || r1.doneCalls.get(pi) === '', 'pool.batch-preserve-onBlockDone', `onBlockDone emitted non-empty text for preserved block ${pi}`, { ...ctx, pi, val: r1.doneCalls.get(pi) });
+      }
+
+      // All-preserve page -> 0 fetches, all ''
+      let allPresFetches = 0;
+      globalThis.fetch = async () => { allPresFetches++; throw new Error('unexpected fetch on all-preserve page'); };
+      const onlyPres = [...preserveSet].map((i) => blocks[i]);
+      const onlyOut = await translateBatch(onlyPres, baseCfg, glossary, { timeoutMs: 2000 });
+      check(
+        allPresFetches === 0 && deepEqual(onlyOut, onlyPres.map(() => '')),
+        'pool.batch-all-preserve-zero-fetch',
+        `all-preserve translateBatch made ${allPresFetches} fetches or returned ${JSON.stringify(onlyOut)}`,
+        { seed, allPresFetches, onlyOut }
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -4229,6 +5510,888 @@ async function runExportSeed(seed, rng, violations) {
       );
     }
   });
+
+  // --- Part E1: Phase 6 Frontier 3 Pure-JS TrueType Subsetter (truetype.js) ---
+  const rTtf = createRng('export:p6-ttf', seed);
+  const ttfCjk = rTtf.pick(['日本語テスト検証', '中文矢量导出测试', '한국어벡터테스트']);
+  const ttfCyr = 'Кириллица';
+  const ttfGrk = 'Ελληνικά';
+  const ttfComp = 'résumé'; // contains composite 'é' (U+00E9)
+  const extraLatin1 = Array.from({ length: 112 }, (_, i) => 0x0100 + i); // ensures >100 distinct CPs for beginbfchar <= 100 chunking!
+  const arabicSample = 'مرحبا بالعالم';
+  const baseCps = new Set();
+  for (const s of [' ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,:-!()', ttfCjk, ttfCyr, ttfGrk, ttfComp, arabicSample]) {
+    for (const ch of s) baseCps.add(ch.codePointAt(0));
+  }
+  for (const cp of extraLatin1) baseCps.add(cp);
+  // Add unused filler code points so subsetting demonstrably shrinks numGlyphs
+  for (let cp = 0x0200; cp < 0x0240; cp++) baseCps.add(cp);
+
+  const locaFormat = rTtf.bool(0.5) ? 0 : 1;
+  const includeFormat12 = rTtf.bool(0.6);
+  const synthTtf = buildDstSyntheticTtf([...baseCps], {
+    postscriptName: `DstSynth${seed}`,
+    locaFormat,
+    includeFormat12,
+    compositeCp: 0x00E9,
+  });
+  const padBefore = rTtf.int(11, 79);
+  const padAfter = rTtf.int(7, 41);
+  const paddedTtfBuf = makeNonZeroOffsetBufferView(synthTtf.bytes, padBefore, padAfter);
+
+  await runPart(violations, async () => {
+    const isSupportedTrueType = truetypeMod?.isSupportedTrueType;
+    const parseTrueType = truetypeMod?.parseTrueType;
+    const createMiniFontkit = truetypeMod?.createMiniFontkit;
+    const needsComplexShaping = truetypeMod?.needsComplexShaping;
+    const canUseVectorUnicodeFont = truetypeMod?.canUseVectorUnicodeFont;
+    const embedSubsetTrueType = truetypeMod?.embedSubsetTrueType;
+    check(
+      typeof isSupportedTrueType === 'function' &&
+      typeof parseTrueType === 'function' &&
+      typeof createMiniFontkit === 'function' &&
+      typeof needsComplexShaping === 'function' &&
+      typeof canUseVectorUnicodeFont === 'function' &&
+      typeof embedSubsetTrueType === 'function',
+      'export.truetype-exported',
+      'truetype.js missing one or more required exports (isSupportedTrueType, parseTrueType, createMiniFontkit, needsComplexShaping, canUseVectorUnicodeFont, embedSubsetTrueType)',
+      { seed }
+    );
+
+    const tCtx = { seed, locaFormat, includeFormat12, padBefore, fullNumGlyphs: synthTtf.numGlyphs };
+
+    // 1. Format validation (valid TTF + non-zero byteOffset vs CFF/WOFF/WOFF2/corrupt)
+    check(isSupportedTrueType(synthTtf.bytes) === true, 'export.ttf-accepts-valid', 'isSupportedTrueType rejected valid synthetic TTF', tCtx);
+    check(isSupportedTrueType(paddedTtfBuf) === true, 'export.ttf-accepts-byteoffset', 'isSupportedTrueType failed on non-zero byteOffset Buffer view', tCtx);
+
+    const cffBytes = new Uint8Array(synthTtf.bytes);
+    cffBytes[0] = 0x4F; cffBytes[1] = 0x54; cffBytes[2] = 0x54; cffBytes[3] = 0x4F; // 'OTTO'
+    const woffBytes = Uint8Array.from([0x77, 0x4F, 0x46, 0x46, 0, 1, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0]); // 'wOFF'
+    const woff2Bytes = Uint8Array.from([0x77, 0x4F, 0x46, 0x32, 0, 1, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0]); // 'wOF2'
+    const corruptBytes = new Uint8Array(32).fill(0xDE);
+    for (const [label, bad] of [
+      ['CFF-OTTO', cffBytes],
+      ['WOFF', woffBytes],
+      ['WOFF2', woff2Bytes],
+      ['truncated', synthTtf.bytes.subarray(0, 24)],
+      ['empty', new Uint8Array(0)],
+      ['corrupt', corruptBytes],
+      ['null', null],
+    ]) {
+      check(isSupportedTrueType(bad) === false, 'export.ttf-rejects-unsupported', `isSupportedTrueType falsely accepted ${label}`, { ...tCtx, label });
+    }
+
+    // 2. Complex shaping detection
+    for (const complex of ['مرحبا بكم', 'שלום עולם', 'नमस्ते दुनिया', 'สวัสดีครับ', 'Hello مرحبا']) {
+      check(needsComplexShaping(complex) === true, 'export.ttf-complex-true', `needsComplexShaping missed "${complex}"`, { ...tCtx, complex });
+    }
+    for (const simple of ['Hello résumé', ttfCjk, ttfCyr, ttfGrk, 'Chapter 1: 日本語']) {
+      check(needsComplexShaping(simple) === false, 'export.ttf-complex-false', `needsComplexShaping falsely flagged "${simple}"`, { ...tCtx, simple });
+    }
+
+    // 3. Parse + byteOffset equivalence + vector eligibility
+    const parsedRaw = parseTrueType(synthTtf.bytes);
+    const parsedOff = parseTrueType(paddedTtfBuf);
+    check(parsedRaw && parsedOff && parsedRaw.unitsPerEm === parsedOff.unitsPerEm && parsedRaw.postscriptName === parsedOff.postscriptName, 'export.ttf-parse-byteoffset', 'parseTrueType diverged on non-zero byteOffset Buffer view', tCtx);
+    check(canUseVectorUnicodeFont(parsedOff, `${ttfComp} ${ttfCjk} ${ttfCyr} ${ttfGrk}`) === true, 'export.ttf-can-use-covered', 'canUseVectorUnicodeFont rejected covered text', tCtx);
+    check(canUseVectorUnicodeFont(parsedOff, '未登録龍文字') === false, 'export.ttf-rejects-missing-glyph', 'canUseVectorUnicodeFont accepted unmapped Kanji glyph', tCtx);
+    check(canUseVectorUnicodeFont(parsedOff, arabicSample) === false, 'export.ttf-rejects-complex-arabic', 'canUseVectorUnicodeFont allowed Arabic despite needsComplexShaping', tCtx);
+
+    // 4. Direct embedSubsetTrueType roundtrip (including composite glyph & >100 ToUnicode entries)
+    const embedDoc = await PDFDocument.create();
+    const pdfFont = await embedSubsetTrueType(embedDoc, paddedTtfBuf);
+    const page = embedDoc.addPage([595, 842]);
+    const chunkLine = extraLatin1.slice(0, 106).map((cp) => String.fromCodePoint(cp)).join('');
+    const sampleLine = `${ttfComp} ${ttfCjk} ${ttfCyr} ${ttfGrk}`;
+    page.drawText(sampleLine, { x: 36, y: 760, size: 12, font: pdfFont, color: rgb(0.1, 0.1, 0.1) });
+    page.drawText(chunkLine, { x: 36, y: 720, size: 10, font: pdfFont, color: rgb(0.1, 0.1, 0.1) });
+    const outBytes = await embedDoc.save();
+
+    const reloaded = await PDFDocument.load(outBytes);
+    check(reloaded.getPageCount() === 1, 'export.ttf-embed-reload', 'embedded Type0 PDF reload failed', tCtx);
+
+    const info = await inspectPdfType0Fonts(outBytes, 0);
+    check(info.type0Fonts.length >= 1, 'export.ttf-type0-present', 'embedded PDF missing /Type0 font resource', { ...tCtx, info });
+    const tf = info.type0Fonts[0];
+    check(tf.isIdentityH && tf.isCIDFontType2, 'export.ttf-type0-structure', 'Type0 font missing Identity-H or CIDFontType2 descendant', { ...tCtx, tf });
+    check(tf.maxBfcharChunk > 0 && tf.maxBfcharChunk <= 100, 'export.ttf-tounicode-chunk-100', `ToUnicode beginbfchar chunk size ${tf.maxBfcharChunk} exceeds ISO 32000-1 limit of 100`, { ...tCtx, maxBfcharChunk: tf.maxBfcharChunk });
+    check(tf.fontFile2Valid === true, 'export.ttf-fontfile2-valid', `subsetted FontFile2 binary invalid: ${tf.fontFile2Error}`, { ...tCtx, err: tf.fontFile2Error });
+    check(tf.subsetNumGlyphs > 0 && tf.subsetNumGlyphs < synthTtf.numGlyphs, 'export.ttf-actually-subsetted', `FontFile2 was not subsetted (${tf.subsetNumGlyphs} vs ${synthTtf.numGlyphs})`, { ...tCtx, subsetNumGlyphs: tf.subsetNumGlyphs });
+    check(tf.compositeGlyphsChecked >= 1 && tf.compositeValid === true, 'export.ttf-composite-remapped', `composite glyph components invalid in subsetted FontFile2: ${tf.fontFile2Error}`, { ...tCtx, tf });
+
+    const rec = info.recoveredText;
+    for (const needle of [ttfComp, ttfCjk, ttfCyr, ttfGrk]) {
+      check(rec.includes(needle), 'export.ttf-unicode-recovery', `selectable Unicode recovery missing "${needle}" (got "${rec.slice(0, 80)}")`, { ...tCtx, needle, gotHead: rec.slice(0, 80) });
+    }
+  });
+
+  // --- Part E2: Phase 6 exportPdf(..., { customFontBytes }) Vector Non-Latin + Complex/Missing Fallback ---
+  await runPart(violations, async () => {
+    check(truetypeMod !== null && typeof truetypeMod.embedSubsetTrueType === 'function', 'export.vector-export-requires-truetype', 'truetype.js not available for exportPdf vector test', { seed });
+
+    const vecBlocks = [
+      {
+        id: 0,
+        kind: 'prose',
+        tier: 0,
+        box: { x: 24, y: 36, w: Math.min(280, visW - 48), h: 42 },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'left',
+        family: 'sans',
+        tr: `${ttfComp} ${ttfCjk} ${ttfCyr} ${ttfGrk}`,
+        bg: { bg: [252, 250, 246], fg: [22, 22, 24], confident: true },
+      },
+      {
+        id: 1,
+        kind: 'prose',
+        tier: 0,
+        box: { x: 24, y: 96, w: Math.min(280, visW - 48), h: 36 },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'right',
+        family: 'sans',
+        tr: arabicSample,
+        bg: { bg: [252, 250, 246], fg: [22, 22, 24], confident: true },
+      },
+      {
+        id: 2,
+        kind: 'label',
+        box: { x: 24, y: 150, w: Math.min(220, visW - 48), h: 28 },
+        size: 11,
+        lineHeight: 1.2,
+        align: 'center',
+        family: 'sans',
+        tr: '未登録龍文字', // missing from synthetic TTF -> must fall back to PNG plate!
+        bg: { bg: [32, 36, 48], fg: [248, 248, 248], confident: true },
+      },
+    ];
+    const vecMap = new Map([[1, vecBlocks]]);
+
+    for (const mode of ['overlay', 'spread']) {
+      const pngCalls = [];
+      const outBytes = await exportPdf(uniBytes, vecMap, {
+        mode,
+        fontPref,
+        customFontBytes: paddedTtfBuf,
+        targetLang: 'ja',
+        renderUnicodeBlock: (blk) => {
+          pngCalls.push(blk.id);
+          return makeMinimalPng(8, 6, [120, 140, 160]);
+        },
+      });
+      const reloaded = await PDFDocument.load(outBytes);
+      check(reloaded.getPageCount() === 1, 'export.vector-pdf-reload', `${mode} vector Unicode export reload failed`, { ...uniCtx, mode });
+
+      check(!pngCalls.includes(0), 'export.vector-nonlatin-skips-png', `${mode} covered CJK/Cyrillic/Greek block 0 fell back to PNG instead of vector Type0`, { ...uniCtx, mode, pngCalls });
+      check(pngCalls.includes(1), 'export.vector-arabic-uses-png-plate', `${mode} Arabic complex-shaping block 1 did not route to PNG plate`, { ...uniCtx, mode, pngCalls });
+      check(pngCalls.includes(2), 'export.vector-missing-glyph-uses-png', `${mode} unmapped glyph block 2 did not fall back to PNG plate`, { ...uniCtx, mode, pngCalls });
+
+      const ops = await inspectPdfPage(outBytes, 0);
+      check(ops.imageXObjectCount >= 2 && ops.imageDoOps >= 2, 'export.vector-fallback-images-embedded', `${mode} expected >=2 PNG fallback Image XObjects, got ${ops.imageXObjectCount}`, { ...uniCtx, mode, ops });
+
+      const t0Info = await inspectPdfType0Fonts(outBytes, 0);
+      check(t0Info.type0Fonts.length >= 1, 'export.vector-type0-embedded', `${mode} exportPdf missing embedded Type0 font`, { ...uniCtx, mode });
+      const normRec = t0Info.recoveredText.replace(/\s+/g, '');
+      for (const needle of [ttfComp, ttfCjk, ttfCyr, ttfGrk]) {
+        check(normRec.includes(needle), 'export.vector-nonlatin-roundtrip', `${mode} exportPdf selectable text missing "${needle}"`, { ...uniCtx, mode, needle, gotHead: normRec.slice(0, 80) });
+      }
+    }
+  });
+
+  // --- Part E3: Phase 6 exportPdf preserve:true (0 Cover Rects) & vertical-rl Routing ---
+  await runPart(violations, async () => {
+    const baseOps = await inspectPdfPage(uniBytes, 0);
+    const preserveMap = new Map([[1, [
+      {
+        id: 0,
+        kind: 'prose',
+        tier: 0,
+        preserve: true,
+        preserveReason: 'math',
+        box: { x: 24, y: 40, w: Math.min(240, visW - 48), h: 32 },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'center',
+        family: 'serif',
+        tr: 'Should never be drawn over math',
+        bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true },
+      },
+      {
+        id: 1,
+        kind: 'prose',
+        tier: 1,
+        preserve: true,
+        preserveReason: 'code',
+        box: { x: 24, y: 88, w: Math.min(240, visW - 48), h: 36 },
+        size: 10,
+        lineHeight: 1.25,
+        align: 'left',
+        family: 'mono',
+        tr: 'def untouched(): return 0',
+        bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true },
+      },
+    ]]]);
+
+    const ovPresBytes = await exportPdf(uniBytes, preserveMap, { mode: 'overlay', fontPref });
+    const ovPresOps = await inspectPdfPage(ovPresBytes, 0);
+    check(
+      ovPresOps.fillCount === baseOps.fillCount && ovPresOps.imageXObjectCount === baseOps.imageXObjectCount,
+      'export.preserve-zero-cover-rects',
+      `preserve:true blocks painted ${ovPresOps.fillCount - baseOps.fillCount} cover rect(s) over math/code`,
+      { ...uniCtx, baseFills: baseOps.fillCount, outFills: ovPresOps.fillCount }
+    );
+
+    const spPresBytes = await exportPdf(uniBytes, preserveMap, { mode: 'spread', fontPref });
+    const spPresOps = await inspectPdfPage(spPresBytes, 0);
+    check(
+      spPresOps.fillCount === 0 && spPresOps.imageXObjectCount === 0,
+      'export.preserve-spread-zero-cover-rects',
+      `spread preserve:true blocks painted ${spPresOps.fillCount} cover rect(s)`,
+      { ...uniCtx, spPresOps }
+    );
+
+    // Vertical CJK routing: vertical-rl + targetLang='ja' -> renderUnicodeBlock with writingMode='vertical-rl'
+    const vertJaBlock = {
+      id: 0,
+      kind: 'prose',
+      tier: 0,
+      writingMode: 'vertical-rl',
+      box: { x: 24, y: 36, w: Math.min(120, visW - 48), h: Math.min(200, visH - 72) },
+      size: 12,
+      lineHeight: 1.25,
+      align: 'left',
+      family: 'serif',
+      tr: '日本語の縦書きテストです。',
+      bg: { bg: [252, 250, 246], fg: [22, 22, 24], confident: true },
+    };
+    const capturedSpecs = [];
+    const vertJaBytes = await exportPdf(uniBytes, new Map([[1, [vertJaBlock]]]), {
+      mode: 'overlay',
+      fontPref,
+      customFontBytes: paddedTtfBuf,
+      targetLang: 'ja',
+      renderUnicodeBlock: (blk, spec) => {
+        capturedSpecs.push({ id: blk.id, spec });
+        return makeMinimalPng(8, 12, [240, 238, 232]);
+      },
+    });
+    const vertJaOps = await inspectPdfPage(vertJaBytes, 0);
+    check(
+      capturedSpecs.length === 1 && capturedSpecs[0].spec?.writingMode === 'vertical-rl' && vertJaOps.imageXObjectCount >= 1,
+      'export.vertical-rl-ja-plate',
+      `vertical-rl ja block did not route to renderUnicodeBlock with writingMode="vertical-rl"`,
+      { ...uniCtx, capturedSpecs, vertJaOps }
+    );
+
+    // Wide vertical-rl block translated to English -> resolves horizontal-tb WinAnsi vector (no PNG plate!)
+    const vertEnWideBlock = {
+      ...vertJaBlock,
+      tr: 'Horizontal English translation inside wide vertical box.',
+    };
+    let enPngCalls = 0;
+    const vertEnBytes = await exportPdf(uniBytes, new Map([[1, [vertEnWideBlock]]]), {
+      mode: 'overlay',
+      fontPref,
+      targetLang: 'en',
+      renderUnicodeBlock: () => { enPngCalls++; return makeMinimalPng(8, 8, [255, 255, 255]); },
+    });
+    const reloadedEn = await PDFDocument.load(vertEnBytes);
+    check(reloadedEn.getPageCount() === 1 && enPngCalls === 0, 'export.vertical-rl-en-wide-horizontal', `wide vertical-rl -> en unexpectedly invoked PNG plate (${enPngCalls})`, { ...uniCtx, enPngCalls });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Self-contained synthetic TrueType (.ttf) generator & Type0 PDF inspector
+// (Zero external font dependencies; exercises loca fmt 0/1, cmap fmt 4/12,
+// composite glyph remapping, non-zero byteOffset Buffer traps, and ToUnicode)
+// ---------------------------------------------------------------------------
+
+function calcTtfChecksum(bytes) {
+  let sum = 0;
+  const len = bytes.length;
+  for (let i = 0; i < len; i += 4) {
+    const b0 = bytes[i] || 0;
+    const b1 = i + 1 < len ? bytes[i + 1] : 0;
+    const b2 = i + 2 < len ? bytes[i + 2] : 0;
+    const b3 = i + 3 < len ? bytes[i + 3] : 0;
+    const val = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0;
+    sum = (sum + val) >>> 0;
+  }
+  return sum >>> 0;
+}
+
+function pad4(u8) {
+  const rem = u8.length % 4;
+  if (rem === 0) return u8;
+  const out = new Uint8Array(u8.length + (4 - rem));
+  out.set(u8, 0);
+  return out;
+}
+
+function makeSimpleGlyfRect(xMin, yMin, xMax, yMax) {
+  const out = new Uint8Array(36);
+  const dv = new DataView(out.buffer);
+  dv.setInt16(0, 1, false); // numberOfContours = 1
+  dv.setInt16(2, xMin, false);
+  dv.setInt16(4, yMin, false);
+  dv.setInt16(6, xMax, false);
+  dv.setInt16(8, yMax, false);
+  dv.setUint16(10, 3, false); // endPtsOfContours[0] = 3
+  dv.setUint16(12, 0, false); // instructionLength = 0
+  // 4 on-curve flags with 16-bit signed relative deltas
+  out[14] = 0x01; out[15] = 0x01; out[16] = 0x01; out[17] = 0x01;
+  const dx = xMax - xMin;
+  const dy = yMax - yMin;
+  dv.setInt16(18, xMin, false);
+  dv.setInt16(20, dx, false);
+  dv.setInt16(22, 0, false);
+  dv.setInt16(24, -dx, false);
+  dv.setInt16(26, yMin, false);
+  dv.setInt16(28, 0, false);
+  dv.setInt16(30, dy, false);
+  dv.setInt16(32, 0, false);
+  return out; // 36 bytes (4-byte aligned)
+}
+
+function makeCompositeGlyf(baseGid, accentGid) {
+  const out = new Uint8Array(28);
+  const dv = new DataView(out.buffer);
+  dv.setInt16(0, -1, false); // numberOfContours = -1 (composite)
+  dv.setInt16(2, 50, false);
+  dv.setInt16(4, 0, false);
+  dv.setInt16(6, 550, false);
+  dv.setInt16(8, 820, false);
+  // Component 1: ARG_1_AND_2_ARE_WORDS (0x01) | ARGS_ARE_XY_VALUES (0x02) | MORE_COMPONENTS (0x20)
+  dv.setUint16(10, 0x0023, false);
+  dv.setUint16(12, baseGid, false);
+  dv.setInt16(14, 0, false);
+  dv.setInt16(16, 0, false);
+  // Component 2: ARG_1_AND_2_ARE_WORDS (0x01) | ARGS_ARE_XY_VALUES (0x02)
+  dv.setUint16(18, 0x0003, false);
+  dv.setUint16(20, accentGid, false);
+  dv.setInt16(22, 80, false);
+  dv.setInt16(24, 720, false);
+  return out; // 28 bytes (4-byte aligned)
+}
+
+function buildCmapSubtableFmt4(bmpPairs) {
+  // Group sorted [cp, gid] into contiguous runs where gid increments by 1 with cp
+  const runs = [];
+  for (const [cp, gid] of bmpPairs) {
+    const prev = runs.at(-1);
+    if (prev && cp === prev.end + 1 && gid === prev.startGid + (cp - prev.start)) {
+      prev.end = cp;
+    } else {
+      runs.push({ start: cp, end: cp, startGid: gid });
+    }
+  }
+  runs.push({ start: 0xFFFF, end: 0xFFFF, startGid: 0, isSentinel: true });
+
+  const segCount = runs.length;
+  const segCountX2 = segCount * 2;
+  const entrySelector = Math.floor(Math.log2(segCount));
+  const searchRange = (1 << entrySelector) * 2;
+  const rangeShift = segCountX2 - searchRange;
+  const length = 16 + segCount * 8;
+  const buf = new Uint8Array(length);
+  const dv = new DataView(buf.buffer);
+  dv.setUint16(0, 4, false);
+  dv.setUint16(2, length, false);
+  dv.setUint16(4, 0, false);
+  dv.setUint16(6, segCountX2, false);
+  dv.setUint16(8, searchRange, false);
+  dv.setUint16(10, entrySelector, false);
+  dv.setUint16(12, rangeShift, false);
+
+  let off = 14;
+  for (const r of runs) { dv.setUint16(off, r.end, false); off += 2; }
+  dv.setUint16(off, 0, false); off += 2; // reservedPad
+  for (const r of runs) { dv.setUint16(off, r.start, false); off += 2; }
+  for (const r of runs) {
+    const delta = r.isSentinel ? 1 : ((r.startGid - r.start) & 0xFFFF);
+    dv.setUint16(off, delta, false);
+    off += 2;
+  }
+  for (let i = 0; i < segCount; i++) { dv.setUint16(off, 0, false); off += 2; }
+  return buf;
+}
+
+function buildCmapSubtableFmt12(allPairs) {
+  const runs = [];
+  for (const [cp, gid] of allPairs) {
+    const prev = runs.at(-1);
+    if (prev && cp === prev.end + 1 && gid === prev.startGid + (cp - prev.start)) {
+      prev.end = cp;
+    } else {
+      runs.push({ start: cp, end: cp, startGid: gid });
+    }
+  }
+  const length = 16 + runs.length * 12;
+  const buf = new Uint8Array(length);
+  const dv = new DataView(buf.buffer);
+  dv.setUint16(0, 12, false);
+  dv.setUint16(2, 0, false);
+  dv.setUint32(4, length, false);
+  dv.setUint32(8, 0, false);
+  dv.setUint32(12, runs.length, false);
+  let off = 16;
+  for (const r of runs) {
+    dv.setUint32(off, r.start, false);
+    dv.setUint32(off + 4, r.end, false);
+    dv.setUint32(off + 8, r.startGid, false);
+    off += 12;
+  }
+  return buf;
+}
+
+function buildNameTable(psName) {
+  const entries = [
+    [1, psName],
+    [2, 'Regular'],
+    [4, psName],
+    [6, psName],
+  ];
+  const encoded = entries.map(([id, str]) => {
+    const b = new Uint8Array(str.length * 2);
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      b[i * 2] = (c >>> 8) & 0xFF;
+      b[i * 2 + 1] = c & 0xFF;
+    }
+    return { id, b };
+  });
+  const count = encoded.length;
+  const strOff = 6 + count * 12;
+  const strLen = encoded.reduce((s, e) => s + e.b.length, 0);
+  const out = new Uint8Array(strOff + strLen);
+  const dv = new DataView(out.buffer);
+  dv.setUint16(0, 0, false);
+  dv.setUint16(2, count, false);
+  dv.setUint16(4, strOff, false);
+  let curRec = 6;
+  let curStr = 0;
+  for (const e of encoded) {
+    dv.setUint16(curRec, 3, false);      // platformID = Windows
+    dv.setUint16(curRec + 2, 1, false);  // encodingID = Unicode BMP
+    dv.setUint16(curRec + 4, 0x0409, false); // languageID = en-US
+    dv.setUint16(curRec + 6, e.id, false);
+    dv.setUint16(curRec + 8, e.b.length, false);
+    dv.setUint16(curRec + 10, curStr, false);
+    out.set(e.b, strOff + curStr);
+    curRec += 12;
+    curStr += e.b.length;
+  }
+  return out;
+}
+
+function buildDstSyntheticTtf(codePoints, {
+  postscriptName = 'DstSynthSans',
+  locaFormat = 1,
+  includeFormat12 = true,
+  compositeCp = 0x00E9,
+} = {}) {
+  const sortedCps = [...new Set(codePoints.filter((cp) => Number.isInteger(cp) && cp >= 0x20 && cp <= 0x10FFFF && (includeFormat12 || cp <= 0xFFFF)))].sort((a, b) => a - b);
+  const hasComp = compositeCp != null && sortedCps.includes(compositeCp);
+  const k = sortedCps.length;
+  const baseCompGid = k + 1;
+  const accentCompGid = k + 2;
+  const numGlyphs = hasComp ? (k + 3) : (k + 1);
+
+  const pairs = sortedCps.map((cp, idx) => [cp, idx + 1]);
+  const bmpPairs = pairs.filter(([cp]) => cp <= 0xFFFF);
+
+  // glyf + loca + hmtx
+  const glyphBufs = [];
+  const advWidths = [];
+  // GID 0: .notdef
+  glyphBufs.push(makeSimpleGlyfRect(50, 0, 550, 700));
+  advWidths.push(600);
+  for (let i = 0; i < sortedCps.length; i++) {
+    const cp = sortedCps[i];
+    if (hasComp && cp === compositeCp) {
+      glyphBufs.push(makeCompositeGlyf(baseCompGid, accentCompGid));
+      advWidths.push(560);
+    } else if (cp === 0x20) {
+      glyphBufs.push(new Uint8Array(0));
+      advWidths.push(280);
+    } else {
+      const isWide = cp >= 0x3000;
+      glyphBufs.push(makeSimpleGlyfRect(40, 0, isWide ? 900 : 520, 700));
+      advWidths.push(isWide ? 960 : 580);
+    }
+  }
+  if (hasComp) {
+    glyphBufs.push(makeSimpleGlyfRect(50, 0, 480, 620)); // baseCompGid (unmapped!)
+    advWidths.push(540);
+    glyphBufs.push(makeSimpleGlyfRect(0, 0, 140, 90));   // accentCompGid (unmapped!)
+    advWidths.push(240);
+  }
+
+  let glyfTotal = 0;
+  for (const g of glyphBufs) glyfTotal += g.length;
+  const glyf = new Uint8Array(glyfTotal);
+  const loca = new Uint8Array((numGlyphs + 1) * (locaFormat === 0 ? 2 : 4));
+  const locaDv = new DataView(loca.buffer);
+  let gOff = 0;
+  for (let gid = 0; gid < numGlyphs; gid++) {
+    if (locaFormat === 0) locaDv.setUint16(gid * 2, gOff >>> 1, false);
+    else locaDv.setUint32(gid * 4, gOff, false);
+    glyf.set(glyphBufs[gid], gOff);
+    gOff += glyphBufs[gid].length;
+  }
+  if (locaFormat === 0) locaDv.setUint16(numGlyphs * 2, gOff >>> 1, false);
+  else locaDv.setUint32(numGlyphs * 4, gOff, false);
+
+  const hmtx = new Uint8Array(numGlyphs * 4);
+  const hmtxDv = new DataView(hmtx.buffer);
+  for (let gid = 0; gid < numGlyphs; gid++) {
+    hmtxDv.setUint16(gid * 4, advWidths[gid], false);
+    hmtxDv.setInt16(gid * 4 + 2, 40, false);
+  }
+
+  const head = new Uint8Array(54);
+  const headDv = new DataView(head.buffer);
+  headDv.setUint32(0, 0x00010000, false); // version
+  headDv.setUint32(4, 0x00010000, false); // fontRevision
+  headDv.setUint32(8, 0, false);          // checkSumAdjustment (patched below)
+  headDv.setUint32(12, 0x5F0F3CF5, false); // magicNumber
+  headDv.setUint16(16, 0x000B, false);    // flags
+  headDv.setUint16(18, 1000, false);      // unitsPerEm
+  headDv.setInt16(36, 0, false);          // xMin
+  headDv.setInt16(38, -200, false);       // yMin
+  headDv.setInt16(40, 1000, false);       // xMax
+  headDv.setInt16(42, 900, false);        // yMax
+  headDv.setUint16(44, 0, false);         // macStyle
+  headDv.setUint16(46, 8, false);         // lowestRecPPEM
+  headDv.setInt16(48, 2, false);          // fontDirectionHint
+  headDv.setInt16(50, locaFormat, false); // indexToLocFormat
+  headDv.setInt16(52, 0, false);          // glyphDataFormat
+
+  const hhea = new Uint8Array(36);
+  const hheaDv = new DataView(hhea.buffer);
+  hheaDv.setUint32(0, 0x00010000, false);
+  hheaDv.setInt16(4, 800, false);         // ascent
+  hheaDv.setInt16(6, -200, false);        // descent
+  hheaDv.setInt16(8, 0, false);           // lineGap
+  hheaDv.setUint16(10, 1000, false);      // advanceWidthMax
+  hheaDv.setInt16(16, 940, false);        // xMaxExtent
+  hheaDv.setInt16(18, 1, false);          // caretSlopeRise
+  hheaDv.setUint16(34, numGlyphs, false); // numberOfHMetrics
+
+  const maxp = new Uint8Array(32);
+  const maxpDv = new DataView(maxp.buffer);
+  maxpDv.setUint32(0, 0x00010000, false);
+  maxpDv.setUint16(4, numGlyphs, false);
+  maxpDv.setUint16(6, 8, false);          // maxPoints
+  maxpDv.setUint16(8, 2, false);          // maxContours
+  maxpDv.setUint16(10, 16, false);        // maxCompositePoints
+  maxpDv.setUint16(12, 4, false);         // maxCompositeContours
+  maxpDv.setUint16(14, 1, false);         // maxZones
+  maxpDv.setUint16(28, 2, false);         // maxComponentElements
+  maxpDv.setUint16(30, 1, false);         // maxComponentDepth
+
+  const os2 = new Uint8Array(78);
+  const os2Dv = new DataView(os2.buffer);
+  os2Dv.setUint16(0, 1, false);           // version 1
+  os2Dv.setUint16(4, 400, false);         // usWeightClass
+  os2Dv.setUint16(6, 5, false);           // usWidthClass
+  os2Dv.setInt16(68, 800, false);         // sTypoAscender
+  os2Dv.setInt16(70, -200, false);        // sTypoDescender
+  os2Dv.setUint16(74, 800, false);        // usWinAscent
+  os2Dv.setUint16(76, 200, false);        // usWinDescent
+
+  const post = new Uint8Array(32);
+  const postDv = new DataView(post.buffer);
+  postDv.setUint32(0, 0x00030000, false); // version 3.0
+
+  const name = buildNameTable(postscriptName);
+
+  const fmt4 = buildCmapSubtableFmt4(bmpPairs);
+  const fmt12 = includeFormat12 ? buildCmapSubtableFmt12(pairs) : null;
+  const numCmapRecs = fmt12 ? 2 : 1;
+  const cmapHeaderLen = 4 + numCmapRecs * 8;
+  const cmap = new Uint8Array(cmapHeaderLen + fmt4.length + (fmt12 ? fmt12.length : 0));
+  const cmapDv = new DataView(cmap.buffer);
+  cmapDv.setUint16(0, 0, false);
+  cmapDv.setUint16(2, numCmapRecs, false);
+  cmapDv.setUint16(4, 3, false);
+  cmapDv.setUint16(6, 1, false);
+  cmapDv.setUint32(8, cmapHeaderLen, false);
+  cmap.set(fmt4, cmapHeaderLen);
+  if (fmt12) {
+    cmapDv.setUint16(12, 3, false);
+    cmapDv.setUint16(14, 10, false);
+    cmapDv.setUint32(16, cmapHeaderLen + fmt4.length, false);
+    cmap.set(fmt12, cmapHeaderLen + fmt4.length);
+  }
+
+  const tables = [
+    ['OS/2', os2],
+    ['cmap', cmap],
+    ['glyf', glyf],
+    ['head', head],
+    ['hhea', hhea],
+    ['hmtx', hmtx],
+    ['loca', loca],
+    ['maxp', maxp],
+    ['name', name],
+    ['post', post],
+  ].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+
+  const numTables = tables.length;
+  const entrySelector = Math.floor(Math.log2(numTables));
+  const searchRange = (1 << entrySelector) * 16;
+  const rangeShift = numTables * 16 - searchRange;
+  const dirEnd = 12 + numTables * 16;
+
+  const padded = tables.map(([tag, data]) => ({ tag, rawLen: data.length, padded: pad4(data) }));
+  const totalLen = dirEnd + padded.reduce((s, t) => s + t.padded.length, 0);
+  const out = new Uint8Array(totalLen);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, 0x00010000, false);
+  dv.setUint16(4, numTables, false);
+  dv.setUint16(6, searchRange, false);
+  dv.setUint16(8, entrySelector, false);
+  dv.setUint16(10, rangeShift, false);
+
+  let dataOff = dirEnd;
+  let headOff = -1;
+  for (let i = 0; i < numTables; i++) {
+    const t = padded[i];
+    const recOff = 12 + i * 16;
+    for (let c = 0; c < 4; c++) out[recOff + c] = t.tag.charCodeAt(c);
+    dv.setUint32(recOff + 4, calcTtfChecksum(t.padded), false);
+    dv.setUint32(recOff + 8, dataOff, false);
+    dv.setUint32(recOff + 12, t.rawLen, false);
+    out.set(t.padded, dataOff);
+    if (t.tag === 'head') headOff = dataOff;
+    dataOff += t.padded.length;
+  }
+  const adj = (0xB1B0AFBA - calcTtfChecksum(out)) >>> 0;
+  dv.setUint32(headOff + 8, adj, false);
+
+  return { bytes: out, numGlyphs, hasComp, compositeCp };
+}
+
+function makeNonZeroOffsetBufferView(bytes, padBefore, padAfter) {
+  const backing = Buffer.alloc(padBefore + bytes.length + padAfter, 0xA5);
+  backing.set(bytes, padBefore);
+  return backing.subarray(padBefore, padBefore + bytes.length);
+}
+
+function decodeHexUtf16Be(hex) {
+  let out = '';
+  for (let i = 0; i + 4 <= hex.length; i += 4) {
+    out += String.fromCharCode(parseInt(hex.slice(i, i + 4), 16));
+  }
+  return out;
+}
+
+function parseToUnicodeCmap(cmapText) {
+  const gidToStr = new Map();
+  let maxBfcharChunk = 0;
+  const bfcharRe = /(\d+)\s+beginbfchar([\s\S]*?)endbfchar/g;
+  for (const m of cmapText.matchAll(bfcharRe)) {
+    const declared = Number(m[1]);
+    const body = m[2];
+    const pairs = [...body.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)];
+    maxBfcharChunk = Math.max(maxBfcharChunk, declared, pairs.length);
+    for (const p of pairs) {
+      gidToStr.set(p[1].toUpperCase().padStart(4, '0'), decodeHexUtf16Be(p[2]));
+    }
+  }
+  const bfrangeRe = /(\d+)\s+beginbfrange([\s\S]*?)endbfrange/g;
+  for (const m of cmapText.matchAll(bfrangeRe)) {
+    const body = m[2];
+    for (const p of body.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
+      const start = parseInt(p[1], 16);
+      const end = parseInt(p[2], 16);
+      let dst = parseInt(p[3], 16);
+      for (let g = start; g <= end; g++, dst++) {
+        gidToStr.set(g.toString(16).toUpperCase().padStart(4, '0'), String.fromCodePoint(dst));
+      }
+    }
+  }
+  return { gidToStr, maxBfcharChunk };
+}
+
+function validateSubsetFontFile2(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 12) {
+    return { valid: false, error: 'FontFile2 too short', subsetNumGlyphs: 0, compositeGlyphsChecked: 0, compositeValid: false };
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const sfnt = dv.getUint32(0, false);
+  if (sfnt !== 0x00010000 && sfnt !== 0x74727565) {
+    return { valid: false, error: `bad sfntVersion 0x${sfnt.toString(16)}`, subsetNumGlyphs: 0, compositeGlyphsChecked: 0, compositeValid: false };
+  }
+  const numTables = dv.getUint16(4, false);
+  if (12 + numTables * 16 > bytes.length) {
+    return { valid: false, error: 'truncated table directory', subsetNumGlyphs: 0, compositeGlyphsChecked: 0, compositeValid: false };
+  }
+  const tbls = new Map();
+  for (let i = 0; i < numTables; i++) {
+    const off = 12 + i * 16;
+    const tag = String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+    const offset = dv.getUint32(off + 8, false);
+    const length = dv.getUint32(off + 12, false);
+    if (offset + length > bytes.length) {
+      return { valid: false, error: `table ${tag} out of bounds`, subsetNumGlyphs: 0, compositeGlyphsChecked: 0, compositeValid: false };
+    }
+    tbls.set(tag, { offset, length });
+  }
+  for (const req of ['head', 'hhea', 'maxp', 'hmtx', 'loca', 'glyf']) {
+    if (!tbls.has(req)) {
+      return { valid: false, error: `missing required table ${req}`, subsetNumGlyphs: 0, compositeGlyphsChecked: 0, compositeValid: false };
+    }
+  }
+  const wholeSum = calcTtfChecksum(bytes);
+  if (wholeSum !== 0xB1B0AFBA) {
+    return { valid: false, error: `head checkSumAdjustment mismatch (got 0x${wholeSum.toString(16)})`, subsetNumGlyphs: 0, compositeGlyphsChecked: 0, compositeValid: false };
+  }
+  const head = tbls.get('head');
+  const maxp = tbls.get('maxp');
+  const loca = tbls.get('loca');
+  const glyf = tbls.get('glyf');
+  const indexToLocFormat = dv.getInt16(head.offset + 50, false);
+  const numGlyphs = dv.getUint16(maxp.offset + 4, false);
+  const expectedLocaLen = (numGlyphs + 1) * (indexToLocFormat === 0 ? 2 : 4);
+  if (loca.length < expectedLocaLen) {
+    return { valid: false, error: `loca length ${loca.length} < expected ${expectedLocaLen}`, subsetNumGlyphs: numGlyphs, compositeGlyphsChecked: 0, compositeValid: false };
+  }
+  const offsets = [];
+  for (let g = 0; g <= numGlyphs; g++) {
+    const o = indexToLocFormat === 0
+      ? dv.getUint16(loca.offset + g * 2, false) * 2
+      : dv.getUint32(loca.offset + g * 4, false);
+    if (o > glyf.length || (offsets.length > 0 && o < offsets.at(-1))) {
+      return { valid: false, error: `invalid loca offset ${o} for gid ${g}`, subsetNumGlyphs: numGlyphs, compositeGlyphsChecked: 0, compositeValid: false };
+    }
+    offsets.push(o);
+  }
+  let compositeGlyphsChecked = 0;
+  let compositeValid = true;
+  for (let g = 0; g < numGlyphs; g++) {
+    const start = offsets[g];
+    const end = offsets[g + 1];
+    if (end - start < 10) continue;
+    const nContours = dv.getInt16(glyf.offset + start, false);
+    if (nContours < 0) {
+      compositeGlyphsChecked++;
+      let pos = glyf.offset + start + 10;
+      const limit = glyf.offset + end;
+      while (pos + 4 <= limit) {
+        const flags = dv.getUint16(pos, false);
+        const compGid = dv.getUint16(pos + 2, false);
+        pos += 4;
+        if (compGid >= numGlyphs || offsets[compGid + 1] <= offsets[compGid]) {
+          compositeValid = false;
+          return { valid: false, error: `composite gid ${g} references invalid/empty component gid ${compGid} (numGlyphs=${numGlyphs})`, subsetNumGlyphs: numGlyphs, compositeGlyphsChecked, compositeValid };
+        }
+        pos += (flags & 0x0001) ? 4 : 2; // ARG_1_AND_2_ARE_WORDS
+        if (flags & 0x0008) pos += 2;    // WE_HAVE_A_SCALE
+        else if (flags & 0x0040) pos += 4; // WE_HAVE_AN_X_AND_Y_SCALE
+        else if (flags & 0x0080) pos += 8; // WE_HAVE_A_TWO_BY_TWO
+        if (!(flags & 0x0020)) break;    // MORE_COMPONENTS
+      }
+    }
+  }
+  return { valid: true, error: null, subsetNumGlyphs: numGlyphs, compositeGlyphsChecked, compositeValid };
+}
+
+async function inspectPdfType0Fonts(pdfBytes, pageIndex = 0) {
+  const doc = await PDFDocument.load(pdfBytes);
+  const page = doc.getPage(pageIndex);
+
+  const readStreamBytes = (stream) => {
+    if (!(stream instanceof PDFRawStream)) return null;
+    const hasFilter = !!stream.dict.lookup(PDFName.of('Filter'));
+    const raw = hasFilter ? inflateSync(stream.contents) : stream.contents;
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  };
+
+  const type0Fonts = [];
+  const type0ByRes = new Map();
+  const res = page.node.Resources();
+  const fontRaw = res?.lookup ? res.lookup(PDFName.of('Font')) : null;
+  const fontDict = fontRaw ? doc.context.lookup(fontRaw) : null;
+  if (fontDict instanceof PDFDict) {
+    for (const [k, v] of fontDict.entries()) {
+      const fObj = doc.context.lookup(v);
+      if (!(fObj instanceof PDFDict)) continue;
+      if (fObj.lookup(PDFName.of('Subtype')) !== PDFName.of('Type0')) continue;
+      const resName = typeof k.decodeText === 'function' ? k.decodeText() : String(k).replace(/^\//, '');
+      const isIdentityH = fObj.lookup(PDFName.of('Encoding')) === PDFName.of('Identity-H');
+
+      const tuStream = doc.context.lookup(fObj.lookup(PDFName.of('ToUnicode')));
+      const tuBytes = readStreamBytes(tuStream);
+      const tuText = tuBytes ? Buffer.from(tuBytes).toString('latin1') : '';
+      const { gidToStr, maxBfcharChunk } = parseToUnicodeCmap(tuText);
+
+      let isCIDFontType2 = false;
+      let ff2Res = { valid: false, error: 'missing FontFile2', subsetNumGlyphs: 0, compositeGlyphsChecked: 0, compositeValid: false };
+      const descRaw = fObj.lookup(PDFName.of('DescendantFonts'));
+      const descArr = descRaw ? doc.context.lookup(descRaw) : null;
+      if (descArr instanceof PDFArray && descArr.size() > 0) {
+        const cidFont = doc.context.lookup(descArr.get(0));
+        if (cidFont instanceof PDFDict) {
+          isCIDFontType2 = cidFont.lookup(PDFName.of('Subtype')) === PDFName.of('CIDFontType2');
+          const fd = doc.context.lookup(cidFont.lookup(PDFName.of('FontDescriptor')));
+          if (fd instanceof PDFDict) {
+            const ff2Stream = doc.context.lookup(fd.lookup(PDFName.of('FontFile2')));
+            const ff2Bytes = readStreamBytes(ff2Stream);
+            if (ff2Bytes) ff2Res = validateSubsetFontFile2(ff2Bytes);
+          }
+        }
+      }
+
+      const entry = {
+        resName,
+        isIdentityH,
+        isCIDFontType2,
+        maxBfcharChunk,
+        gidToStr,
+        fontFile2Valid: ff2Res.valid,
+        fontFile2Error: ff2Res.error,
+        subsetNumGlyphs: ff2Res.subsetNumGlyphs,
+        compositeGlyphsChecked: ff2Res.compositeGlyphsChecked,
+        compositeValid: ff2Res.compositeValid,
+      };
+      type0Fonts.push(entry);
+      type0ByRes.set(resName, entry);
+    }
+  }
+
+  // Decode Type0 <hex> Tj / TJ strings from page content streams
+  const contents = page.node.Contents();
+  const chunks = [];
+  if (contents) {
+    const refs = contents instanceof PDFArray ? contents.asArray() : [contents];
+    for (const ref of refs) {
+      const b = readStreamBytes(doc.context.lookup(ref));
+      if (b) chunks.push(Buffer.from(b).toString('latin1'));
+    }
+  }
+  const rawContent = chunks.join('\n');
+  let curFont = null;
+  let recoveredText = '';
+  const tokenRe = /\/([^\s/\[\]()<>]+)\s+[\d.+-]+\s+Tf|<([0-9A-Fa-f]+)>\s*Tj|\[([^\]]*)\]\s*TJ/g;
+  for (const m of rawContent.matchAll(tokenRe)) {
+    if (m[1]) {
+      curFont = m[1];
+    } else if (curFont && type0ByRes.has(curFont)) {
+      const map = type0ByRes.get(curFont).gidToStr;
+      const hexParts = m[2] ? [m[2]] : [...(m[3] || '').matchAll(/<([0-9A-Fa-f]+)>/g)].map((h) => h[1]);
+      for (const hex of hexParts) {
+        for (let i = 0; i + 4 <= hex.length; i += 4) {
+          const k = hex.slice(i, i + 4).toUpperCase();
+          if (map.has(k)) recoveredText += map.get(k);
+        }
+      }
+    }
+  }
+
+  return { type0Fonts, recoveredText };
 }
 
 // ---------------------------------------------------------------------------
@@ -4584,6 +6747,63 @@ async function runOcrSeed(seed, rng, violations) {
         check(r.started && r.err === null && r.value === `ocr-ok-${seed}-${r.id}`, 'ocr.result-integrity', `task ${r.id} failed or returned wrong value: ${JSON.stringify(r.value)} err=${r.err?.message}`, { seed, id: r.id });
       }
     }
+  });
+
+  // --- Part B: Phase 6 Native PaddleOCR Predict Param Sanitization (sanitizeOcrPredictParams) ---
+  await runPart(violations, () => {
+    const sanitizeOcrPredictParams = ocrMod?.sanitizeOcrPredictParams;
+    check(
+      typeof sanitizeOcrPredictParams === 'function',
+      'ocr.sanitizeOcrPredictParams-exported',
+      'ocr.js does not export sanitizeOcrPredictParams(raw)',
+      { seed }
+    );
+
+    const r = createRng('ocr:p6-params', seed);
+    const SPECS = [
+      { key: 'textDetLimitSideLen', valid: (v) => typeof v === 'number' && Number.isFinite(v) && v >= 320 && v <= 4096, genGood: () => r.pick([320, 4096, r.int(480, 2560)]), genBad: () => r.pick([0, -100, 319, 4097, NaN, Infinity, -Infinity, '960', null, undefined, true]) },
+      { key: 'textDetBoxThresh', valid: (v) => typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 1, genGood: () => r.pick([1, 0.001, +r.float(0.1, 0.95).toFixed(3)]), genBad: () => r.pick([0, -0.1, 1.01, NaN, Infinity, '0.5', null, false]) },
+      { key: 'textDetThresh', valid: (v) => typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 1, genGood: () => r.pick([1, 0.01, +r.float(0.1, 0.9).toFixed(3)]), genBad: () => r.pick([0, -0.2, 1.5, NaN, -Infinity, '0.3', {}]) },
+      { key: 'textDetUnclipRatio', valid: (v) => typeof v === 'number' && Number.isFinite(v) && v >= 1 && v <= 4, genGood: () => r.pick([1, 4, +r.float(1.1, 3.8).toFixed(2)]), genBad: () => r.pick([0.99, 0, -1, 4.01, NaN, Infinity, '1.6', []]) },
+      { key: 'textRecScoreThresh', valid: (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1, genGood: () => r.pick([0, 1, +r.float(0.1, 0.9).toFixed(3)]), genBad: () => r.pick([-0.01, 1.01, NaN, Infinity, '0.5', null]) },
+    ];
+    const ALLOWED = new Set(SPECS.map((s) => s.key));
+
+    // Empty / non-object inputs -> {}
+    for (const nonObj of [null, undefined, 0, 42, 'bad', true, []]) {
+      const out = sanitizeOcrPredictParams(nonObj);
+      check(out && typeof out === 'object' && !Array.isArray(out) && Object.keys(out).length === 0, 'ocr.params-non-object-safe', `non-object ${JSON.stringify(nonObj)} did not return {}`, { seed, nonObj, out });
+    }
+
+    // Mixed valid / invalid / unknown keys fuzzing
+    const raw = {};
+    const expected = {};
+    for (const spec of SPECS) {
+      const mode = r.int(0, 2);
+      if (mode === 0) {
+        const v = spec.genGood();
+        raw[spec.key] = v;
+        expected[spec.key] = v;
+      } else if (mode === 1) {
+        raw[spec.key] = spec.genBad();
+      }
+    }
+    raw.unknownExtra = 123;
+    raw.text_det_thresh = 0.3; // snake_case / non-whitelisted must not pass through unvalidated
+    raw.evilFlag = true;
+
+    const snap = { ...raw };
+    const out1 = sanitizeOcrPredictParams(raw);
+    const out2 = sanitizeOcrPredictParams(raw);
+    const ctx = { seed, raw, expected, out1 };
+
+    check(deepEqual(raw, snap), 'ocr.params-no-mutate', 'sanitizeOcrPredictParams mutated input object', ctx);
+    check(deepEqual(out1, out2), 'ocr.params-deterministic', 'sanitizeOcrPredictParams not deterministic', ctx);
+    check(out1 && typeof out1 === 'object' && !Array.isArray(out1), 'ocr.params-plain-object', 'sanitizeOcrPredictParams did not return plain object', ctx);
+    for (const k of Object.keys(out1)) {
+      check(ALLOWED.has(k), 'ocr.params-whitelist-only', `unknown key "${k}" leaked through sanitizeOcrPredictParams`, { ...ctx, leakedKey: k });
+    }
+    check(deepEqual(out1, expected), 'ocr.params-exact-filtering', `sanitized params mismatch: got ${JSON.stringify(out1)}, expected ${JSON.stringify(expected)}`, ctx);
   });
 }
 

@@ -2,10 +2,72 @@
 // Handles both born-digital PDFs (pdf.js getTextContent) and full-page PP-OCRv6 scans.
 
 const URL_ONLY_RE = /^(?:https?:\/\/|www\.)\S+$/i;
+const URL_ANY_RE = /(?:https?:\/\/|www\.)\S+/i;
 const SENTENCE_END_RE = /[.!?»"')\]…]$/;
 
 const CJK_SINGLE_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]$/u;
+const CJK_LETTER_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+const CJK_PUNCT_RE = /[\u3000-\u303F\uFE10-\uFE1F\uFE30-\uFE4F\uFF01-\uFF65「」『』（）【】《》〈〉、。・ー〜…‥]/gu;
+const CJK_PUNCT_ONLY_RE = /^[\u3000-\u303F\uFE10-\uFE1F\uFE30-\uFE4F\uFF01-\uFF65「」『』（）【】《》〈〉、。・ー〜…‥]+$/u;
+const RTL_LETTER_RE = /(?=\p{L})[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Syriac}\p{Script=Thaana}]/gu;
 const DEHYPHEN_WORD_RE = /^[("'«“‘\[{¿¡]*(?:\p{L}+['’\-\u2010])*\p{L}{2,}[-\u00AD\u2010]$/u;
+const GUTTER_PUNCT_RE = /^[|\\/_·•\-–—.,:;~`'"]+$/;
+
+const UNI_MATH_OPS_RE = /[\u2200-\u22FF\u2190-\u21FF\u27C0-\u27EF\u2980-\u2AFF\u{1D400}-\u{1D7FF}±×÷¬]/gu;
+const ASCII_MATH_OPS_RE = /(?:<=|>=|!=|==|:=|->|=>|\|\||\\(?:frac|sum|int|prod|sqrt|lim|log|exp|sin|cos|alpha|beta|gamma|theta|lambda|sigma|omega|infty|partial|nabla|cdot|times|leq|geq|approx|equiv)|[=<>^_])/g;
+const MATH_REL_RE = /(?:<=|>=|!=|==|[=≤≥≈≡∝↦∈∉⊂⊃⊆⊇])/;
+const MATH_EXPR_RE = /(?:\b[A-Za-z][A-Za-z0-9_]*\([^)\n]{1,40}\)|\|\|[^|\n]+\|\||[A-Za-z\p{Script=Greek}0-9]\s*[\^_]\s*(?:\{[^}\n]+\}|[A-Za-z\p{Script=Greek}0-9]+)|[A-Z]{2,}\^T|\b(?:softmax|argmax|argmin|exp|log|sqrt|sin|cos|tanh)\s*\()/gu;
+const MATH_KEYWORDS = new Set([
+  'softmax', 'argmax', 'argmin', 'tanh', 'sinh', 'cosh', 'diag', 'sign',
+  'rank', 'span', 'grad', 'relu', 'gelu', 'norm', 'sqrt', 'ceil', 'floor',
+  'where', 'subject', 'matmul', 'attention', 'prob', 'loss',
+]);
+
+const MATH_FONT_RE = /(?:cmmi|cmsy|cmex|msam|msbm|eu(?:fm|rm|ex|sm)|lmmib|lmmi|lmsy|lmex|tx(?:mi|sy|ex)|px(?:mi|sy|ex)|stix(?:\d|two)?math|xitsmath|cambriamath|latinmodernmath|libertinusmath|asana-?math|newtxmath|mathpazo|mt2(?:mi|sy|ex)|euclid(?:math|symbol|extra)|math(?:italic|symbol|extension|frak|bb|cal)|^symbol(?:$|[-_]))/i;
+const MONO_FONT_RE = /(?:mono|courier|consolas|menlo|monaco|inconsolata|fira\s?code|jetbrains|source\s?code|nimbusmon|cmtt|lmtt|txtt|pxtt|beramono|typewriter|code)/i;
+
+const CODE_COMMENT_RE = /^\s*(?:\/\/|#(?!\d)|\/\*|\*\/)/;
+const CODE_BRACE_ONLY_RE = /^\s*[{}]\s*$/;
+const CODE_STRONG_KW_RE = /\b(?:def|class|return|import|export|const|let|var|function|async|await|struct|enum|impl|fn|match|void|int|float|double|static|public|private|template|namespace|typedef|elif|endif|println|printf|console)\b|\b(?:SELECT|CREATE\s+TABLE|INSERT\s+INTO)\b|#include\b/;
+const CODE_UNAMBIG_KW_RE = /\b(?:def|const|var|async|await|struct|enum|impl|fn|typedef|namespace|template|elif|endif|println|printf|console)\b|\b(?:CREATE\s+TABLE|INSERT\s+INTO)\b|#include\b/;
+const CODE_START_KW_RE = /^\s*(?:def|class|return|import|export|const|let|var|function|async|struct|enum|impl|fn|typedef|namespace|template|for|while|if|elif|else|switch|case|try|catch|public|private|static|void|int|float|double)\b/;
+const CODE_SYNTAX_RE = /(?:===|!==|==|!=|=>|->|::|\+=|-=|\*=|>>>|<<|>>|&&|\|\||[{}]|\b[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\b|\b[A-Za-z_][A-Za-z0-9_]*\([^)\n]*\)|\b[a-z]+_[a-z0-9_]+\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b0x[0-9a-fA-F]+\b|\[[^\]\n]+\])/;
+const CODE_CLI_RE = /(?:^\s*(?:pip|npm|npx|yarn|pnpm|cargo|git|curl|python3?|node|docker|kubectl|make|cmake)\s+\S|\s--[a-z][a-z0-9-]+|"[A-Za-z0-9_-]+"\s*:\s*[\[{"\d])/i;
+
+function isRtlTextLocal(text) {
+  const s = String(text || '');
+  if (!s) return false;
+  const rtl = (s.match(RTL_LETTER_RE) || []).length;
+  if (rtl === 0) return false;
+  const total = (s.match(/\p{L}/gu) || []).length;
+  return rtl >= Math.max(0, total - rtl) * 0.5;
+}
+
+export function isCjkVerticalText(text) {
+  const s = String(text || '').replace(/\s+/g, '');
+  if (!s) return false;
+  const total = [...s].length;
+  if (total === 0) return false;
+  const cjkLetters = (s.match(CJK_LETTER_RE) || []).length;
+  if (cjkLetters < 1) return false;
+  const cjkPunct = (s.match(CJK_PUNCT_RE) || []).length;
+  return (cjkLetters + cjkPunct) / total >= 0.45;
+}
+
+export function resolveOverlayWritingMode(block, targetLang = 'en') {
+  if (!block || block.writingMode !== 'vertical-rl') return 'horizontal-tb';
+  const lang = String(targetLang || 'en').trim().toLowerCase();
+  if (lang === 'ja' || lang.startsWith('ja-') || lang.startsWith('ja_') || lang === 'zh' || lang.startsWith('zh-') || lang.startsWith('zh_')) {
+    return 'vertical-rl';
+  }
+  const w = Number(block.box?.w) || 0;
+  const h = Number(block.box?.h) || 0;
+  const size = Number(block.size) || 12;
+  if (w > 0 && h > w * 2.5 && w < Math.max(44, size * 3.5)) {
+    return 'vertical-rl';
+  }
+  return 'horizontal-tb';
+}
 
 export function isNoiseText(text, score = 1) {
   if (score < 0.65) return true;
@@ -21,6 +83,14 @@ export function isNoiseText(text, score = 1) {
   if (/\p{L}{2,}/u.test(t)) {
     const digits = (t.match(/\p{Nd}/gu) || []).length;
     if ((letters + digits) / nonSpace >= 0.75) return false;
+  }
+  // Preserve genuine mathematical formulas and symbol-dense code expressions.
+  if (UNI_MATH_OPS_RE.test(t)) {
+    UNI_MATH_OPS_RE.lastIndex = 0;
+    return false;
+  }
+  if (letters >= 4 && /=/.test(t) && (/(?:=>|->|===|!==|\b[A-Za-z_]\w*\(|\b[A-Za-z]_[A-Za-z0-9])/.test(t))) {
+    return false;
   }
   return true;
 }
@@ -87,6 +157,14 @@ function clampBox(b, pageW, pageH) {
   const x1 = Math.max(x + minW, Math.min(pageW, b.x + b.w));
   const y1 = Math.max(y + minH, Math.min(pageH, b.y + b.h));
   return { x, y, w: x1 - x, h: y1 - y };
+}
+
+function isEdgeScannerUrlLine(line, pageH, scale = 1) {
+  if (!line || !URL_ANY_RE.test(line.text)) return false;
+  const ptSize = line.h / Math.max(1e-6, scale);
+  if (ptSize > 11) return false;
+  const cy = (line.y0 + line.y1) / 2;
+  return cy <= pageH * 0.035 || cy >= pageH * 0.965;
 }
 
 function inferAlign(lines, pageW) {
@@ -169,15 +247,10 @@ export function measureTypography(lines, source) {
   };
 }
 
-// Snap same-size prose blocks on a page into uniform typographic tiers so OCR box jitter
-// and single-line vs multi-line blocks never render at distracting mismatched font sizes.
-// Uses heaviest-first diameter-bounded complete-linkage clustering to prevent transitive drift.
-export function harmonizeTiers(blocks) {
-  const prose = (blocks || []).filter((b) => b.kind === 'prose');
-  if (!prose.length) return blocks;
-
+function clusterTierPool(pool, startTierId, assignTier = true) {
+  if (!pool.length) return startTierId;
   const MAX_TIER_RATIO = 1.28;
-  const entries = prose.map((b) => ({
+  const entries = pool.map((b) => ({
     b,
     metric: b.size,
     weight: Math.max(1, b.lines?.length || 1),
@@ -208,19 +281,54 @@ export function harmonizeTiers(blocks) {
   }
 
   tiers.sort((a, b) => a.anchor - b.anchor);
-  tiers.forEach((t, tierId) => {
+  let nextTierId = startTierId;
+  for (const t of tiers) {
+    const tierId = nextTierId++;
     const multi = t.items.filter((x) => x.b.hasPitch);
     const refItems = multi.length ? multi : t.items;
     const canonSize = +weightedMedian(refItems.map((x) => ({ v: x.b.size, w: x.weight })), t.anchor).toFixed(2);
     const canonLh = +weightedMedian(refItems.map((x) => ({ v: x.b.lineHeight, w: x.weight })), 1.28).toFixed(2);
     const canonPitch = +(canonSize * canonLh).toFixed(2);
     for (const { b } of t.items) {
-      b.tier = tierId;
+      if (assignTier) b.tier = tierId;
       b.size = canonSize;
       b.lineHeight = canonLh;
       b.pitch = canonPitch;
     }
-  });
+  }
+  return nextTierId;
+}
+
+// Snap same-size prose blocks on a page into uniform typographic tiers so OCR box jitter
+// and single-line vs multi-line blocks never render at distracting mismatched font sizes.
+// Uses heaviest-first diameter-bounded complete-linkage clustering to prevent transitive drift.
+// Isolates marginalia, vertical-rl, and preserved technical blocks into disjoint tier pools.
+export function harmonizeTiers(blocks) {
+  const list = blocks || [];
+  const prose = list.filter((b) => b.kind === 'prose');
+  if (prose.length) {
+    const regularPool = [];
+    const marginaliaPool = [];
+    const verticalPool = [];
+    const preservePool = [];
+    for (const b of prose) {
+      if (b.preserve) preservePool.push(b);
+      else if (b.writingMode === 'vertical-rl') verticalPool.push(b);
+      else if (b.role === 'marginalia') marginaliaPool.push(b);
+      else regularPool.push(b);
+    }
+    let nextTierId = 0;
+    nextTierId = clusterTierPool(regularPool, nextTierId, true);
+    nextTierId = clusterTierPool(marginaliaPool, nextTierId, true);
+    nextTierId = clusterTierPool(verticalPool, nextTierId, true);
+    clusterTierPool(preservePool, nextTierId, true);
+  }
+
+  // Harmonize sibling OCR label sizes within tight diameter without assigning .tier to labels.
+  const ocrLabels = list.filter((b) => b.kind === 'label' && b.source === 'ocr');
+  if (ocrLabels.length >= 2) {
+    clusterTierPool(ocrLabels, 0, false);
+  }
   return blocks;
 }
 
@@ -230,7 +338,7 @@ export function computeSafeSlack(blocks, pageH) {
   const slack = new Map();
   const list = blocks || [];
   for (const b of list) {
-    if (b.kind !== 'prose' || b.bg?.confident === false) {
+    if (b.kind !== 'prose' || b.bg?.confident === false || b.preserve === true || b.writingMode === 'vertical-rl') {
       slack.set(b.id, 0);
       continue;
     }
@@ -258,7 +366,7 @@ export function computeSafeSlack(blocks, pageH) {
 export function coordinateTierSizes(blocks, fittedById, minRatio = 0.82) {
   const byTier = new Map();
   for (const b of blocks || []) {
-    if (b.kind !== 'prose' || typeof b.tier !== 'number') continue;
+    if (b.kind !== 'prose' || b.preserve === true || typeof b.tier !== 'number') continue;
     if (!fittedById.has(b.id)) continue;
     let arr = byTier.get(b.tier);
     if (!arr) { arr = []; byTier.set(b.tier, arr); }
@@ -285,7 +393,7 @@ export function coordinateTierSizes(blocks, fittedById, minRatio = 0.82) {
 export function harmonizeBlockWeights(blocks) {
   const byTier = new Map();
   for (const b of blocks || []) {
-    if (b.kind !== 'prose' || typeof b.tier !== 'number') continue;
+    if (b.kind !== 'prose' || b.preserve === true || typeof b.tier !== 'number') continue;
     let arr = byTier.get(b.tier);
     if (!arr) { arr = []; byTier.set(b.tier, arr); }
     arr.push(b);
@@ -329,15 +437,205 @@ function isShortHeading(text) {
   return letters.length >= 2 && upper / letters.length > 0.78;
 }
 
-function parseFontHints(fontName = '', style = null) {
-  const combined = `${fontName} ${style?.fontFamily || ''}`.toLowerCase();
-  const bold = /bold|black|heavy|demi|semibold|extrabold|medium/.test(combined);
-  const italic = /italic|oblique|slanted/.test(combined);
+export function parseFontHints(fontName = '', style = null) {
+  const stripSubset = (s) => String(s || '').trim().replace(/^[A-Z]{6}\+/, '');
+  const nameTokens = [fontName, style?.fontName]
+    .filter((v) => typeof v === 'string' && v.trim().length > 0)
+    .map(stripSubset);
+  const allTokens = [...nameTokens];
+  if (typeof style?.fontFamily === 'string' && style.fontFamily.trim()) {
+    allTokens.push(style.fontFamily.trim());
+  }
+  const combined = allTokens.join(' ').toLowerCase();
+
+  const bold = Boolean(style?.bold) || /bold|black|heavy|demi|semibold|extrabold|medium/.test(combined);
+  const italic = Boolean(style?.italic) || /italic|oblique|slanted/.test(combined);
+  const vertical = Boolean(style?.vertical);
+  // Never rely on style.isSymbolicFont: pdf-lib/Acrobat set Symbolic on ordinary Identity-H prose CIDFonts.
+  const isMathFont = nameTokens.some((tok) => MATH_FONT_RE.test(tok));
+
   let family = 'serif';
-  if (/mono|courier|consolas|menlo|code/.test(combined)) family = 'mono';
-  else if (/sans|helv|arial|gothic|futura|avenir|inter|roboto|calibri|verdana|tahoma|trebuchet|frutiger|gill/.test(combined)) family = 'sans';
-  else if (/serif|times|garamond|georgia|palatino|baskerville|caslon|cambria|minion/.test(combined)) family = 'serif';
-  return { family, bold, italic };
+  if (style?.isMonospace || MONO_FONT_RE.test(combined)) {
+    family = 'mono';
+  } else if (/sans|helv|arial|gothic|futura|avenir|inter|roboto|calibri|verdana|tahoma|trebuchet|frutiger|gill/.test(combined)) {
+    family = 'sans';
+  } else if (/serif|times|garamond|georgia|palatino|baskerville|caslon|cambria|minion/.test(combined)) {
+    family = 'serif';
+  }
+  return { family, bold, italic, isMathFont, vertical };
+}
+
+function countNonGreekProseWords(text) {
+  const words = text.match(/\p{L}{4,}/gu) || [];
+  let n = 0;
+  for (const w of words) {
+    if (/^\p{Script=Greek}+$/u.test(w)) continue;
+    if (MATH_KEYWORDS.has(w.toLowerCase())) continue;
+    n++;
+  }
+  return n;
+}
+
+function countCodeSignals(text) {
+  let signals = 0;
+  let strongDelimiter = false;
+  const hasUnambigKw = CODE_UNAMBIG_KW_RE.test(text);
+  const hasStartKw = CODE_START_KW_RE.test(text);
+  const hasSyntax = CODE_SYNTAX_RE.test(text);
+  const hasAssign = /(?:^|[^\w])=[^\w=]|[^\w=]=(?:[^\w=]|$)/.test(text);
+  const hasColonEnd = /:\s*$/.test(text);
+  const hasSemiEnd = /;\s*$/.test(text);
+
+  if (hasUnambigKw) signals += 2;
+  else if (hasStartKw && (hasSyntax || hasAssign || hasColonEnd || hasSemiEnd)) signals += 2;
+  else if (CODE_STRONG_KW_RE.test(text) && (hasSyntax || hasAssign || hasSemiEnd)) signals += 1;
+
+  const syntaxHits = [
+    /(?:===|!==|==|!=|=>|->|::|\+=|-=|\*=|>>>|<<|>>|&&|\|\|)/,
+    /[{}]/,
+    /\[[^\]\n]+\]/,
+    /\b[A-Za-z_][A-Za-z0-9_]*\([^)\n]*\)/,
+    /\b[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\b/,
+    /\b[a-z]+_[a-z0-9_]+\b/,
+    /\b[a-z]+[A-Z][A-Za-z0-9]*\b/,
+    /\b0x[0-9a-fA-F]+\b/,
+  ];
+  for (const re of syntaxHits) {
+    if (re.test(text)) signals++;
+  }
+  if (CODE_CLI_RE.test(text)) signals += 2;
+  // Trailing semicolon only reinforces code when paired with another syntax/operator cue
+  // (protects French prose rendered in Courier-Bold that ends with ';').
+  if (hasSemiEnd && (signals > 0 || hasAssign)) signals++;
+
+  if (/[{}]|=>|->|===|!==|;\s*$|#include\b|^\s*def\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:/.test(text)) {
+    strongDelimiter = true;
+  }
+  return { signals, strongDelimiter, hasStartKw, hasUnambigKw };
+}
+
+export function classifyTechnicalLine(line) {
+  const text = String(typeof line === 'string' ? line : (line?.text ?? '')).trim();
+  if (!text) return null;
+  const mathCharRatio = typeof line === 'object' && line ? (Number(line.mathCharRatio) || 0) : 0;
+  const monoCharRatio = typeof line === 'object' && line ? (Number(line.monoCharRatio) || 0) : 0;
+
+  const { signals: codeSignals, strongDelimiter, hasStartKw, hasUnambigKw } = countCodeSignals(text);
+  const proseWordCount = countNonGreekProseWords(text);
+
+  // 1. Code detection (checked before math for monospace lines so `scores = matmul(x, w_proj)` stays 'code').
+  if (monoCharRatio >= 0.70 && codeSignals >= 1) {
+    // Reject accidental single-signal match on pure prose (e.g. a lone `=` or camelCase brand name in long prose)
+    if (codeSignals >= 2 || hasUnambigKw || hasStartKw || strongDelimiter || proseWordCount <= 3) {
+      return 'code';
+    }
+  }
+  if (
+    mathCharRatio < 0.25 &&
+    codeSignals >= 2 &&
+    strongDelimiter &&
+    proseWordCount <= 4 &&
+    !/[?!]\s*$/.test(text)
+  ) {
+    // Distinguish pure display math equations like `L(x_i) = softmax(...)` (no code keywords/delimiters) from code.
+    if (hasUnambigKw || hasStartKw || /[{}]|=>|->|;\s*$|#include\b/.test(text)) {
+      return 'code';
+    }
+  }
+
+  // 2. Math detection with Greek-prose & inline-math anti-false-positive guards.
+  const greekLongWords = (text.match(/\p{Script=Greek}{3,}/gu) || []).length;
+  const uniMathOps = (text.match(UNI_MATH_OPS_RE) || []).length;
+  const asciiMathOps = (text.match(ASCII_MATH_OPS_RE) || []).length;
+
+  // Greek prose guard: multi-letter Greek words without math operators or math fonts must never trigger math.
+  if (greekLongWords >= 2 && uniMathOps === 0 && mathCharRatio < 0.40) {
+    return null;
+  }
+
+  let isolatedGreek = 0;
+  if (uniMathOps > 0 || asciiMathOps > 0 || mathCharRatio >= 0.40) {
+    const greekTokens = text.match(/\p{Script=Greek}+/gu) || [];
+    for (const g of greekTokens) {
+      if ([...g].length <= 2) isolatedGreek++;
+    }
+  }
+  const mathSymCount = uniMathOps + asciiMathOps + isolatedGreek;
+  const tokens = Math.max(1, text.split(/\s+/).filter(Boolean).length);
+
+  if (mathCharRatio >= 0.40 && (mathSymCount >= 1 || proseWordCount <= 2)) {
+    return 'math';
+  }
+  if (mathSymCount >= 2 && proseWordCount <= 3 && (mathSymCount / tokens) >= 0.25) {
+    return 'math';
+  }
+  if (MATH_REL_RE.test(text) && proseWordCount <= 3) {
+    const exprMatches = text.match(MATH_EXPR_RE) || [];
+    if (exprMatches.length >= 2) return 'math';
+  }
+
+  return null;
+}
+
+export function classifyTechnicalBlock(lines = [], text = '') {
+  const arr = Array.isArray(lines) ? lines : [];
+  if (arr.length === 0) {
+    const k = classifyTechnicalLine(text);
+    return k ? { preserve: true, preserveReason: k } : { preserve: false, preserveReason: null };
+  }
+  let mathCount = 0;
+  let codeCount = 0;
+  let allMono = true;
+  for (const l of arr) {
+    const k = l?.techKind ?? classifyTechnicalLine(l);
+    if (k === 'math') mathCount++;
+    else if (k === 'code') codeCount++;
+    if ((Number(l?.monoCharRatio) || 0) < 0.70) allMono = false;
+  }
+  if (codeCount > 0 && (codeCount / arr.length >= 0.5 || allMono)) {
+    return { preserve: true, preserveReason: 'code' };
+  }
+  if (mathCount > 0 && mathCount / arr.length >= 0.5) {
+    return { preserve: true, preserveReason: 'math' };
+  }
+  return { preserve: false, preserveReason: null };
+}
+
+function isMonoCodeCompanionLine(line) {
+  if (!line || (line.monoCharRatio || 0) < 0.80) return false;
+  const t = String(line.text || '').trim();
+  if (!t) return false;
+  if (CODE_COMMENT_RE.test(t) || CODE_BRACE_ONLY_RE.test(t)) return true;
+  // Short code continuation (e.g. closing paren or argument list), not a long prose sentence ending in '.'
+  const proseWords = countNonGreekProseWords(t);
+  if (proseWords >= 5 && /[.!?]$/.test(t) && countCodeSignals(t).signals === 0) return false;
+  return proseWords <= 3 || countCodeSignals(t).signals >= 1;
+}
+
+function promoteAdjacentMonoCodeLines(lines) {
+  const monoCandidates = lines.filter((l) => (l.monoCharRatio || 0) >= 0.80);
+  if (monoCandidates.length < 2) return;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const l of monoCandidates) {
+      if (l.techKind != null) continue;
+      if (!isMonoCodeCompanionLine(l)) continue;
+      const touchesCode = monoCandidates.some((other) => {
+        if (other === l || other.techKind !== 'code') return false;
+        const horizOverlap = other.x0 < l.x1 && other.x1 > l.x0;
+        if (!horizOverlap) return false;
+        const refH = Math.max(l.h, other.h);
+        const gap = Math.max(l.y0 - other.y1, other.y0 - l.y1);
+        return gap >= -refH * 0.4 && gap <= refH * 1.15;
+      });
+      if (touchesCode) {
+        l.techKind = 'code';
+        l.standalone = false;
+        changed = true;
+      }
+    }
+  }
 }
 
 function majority(vals, fallback) {
@@ -353,10 +651,11 @@ function majority(vals, fallback) {
 
 const byY = (a, b) => a.y0 - b.y0 || a.x0 - b.x0;
 
-function findBestGutter(lines) {
+function findBestGutter(lines, regionX0 = 0, regionW = 0) {
   if (lines.length < 4) return null;
   const medH = median(lines.map((l) => l.h), 10);
   const minGutter = Math.max(medH * 1.1, 8);
+  const minSingletonGutter = Math.max(medH * 1.8, regionW > 0 ? regionW * 0.025 : 16);
   const coords = [...new Set(lines.flatMap((l) => [l.x0, l.x1]))].sort((a, b) => a - b);
   const tableBounds = new Map();
   for (const l of lines) {
@@ -381,19 +680,22 @@ function findBestGutter(lines) {
     if (slicesTable) continue;
 
     let leftCount = 0, rightCount = 0, spanCount = 0;
-    let maxLeftX1 = -Infinity, minRightX0 = Infinity;
+    let minLeftX0 = Infinity, maxLeftX1 = -Infinity;
+    let minRightX0 = Infinity, maxRightX1 = -Infinity;
     let leftMinY = Infinity, leftMaxY = -Infinity;
     let rightMinY = Infinity, rightMaxY = -Infinity;
 
     for (const l of lines) {
       if (l.x1 <= cutX) {
         leftCount++;
+        if (l.x0 < minLeftX0) minLeftX0 = l.x0;
         if (l.x1 > maxLeftX1) maxLeftX1 = l.x1;
         if (l.y0 < leftMinY) leftMinY = l.y0;
         if (l.y1 > leftMaxY) leftMaxY = l.y1;
       } else if (l.x0 >= cutX) {
         rightCount++;
         if (l.x0 < minRightX0) minRightX0 = l.x0;
+        if (l.x1 > maxRightX1) maxRightX1 = l.x1;
         if (l.y0 < rightMinY) rightMinY = l.y0;
         if (l.y1 > rightMaxY) rightMaxY = l.y1;
       } else {
@@ -401,12 +703,41 @@ function findBestGutter(lines) {
       }
     }
 
-    if (leftCount < 2 || rightCount < 2) continue;
-    if (spanCount > lines.length * 0.35) continue;
+    if (leftCount === 0 || rightCount === 0) continue;
     const gutterW = minRightX0 - maxLeftX1;
-    if (gutterW < minGutter) continue;
     const yOverlap = Math.min(leftMaxY, rightMaxY) - Math.max(leftMinY, rightMinY);
     if (yOverlap <= 0) continue;
+
+    const leftW = maxLeftX1 - minLeftX0;
+    const rightW = maxRightX1 - minRightX0;
+    const isStandard = leftCount >= 2 && rightCount >= 2 &&
+      spanCount <= lines.length * 0.35 &&
+      gutterW >= minGutter;
+
+    // Singleton outer-margin marginalia support (1-line note in outer 28% / 72% strip beside >=4-line wide body).
+    const isLeftSingleton = regionW > 0 &&
+      leftCount === 1 && rightCount >= 4 && spanCount === 0 &&
+      gutterW >= minSingletonGutter &&
+      (maxLeftX1 - regionX0) <= 0.28 * regionW &&
+      rightW >= 0.42 * regionW;
+    const isRightSingleton = regionW > 0 &&
+      rightCount === 1 && leftCount >= 4 && spanCount === 0 &&
+      gutterW >= minSingletonGutter &&
+      (minRightX0 - regionX0) >= 0.72 * regionW &&
+      leftW >= 0.42 * regionW;
+
+    if (!isStandard && !isLeftSingleton && !isRightSingleton) continue;
+
+    const leftIsOuterMargin = regionW > 0 &&
+      rightCount >= 3 &&
+      (maxLeftX1 - regionX0) <= 0.30 * regionW &&
+      leftW <= 0.27 * regionW &&
+      rightW >= 0.42 * regionW;
+    const rightIsOuterMargin = regionW > 0 &&
+      leftCount >= 3 &&
+      (minRightX0 - regionX0) >= 0.70 * regionW &&
+      rightW <= 0.27 * regionW &&
+      leftW >= 0.42 * regionW;
 
     const balance = Math.min(leftCount, rightCount) / Math.max(leftCount, rightCount);
     if (
@@ -415,7 +746,7 @@ function findBestGutter(lines) {
       (spanCount === best.spanCount && gutterW > best.gutterW + 1) ||
       (spanCount === best.spanCount && Math.abs(gutterW - best.gutterW) <= 1 && balance > best.balance)
     ) {
-      best = { cutX, spanCount, gutterW, balance };
+      best = { cutX, spanCount, gutterW, balance, leftIsOuterMargin, rightIsOuterMargin };
     }
   }
   return best;
@@ -424,10 +755,10 @@ function findBestGutter(lines) {
 const byTableRowMajor = (a, b) =>
   (a.tableRow - b.tableRow) || (a.tableCol - b.tableCol) || (a.y0 - b.y0) || (a.x0 - b.x0);
 
-function sortReadingOrder(lines, pageW, depth = 0) {
+function sortReadingOrder(lines, regionW, depth = 0, regionX0 = 0) {
   if (lines.length <= 1 || depth >= 8) return [...lines].sort(byY);
 
-  // Preserve strict row-major order inside detected digital table bands, partitioning
+  // Preserve strict row-major order inside detected table bands, partitioning
   // surrounding prose above/between/below tables vertically before column gutter splits.
   const tablesById = new Map();
   const nonTable = [];
@@ -475,16 +806,16 @@ function sortReadingOrder(lines, pageW, depth = 0) {
       }
       const out = [];
       for (let k = 0; k < bands.length; k++) {
-        if (bands[k].length) out.push(...sortReadingOrder(bands[k], pageW, depth + 1));
+        if (bands[k].length) out.push(...sortReadingOrder(bands[k], regionW, depth + 1, regionX0));
         if (k < cleanTables.length) out.push(...[...cleanTables[k].lines].sort(byTableRowMajor));
       }
       return out;
     }
   }
 
-  const gutter = findBestGutter(lines);
+  const gutter = findBestGutter(lines, regionX0, regionW);
   if (gutter) {
-    const { cutX } = gutter;
+    const { cutX, leftIsOuterMargin } = gutter;
     const left = [];
     const right = [];
     const spanning = [];
@@ -495,7 +826,12 @@ function sortReadingOrder(lines, pageW, depth = 0) {
     }
 
     if (!spanning.length) {
-      return [...sortReadingOrder(left, pageW, depth + 1), ...sortReadingOrder(right, pageW, depth + 1)];
+      const firstSide = leftIsOuterMargin ? right : left;
+      const secondSide = leftIsOuterMargin ? left : right;
+      return [
+        ...sortReadingOrder(firstSide, regionW, depth + 1, regionX0),
+        ...sortReadingOrder(secondSide, regionW, depth + 1, regionX0),
+      ];
     }
 
     const spanSorted = spanning.sort(byY);
@@ -516,8 +852,10 @@ function sortReadingOrder(lines, pageW, depth = 0) {
 
     const out = [];
     for (let k = 0; k < bands.length; k++) {
-      if (bands[k].left.length) out.push(...sortReadingOrder(bands[k].left, pageW, depth + 1));
-      if (bands[k].right.length) out.push(...sortReadingOrder(bands[k].right, pageW, depth + 1));
+      const firstArr = leftIsOuterMargin ? bands[k].right : bands[k].left;
+      const secondArr = leftIsOuterMargin ? bands[k].left : bands[k].right;
+      if (firstArr.length) out.push(...sortReadingOrder(firstArr, regionW, depth + 1, regionX0));
+      if (secondArr.length) out.push(...sortReadingOrder(secondArr, regionW, depth + 1, regionX0));
       if (k < spanSorted.length) out.push(spanSorted[k]);
     }
     return out;
@@ -549,7 +887,7 @@ function sortReadingOrder(lines, pageW, depth = 0) {
         for (const d of dividers) {
           if (d > prev) {
             const band = sorted.slice(prev, d);
-            if (findBestGutter(band)) anyMultiCol = true;
+            if (findBestGutter(band, regionX0, regionW)) anyMultiCol = true;
             segments.push({ band });
           }
           segments.push({ divider: sorted[d] });
@@ -557,14 +895,14 @@ function sortReadingOrder(lines, pageW, depth = 0) {
         }
         if (prev < sorted.length) {
           const band = sorted.slice(prev);
-          if (findBestGutter(band)) anyMultiCol = true;
+          if (findBestGutter(band, regionX0, regionW)) anyMultiCol = true;
           segments.push({ band });
         }
         if (anyMultiCol) {
           const out = [];
           for (const seg of segments) {
             if (seg.divider) out.push(seg.divider);
-            else out.push(...sortReadingOrder(seg.band, pageW, depth + 1));
+            else out.push(...sortReadingOrder(seg.band, regionW, depth + 1, regionX0));
           }
           return out;
         }
@@ -575,76 +913,164 @@ function sortReadingOrder(lines, pageW, depth = 0) {
   return [...lines].sort(byY);
 }
 
+function trySplitPairAlongAxis(a, b, ra, rb, axis, rawSepX, rawSepY, minW, minH) {
+  if (axis === 'x') {
+    const ca = (ra.x0 + ra.x1) / 2;
+    const cb = (rb.x0 + rb.x1) / 2;
+    const leftIsA = ca < cb || (ca === cb && ra.x0 <= rb.x0);
+    const L = leftIsA ? a : b;
+    const R = leftIsA ? b : a;
+    const rL = leftIsA ? ra : rb;
+    const rR = leftIsA ? rb : ra;
+    const Lx1 = L.x + L.w;
+    const Rx1 = R.x + R.w;
+    const idealMid = rawSepX ? (rL.x1 + rR.x0) / 2 : (R.x + Lx1) / 2;
+    const lo = L.x + minW;
+    const hi = Rx1 - minW;
+    if (hi < lo) return false;
+    const mid = clamp(idealMid, lo, hi);
+    const newLx1 = Math.min(Lx1, mid);
+    const newRx = Math.max(R.x, mid);
+    if (newLx1 - L.x >= minW - 1e-6 && Rx1 - newRx >= minW - 1e-6) {
+      L.w = Math.max(minW, newLx1 - L.x);
+      R.w = Math.max(minW, Rx1 - newRx);
+      R.x = newRx;
+      return true;
+    }
+    return false;
+  }
+  const ca = (ra.y0 + ra.y1) / 2;
+  const cb = (rb.y0 + rb.y1) / 2;
+  const topIsA = ca < cb || (ca === cb && ra.y0 <= rb.y0);
+  const T = topIsA ? a : b;
+  const B = topIsA ? b : a;
+  const rT = topIsA ? ra : rb;
+  const rB = topIsA ? rb : ra;
+  const Ty1 = T.y + T.h;
+  const By1 = B.y + B.h;
+  const idealMid = rawSepY ? (rT.y1 + rB.y0) / 2 : (B.y + Ty1) / 2;
+  const lo = T.y + minH;
+  const hi = By1 - minH;
+  if (hi < lo) return false;
+  const mid = clamp(idealMid, lo, hi);
+  const newTy1 = Math.min(Ty1, mid);
+  const newBy = Math.max(B.y, mid);
+  if (newTy1 - T.y >= minH - 1e-6 && By1 - newBy >= minH - 1e-6) {
+    T.h = Math.max(minH, newTy1 - T.y);
+    B.h = Math.max(minH, By1 - newBy);
+    B.y = newBy;
+    return true;
+  }
+  return false;
+}
+
+// HN Stage 3 non-overlapping surface maximization: resolves ALL pairwise overlaps
+// (including tightly stacked display headlines where ox > 8 && oy > 8) to <= 0.5 pt^2.
 function resolveBoxOverlaps(blocks, rawBoxes, pageW, pageH) {
   const minW = Math.min(1, pageW);
   const minH = Math.min(1, pageH);
   const n = blocks.length;
-  for (let i = 0; i < n; i++) {
-    const a = blocks[i].box;
-    const ra = rawBoxes[i];
-    for (let j = i + 1; j < n; j++) {
-      const b = blocks[j].box;
-      const rb = rawBoxes[j];
-      const ax1 = a.x + a.w, ay1 = a.y + a.h;
-      const bx1 = b.x + b.w, by1 = b.y + b.h;
-      const ox = Math.min(ax1, bx1) - Math.max(a.x, b.x);
-      const oy = Math.min(ay1, by1) - Math.max(a.y, b.y);
-      if (ox <= 0 || oy <= 0) continue;
+  for (let pass = 0; pass < 3; pass++) {
+    let anyResolved = false;
+    for (let i = 0; i < n; i++) {
+      const a = blocks[i].box;
+      const ra = rawBoxes[i];
+      for (let j = i + 1; j < n; j++) {
+        const b = blocks[j].box;
+        const rb = rawBoxes[j];
+        const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+        const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+        if (ox <= 1e-4 || oy <= 1e-4) continue;
 
-      const rawSepX = ra.x1 <= rb.x0 || rb.x1 <= ra.x0;
-      const rawSepY = ra.y1 <= rb.y0 || rb.y1 <= ra.y0;
+        const rawSepX = ra.x1 <= rb.x0 || rb.x1 <= ra.x0;
+        const rawSepY = ra.y1 <= rb.y0 || rb.y1 <= ra.y0;
 
-      let splitAxis = null;
-      if (rawSepX && !rawSepY) splitAxis = 'x';
-      else if (rawSepY && !rawSepX) splitAxis = 'y';
-      else if (rawSepX && rawSepY) splitAxis = ox <= oy ? 'x' : 'y';
-      else if (ox <= oy && ox <= 8) splitAxis = 'x';
-      else if (oy <= 8) splitAxis = 'y';
-
-      if (splitAxis === 'x') {
-        const leftIsA = (ra.x0 + ra.x1) <= (rb.x0 + rb.x1);
-        const L = leftIsA ? a : b;
-        const R = leftIsA ? b : a;
-        const rL = leftIsA ? ra : rb;
-        const rR = leftIsA ? rb : ra;
-        const mid = rawSepX
-          ? (rL.x1 + rR.x0) / 2
-          : (R.x + (L.x + L.w)) / 2;
-        const newLx1 = Math.min(L.x + L.w, mid);
-        const newRx = Math.max(R.x, mid);
-        if (newLx1 - L.x >= minW && (R.x + R.w) - newRx >= minW) {
-          L.w = newLx1 - L.x;
-          R.w = (R.x + R.w) - newRx;
-          R.x = newRx;
+        let primary;
+        if (rawSepX && !rawSepY) primary = 'x';
+        else if (rawSepY && !rawSepX) primary = 'y';
+        else if (rawSepX && rawSepY) primary = ox <= oy ? 'x' : 'y';
+        else {
+          const fx = ox / Math.max(1e-6, Math.min(a.w, b.w));
+          const fy = oy / Math.max(1e-6, Math.min(a.h, b.h));
+          primary = fx < fy ? 'x' : 'y';
         }
-      } else if (splitAxis === 'y') {
-        const topIsA = (ra.y0 + ra.y1) <= (rb.y0 + rb.y1);
-        const T = topIsA ? a : b;
-        const B = topIsA ? b : a;
-        const rT = topIsA ? ra : rb;
-        const rB = topIsA ? rb : ra;
-        const mid = rawSepY
-          ? (rT.y1 + rB.y0) / 2
-          : (B.y + (T.y + T.h)) / 2;
-        const newTy1 = Math.min(T.y + T.h, mid);
-        const newBy = Math.max(B.y, mid);
-        if (newTy1 - T.y >= minH && (B.y + B.h) - newBy >= minH) {
-          T.h = newTy1 - T.y;
-          B.h = (B.y + B.h) - newBy;
-          B.y = newBy;
+        const secondary = primary === 'x' ? 'y' : 'x';
+        if (trySplitPairAlongAxis(a, b, ra, rb, primary, rawSepX, rawSepY, minW, minH)) {
+          anyResolved = true;
+        } else if (trySplitPairAlongAxis(a, b, ra, rb, secondary, rawSepX, rawSepY, minW, minH)) {
+          anyResolved = true;
         }
       }
     }
+    if (!anyResolved) break;
   }
 }
 
-function clusterLines(lines, pageW, pageH, { source, maxGapFactor, skew = null }) {
-  const ordered = sortReadingOrder(lines, pageW);
+function estimateLocalBodyGapRatio(ordered, line) {
+  const ratios = [];
+  for (let i = 1; i < ordered.length; i++) {
+    const prev = ordered[i - 1];
+    const cur = ordered[i];
+    if (prev.standalone || cur.standalone || prev.tableId != null || cur.tableId != null) continue;
+    if ((prev.techKind || null) !== (cur.techKind || null)) continue;
+    if ((prev.techKind || null) !== (line.techKind || null)) continue;
+    const hMax = Math.max(prev.h, cur.h, line.h);
+    const hMin = Math.min(prev.h, cur.h, line.h);
+    if (hMax / Math.max(1, hMin) > 1.20) continue;
+    // Same horizontal column region as target line
+    if (Math.abs(prev.x0 - line.x0) > hMax * 3.0 || Math.abs(cur.x0 - prev.x0) > hMax * 2.5) continue;
+    const minW = Math.min(prev.x1 - prev.x0, cur.x1 - cur.x0);
+    const xOv = Math.min(prev.x1, cur.x1) - Math.max(prev.x0, cur.x0);
+    if (xOv < minW * 0.5) continue;
+    const refH = Math.max(prev.h, cur.h);
+    const gap = cur.y0 - prev.y1;
+    if (gap >= -refH * 0.2 && gap <= refH * 1.05) {
+      ratios.push(Math.max(0, gap) / refH);
+    }
+  }
+  if (ratios.length < 2) return 0.25;
+  ratios.sort((a, b) => a - b);
+  const q25 = ratios[Math.floor(ratios.length * 0.25)];
+  const q75 = ratios[Math.min(ratios.length - 1, Math.floor(ratios.length * 0.75))];
+  if (q75 - q25 > 0.22) return clamp(q25, 0.15, 0.60);
+  return clamp(median(ratios, 0.25), 0.15, 0.98);
+}
+
+function hasSameRowHorizontalSibling(line, allLines) {
+  const cy = (line.y0 + line.y1) / 2;
+  for (const o of allLines) {
+    if (o === line) continue;
+    const ocy = (o.y0 + o.y1) / 2;
+    const minH = Math.min(line.h, o.h);
+    const maxH = Math.max(line.h, o.h);
+    if (maxH / Math.max(1, minH) > 1.45) continue;
+    if (Math.abs(cy - ocy) > minH * 0.48) continue;
+    if (o.x0 >= line.x1 - 1 || line.x0 >= o.x1 - 1) return true;
+  }
+  return false;
+}
+
+function clusterHorizontalLines(lines, pageW, pageH, { source, maxGapFactor, skew = null, regionX0 = 0, regionW = pageW }) {
+  if (!lines.length) return { blocks: [], rawBoxes: [] };
+  const ordered = sortReadingOrder(lines, regionW, 0, regionX0);
+  const lineHasRowSibling = new Map();
+  for (const l of ordered) {
+    lineHasRowSibling.set(l, hasSameRowHorizontalSibling(l, ordered));
+  }
+  const lineBodyGapCache = new Map();
+  const getBodyGapRatio = (l) => {
+    const key = `${Math.round(l.h * 2)}:${Math.round(l.x0 / Math.max(8, l.h * 3))}:${l.techKind || ''}`;
+    if (!lineBodyGapCache.has(key)) {
+      lineBodyGapCache.set(key, estimateLocalBodyGapRatio(ordered, l));
+    }
+    return lineBodyGapCache.get(key);
+  };
+
   const blocks = [];
 
   for (const l of ordered) {
     if (l.standalone) {
-      blocks.push({ lines: [l], gaps: [], chars: l.text.length, standalone: true, dark: !!l.dark });
+      blocks.push({ lines: [l], gaps: [], chars: l.text.length, standalone: true, dark: !!l.dark, techKind: l.techKind || null });
       continue;
     }
     if (l.tableId != null) {
@@ -666,6 +1092,7 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor, skew = null }
           chars: l.text.length,
           standalone: false,
           dark: false,
+          techKind: null,
           tableId: l.tableId,
           tableRow: l.tableRow,
           tableCol: l.tableCol,
@@ -673,10 +1100,16 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor, skew = null }
       }
       continue;
     }
+
+    const curHasSibling = lineHasRowSibling.get(l);
     let target = null;
+
     for (let i = blocks.length - 1; i >= 0; i--) {
       const b = blocks[i];
       if (b.standalone || b.tableId != null) continue;
+      // Pre-clustering barrier: never merge math/code lines with ordinary prose (or vice versa).
+      if ((b.techKind || null) !== (l.techKind || null)) continue;
+
       const last = b.lines.at(-1);
       const first = b.lines[0];
       const sameDropCap = last.dropCapGroup != null && last.dropCapGroup === l.dropCapGroup;
@@ -688,8 +1121,33 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor, skew = null }
 
       const bx0 = Math.min(...b.lines.map((x) => (x.dropCapLeft ?? x.x0)));
       const bx1 = Math.max(...b.lines.map((x) => x.x1));
+      const by0 = Math.min(...b.lines.map((x) => x.y0));
+      const by1 = Math.max(...b.lines.map((x) => x.y1));
       const bW = bx1 - bx0;
       if (l.x1 < bx0 || l.x0 > bx1) continue;
+
+      // Prevent multi-choice row swallowing (e.g. wide prompt absorbing a) beside b)/c))
+      // and Y-interleaved paragraph zippering: forbid merge if expanded bbox envelops any other line.
+      const newBx0 = Math.min(bx0, l.x0);
+      const newBx1 = Math.max(bx1, l.x1);
+      const newBy0 = Math.min(by0, l.y0);
+      const newBy1 = Math.max(by1, l.y1);
+      const ovTol = Math.min(2, refH * 0.25);
+      let collidesOther = false;
+      for (const o of ordered) {
+        if (o === l || b.lines.includes(o)) continue;
+        if (l.dropCapGroup != null && o.dropCapGroup === l.dropCapGroup) continue;
+        const ox = Math.min(newBx1, o.x1) - Math.max(newBx0, o.x0);
+        const oy = Math.min(newBy1, o.y1) - Math.max(newBy0, o.y0);
+        if (ox > ovTol && oy > ovTol) {
+          collidesOther = true;
+          break;
+        }
+      }
+      if (collidesOther) continue;
+
+      // Also guard narrow multi-choice row directly under a wider no-sibling prompt.
+      if (curHasSibling && !lineHasRowSibling.get(last) && bW > (l.x1 - l.x0) * 1.45) continue;
 
       // In born-digital PDFs font size is exact, so a significant size drop (e.g. 11pt body -> 8.5pt footnote)
       // always starts a distinct block. In OCR, allow shorter lowercase closing lines to stay attached.
@@ -705,18 +1163,30 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor, skew = null }
         break;
       }
 
+      // Code listings allow nested indentation and short closing lines (e.g. `}`).
+      if (b.techKind === 'code') {
+        if (gap > Math.max(refH * 0.85, normalGap + refH * 0.55)) continue;
+        const codeIndentOk = l.x0 >= bx0 - refH * 2.0 && l.x0 <= bx0 + refH * 6.5;
+        if (codeIndentOk) {
+          target = b;
+          break;
+        }
+        continue;
+      }
+
       const firstLeft = first.dropCapLeft ?? first.x0;
       const firstCenter = (firstLeft + first.x1) / 2;
       const curCenter = (l.x0 + l.x1) / 2;
       const centered = Math.abs(curCenter - firstCenter) < Math.max(16, refH * 1.8) &&
         Math.abs(l.x0 - firstLeft) > refH * 0.8;
 
-      // Paragraph & subheading break detection: split 1-line paragraphs across blank-line gaps
-      // regardless of line width, keep subheadings distinct, and avoid 2,800-char monoliths.
+      // Paragraph & subheading break detection: pitch-adaptive 1-line threshold prevents
+      // generous-leading body shatter while still splitting blank-line breaks and subheadings.
       if (b.lines.length === 1) {
-        if (gap > refH * 0.68) continue;
-        if ((first.x1 - firstLeft) < pageW * 0.62 && gap > refH * 0.50) continue;
-        if (SENTENCE_END_RE.test(first.text.trim()) && gap > refH * 0.52) continue;
+        const estGap = getBodyGapRatio(first) * refH;
+        if (gap > Math.max(refH * 0.68, estGap + refH * 0.22)) continue;
+        if ((first.x1 - firstLeft) < regionW * 0.62 && gap > Math.max(refH * 0.50, estGap + refH * 0.18)) continue;
+        if (SENTENCE_END_RE.test(first.text.trim()) && gap > Math.max(refH * 0.52, estGap + refH * 0.18)) continue;
       }
       if (b.lines.length >= 2) {
         if (gap > Math.max(refH * 0.55, normalGap + refH * 0.42)) continue;
@@ -747,7 +1217,7 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor, skew = null }
       target.lines.push(l);
       target.chars += l.text.length + 1;
     } else {
-      blocks.push({ lines: [l], gaps: [], chars: l.text.length, standalone: false, dark: false });
+      blocks.push({ lines: [l], gaps: [], chars: l.text.length, standalone: false, dark: false, techKind: l.techKind || null });
     }
   }
 
@@ -771,7 +1241,8 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor, skew = null }
   for (let idx = 0; idx < blocks.length; idx++) {
     const b = blocks[idx];
     const ls = b.lines;
-    const text = dehyphenate(ls.map((l) => l.text));
+    const isPreserved = b.techKind === 'math' || b.techKind === 'code';
+    const text = isPreserved ? ls.map((l) => l.text).join('\n') : dehyphenate(ls.map((l) => l.text));
     if (isNoiseText(text)) continue;
     const { fontSize, lineHeight, pitch, hasPitch } = measureTypography(ls, source);
     let x0 = Math.min(...ls.map((l) => (l.dropCapBox ? Math.min(l.x0, l.dropCapBox.x0) : l.x0)));
@@ -800,17 +1271,17 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor, skew = null }
 
     const padX = b.standalone ? 3 : 2;
     const padY = b.standalone ? 1 : 2;
-    const align = b.standalone ? 'center' : inferAlign(ls, pageW);
-    const indent = b.standalone ? 0 : inferIndent(ls, align, fontSize);
+    const align = b.standalone ? 'center' : (isPreserved ? 'left' : inferAlign(ls, regionW));
+    const indent = (b.standalone || isPreserved) ? 0 : inferIndent(ls, align, fontSize);
     const family = b.standalone
       ? 'sans'
       : majority(ls.map((l) => l.family).filter(Boolean), 'serif');
-    const bold = b.standalone || isShortHeading(text)
+    const bold = b.standalone || (!isPreserved && isShortHeading(text))
       ? true
       : majority(ls.map((l) => l.bold).filter((v) => typeof v === 'boolean'), false);
     const italic = majority(ls.map((l) => l.italic).filter((v) => typeof v === 'boolean'), false);
 
-    out.push({
+    const blk = {
       id: idx,
       kind: b.standalone ? 'label' : 'prose',
       text,
@@ -826,18 +1297,506 @@ function clusterLines(lines, pageW, pageH, { source, maxGapFactor, skew = null }
       bold,
       italic,
       source,
-    });
+    };
+    if (isPreserved) {
+      blk.preserve = true;
+      blk.preserveReason = b.techKind;
+    }
+    if (b.tableId != null) blk._isTable = true;
+    out.push(blk);
     rawBoxes.push({ x0, y0, x1, y1 });
   }
 
-  resolveBoxOverlaps(out, rawBoxes, pageW, pageH);
-  return harmonizeTiers(out);
+  return { blocks: out, rawBoxes };
+}
+
+function detectMarginalia(blocks, regionX0, regionW) {
+  if (!blocks.length || !(regionW > 0)) return;
+  const bodyBlocks = blocks.filter((b) =>
+    b.kind === 'prose' &&
+    !b.preserve &&
+    b.writingMode !== 'vertical-rl' &&
+    !b._isTable &&
+    b.box.w >= regionW * 0.42
+  );
+  if (!bodyBlocks.length) return;
+  const bodySize = weightedMedian(
+    bodyBlocks.map((b) => ({ v: b.size, w: Math.max(1, b.lines?.length || 1) })),
+    bodyBlocks[0].size
+  );
+
+  for (const b of blocks) {
+    if (b.kind !== 'prose' || b.preserve || b.writingMode === 'vertical-rl' || b._isTable) continue;
+    if (b.box.w > regionW * 0.27) continue;
+    if (b.size > bodySize * 1.02) continue;
+    const relX0 = b.box.x - regionX0;
+    const relX1 = b.box.x + b.box.w - regionX0;
+    const inLeftMargin = relX1 <= regionW * 0.30;
+    const inRightMargin = relX0 >= regionW * 0.70;
+    if (!inLeftMargin && !inRightMargin) continue;
+
+    // Must sit beside at least one wide main body block vertically without horizontally overlapping it.
+    const besideBody = bodyBlocks.some((body) => {
+      const yOv = Math.min(b.box.y + b.box.h, body.box.y + body.box.h) - Math.max(b.box.y, body.box.y);
+      const xSep = b.box.x + b.box.w <= body.box.x + 2 || body.box.x + body.box.w <= b.box.x + 2;
+      return yOv > 0 && xSep;
+    });
+    if (besideBody) b.role = 'marginalia';
+  }
+}
+
+// --- Vertical CJK Extraction & Clustering ---
+
+function extractStackedVerticalCjk(uprightSpans) {
+  if (uprightSpans.length < 3) return { keptHoriz: uprightSpans, stackedVert: [] };
+
+  const isSingleOrDoubleCjk = (s) => {
+    const t = s.str.trim();
+    const len = [...t].length;
+    if (len < 1 || len > 2) return false;
+    if ((s.x1 - s.x0) > s.h * 2.2) return false;
+    return isCjkVerticalText(t) || CJK_PUNCT_ONLY_RE.test(t);
+  };
+
+  // Mark spans that have a tight same-baseline horizontal neighbor (protects horizontal CJK lines).
+  const tightHoriz = new Set();
+  for (let i = 0; i < uprightSpans.length; i++) {
+    const a = uprightSpans[i];
+    if (!isSingleOrDoubleCjk(a)) continue;
+    for (let j = 0; j < uprightSpans.length; j++) {
+      if (i === j) continue;
+      const b = uprightSpans[j];
+      const minH = Math.min(a.h, b.h);
+      const maxH = Math.max(a.h, b.h);
+      if (maxH / Math.max(1, minH) > 1.35) continue;
+      if (Math.abs(a.by - b.by) > minH * 0.45) continue;
+      const hGap = Math.max(b.x0 - a.x1, a.x0 - b.x1);
+      if (hGap > -minH * 0.5 && hGap < minH * 0.30) {
+        tightHoriz.add(i);
+        break;
+      }
+    }
+  }
+
+  const candIndices = [];
+  for (let i = 0; i < uprightSpans.length; i++) {
+    if (!tightHoriz.has(i) && isSingleOrDoubleCjk(uprightSpans[i])) candIndices.push(i);
+  }
+  if (candIndices.length < 3) return { keptHoriz: uprightSpans, stackedVert: [] };
+
+  // Bucket candidates by horizontal center cx.
+  const sortedCand = [...candIndices].sort((ia, ib) => {
+    const a = uprightSpans[ia], b = uprightSpans[ib];
+    return ((a.x0 + a.x1) / 2 - (b.x0 + b.x1) / 2) || (a.by - b.by);
+  });
+
+  const colBuckets = [];
+  for (const idx of sortedCand) {
+    const s = uprightSpans[idx];
+    const cx = (s.x0 + s.x1) / 2;
+    let hit = null;
+    for (let bi = colBuckets.length - 1; bi >= 0; bi--) {
+      const bk = colBuckets[bi];
+      const minH = Math.min(s.h, bk.medH);
+      const maxH = Math.max(s.h, bk.medH);
+      if (cx - bk.cx > maxH * 1.5) break;
+      if (maxH / Math.max(1, minH) > 1.35) continue;
+      if (Math.abs(cx - bk.cx) <= Math.max(3, minH * 0.45)) {
+        hit = bk;
+        break;
+      }
+    }
+    if (hit) {
+      hit.indices.push(idx);
+      hit.medH = median(hit.indices.map((k) => uprightSpans[k].h), s.h);
+      hit.cx = median(hit.indices.map((k) => (uprightSpans[k].x0 + uprightSpans[k].x1) / 2), cx);
+    } else {
+      colBuckets.push({ cx, medH: s.h, indices: [idx] });
+    }
+  }
+
+  const pulled = new Set();
+  const stackedVert = [];
+  for (const bk of colBuckets) {
+    if (bk.indices.length < 3) continue;
+    bk.indices.sort((ia, ib) => uprightSpans[ia].by - uprightSpans[ib].by);
+    const runs = [[bk.indices[0]]];
+    for (let k = 1; k < bk.indices.length; k++) {
+      const prev = uprightSpans[runs.at(-1).at(-1)];
+      const cur = uprightSpans[bk.indices[k]];
+      const refH = Math.max(prev.h, cur.h);
+      const prevY1 = prev.by + prev.h * 0.22;
+      const curY0 = cur.by - cur.h * 0.88;
+      const gap = curY0 - prevY1;
+      if (gap >= -refH * 0.35 && gap <= refH * 0.55) {
+        runs.at(-1).push(bk.indices[k]);
+      } else {
+        runs.push([bk.indices[k]]);
+      }
+    }
+    for (const run of runs) {
+      if (run.length < 3) continue;
+      const text = run.map((k) => uprightSpans[k].str.trim()).join('');
+      if (!isCjkVerticalText(text)) continue;
+      for (const k of run) {
+        pulled.add(k);
+        const s = uprightSpans[k];
+        stackedVert.push({
+          str: s.str.trim(),
+          x0: s.x0,
+          x1: s.x1,
+          y0: s.by - s.h * 0.88,
+          y1: s.by + s.h * 0.22,
+          colW: Math.max(s.h, s.x1 - s.x0),
+          family: s.family,
+          bold: s.bold,
+          italic: s.italic,
+        });
+      }
+    }
+  }
+
+  if (pulled.size === 0) return { keptHoriz: uprightSpans, stackedVert: [] };
+  const keptHoriz = uprightSpans.filter((_, idx) => !pulled.has(idx));
+  return { keptHoriz, stackedVert };
+}
+
+function groupVerticalSpansToColumns(vertSpans) {
+  if (!vertSpans.length) return [];
+  const sorted = [...vertSpans].sort(
+    (a, b) => (((b.x0 + b.x1) / 2) - ((a.x0 + a.x1) / 2)) || (a.y0 - b.y0) || a.str.localeCompare(b.str)
+  );
+  const xGroups = [];
+  for (const s of sorted) {
+    const cx = (s.x0 + s.x1) / 2;
+    let hit = null;
+    for (let i = xGroups.length - 1; i >= 0; i--) {
+      const g = xGroups[i];
+      const minW = Math.min(s.colW, g.medW);
+      const maxW = Math.max(s.colW, g.medW);
+      if (g.cx - cx > maxW * 1.5) break;
+      if (maxW / Math.max(1, minW) > 1.35) continue;
+      if (Math.abs(cx - g.cx) <= Math.max(3, minW * 0.45)) {
+        hit = g;
+        break;
+      }
+    }
+    if (hit) {
+      hit.spans.push(s);
+      hit.medW = median(hit.spans.map((x) => x.colW), s.colW);
+      hit.cx = median(hit.spans.map((x) => (x.x0 + x.x1) / 2), cx);
+    } else {
+      xGroups.push({ cx, medW: s.colW, spans: [s] });
+    }
+  }
+
+  const cols = [];
+  for (const g of xGroups) {
+    g.spans.sort((a, b) => (a.y0 - b.y0) || (a.x0 - b.x0));
+    const segs = [[g.spans[0]]];
+    for (let i = 1; i < g.spans.length; i++) {
+      const prev = segs.at(-1).at(-1);
+      const cur = g.spans[i];
+      const refW = Math.max(prev.colW, cur.colW);
+      if (cur.y0 - prev.y1 <= refW * 1.45) segs.at(-1).push(cur);
+      else segs.push([cur]);
+    }
+    for (const seg of segs) {
+      const text = seg.map((s) => s.str.trim()).join('');
+      if (!text || isNoiseText(text)) continue;
+      const x0 = Math.min(...seg.map((s) => s.x0));
+      const x1 = Math.max(...seg.map((s) => s.x1));
+      const y0 = Math.min(...seg.map((s) => s.y0));
+      const y1 = Math.max(...seg.map((s) => s.y1));
+      const colW = median(seg.map((s) => s.colW), Math.max(4, x1 - x0));
+      cols.push({
+        text,
+        x0,
+        y0,
+        x1,
+        y1,
+        cx: (x0 + x1) / 2,
+        colW,
+        family: majority(seg.map((s) => s.family).filter(Boolean), 'serif'),
+        bold: majority(seg.map((s) => s.bold).filter((v) => typeof v === 'boolean'), false),
+        italic: majority(seg.map((s) => s.italic).filter((v) => typeof v === 'boolean'), false),
+      });
+    }
+  }
+  return cols;
+}
+
+function partitionVerticalBands(cols) {
+  if (cols.length < 2) return [cols];
+  const medW = median(cols.map((c) => c.colW), 12);
+  const byTop = [...cols].sort((a, b) => a.y0 - b.y0 || b.cx - a.cx);
+  const bands = [[byTop[0]]];
+  let curMaxY = byTop[0].y1;
+  for (let i = 1; i < byTop.length; i++) {
+    const c = byTop[i];
+    if (c.y0 - curMaxY >= medW * 1.5) {
+      bands.push([c]);
+      curMaxY = c.y1;
+    } else {
+      bands.at(-1).push(c);
+      if (c.y1 > curMaxY) curMaxY = c.y1;
+    }
+  }
+  return bands;
+}
+
+function clusterVerticalCjkColumns(cols, pageW, pageH, source) {
+  if (!cols.length) return { blocks: [], rawBoxes: [] };
+  const bands = partitionVerticalBands(cols);
+  const groups = [];
+
+  for (const band of bands) {
+    // Vertical-rl reading order: rightmost column first (cx descending).
+    const ordered = [...band].sort((a, b) => (b.cx - a.cx) || (a.y0 - b.y0));
+    const bandGroups = [];
+    for (const col of ordered) {
+      const prevGrp = bandGroups.at(-1);
+      if (prevGrp) {
+        const last = prevGrp.cols.at(-1);
+        const refW = Math.max(col.colW, prevGrp.medW);
+        const minW = Math.min(col.colW, prevGrp.medW);
+        const hGap = last.x0 - col.x1;
+        const yOverlap = Math.min(prevGrp.maxY, col.y1) - Math.max(prevGrp.minY, col.y0);
+        const minColH = Math.min(last.y1 - last.y0, col.y1 - col.y0);
+        const topIndent = col.y0 - prevGrp.minY >= refW * 0.75;
+        const shortClose = (prevGrp.maxY - last.y1) > refW * 1.5 && /[。！？…」』）】]$/.test(last.text.trim());
+        const canMerge =
+          hGap >= -refW * 0.35 &&
+          hGap <= refW * 1.35 &&
+          (refW / Math.max(1, minW)) <= 1.25 &&
+          yOverlap >= minColH * 0.35 &&
+          !topIndent &&
+          !shortClose;
+        if (canMerge) {
+          prevGrp.cols.push(col);
+          prevGrp.minY = Math.min(prevGrp.minY, col.y0);
+          prevGrp.maxY = Math.max(prevGrp.maxY, col.y1);
+          prevGrp.medW = median(prevGrp.cols.map((c) => c.colW), col.colW);
+          continue;
+        }
+      }
+      bandGroups.push({ cols: [col], minY: col.y0, maxY: col.y1, medW: col.colW });
+    }
+    groups.push(...bandGroups);
+  }
+
+  const out = [];
+  const rawBoxes = [];
+  for (let idx = 0; idx < groups.length; idx++) {
+    const cs = groups[idx].cols;
+    const text = cs.map((c) => c.text).join('');
+    if (isNoiseText(text)) continue;
+
+    const rawW = median(cs.map((c) => c.colW), 12);
+    const pitches = [];
+    for (let i = 1; i < cs.length; i++) {
+      const dx = cs[i - 1].cx - cs[i].cx;
+      if (dx >= rawW * 0.75 && dx <= rawW * 1.85) pitches.push(dx);
+    }
+    const hasPitch = pitches.length > 0;
+    const colPitch = hasPitch ? median(pitches, rawW * 1.25) : null;
+    let fontSize;
+    if (source === 'pdf') {
+      fontSize = rawW;
+    } else if (hasPitch) {
+      const lo = Math.min(colPitch * 0.82, rawW * 0.96);
+      const hi = Math.min(colPitch * 0.90, rawW * 1.08);
+      fontSize = clamp(rawW * 0.88, lo, Math.max(lo, hi));
+    } else {
+      fontSize = rawW * 0.84;
+    }
+    fontSize = +clamp(fontSize, 6, 48).toFixed(2);
+    const lineHeight = hasPitch ? +clamp(colPitch / fontSize, 1.12, 1.38).toFixed(2) : 1.24;
+    const pitch = +(fontSize * lineHeight).toFixed(2);
+
+    const x0 = Math.min(...cs.map((c) => c.x0));
+    const y0 = Math.min(...cs.map((c) => c.y0));
+    const x1 = Math.max(...cs.map((c) => c.x1));
+    const y1 = Math.max(...cs.map((c) => c.y1));
+
+    out.push({
+      id: idx,
+      kind: 'prose',
+      text,
+      box: clampBox({ x: x0 - 2, y: y0 - 2, w: (x1 - x0) + 4, h: (y1 - y0) + 4 }, pageW, pageH),
+      lines: cs.map((c) => ({ x: +c.x0.toFixed(1), y: +c.y0.toFixed(1), w: +(c.x1 - c.x0).toFixed(1), h: +(c.y1 - c.y0).toFixed(1) })),
+      size: fontSize,
+      lineHeight,
+      pitch,
+      hasPitch,
+      align: 'left',
+      indent: 0,
+      family: majority(cs.map((c) => c.family).filter(Boolean), 'serif'),
+      bold: majority(cs.map((c) => c.bold).filter((v) => typeof v === 'boolean'), false),
+      italic: majority(cs.map((c) => c.italic).filter((v) => typeof v === 'boolean'), false),
+      writingMode: 'vertical-rl',
+      source,
+    });
+    rawBoxes.push({ x0, y0, x1, y1 });
+  }
+  return { blocks: out, rawBoxes };
+}
+
+// --- Two-Up Landscape Spread Splitting ---
+
+function detectSpreadSplit(horizLines, vertCols, pageW, pageH) {
+  if (!(pageW > 0) || !(pageH > 0) || pageW / pageH < 1.15) return null;
+  const allItems = [
+    ...horizLines.map((l) => ({ x0: l.x0, x1: l.x1, h: l.h, isVert: false, tableId: l.tableId ?? null })),
+    ...vertCols.map((c) => ({ x0: c.x0, x1: c.x1, h: c.colW, isVert: true, tableId: null })),
+  ];
+  if (allItems.length < 2) return null;
+
+  const medH = median(allItems.map((x) => x.h), 11);
+  const minSpineGutter = Math.max(medH * 2.0, pageW * 0.03);
+  const spineLo = pageW * 0.42;
+  const spineHi = pageW * 0.58;
+
+  // Never split a detected table across its own columns.
+  const tableBounds = new Map();
+  for (const it of allItems) {
+    if (it.tableId == null) continue;
+    const tb = tableBounds.get(it.tableId);
+    if (tb) {
+      if (it.x0 < tb.x0) tb.x0 = it.x0;
+      if (it.x1 > tb.x1) tb.x1 = it.x1;
+    } else {
+      tableBounds.set(it.tableId, { x0: it.x0, x1: it.x1 });
+    }
+  }
+
+  // Test candidate cut positions inside [spineLo, spineHi] (midpoints of sorted item boundaries plus pageW/2).
+  const coords = [...new Set(allItems.flatMap((it) => [it.x0, it.x1]))].sort((a, b) => a - b);
+  const candidates = [pageW / 2];
+  for (let i = 0; i < coords.length - 1; i++) {
+    const mid = (coords[i] + coords[i + 1]) / 2;
+    if (mid >= spineLo && mid <= spineHi) candidates.push(mid);
+  }
+
+  let best = null;
+  for (const rawCut of candidates) {
+    let slicesTable = false;
+    for (const tb of tableBounds.values()) {
+      if (tb.x0 < rawCut && tb.x1 > rawCut) { slicesTable = true; break; }
+    }
+    if (slicesTable) continue;
+
+    let leftHoriz = 0, rightHoriz = 0, leftVert = 0, rightVert = 0, spanCount = 0;
+    let maxLeftX1 = -Infinity, minRightX0 = Infinity;
+    for (const it of allItems) {
+      if (it.x1 <= rawCut) {
+        if (it.isVert) leftVert++;
+        else leftHoriz++;
+        if (it.x1 > maxLeftX1) maxLeftX1 = it.x1;
+      } else if (it.x0 >= rawCut) {
+        if (it.isVert) rightVert++;
+        else rightHoriz++;
+        if (it.x0 < minRightX0) minRightX0 = it.x0;
+      } else {
+        spanCount++;
+      }
+    }
+    if (spanCount !== 0) continue;
+    const leftOk = leftHoriz >= 2 || leftVert >= 1;
+    const rightOk = rightHoriz >= 2 || rightVert >= 1;
+    if (!leftOk || !rightOk) continue;
+
+    const spineGutter = minRightX0 - maxLeftX1;
+    if (spineGutter < minSpineGutter) continue;
+    const cutX = clamp(pageW / 2, maxLeftX1, minRightX0);
+    if (cutX < spineLo || cutX > spineHi) continue;
+
+    if (!best || spineGutter > best.spineGutter) {
+      best = { cutX, spineGutter };
+    }
+  }
+  return best;
+}
+
+function finalizePageLayout(horizLines, vertCols, pageW, pageH, opts) {
+  const { source, maxGapFactor, skew = null } = opts;
+  const spread = detectSpreadSplit(horizLines, vertCols, pageW, pageH);
+
+  const runRegion = (hLines, vCols, regionX0, regionW, spreadHalf = null) => {
+    const hRes = clusterHorizontalLines(hLines, pageW, pageH, {
+      source,
+      maxGapFactor,
+      skew,
+      regionX0,
+      regionW,
+    });
+    detectMarginalia(hRes.blocks, regionX0, regionW);
+    const vRes = clusterVerticalCjkColumns(vCols, pageW, pageH, source);
+
+    const blocks = [];
+    const rawBoxes = [];
+    const hMinY = hRes.blocks.length ? Math.min(...hRes.blocks.map((b) => b.box.y)) : Infinity;
+    const vMinY = vRes.blocks.length ? Math.min(...vRes.blocks.map((b) => b.box.y)) : Infinity;
+    const order = vMinY < hMinY ? [vRes, hRes] : [hRes, vRes];
+    for (const part of order) {
+      for (let i = 0; i < part.blocks.length; i++) {
+        const blk = part.blocks[i];
+        delete blk._isTable;
+        if (spreadHalf) blk.spreadHalf = spreadHalf;
+        blocks.push(blk);
+        rawBoxes.push(part.rawBoxes[i]);
+      }
+    }
+    return { blocks, rawBoxes };
+  };
+
+  const allBlocks = [];
+  const allRawBoxes = [];
+
+  if (spread) {
+    const cutX = spread.cutX;
+    const leftH = horizLines.filter((l) => l.x1 <= cutX);
+    const rightH = horizLines.filter((l) => l.x0 >= cutX);
+    const leftV = vertCols.filter((c) => c.x1 <= cutX);
+    const rightV = vertCols.filter((c) => c.x0 >= cutX);
+
+    const combinedText = [
+      ...horizLines.map((l) => l.text),
+      ...vertCols.map((c) => c.text),
+    ].join(' ');
+    const isRtlSpread = vertCols.length > horizLines.length || isRtlTextLocal(combinedText);
+
+    const leftHalf = runRegion(leftH, leftV, 0, cutX, 'left');
+    const rightHalf = runRegion(rightH, rightV, cutX, pageW - cutX, 'right');
+    const halves = isRtlSpread ? [rightHalf, leftHalf] : [leftHalf, rightHalf];
+    for (const h of halves) {
+      for (let i = 0; i < h.blocks.length; i++) {
+        allBlocks.push(h.blocks[i]);
+        allRawBoxes.push(h.rawBoxes[i]);
+      }
+    }
+  } else {
+    const full = runRegion(horizLines, vertCols, 0, pageW, null);
+    allBlocks.push(...full.blocks);
+    allRawBoxes.push(...full.rawBoxes);
+  }
+
+  for (let i = 0; i < allBlocks.length; i++) allBlocks[i].id = i;
+  resolveBoxOverlaps(allBlocks, allRawBoxes, pageW, pageH);
+  return harmonizeTiers(allBlocks);
 }
 
 const DEFAULT_PDF_OPS = Object.freeze({
   save: 10,
   restore: 11,
   transform: 12,
+  beginText: 31,
+  endText: 32,
+  setTextRenderingMode: 38,
+  showText: 44,
+  showSpacedText: 45,
+  nextLineShowText: 46,
+  nextLineSetSpacingShowText: 47,
   paintImageMaskXObject: 83,
   paintImageXObject: 85,
   paintInlineImageXObject: 86,
@@ -903,6 +1862,53 @@ export function detectFullPageImage(opList, pageW, pageH, OPS = DEFAULT_PDF_OPS)
   return false;
 }
 
+// Detect whether a PDF operator list paints >= 85% of its text operations under invisible
+// text rendering mode (3 Tr — typical OCRmyPDF / Tesseract invisible search layer).
+export function detectInvisibleOcrLayer(opList, OPS = DEFAULT_PDF_OPS) {
+  if (!opList || !Array.isArray(opList.fnArray) || !Array.isArray(opList.argsArray)) {
+    return false;
+  }
+  const ops = OPS && typeof OPS === 'object' ? OPS : DEFAULT_PDF_OPS;
+  const saveOp = ops.save;
+  const restoreOp = ops.restore;
+  const setTrOp = ops.setTextRenderingMode;
+  const showText = ops.showText;
+  const showSpacedText = ops.showSpacedText;
+  const nextLineShowText = ops.nextLineShowText;
+  const nextLineSetSpacingShowText = ops.nextLineSetSpacingShowText;
+
+  const fns = opList.fnArray;
+  const argsArr = opList.argsArray;
+  const stack = [];
+  let trMode = 0;
+  let totalTextOps = 0;
+  let invisibleTextOps = 0;
+
+  for (let i = 0; i < fns.length; i++) {
+    const fn = fns[i];
+    if (fn === saveOp) {
+      stack.push(trMode);
+    } else if (fn === restoreOp) {
+      trMode = stack.length ? stack.pop() : 0;
+    } else if (fn === setTrOp) {
+      const a = argsArr[i];
+      if (Array.isArray(a) && typeof a[0] === 'number' && Number.isFinite(a[0])) {
+        trMode = a[0];
+      }
+    } else if (
+      fn === showText ||
+      fn === showSpacedText ||
+      fn === nextLineShowText ||
+      fn === nextLineSetSpacingShowText
+    ) {
+      totalTextOps++;
+      if (trMode === 3) invisibleTextOps++;
+    }
+  }
+
+  return totalTextOps > 0 && (invisibleTextOps / totalTextOps) >= 0.85;
+}
+
 const SINGLE_UPPER_RE = /^\p{Lu}$/u;
 
 function buildDigitalLines(spanList, pageW, pageH, scale) {
@@ -928,7 +1934,10 @@ function buildDigitalLines(spanList, pageW, pageH, scale) {
       rl.spans.map((s) => ({ v: s.h, w: Math.max(1, s.str.trim().length) })),
       rl.refH
     );
-    const minAlignedGap = Math.max(rl.medH * 0.85, 7 * scale);
+    rl.x0 = rl.spans[0].x0;
+    rl.x1 = Math.max(...rl.spans.map((s) => s.x1));
+    rl.w = rl.x1 - rl.x0;
+    const minAlignedGap = Math.max(rl.medH * 1.15, 10.5 * scale);
     rl.candGaps = [];
     for (let i = 1; i < rl.spans.length; i++) {
       const w = rl.spans[i].x0 - rl.spans[i - 1].x1;
@@ -938,12 +1947,46 @@ function buildDigitalLines(spanList, pageW, pageH, scale) {
     }
   }
 
+  // Helper: check whether a vertical cut at cutX is crossed by any span on a nearby same-size line.
+  const hasCrossingLine = (ri, rl, cutX, bandMinY, bandMaxY) => {
+    const medH = rl.medH;
+    const isNarrow = rl.w < Math.max(240 * scale, medH * 24);
+    for (let oj = 0; oj < rawLines.length; oj++) {
+      if (oj === ri) continue;
+      const other = rawLines[oj];
+      const maxH = Math.max(medH, other.medH);
+      const minH = Math.min(medH, other.medH);
+      if (maxH / Math.max(1, minH) > 1.35) continue;
+      const insideBand = other.by >= bandMinY - 1 && other.by <= bandMaxY + 1;
+      const nearContinuation = !insideBand &&
+        other.by >= bandMinY - maxH * 1.8 &&
+        other.by <= bandMaxY + maxH * 1.8 &&
+        Math.abs(other.x0 - rl.x0) <= maxH * 2.5 &&
+        (isNarrow || other.x1 <= rl.x1 + maxH * 2.5);
+      if (!insideBand && !nearContinuation) continue;
+      for (const sp of other.spans) {
+        if (sp.x0 < cutX - 0.1 && sp.x1 > cutX + 0.1) return true;
+      }
+    }
+    return false;
+  };
+
+  // Precompute whether each candidate gap on a line is crossed by a nearby same-column line
+  // (signature of stretched justified inter-word spaces in narrow columns).
+  for (let ri = 0; ri < rawLines.length; ri++) {
+    const rl = rawLines[ri];
+    for (const g of rl.candGaps) {
+      g.crossed = hasCrossingLine(ri, rl, (g.x0 + g.x1) / 2, rl.by, rl.by);
+    }
+  }
+
   const lines = [];
   for (let ri = 0; ri < rawLines.length; ri++) {
     const rl = rawLines[ri];
     const medH = rl.medH;
-    const colGap = Math.max(medH * 1.4, 11 * scale);
-    const minAlignedGap = Math.max(medH * 0.85, 7 * scale);
+    const hardColGap = Math.max(medH * 2.5, 25 * scale);
+    const minAlignedGap = Math.max(medH * 1.15, 10.5 * scale);
+    const minMedianAlignedGap = Math.max(medH * 1.26, 12.5 * scale);
     const minOverlap = Math.max(medH * 0.5, 4 * scale);
 
     const segments = [[]];
@@ -953,19 +1996,49 @@ function buildDigitalLines(spanList, pageW, pageH, scale) {
       if (cur.length) {
         const prev = cur.at(-1);
         const gap = s.x0 - prev.x1;
-        let shouldSplit = gap > colGap;
+        let shouldSplit = gap >= hardColGap;
+
         if (!shouldSplit && gap >= minAlignedGap) {
+          // Require multi-line vertical channel alignment with no crossing prose and no justified-word-stretch signature.
+          const alignedWidths = [gap];
+          let bandMinY = rl.by;
+          let bandMaxY = rl.by;
+          let chanX0 = prev.x1;
+          let chanX1 = s.x0;
+
           for (let oj = 0; oj < rawLines.length; oj++) {
             if (oj === ri) continue;
             const other = rawLines[oj];
             if (!other.candGaps.length) continue;
             const maxH = Math.max(medH, other.medH);
             const minH = Math.min(medH, other.medH);
-            if (Math.abs(other.by - rl.by) > maxH * 8) continue;
+            if (Math.abs(other.by - rl.by) > maxH * 7) continue;
             if (maxH / Math.max(1, minH) > 1.35) continue;
-            if (other.candGaps.some((og) => Math.min(s.x0, og.x1) - Math.max(prev.x1, og.x0) >= minOverlap)) {
-              shouldSplit = true;
-              break;
+            const match = other.candGaps.find((og) => Math.min(s.x0, og.x1) - Math.max(prev.x1, og.x0) >= minOverlap);
+            if (match) {
+              alignedWidths.push(match.w);
+              if (other.by < bandMinY) bandMinY = other.by;
+              if (other.by > bandMaxY) bandMaxY = other.by;
+              chanX0 = Math.max(chanX0, match.x0);
+              chanX1 = Math.min(chanX1, match.x1);
+            }
+          }
+
+          if (alignedWidths.length >= 2 && median(alignedWidths, 0) >= minMedianAlignedGap) {
+            const cutX = chanX1 > chanX0 ? (chanX0 + chanX1) / 2 : (prev.x1 + s.x0) / 2;
+            const crossed = hasCrossingLine(ri, rl, cutX, bandMinY, bandMaxY);
+            if (!crossed) {
+              // Guard narrow justified columns whose other unaligned inter-word spaces are equally wide.
+              const isNarrowLine = rl.w < Math.max(240 * scale, medH * 24);
+              const hasEquallyWideCrossedGap = isNarrowLine && rl.candGaps.some(
+                (og) => og.idx !== i && og.crossed && og.w >= Math.max(medH * 1.15, gap * 0.70)
+              );
+              const leftSideW = prev.x1 - rl.x0;
+              const rightSideW = rl.x1 - s.x0;
+              const tinySliver = isNarrowLine && Math.min(leftSideW, rightSideW) < medH * 2.5;
+              if (!hasEquallyWideCrossedGap && !tinySliver) {
+                shouldSplit = true;
+              }
             }
           }
         }
@@ -982,6 +2055,9 @@ function buildDigitalLines(spanList, pageW, pageH, scale) {
         medH
       );
       let text = '';
+      let nonSpaceTotal = 0;
+      let mathChars = 0;
+      let monoChars = 0;
       for (let i = 0; i < seg.length; i++) {
         const s = seg[i];
         if (i > 0) {
@@ -989,21 +2065,35 @@ function buildDigitalLines(spanList, pageW, pageH, scale) {
           if (gap > segH * 0.18 && !text.endsWith(' ') && !s.str.startsWith(' ')) text += ' ';
         }
         text += s.str;
+        const ns = s.str.replace(/\s+/g, '').length;
+        nonSpaceTotal += ns;
+        if (s.isMathFont) mathChars += ns;
+        if (s.family === 'mono') monoChars += ns;
       }
       text = text.replace(/\s+/g, ' ').trim();
       if (!text || URL_ONLY_RE.test(text)) continue;
+
+      const mathCharRatio = nonSpaceTotal > 0 ? mathChars / nonSpaceTotal : 0;
+      const monoCharRatio = nonSpaceTotal > 0 ? monoChars / nonSpaceTotal : 0;
+      // Strip single/pure-punctuation gutter noise (e.g. `|`, `\`) before clustering.
+      if (GUTTER_PUNCT_RE.test(text) && mathCharRatio === 0 && monoCharRatio === 0) continue;
+
       const x0 = seg[0].x0;
       const x1 = Math.max(...seg.map((s) => s.x1));
       const h = Math.min(segH, pageH * 0.15);
       const y0 = rl.by - h * 0.88;
       const y1 = rl.by + h * 0.22;
-      lines.push({
+      const line = {
         text, x0, y0, x1, y1, h, by: rl.by,
         family: majority(seg.map((s) => s.family), 'serif'),
         bold: majority(seg.map((s) => s.bold), false),
         italic: majority(seg.map((s) => s.italic), false),
-        standalone: isShortHeading(text) && x1 - x0 < pageW * 0.45,
-      });
+        mathCharRatio,
+        monoCharRatio,
+        standalone: isShortHeading(text) && ((x1 - x0) < pageW * 0.45 || h >= 22 * scale),
+      };
+      if (isEdgeScannerUrlLine(line, pageH, scale)) continue;
+      lines.push(line);
     }
   }
   return lines;
@@ -1071,9 +2161,10 @@ function matchDropCapLines(dc, lines, scale) {
   return { adj, dcY0, dcY1 };
 }
 
-function detectTableBands(lines) {
-  if (lines.length < 4) return;
-  const sorted = [...lines].sort((a, b) => (a.by - b.by) || (a.x0 - b.x0));
+function detectTableBands(lines, { source = 'pdf' } = {}) {
+  const eligible = lines.filter((l) => !l.dark);
+  if (eligible.length < 4) return;
+  const sorted = [...eligible].sort((a, b) => (a.by - b.by) || (a.x0 - b.x0));
   const rows = [];
   for (const l of sorted) {
     const prev = rows.at(-1);
@@ -1166,16 +2257,28 @@ function detectTableBands(lines) {
       }
 
       const uniformPitch = maxPitch <= Math.max(medPitch * 1.65, cellH * 3.5);
+      let pitchOk;
+      if (source === 'ocr') {
+        // OCR line box height is ~1.15x optical font size, so adjust row-pitch thresholds accordingly.
+        if (cols.length >= 3 && run.length >= 3 && fillRatio >= 0.85 && !hasColCont) {
+          pitchOk = minPitch >= cellH * 1.25 && medPitch >= cellH * 1.32;
+        } else {
+          pitchOk = !(hasColCont && cols.length === 2) && minPitch >= cellH * 1.35 && medPitch >= cellH * 1.45;
+        }
+      } else {
+        pitchOk = hasHeaderRow
+          ? (minPitch >= cellH * 1.42 && medPitch >= cellH * 1.48)
+          : (!(hasColCont && cols.length === 2) &&
+            minPitch >= cellH * 1.48 &&
+            medPitch >= cellH * (cols.length >= 3 ? 1.56 : 1.62));
+      }
+
       const isTable = distinctColsOk &&
         fillRatio >= 0.75 &&
         sizeRatio <= 1.25 &&
         !hasHyphenWrap &&
         uniformPitch &&
-        (hasHeaderRow
-          ? (minPitch >= cellH * 1.42 && medPitch >= cellH * 1.48)
-          : (!(hasColCont && cols.length === 2) &&
-            minPitch >= cellH * 1.48 &&
-            medPitch >= cellH * (cols.length >= 3 ? 1.56 : 1.62)));
+        pitchOk;
 
       if (isTable) {
         const tableId = nextTableId++;
@@ -1204,23 +2307,87 @@ export function extractDigitalBlocks(textContent, viewport, opts = {}) {
     ? viewport.scale
     : (Math.hypot(viewport.transform[0], viewport.transform[1]) || 1);
   const hasFullPageImage = Boolean(opts?.hasFullPageImage);
+  const hasInvisibleOcrLayer = Boolean(opts?.hasInvisibleOcrLayer);
+  const preserveTechnical = opts?.preserveTechnical !== false;
   const styles = textContent?.styles || {};
-  const spans = [];
+  const uprightSpans = [];
+  const vertSpans = [];
 
   for (const it of textContent?.items || []) {
     if (!it || !it.str || !it.str.trim()) continue;
     if (!Array.isArray(it.transform) || it.transform.length < 6) continue;
     const tx = mulTransform(viewport.transform, it.transform);
     if (!tx.every(Number.isFinite)) continue;
-    // Reject vertical, diagonal, and 180-deg upside-down text transforms.
-    if (tx[0] <= 0 || Math.abs(tx[1]) > tx[0] * 0.5) continue;
+
+    const style = styles[it.fontName];
+    const hints = parseFontHints(it.fontName, style);
+    const isUpright = tx[0] > 0 && Math.abs(tx[1]) <= tx[0] * 0.5;
+    const isRot90 = Math.abs(tx[0]) <= Math.abs(tx[1]) * 0.35 && Math.abs(tx[1]) > 0;
+
+    // Encoding 1: Native PDF WMode = 1 (style.vertical === true || it.dir === 'ttb').
+    if (isUpright && (hints.vertical || it.dir === 'ttb')) {
+      const trimmed = it.str.trim();
+      if (isCjkVerticalText(trimmed) || CJK_PUNCT_ONLY_RE.test(trimmed)) {
+        const colW = (typeof it.width === 'number' && it.width > 0)
+          ? it.width * scale
+          : (Math.hypot(tx[0], tx[1]) || 12);
+        const runH = (typeof it.height === 'number' && it.height > 0)
+          ? it.height * scale
+          : Math.max(colW, [...trimmed].length * colW);
+        const ascent = (typeof style?.ascent === 'number' && style.ascent > 0 && style.ascent <= 1) ? style.ascent : 0.85;
+        vertSpans.push({
+          str: trimmed,
+          x0: tx[4] - colW * (1 - ascent),
+          x1: tx[4] + colW * ascent,
+          y0: tx[5],
+          y1: tx[5] + runH,
+          colW,
+          family: hints.family,
+          bold: hints.bold,
+          italic: hints.italic,
+        });
+      }
+      continue;
+    }
+
+    // Encoding 2: ±90°-rotated CJK spans (strictly drop rotated/diagonal/180° Latin watermarks).
+    if (isRot90) {
+      const trimmed = it.str.trim();
+      if (isCjkVerticalText(trimmed)) {
+        const colW = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12;
+        const rawW = (typeof it.width === 'number' && it.width > 0) ? it.width * scale : 0;
+        const rawH = (typeof it.height === 'number' && it.height > 0) ? it.height * scale : 0;
+        const rawRun = Math.max(rawW, rawH);
+        const runH = rawRun > colW * 1.15 ? rawRun : Math.max(colW, [...trimmed].length * colW);
+        const downward = tx[1] > 0;
+        vertSpans.push({
+          str: trimmed,
+          x0: downward ? tx[4] - colW * 0.12 : tx[4] - colW * 0.88,
+          x1: downward ? tx[4] + colW * 0.88 : tx[4] + colW * 0.12,
+          y0: downward ? tx[5] : tx[5] - runH,
+          y1: downward ? tx[5] + runH : tx[5],
+          colW,
+          family: hints.family,
+          bold: hints.bold,
+          italic: hints.italic,
+        });
+      }
+      continue;
+    }
+
+    // Reject diagonal and 180-deg upside-down text transforms.
+    if (!isUpright) continue;
+
     const h = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 10;
     const w = (typeof it.width === 'number' && it.width > 0)
       ? it.width * scale
       : Math.max(h * 0.5, it.str.length * h * 0.52);
-    const hints = parseFontHints(it.fontName, styles[it.fontName]);
-    spans.push({ str: it.str, x0: tx[4], x1: tx[4] + w, by: tx[5], h, ...hints });
+    uprightSpans.push({ str: it.str, x0: tx[4], x1: tx[4] + w, by: tx[5], h, ...hints });
   }
+
+  // Encoding 3: Upright single/double-glyph stacked CJK columns (with horizontal CJK control guard).
+  const { keptHoriz: spans, stackedVert } = extractStackedVerticalCjk(uprightSpans);
+  if (stackedVert.length) vertSpans.push(...stackedVert);
 
   const candIndices = findDropCapCandidateIndices(spans, scale);
   let lines;
@@ -1276,9 +2443,29 @@ export function extractDigitalBlocks(textContent, viewport, opts = {}) {
     }
   }
 
-  detectTableBands(lines);
+  const vertCols = groupVerticalSpansToColumns(vertSpans);
+  detectTableBands(lines, { source: 'pdf' });
 
-  const alphaChars = lines.reduce((sum, l) => sum + ((l.text.match(/\p{L}/gu) || []).length), 0);
+  if (preserveTechnical) {
+    for (const l of lines) {
+      if (l.tableId != null) continue;
+      const tk = classifyTechnicalLine(l);
+      if (tk) {
+        l.techKind = tk;
+        l.standalone = false;
+      }
+    }
+    promoteAdjacentMonoCodeLines(lines);
+  }
+
+  const alphaChars = lines.reduce((sum, l) => sum + ((l.text.match(/\p{L}/gu) || []).length), 0) +
+    vertCols.reduce((sum, c) => sum + ((c.text.match(/\p{L}/gu) || []).length), 0);
+
+  // Full-page scans carrying an invisible 3 Tr OCR layer must route to PP-OCRv6.
+  if (hasFullPageImage && hasInvisibleOcrLayer) {
+    return { isDigital: false, alphaChars, blocks: [] };
+  }
+
   if (alphaChars < 40) {
     // Distinguish short born-digital cover/chapter pages (4-39 alpha chars) from image-only scans
     // carrying stray URL/page-number/tiny (<=10pt) top/bottom 8% edge stamps or full-page scan artwork.
@@ -1295,12 +2482,16 @@ export function extractDigitalBlocks(textContent, viewport, opts = {}) {
       if (ptSize <= 10 + 1e-6 && (cy <= topBand || cy >= bottomBand)) continue;
       substantiveAlpha += (l.text.match(/\p{L}/gu) || []).length;
     }
+    for (const c of vertCols) {
+      if (isNoiseText(c.text)) continue;
+      substantiveAlpha += (c.text.match(/\p{L}/gu) || []).length;
+    }
     if (substantiveAlpha < 4) {
       return { isDigital: false, alphaChars, blocks: [] };
     }
   }
 
-  const blocks = clusterLines(lines, pageW, pageH, { source: 'pdf', maxGapFactor: 1.05 });
+  const blocks = finalizePageLayout(lines, vertCols, pageW, pageH, { source: 'pdf', maxGapFactor: 1.05 });
   if (!blocks.length) return { isDigital: false, alphaChars, blocks: [] };
   return { isDigital: true, alphaChars, blocks };
 }
@@ -1325,6 +2516,7 @@ function estimateOcrSkew(items) {
   const maxEdgeDiff = (4 * Math.PI) / 180;
   const samples = [];
   for (const item of items) {
+    if (item.vertical) continue;
     const pts = item.pts;
     if (!pts) continue;
     const dx0 = pts[1][0] - pts[0][0];
@@ -1362,10 +2554,11 @@ function isVerticalPoly(it) {
   return (it.y1 - it.y0) > 1.8 * Math.max(1, it.x1 - it.x0);
 }
 
-// Group full-page PP-OCRv6 line detections into prose paragraphs + isolated figure labels.
-export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn = null) {
+// Group full-page PP-OCRv6 line detections into prose paragraphs, tables, vertical CJK & isolated labels.
+export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn = null, opts = {}) {
   if (!(canvasW > 0) || !(canvasH > 0) || !(pageW > 0) || !(pageH > 0)) return [];
   if (!Number.isFinite(canvasW) || !Number.isFinite(canvasH) || !Number.isFinite(pageW) || !Number.isFinite(pageH)) return [];
+  const preserveTechnical = opts?.preserveTechnical !== false;
   const sx = pageW / canvasW;
   const sy = pageH / canvasH;
   const parsed = [];
@@ -1377,11 +2570,13 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
     const nx0 = Math.min(rx0, rx1), nx1 = Math.max(rx0, rx1);
     const ny0 = Math.min(ry0, ry1), ny1 = Math.max(ry0, ry1);
     if (nx1 <= nx0 || ny1 <= ny0) continue;
-    if (isVerticalPoly({ ...it, x0: nx0, y0: ny0, x1: nx1, y1: ny1 })) continue;
     const text = String(it.text || '').replace(/\s+/g, ' ').trim();
     if (isNoiseText(text, it.score ?? 1)) continue;
-    const dark = isDarkFn ? !!isDarkFn({ x: nx0, y: ny0, w: nx1 - nx0, h: ny1 - ny0 }) : false;
-    parsed.push({ text, nx0, ny0, nx1, ny1, dark, pts: getPolyPoints(it.poly) });
+    const vertical = isVerticalPoly({ ...it, x0: nx0, y0: ny0, x1: nx1, y1: ny1 });
+    // Encoding 4: keep vertical CJK OCR boxes; strictly drop vertical Latin margin stamps.
+    if (vertical && !isCjkVerticalText(text)) continue;
+    const dark = (!vertical && isDarkFn) ? !!isDarkFn({ x: nx0, y: ny0, w: nx1 - nx0, h: ny1 - ny0 }) : false;
+    parsed.push({ text, nx0, ny0, nx1, ny1, dark, vertical, pts: getPolyPoints(it.poly) });
   }
 
   if (!parsed.length) return [];
@@ -1400,10 +2595,11 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
 
   const darkLines = [];
   const proseChunks = [];
+  const vertSpans = [];
 
   for (const item of parsed) {
     let du0 = item.nx0, dv0 = item.ny0, du1 = item.nx1, dv1 = item.ny1;
-    if (skewRad) {
+    if (skewRad && !item.vertical) {
       if (item.pts) {
         const dPts = item.pts.map(([x, y]) => deskewPt(x, y));
         du0 = Math.min(...dPts.map((p) => p[0]));
@@ -1424,9 +2620,23 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
     const y0 = dv0 * sy;
     const x1 = du1 * sx;
     const y1 = dv1 * sy;
+    if (item.vertical) {
+      vertSpans.push({
+        str: item.text,
+        x0,
+        y0,
+        x1,
+        y1,
+        colW: Math.max(4, x1 - x0),
+        family: 'serif',
+        bold: false,
+        italic: false,
+      });
+      continue;
+    }
     const h = Math.max(4, y1 - y0);
     if (item.dark) {
-      darkLines.push({ text: item.text, x0, y0, x1, y1, h, dark: true, standalone: true });
+      darkLines.push({ text: item.text, x0, y0, x1, y1, h, by: (y0 + y1) / 2, dark: true, standalone: true });
     } else {
       proseChunks.push({ text: item.text, x0, y0, x1, y1, h, cy: (y0 + y1) / 2 });
     }
@@ -1474,11 +2684,12 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
       else groups.push([cur]);
     }
     for (const grp of groups) {
+      let line;
       if (grp.length === 1) {
         const c = grp[0];
         const w = Math.max(4, c.x1 - c.x0);
-        const standalone = isShortHeading(c.text) && w < pageW * 0.48;
-        lines.push({ text: c.text, x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1, h: c.h, dark: false, standalone });
+        const standalone = isShortHeading(c.text) && (w < pageW * 0.48 || c.h >= 22);
+        line = { text: c.text, x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1, h: c.h, by: (c.y0 + c.y1) / 2, dark: false, standalone };
       } else {
         const text = grp.map((c) => c.text).join(' ').replace(/\s+/g, ' ').trim();
         const x0 = Math.min(...grp.map((c) => c.x0));
@@ -1488,13 +2699,29 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
         const y0 = midY - h / 2;
         const y1 = midY + h / 2;
         const w = Math.max(4, x1 - x0);
-        const standalone = isShortHeading(text) && w < pageW * 0.48;
-        lines.push({ text, x0, y0, x1, y1, h, dark: false, standalone });
+        const standalone = isShortHeading(text) && (w < pageW * 0.48 || h >= 22);
+        line = { text, x0, y0, x1, y1, h, by: midY, dark: false, standalone };
+      }
+      if (isEdgeScannerUrlLine(line, pageH, 1)) continue;
+      lines.push(line);
+    }
+  }
+
+  const vertCols = groupVerticalSpansToColumns(vertSpans);
+  detectTableBands(lines, { source: 'ocr' });
+
+  if (preserveTechnical) {
+    for (const l of lines) {
+      if (l.dark || l.tableId != null) continue;
+      const tk = classifyTechnicalLine(l);
+      if (tk) {
+        l.techKind = tk;
+        l.standalone = false;
       }
     }
   }
 
-  return clusterLines(lines, pageW, pageH, {
+  return finalizePageLayout(lines, vertCols, pageW, pageH, {
     source: 'ocr',
     maxGapFactor: 1.15,
     skew: skewRad ? { rad: skewRad, cx, cy, sx, sy } : null,

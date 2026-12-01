@@ -304,6 +304,17 @@ function enforcePolarityAndContrast(bg, rawInk, { isLabel = false } = {}) {
   }
 
   // Dark ink on light paper/panel (or low-contrast ink repair)
+  const inkChroma = rgbChroma(rawInk[0], rawInk[1], rawInk[2]);
+  const inkLuma = rgbLum(rawInk[0], rawInk[1], rawInk[2]);
+  if (bgLum > 0.75 && inkChroma <= 20 && inkLuma > 68 && inkLuma < 205) {
+    const satFg = nudgeToward(
+      rawInk,
+      DARK_INK,
+      12,
+      (c) => rgbLum(c[0], c[1], c[2]) <= 64 && contrastRatio(bg, c) >= 7.0
+    );
+    return { bg, fg: satFg, inverted: false };
+  }
   if (contrastRatio(bg, rawInk) >= 4.5) return { bg, fg: rawInk, inverted: false };
   if (contrastRatio(bg, rawInk) < 2.0) return { bg, fg: pickInk(bg), inverted: false };
   const target = pickInk(bg);
@@ -409,10 +420,18 @@ export function sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, { isLabel 
   const inkRatio = total > 0 ? strongCount / total : 0;
   if (allFg.length < 6) return { bg, fg: pickInk(bg), bold: false, inverted: false, inkRatio };
 
-  // Sample the darkest/farthest 18% stroke centers so anti-aliased scan edges don't wash out crisp ink.
+  // Sample the darkest/farthest 18% stroke centers (and deeper 8% tail for neutral ink on
+  // light paper) so anti-aliased scan edges don't wash out crisp ink.
   allFg.sort((a, b) => b.d - a.d);
-  const core = allFg.slice(0, Math.max(6, Math.ceil(allFg.length * 0.18))).map((o) => o.px);
-  const rawInk = medianRgb(core);
+  const core18 = allFg.slice(0, Math.max(6, Math.ceil(allFg.length * 0.18))).map((o) => o.px);
+  let rawInk = medianRgb(core18);
+  if (relLuminance(bg) > 0.75 && rgbChroma(rawInk[0], rawInk[1], rawInk[2]) <= 20) {
+    const core8 = allFg.slice(0, Math.max(6, Math.ceil(allFg.length * 0.08))).map((o) => o.px);
+    const deepInk = medianRgb(core8);
+    if (rgbChroma(deepInk[0], deepInk[1], deepInk[2]) <= 20 && rgbLum(deepInk[0], deepInk[1], deepInk[2]) < rgbLum(rawInk[0], rawInk[1], rawInk[2])) {
+      rawInk = deepInk;
+    }
+  }
   const enforced = enforcePolarityAndContrast(bg, rawInk, { isLabel });
   return {
     bg: enforced.bg,
@@ -464,6 +483,228 @@ function detectInteriorBgCandidates(rgba, imgW, imgH, lineBoxesPx, outerBg) {
     candidates.push(col);
   }
   return candidates;
+}
+
+// Recover dominant dark textured cover/brushstroke interior when perimeter-ring sampling fails
+// (e.g. ragged brushstroke edges mixing white paper into the ring), while strictly rejecting
+// 50/50 checkerboards and continuous bright high-chroma photo gradients.
+function recoverTexturedDarkInteriorBg(rgba, imgW, imgH, lineBoxesPx) {
+  if (!lineBoxesPx?.length || imgW <= 0 || imgH <= 0) return null;
+  const darkPx = [];
+  let lightInkCount = 0;
+  let total = 0;
+
+  for (const lb of lineBoxesPx) {
+    const trimY = lb.h * 0.12;
+    const x0 = Math.max(0, Math.min(imgW, Math.floor(lb.x)));
+    const y0 = Math.max(0, Math.min(imgH, Math.floor(lb.y + trimY)));
+    const x1 = Math.max(0, Math.min(imgW, Math.ceil(lb.x + lb.w)));
+    const y1 = Math.max(0, Math.min(imgH, Math.ceil(lb.y + lb.h - trimY)));
+    if (x1 <= x0 || y1 <= y0) continue;
+    const area = (x1 - x0) * (y1 - y0);
+    let step = Math.max(1, Math.floor(Math.sqrt(area / 2400)));
+    if (step > 1 && (step & 1) === 0) step++;
+    for (let y = y0, row = 0; y < y1; y += step, row++) {
+      const xOff = step > 1 ? (row % step) : 0;
+      for (let x = x0 + xOff; x < x1; x += step) {
+        const i = (y * imgW + x) * 4;
+        const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+        const lum = rgbLum(r, g, b);
+        const chroma = rgbChroma(r, g, b);
+        total++;
+        if (lum < 120) {
+          darkPx.push([r, g, b]);
+        } else if (lum >= 200 && chroma <= 45) {
+          lightInkCount++;
+        }
+      }
+    }
+  }
+
+  if (total < MIN_SAMPLES * 2 || darkPx.length < MIN_SAMPLES) return null;
+  const darkFrac = darkPx.length / total;
+  const lightFrac = lightInkCount / total;
+  if (darkFrac < 0.54 || lightFrac < 0.03 || lightFrac > 0.45) return null;
+  if (darkFrac - lightFrac < 0.12) return null;
+  if (darkFrac + lightFrac < 0.72) return null;
+
+  const med = medianRgb(darkPx);
+  const inliers = darkPx.filter((p) => colorDist(p, med) <= 56);
+  if (inliers.length < darkPx.length * 0.72) return null;
+  const refined = medianRgb(inliers);
+  if (rgbLum(refined[0], refined[1], refined[2]) >= 95 || relLuminance(refined) >= 0.18) return null;
+  return refined;
+}
+
+function percentileFromHist(hist, total, q) {
+  if (total <= 0) return 0;
+  const target = Math.max(1, Math.ceil(total * q));
+  let acc = 0;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (acc >= target) return v;
+  }
+  return 255;
+}
+
+// Pure HN Stage 0 adaptive scan preprocessing for OCR (non-mutating; OCR-only canvas).
+// Flattens uneven directional gutter shadows via smooth tile-background division and stretches
+// faded low-contrast scans while passing crisp, evenly-lit pages through untouched (applied: false).
+export function preprocessForOcr(rgba, w, h, opts = {}) {
+  const valid = rgba && typeof rgba.length === 'number' &&
+    Number.isFinite(w) && Number.isFinite(h) &&
+    w > 0 && h > 0 && rgba.length >= w * h * 4;
+  if (!valid) {
+    return {
+      data: new Uint8ClampedArray(0),
+      width: 0,
+      height: 0,
+      applied: false,
+      metrics: { p5: 0, p95: 0, dynamicRange: 0, illumSpread: 0 },
+    };
+  }
+
+  const width = Math.floor(w);
+  const height = Math.floor(h);
+  const totalPx = width * height;
+  const byteLen = totalPx * 4;
+  const step = totalPx > 250000 ? 2 : 1;
+
+  const cols = Math.max(1, Math.min(width >= 48 ? 6 : 4, width));
+  const rows = Math.max(1, Math.min(height >= 48 ? 6 : 4, height));
+  const numTiles = cols * rows;
+  const globalHist = new Uint32Array(256);
+  const tileHists = new Uint32Array(numTiles * 256);
+  const tileCounts = new Uint32Array(numTiles);
+  let sampleCount = 0;
+
+  for (let y = 0; y < height; y += step) {
+    const ty = Math.min(rows - 1, Math.floor((y * rows) / height));
+    const rowOff = y * width;
+    for (let x = 0; x < width; x += step) {
+      const tx = Math.min(cols - 1, Math.floor((x * cols) / width));
+      const o = (rowOff + x) * 4;
+      const lum = clampByte(rgbLum(rgba[o], rgba[o + 1], rgba[o + 2]));
+      globalHist[lum]++;
+      const tIdx = ty * cols + tx;
+      tileHists[tIdx * 256 + lum]++;
+      tileCounts[tIdx]++;
+      sampleCount++;
+    }
+  }
+
+  const p0 = percentileFromHist(globalHist, sampleCount, 0.002);
+  const p1 = percentileFromHist(globalHist, sampleCount, 0.01);
+  const p2 = percentileFromHist(globalHist, sampleCount, 0.02);
+  const p5 = percentileFromHist(globalHist, sampleCount, 0.05);
+  const p95 = percentileFromHist(globalHist, sampleCount, 0.95);
+  const p99 = percentileFromHist(globalHist, sampleCount, 0.995);
+  const dynamicRange = p95 - p5;
+
+  const tileBg = new Float32Array(numTiles);
+  let minTile = 255;
+  let maxTile = 0;
+  for (let t = 0; t < numTiles; t++) {
+    const cnt = tileCounts[t];
+    if (cnt === 0) {
+      tileBg[t] = p95 || 240;
+      continue;
+    }
+    const sub = tileHists.subarray(t * 256, (t + 1) * 256);
+    const bgVal = percentileFromHist(sub, cnt, 0.85);
+    tileBg[t] = bgVal;
+    if (bgVal < minTile) minTile = bgVal;
+    if (bgVal > maxTile) maxTile = bgVal;
+  }
+  const illumSpread = maxTile >= minTile ? (maxTile - minTile) : 0;
+  const metrics = { p5, p95, dynamicRange, illumSpread };
+
+  const illumThreshold = Number.isFinite(opts?.illumThreshold) ? opts.illumThreshold : 28;
+  const rangeThreshold = Number.isFinite(opts?.rangeThreshold) ? opts.rangeThreshold : 155;
+  const needsIllum = illumSpread >= illumThreshold && maxTile >= 80;
+  const isSparseCrisp = p1 <= 55 && p95 >= 235;
+  const needsStretch = !isSparseCrisp && dynamicRange < rangeThreshold && (p99 - p0) >= 12;
+
+  if (!needsIllum && !needsStretch) {
+    return {
+      data: new Uint8ClampedArray(rgba.subarray ? rgba.subarray(0, byteLen) : rgba.slice(0, byteLen)),
+      width,
+      height,
+      applied: false,
+      metrics,
+    };
+  }
+
+  const out = new Uint8ClampedArray(byteLen);
+  if (needsIllum) {
+    const targetBg = 248;
+    const invW = cols / width;
+    const invH = rows / height;
+    for (let y = 0; y < height; y++) {
+      const v = (y + 0.5) * invH - 0.5;
+      const iy0 = rows > 1 ? Math.max(0, Math.min(rows - 2, Math.floor(v))) : 0;
+      const iy1 = rows > 1 ? iy0 + 1 : 0;
+      const fy = rows > 1 ? (v - iy0) : 0;
+      const rowOff = y * width;
+      for (let x = 0; x < width; x++) {
+        const u = (x + 0.5) * invW - 0.5;
+        const ix0 = cols > 1 ? Math.max(0, Math.min(cols - 2, Math.floor(u))) : 0;
+        const ix1 = cols > 1 ? ix0 + 1 : 0;
+        const fx = cols > 1 ? (u - ix0) : 0;
+        const b00 = tileBg[iy0 * cols + ix0];
+        const b10 = tileBg[iy0 * cols + ix1];
+        const b01 = tileBg[iy1 * cols + ix0];
+        const b11 = tileBg[iy1 * cols + ix1];
+        const topB = b00 + (b10 - b00) * fx;
+        const botB = b01 + (b11 - b01) * fx;
+        const localB = Math.max(32, Math.min(255, topB + (botB - topB) * fy));
+        const gain = Math.max(0.8, Math.min(3.5, targetBg / localB));
+        const o = (rowOff + x) * 4;
+        out[o] = clampByte(rgba[o] * gain);
+        out[o + 1] = clampByte(rgba[o + 1] * gain);
+        out[o + 2] = clampByte(rgba[o + 2] * gain);
+        out[o + 3] = rgba[o + 3];
+      }
+    }
+
+    // Follow-up contrast stretch if flattened page still has compressed dynamic range.
+    const midHist = new Uint32Array(256);
+    let midCount = 0;
+    for (let y = 0; y < height; y += step) {
+      const rowOff = y * width;
+      for (let x = 0; x < width; x += step) {
+        const o = (rowOff + x) * 4;
+        midHist[clampByte(rgbLum(out[o], out[o + 1], out[o + 2]))]++;
+        midCount++;
+      }
+    }
+    const m0 = percentileFromHist(midHist, midCount, 0.002);
+    const m2 = percentileFromHist(midHist, midCount, 0.02);
+    const m5 = percentileFromHist(midHist, midCount, 0.05);
+    const m95 = percentileFromHist(midHist, midCount, 0.95);
+    const m99 = percentileFromHist(midHist, midCount, 0.995);
+    if ((m95 - m5) < 165 && (m99 - m0) >= 12 && (m95 - m2) >= 10) {
+      const scale = Math.min(6.5, (248 - 16) / (m95 - m2));
+      for (let o = 0; o < byteLen; o += 4) {
+        out[o] = clampByte(16 + (out[o] - m2) * scale);
+        out[o + 1] = clampByte(16 + (out[o + 1] - m2) * scale);
+        out[o + 2] = clampByte(16 + (out[o + 2] - m2) * scale);
+      }
+    }
+  } else {
+    const lo = p2;
+    const hi = p95;
+    const span = Math.max(10, hi - lo);
+    const scale = Math.min(6.5, (248 - 16) / span);
+    for (let o = 0; o < byteLen; o += 4) {
+      out[o] = clampByte(16 + (rgba[o] - lo) * scale);
+      out[o + 1] = clampByte(16 + (rgba[o + 1] - lo) * scale);
+      out[o + 2] = clampByte(16 + (rgba[o + 2] - lo) * scale);
+      out[o + 3] = rgba[o + 3];
+    }
+  }
+
+  return { data: out, width, height, applied: true, metrics };
 }
 
 export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false, lineBoxesPx = null } = {}) {
@@ -534,10 +775,14 @@ export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false
 
   const ringColor = evalCluster(ringSamples);
   const sideColor = (preferSides || (!ringColor && (bottom - top) <= 46)) ? evalCluster(sideSamples) : null;
-  const splitBg = preferSides ? detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) : null;
+  const allowSplit = preferSides || (!ringColor && lineBoxesPx?.length === 1 && (bottom - top) <= 56);
+  const splitBg = allowSplit ? detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) : null;
   const matched = splitBg ? splitBg.bottom : (preferSides ? (sideColor || ringColor) : (ringColor || sideColor));
   const shadowPlane = !matched ? evalShadowPlane(ringSamples, left, top, right, bottom) : null;
-  const resolved = matched || (shadowPlane ? shadowPlane.bg : null);
+  const darkBrushBg = (!matched && !shadowPlane && lineBoxesPx?.length)
+    ? recoverTexturedDarkInteriorBg(rgba, imgW, imgH, lineBoxesPx)
+    : null;
+  const resolved = matched || (shadowPlane ? shadowPlane.bg : null) || darkBrushBg;
   let bg = resolved || FALLBACK_BG;
   const confident = !!resolved;
 
@@ -550,7 +795,7 @@ export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false
       isLabel: preferSides,
       bgPlane: shadowPlane,
     });
-    if (!splitBg && sampled.inkRatio >= 0.58) {
+    if (!splitBg && !darkBrushBg && sampled.inkRatio >= 0.58) {
       const candidates = detectInteriorBgCandidates(rgba, imgW, imgH, lineBoxesPx, bg);
       let best = sampled;
       for (const interiorBg of candidates) {

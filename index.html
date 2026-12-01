@@ -148,6 +148,7 @@
       <h3>Reader, Batch &amp; Export</h3>
       <label class="chk"><input type="checkbox" id="chkAuto"> Auto-translate on page turn</label>
       <label class="chk"><input type="checkbox" id="chkForceOcr"> Force OCR (ignore embedded PDF text)</label>
+      <label class="chk"><input type="checkbox" id="chkPreserveTech" checked> Preserve math equations &amp; code blocks</label>
       <label class="field">
         <span>Overlay font</span>
         <select id="fontPref" aria-label="Overlay font">
@@ -163,7 +164,12 @@
           <option value="spread">Side-by-side Spread PDF (lossless)</option>
         </select>
       </label>
-      <div id="exportScriptNote" class="hint" hidden>PDF export uses Latin fonts; use browser Print for non-Latin scripts.</div>
+      <div id="exportScriptNote" class="hint" hidden>Non-Latin export uses 2× crisp plates; load a local .ttf for selectable vector text.</div>
+      <div class="row">
+        <label class="btn small">Load export .ttf<input type="file" id="exportFontFile" accept=".ttf,.ttc,font/ttf"></label>
+        <button id="btnClearExportFont" type="button" class="small" hidden>Clear font</button>
+        <span id="exportFontName" class="hint"></span>
+      </div>
       <div class="batch-box">
         <div class="row">
           <span class="muted">Batch pages</span>

@@ -569,6 +569,13 @@ export const DEFAULT_PDF_OPS = Object.freeze({
   save: 10,
   restore: 11,
   transform: 12,
+  beginText: 31,
+  endText: 32,
+  setTextRenderingMode: 38,
+  showText: 44,
+  showSpacedText: 45,
+  nextLineShowText: 46,
+  nextLineSetSpacingShowText: 47,
   paintImageMaskXObject: 83,
   paintImageXObject: 85,
   paintInlineImageXObject: 86,
@@ -918,5 +925,802 @@ export function makeSkewedOcrScanFixture(angleDeg = 3.5) {
       items: fullLineItems,
       expectedText: fullLineTexts.join(' '),
     },
+  };
+}
+
+// ============================================================================
+// Phase 6 Offline Synthetic TrueType Builder, Real-Book Regressions & Frontiers
+// ============================================================================
+
+function ttfChecksum(bytes) {
+  let sum = 0;
+  const nLongs = Math.ceil(bytes.length / 4);
+  for (let i = 0; i < nLongs; i++) {
+    const o = i * 4;
+    const w = (((bytes[o] || 0) << 24) | ((bytes[o + 1] || 0) << 16) | ((bytes[o + 2] || 0) << 8) | (bytes[o + 3] || 0)) >>> 0;
+    sum = (sum + w) >>> 0;
+  }
+  return sum >>> 0;
+}
+
+function makeSimpleBoxGlyph(xMax = 500, yMax = 700) {
+  const buf = new Uint8Array(36);
+  const dv = new DataView(buf.buffer);
+  dv.setInt16(0, 1);     // numberOfContours = 1
+  dv.setInt16(2, 50);    // xMin
+  dv.setInt16(4, 0);     // yMin
+  dv.setInt16(6, xMax);  // xMax
+  dv.setInt16(8, yMax);  // yMax
+  dv.setUint16(10, 3);   // endPtsOfContours[0] = 3
+  dv.setUint16(12, 0);   // instructionLength = 0
+  buf[14] = 1; buf[15] = 1; buf[16] = 1; buf[17] = 1; // 4 on-curve points, 16-bit deltas
+  const dx = xMax - 50;
+  dv.setInt16(18, 50); dv.setInt16(20, dx); dv.setInt16(22, 0); dv.setInt16(24, -dx);
+  dv.setInt16(26, 0); dv.setInt16(28, 0); dv.setInt16(30, yMax); dv.setInt16(32, 0);
+  return buf;
+}
+
+function makeCompositeGlyph(baseGid, accentGid) {
+  const buf = new Uint8Array(24);
+  const dv = new DataView(buf.buffer);
+  dv.setInt16(0, -1);     // numberOfContours = -1 (composite)
+  dv.setInt16(2, 50);
+  dv.setInt16(4, 0);
+  dv.setInt16(6, 500);
+  dv.setInt16(8, 800);
+  // Component 1: MORE_COMPONENTS (0x0020) | ARGS_ARE_XY_VALUES (0x0002)
+  dv.setUint16(10, 0x0022);
+  dv.setUint16(12, baseGid);
+  dv.setInt8(14, 0);
+  dv.setInt8(15, 0);
+  // Component 2: ARGS_ARE_XY_VALUES (0x0002)
+  dv.setUint16(16, 0x0002);
+  dv.setUint16(18, accentGid);
+  dv.setInt8(20, 0);
+  dv.setInt8(21, 100);
+  return buf;
+}
+
+// Offline, zero-dependency, TrueType-spec-compliant synthetic .ttf builder.
+// Covers caller-supplied Unicode code points (BMP + SMP via cmap format 4 & 12) and optionally
+// encodes U+00C9 ('É') as a real composite glyph referencing 'E' (U+0045) + an unmapped accent glyph.
+export function buildSyntheticTtf(codePoints = [], {
+  hasComposite = true,
+  unitsPerEm = 1000,
+  postscriptName = 'SynthUnicode',
+} = {}) {
+  const cpSet = new Set([0x0020]);
+  for (const cp of codePoints) {
+    if (Number.isInteger(cp) && cp >= 0x20 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+      cpSet.add(cp);
+    }
+  }
+  if (hasComposite) {
+    cpSet.add(0x0045); // 'E' base component
+    cpSet.add(0x00C9); // 'É' composite glyph
+  }
+  const sortedCps = [...cpSet].sort((a, b) => a - b);
+
+  // GID 0 = .notdef, GID 1..sortedCps.length = mapped code points, optional extra unmapped accent component glyph.
+  const cpToGid = new Map();
+  for (let i = 0; i < sortedCps.length; i++) cpToGid.set(sortedCps[i], i + 1);
+  const accentGid = hasComposite ? sortedCps.length + 1 : -1;
+  const numGlyphs = hasComposite ? sortedCps.length + 2 : sortedCps.length + 1;
+
+  const glyphBlobs = [];
+  const advWidths = new Uint16Array(numGlyphs);
+  const lsbs = new Int16Array(numGlyphs);
+
+  // GID 0 (.notdef)
+  glyphBlobs.push(makeSimpleBoxGlyph(520, 700));
+  advWidths[0] = 600;
+  lsbs[0] = 50;
+
+  for (let i = 0; i < sortedCps.length; i++) {
+    const cp = sortedCps[i];
+    const gid = i + 1;
+    if (cp === 0x0020) {
+      glyphBlobs.push(new Uint8Array(0));
+      advWidths[gid] = 300;
+      lsbs[gid] = 0;
+    } else if (hasComposite && cp === 0x00C9) {
+      glyphBlobs.push(makeCompositeGlyph(cpToGid.get(0x0045), accentGid));
+      advWidths[gid] = 600;
+      lsbs[gid] = 50;
+    } else if (cp >= 0x3000) {
+      glyphBlobs.push(makeSimpleBoxGlyph(920, 760));
+      advWidths[gid] = 1000;
+      lsbs[gid] = 40;
+    } else {
+      glyphBlobs.push(makeSimpleBoxGlyph(520, 700));
+      advWidths[gid] = 600;
+      lsbs[gid] = 50;
+    }
+  }
+  if (hasComposite) {
+    glyphBlobs.push(makeSimpleBoxGlyph(300, 140));
+    advWidths[accentGid] = 0;
+    lsbs[accentGid] = 100;
+  }
+
+  // glyf + loca (format 1 = 32-bit offsets) + hmtx
+  let totalGlyf = 0;
+  const loca = new Uint8Array((numGlyphs + 1) * 4);
+  const locaDv = new DataView(loca.buffer);
+  const hmtx = new Uint8Array(numGlyphs * 4);
+  const hmtxDv = new DataView(hmtx.buffer);
+  for (let g = 0; g < numGlyphs; g++) {
+    locaDv.setUint32(g * 4, totalGlyf);
+    hmtxDv.setUint16(g * 4, advWidths[g]);
+    hmtxDv.setInt16(g * 4 + 2, lsbs[g]);
+    totalGlyf += glyphBlobs[g].length;
+  }
+  locaDv.setUint32(numGlyphs * 4, totalGlyf);
+  const glyf = new Uint8Array(Math.max(4, totalGlyf));
+  let gp = 0;
+  for (const b of glyphBlobs) { glyf.set(b, gp); gp += b.length; }
+
+  // Build contiguous runs for cmap format 4 (BMP) and format 12 (all)
+  const makeRuns = (cps) => {
+    const runs = [];
+    for (const cp of cps) {
+      const gid = cpToGid.get(cp);
+      const last = runs.at(-1);
+      if (last && cp === last.end + 1 && gid === last.startGid + (cp - last.start)) {
+        last.end = cp;
+      } else {
+        runs.push({ start: cp, end: cp, startGid: gid });
+      }
+    }
+    return runs;
+  };
+  const bmpRuns = makeRuns(sortedCps.filter((cp) => cp <= 0xFFFE));
+  bmpRuns.push({ start: 0xFFFF, end: 0xFFFF, startGid: 0 });
+  const segCount = bmpRuns.length;
+  const fmt4Len = 16 + segCount * 8;
+  const fmt4 = new Uint8Array(fmt4Len);
+  const f4 = new DataView(fmt4.buffer);
+  let sr4 = 2, es4 = 0;
+  while (sr4 * 2 <= segCount * 2) { sr4 *= 2; es4++; }
+  f4.setUint16(0, 4);
+  f4.setUint16(2, fmt4Len);
+  f4.setUint16(4, 0);
+  f4.setUint16(6, segCount * 2);
+  f4.setUint16(8, sr4);
+  f4.setUint16(10, es4);
+  f4.setUint16(12, segCount * 2 - sr4);
+  const endOff = 14;
+  const startOff = endOff + segCount * 2 + 2;
+  const deltaOff = startOff + segCount * 2;
+  const rangeOff = deltaOff + segCount * 2;
+  for (let i = 0; i < segCount; i++) {
+    const r = bmpRuns[i];
+    f4.setUint16(endOff + i * 2, r.end);
+    f4.setUint16(startOff + i * 2, r.start);
+    const delta = r.start === 0xFFFF ? 1 : ((r.startGid - r.start) & 0xFFFF);
+    f4.setInt16(deltaOff + i * 2, delta >= 0x8000 ? delta - 0x10000 : delta);
+    f4.setUint16(rangeOff + i * 2, 0);
+  }
+
+  const allRuns = makeRuns(sortedCps);
+  const fmt12Len = 16 + allRuns.length * 12;
+  const fmt12 = new Uint8Array(fmt12Len);
+  const f12 = new DataView(fmt12.buffer);
+  f12.setUint16(0, 12);
+  f12.setUint16(2, 0);
+  f12.setUint32(4, fmt12Len);
+  f12.setUint32(8, 0);
+  f12.setUint32(12, allRuns.length);
+  for (let i = 0; i < allRuns.length; i++) {
+    const r = allRuns[i];
+    f12.setUint32(16 + i * 12, r.start);
+    f12.setUint32(16 + i * 12 + 4, r.end);
+    f12.setUint32(16 + i * 12 + 8, r.startGid);
+  }
+
+  const cmap = new Uint8Array(4 + 16 + fmt4Len + fmt12Len);
+  const cdv = new DataView(cmap.buffer);
+  cdv.setUint16(0, 0);
+  cdv.setUint16(2, 2);
+  cdv.setUint16(4, 3); cdv.setUint16(6, 1); cdv.setUint32(8, 20);
+  cdv.setUint16(12, 3); cdv.setUint16(14, 10); cdv.setUint32(16, 20 + fmt4Len);
+  cmap.set(fmt4, 20);
+  cmap.set(fmt12, 20 + fmt4Len);
+
+  // head (54 bytes)
+  const head = new Uint8Array(54);
+  const hdv = new DataView(head.buffer);
+  hdv.setUint32(0, 0x00010000);
+  hdv.setUint32(4, 0x00010000);
+  hdv.setUint32(8, 0);
+  hdv.setUint32(12, 0x5F0F3CF5);
+  hdv.setUint16(16, 0x000B);
+  hdv.setUint16(18, unitsPerEm);
+  hdv.setInt16(36, 0);
+  hdv.setInt16(38, -200);
+  hdv.setInt16(40, 1000);
+  hdv.setInt16(42, 800);
+  hdv.setUint16(44, 0);
+  hdv.setUint16(46, 8);
+  hdv.setInt16(48, 2);
+  hdv.setInt16(50, 1); // indexToLocFormat = 1 (long 32-bit offsets)
+
+  // hhea (36 bytes)
+  const hhea = new Uint8Array(36);
+  const hh = new DataView(hhea.buffer);
+  hh.setUint32(0, 0x00010000);
+  hh.setInt16(4, 800);
+  hh.setInt16(6, -200);
+  hh.setInt16(8, 0);
+  hh.setUint16(10, 1000);
+  hh.setUint16(34, numGlyphs);
+
+  // maxp v1.0 (32 bytes)
+  const maxp = new Uint8Array(32);
+  const mp = new DataView(maxp.buffer);
+  mp.setUint32(0, 0x00010000);
+  mp.setUint16(4, numGlyphs);
+  mp.setUint16(6, 8);
+  mp.setUint16(8, 2);
+  mp.setUint16(10, 8);
+  mp.setUint16(12, 2);
+  mp.setUint16(14, 2);
+  mp.setUint16(26, 2);
+  mp.setUint16(28, 1);
+
+  // OS/2 v2 (96 bytes)
+  const os2 = new Uint8Array(96);
+  const odv = new DataView(os2.buffer);
+  odv.setUint16(0, 2);
+  odv.setInt16(2, 600);
+  odv.setUint16(4, 400);
+  odv.setUint16(6, 5);
+  odv.setInt16(30, 0);
+  odv.setUint16(62, 0x0040);
+  odv.setUint16(64, sortedCps[0] & 0xFFFF);
+  odv.setUint16(66, Math.min(0xFFFF, sortedCps.at(-1)));
+  odv.setInt16(68, 800);
+  odv.setInt16(70, -200);
+  odv.setUint16(74, 800);
+  odv.setUint16(76, 200);
+  odv.setInt16(86, 500); // sxHeight
+  odv.setInt16(88, 700); // sCapHeight
+
+  // post v3.0 (32 bytes)
+  const post = new Uint8Array(32);
+  new DataView(post.buffer).setUint32(0, 0x00030000);
+
+  // name table (platform 3 encoding 1 UTF-16BE, nameID 6 PostScript name)
+  const psClean = String(postscriptName || 'SynthUnicode').replace(/[^A-Za-z0-9_-]/g, '') || 'SynthUnicode';
+  const nameStr = new Uint8Array(psClean.length * 2);
+  const nsdv = new DataView(nameStr.buffer);
+  for (let i = 0; i < psClean.length; i++) nsdv.setUint16(i * 2, psClean.charCodeAt(i));
+  const nameTbl = new Uint8Array(6 + 12 + nameStr.length);
+  const ndv = new DataView(nameTbl.buffer);
+  ndv.setUint16(0, 0);
+  ndv.setUint16(2, 1);
+  ndv.setUint16(4, 18);
+  ndv.setUint16(6, 3);  // platformID = Windows
+  ndv.setUint16(8, 1);  // encodingID = Unicode BMP
+  ndv.setUint16(10, 0x0409);
+  ndv.setUint16(12, 6); // nameID = PostScript name
+  ndv.setUint16(14, nameStr.length);
+  ndv.setUint16(16, 0);
+  nameTbl.set(nameStr, 18);
+
+  const tables = [
+    ['OS/2', os2],
+    ['cmap', cmap],
+    ['glyf', glyf],
+    ['head', head],
+    ['hhea', hhea],
+    ['hmtx', hmtx],
+    ['loca', loca],
+    ['maxp', maxp],
+    ['name', nameTbl],
+    ['post', post],
+  ].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+
+  const nT = tables.length;
+  let sr = 16, es = 0;
+  while (sr * 2 <= nT * 16) { sr *= 2; es++; }
+  let totalLen = 12 + nT * 16;
+  for (const [, data] of tables) totalLen += (data.length + 3) & ~3;
+
+  const out = new Uint8Array(totalLen);
+  const outDv = new DataView(out.buffer);
+  outDv.setUint32(0, 0x00010000);
+  outDv.setUint16(4, nT);
+  outDv.setUint16(6, sr);
+  outDv.setUint16(8, es);
+  outDv.setUint16(10, nT * 16 - sr);
+
+  let dataOff = 12 + nT * 16;
+  let headOff = 0;
+  for (let i = 0; i < nT; i++) {
+    const [tag, data] = tables[i];
+    const rec = 12 + i * 16;
+    for (let k = 0; k < 4; k++) out[rec + k] = tag.charCodeAt(k);
+    outDv.setUint32(rec + 4, ttfChecksum(data));
+    outDv.setUint32(rec + 8, dataOff);
+    outDv.setUint32(rec + 12, data.length);
+    out.set(data, dataOff);
+    if (tag === 'head') headOff = dataOff;
+    dataOff += (data.length + 3) & ~3;
+  }
+  outDv.setUint32(headOff + 8, (0xB1B0AFBA - ttfChecksum(out)) >>> 0);
+  return out;
+}
+
+// --- Phase 6A Real-Book Defect Fixtures (anonymized, zero-copyright) ---
+
+export function makeInvisibleOcrOpLists(OPS = DEFAULT_PDF_OPS) {
+  const { save, restore, setTextRenderingMode, showText, showSpacedText, nextLineShowText, nextLineSetSpacingShowText } = OPS;
+  return {
+    // 100% invisible 3 Tr text layer (typical OCRmyPDF/Tesseract PDF)
+    pureInvisible3Tr: buildOpList([
+      [save],
+      [setTextRenderingMode, [3]],
+      [showText, ['Line one']],
+      [showSpacedText, ['Line two']],
+      [nextLineShowText, ['Line three']],
+      [nextLineSetSpacingShowText, [0, 0, 'Line four']],
+      [restore],
+    ]),
+    // Nested save/restore pushes mode=0 inside inner block then restores back to mode=3
+    nestedSaveRestoreInvisible: buildOpList([
+      [save],
+      [setTextRenderingMode, [3]],
+      [save],
+      [setTextRenderingMode, [0]],
+      [restore],
+      [showText, ['A']],
+      [showText, ['B']],
+      [showText, ['C']],
+      [showText, ['D']],
+      [showText, ['E']],
+      [restore],
+    ]),
+    // Inner 3 Tr popped by restore before painting visible text -> false
+    nestedSaveRestoreVisible: buildOpList([
+      [save],
+      [setTextRenderingMode, [3]],
+      [restore],
+      [showText, ['Visible 1']],
+      [showText, ['Visible 2']],
+      [showText, ['Visible 3']],
+      [showText, ['Visible 4']],
+    ]),
+    // 90% invisible (9 of 10 text ops) -> true (>= 85%)
+    mixedMostlyInvisible: buildOpList([
+      [save],
+      [setTextRenderingMode, [0]],
+      [showText, ['Visible header']],
+      [setTextRenderingMode, [3]],
+      ...Array.from({ length: 9 }, (_, i) => [showText, [`OCR line ${i}`]]),
+      [restore],
+    ]),
+    // 20% invisible (1 of 5 text ops) -> false
+    mixedMostlyVisible: buildOpList([
+      [save],
+      [setTextRenderingMode, [3]],
+      [showText, ['Hidden tag']],
+      [setTextRenderingMode, [0]],
+      ...Array.from({ length: 4 }, (_, i) => [showText, [`Body ${i}`]]),
+      [restore],
+    ]),
+    // 3 Tr set with zero text-paint ops -> false
+    noTextOps: buildOpList([
+      [save],
+      [setTextRenderingMode, [3]],
+      [restore],
+    ]),
+  };
+}
+
+export function makeRealBookLayoutFixtures() {
+  const viewport = topLeftViewport(595, 842);
+
+  // 1. Narrow 140pt justified column beside an illustration where ordinary inter-word gaps (9-11pt)
+  // align on 2 adjacent lines (previously shredded by minAlignedGap into overlapping word-salad fragments).
+  const narrowJustified = {
+    viewport,
+    textContent: {
+      items: [
+        // Line 1: two words with a 10pt justified word space at x=104..114
+        { str: 'Gardez', width: 44, fontName: 'Times-Roman', transform: [10, 0, 0, 10, 60, 700] },
+        { str: 'toujours le dos', width: 86, fontName: 'Times-Roman', transform: [10, 0, 0, 10, 114, 700] },
+        // Line 2: aligned 10pt justified word space at x=103..113 (only 2 lines align!)
+        { str: 'droit', width: 43, fontName: 'Times-Roman', transform: [10, 0, 0, 10, 60, 686] },
+        { str: 'pendant toute', width: 87, fontName: 'Times-Roman', transform: [10, 0, 0, 10, 113, 686] },
+        // Line 3: continuous justified line across full 140pt column (no gap at x=104..114)
+        { str: 'la descente contrôlée', width: 140, fontName: 'Times-Roman', transform: [10, 0, 0, 10, 60, 672] },
+        // Line 4: another continuous justified line across full 140pt column
+        { str: 'puis remontez lentement', width: 140, fontName: 'Times-Roman', transform: [10, 0, 0, 10, 60, 658] },
+        // Line 5: closing line
+        { str: 'sans cambrer la nuque.', width: 112, fontName: 'Times-Roman', transform: [10, 0, 0, 10, 60, 644] },
+      ],
+    },
+  };
+
+  // 2. Multi-choice a)/b)/c) row + tightly stacked display headlines + single-char gutter noise (OCR).
+  const multiChoiceAndHeadlines = {
+    canvasW: 900,
+    canvasH: 1274,
+    pageW: 595,
+    pageH: 842,
+    items: [
+      // Tightly stacked cover headlines whose raw OCR boxes overlap vertically by 14px (>8pt)
+      { text: 'METHODE COMPLETE', score: 0.98, x0: 110, y0: 90, x1: 790, y1: 162 },
+      { text: 'GUIDE PRATIQUE ILLUSTRE', score: 0.98, x0: 140, y0: 148, x1: 760, y1: 214 },
+      // Single-char gutter noise that must be dropped before clustering
+      { text: '|', score: 0.95, x0: 42, y0: 360, x1: 48, y1: 382 },
+      { text: '\\', score: 0.94, x0: 855, y0: 390, x1: 862, y1: 412 },
+      // Full-width question prompt immediately above a)/b)/c) choices on the same Y row
+      { text: '1. Quel est votre objectif principal pour cette première phase ?', score: 0.97, x0: 80, y0: 420, x1: 810, y1: 446 },
+      { text: 'a) Renforcer la posture', score: 0.97, x0: 80, y0: 454, x1: 290, y1: 480 },
+      { text: 'b) Améliorer le souffle', score: 0.97, x0: 340, y0: 454, x1: 550, y1: 480 },
+      { text: 'c) Gagner en souplesse', score: 0.97, x0: 600, y0: 454, x1: 810, y1: 480 },
+    ],
+  };
+
+  // 3. Generous-leading body paragraphs (h=8.25pt, dy=15.8pt -> gap=7.55pt ≈ 0.91*h, blank gap=31pt).
+  const generousLeading = {
+    viewport,
+    textContent: {
+      items: [
+        { str: 'La respiration régulière stabilise la cage thoracique durant', width: 390, fontName: 'Times-Roman', transform: [8.25, 0, 0, 8.25, 64, 720] },
+        { str: 'chaque répétition et limite la fatigue prématurée des épaules', width: 392, fontName: 'Times-Roman', transform: [8.25, 0, 0, 8.25, 64, 704.2] },
+        { str: 'lorsque le rythme augmente au fil des séances hebdomadaires', width: 388, fontName: 'Times-Roman', transform: [8.25, 0, 0, 8.25, 64, 688.4] },
+        { str: 'prévues dans le cycle de reprise progressive.', width: 290, fontName: 'Times-Roman', transform: [8.25, 0, 0, 8.25, 64, 672.6] },
+        // Distinct second paragraph separated by ~31pt jump
+        { str: 'Conservez une amplitude constante sans brusquer les appuis', width: 385, fontName: 'Times-Roman', transform: [8.25, 0, 0, 8.25, 64, 641.6] },
+        { str: 'ni bloquer votre souffle pendant la phase descendante lente', width: 388, fontName: 'Times-Roman', transform: [8.25, 0, 0, 8.25, 64, 625.8] },
+        { str: 'afin de préserver durablement les articulations sollicitées.', width: 365, fontName: 'Times-Roman', transform: [8.25, 0, 0, 8.25, 64, 610.0] },
+      ],
+    },
+  };
+
+  // 4. OCR 3-column x 4-row nutrition/data table (must stay tabular row-major, not 3 run-on blobs).
+  const ocrThreeColRows = [
+    ['Aliment', 'Protéines', 'Glucides'],
+    ['Lentilles vertes', 'Neuf grammes', 'Vingt-deux grammes'],
+    ['Flocons avoine', 'Treize grammes', 'Soixante grammes'],
+    ['Amandes douces', 'Vingt grammes', 'Dix grammes'],
+  ];
+  const ocrTableItems = [];
+  const colXs = [[80, 290], [340, 560], [610, 830]];
+  for (let r = 0; r < ocrThreeColRows.length; r++) {
+    const y0 = 260 + r * 48;
+    for (let c = 0; c < 3; c++) {
+      ocrTableItems.push({
+        text: ocrThreeColRows[r][c],
+        score: 0.97,
+        x0: colXs[c][0],
+        y0,
+        x1: colXs[c][1],
+        y1: y0 + 22,
+      });
+    }
+  }
+  const ocrThreeColTable = {
+    canvasW: 900,
+    canvasH: 1274,
+    pageW: 595,
+    pageH: 842,
+    expectedCells: ocrThreeColRows.flat(),
+    items: ocrTableItems,
+  };
+
+  // 5. Edge scanner-URL footer (bottom 3% strip: y_pdf=12 on 842pt page -> cy_vp=830 >= 0.97*842).
+  const edgeScannerUrlWithBody = {
+    viewport,
+    footerNeedle: 'scanpapyrus',
+    textContent: {
+      items: [
+        { str: 'Chapitre deux : construire un programme équilibré sur la durée.', width: 420, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 64, 720] },
+        { str: 'Alternez les journées actives et le repos complet chaque semaine.', width: 410, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 64, 704] },
+        { str: 'www.scanpapyrus.com - Scan document to PDF', width: 210, fontName: 'Helvetica', transform: [8, 0, 0, 8, 190, 12] },
+      ],
+    },
+  };
+  const edgeScannerUrlOnly = {
+    viewport,
+    textContent: {
+      items: [
+        { str: 'www.scanpapyrus.com - Scan document to PDF', width: 210, fontName: 'Helvetica', transform: [8, 0, 0, 8, 190, 12] },
+        { str: '148', width: 18, fontName: 'Helvetica', transform: [9, 0, 0, 9, 540, 18] },
+      ],
+    },
+  };
+
+  return {
+    narrowJustified,
+    multiChoiceAndHeadlines,
+    generousLeading,
+    ocrThreeColTable,
+    edgeScannerUrlWithBody,
+    edgeScannerUrlOnly,
+  };
+}
+
+// --- Phase 6 Frontier 1: arXiv / Technical Paper Mode Fixtures ---
+
+export function makeArxivTechnicalFixtures() {
+  const viewport = topLeftViewport(612, 792);
+  const styles = {
+    f_rm: { fontFamily: 'serif', fontName: 'ABCDEF+CMR10' },
+    f_mi: { fontFamily: 'serif', fontName: 'ABCDEF+CMMI10', italic: true },
+    f_sy: { fontFamily: 'serif', fontName: 'ABCDEF+CMSY10', isSymbolicFont: true },
+    f_tt: { fontFamily: 'monospace', fontName: 'ABCDEF+CMTT10', isMonospace: true },
+    f_cour: { fontFamily: 'monospace', fontName: 'Courier-Bold', isMonospace: true },
+    f_sym_prose: { fontFamily: 'serif', fontName: 'ABCDEF+TimesNewRoman', isSymbolicFont: true },
+  };
+
+  const paperPage = {
+    viewport,
+    textContent: {
+      styles,
+      items: [
+        // Left column: intro prose -> tight display equation (gap ~5pt) -> inline-math continuation prose
+        { str: 'We optimize the regularized negative log-likelihood', width: 225, fontName: 'f_rm', transform: [10, 0, 0, 10, 50, 710] },
+        { str: 'objective across all training batches as follows:', width: 215, fontName: 'f_rm', transform: [10, 0, 0, 10, 50, 697] },
+        // Display equation with math font spans (tightly spaced 15pt below baseline 697 -> gap ~5pt)
+        { str: 'L(θ) = - ∑', width: 58, fontName: 'f_mi', transform: [10, 0, 0, 10, 72, 682] },
+        { str: 'log P(y_t | x; θ) + λ ||θ||_2^2', width: 145, fontName: 'f_sy', transform: [10, 0, 0, 10, 134, 682] },
+        { str: '(1)', width: 14, fontName: 'f_rm', transform: [10, 0, 0, 10, 272, 682] },
+        // Continuation prose containing inline math (must NOT be preserved!)
+        { str: 'where λ = 0.01 controls the L2 regularization weight', width: 228, fontName: 'f_rm', transform: [10, 0, 0, 10, 50, 667] },
+        { str: 'while training the transformer model for 100 epochs.', width: 225, fontName: 'f_rm', transform: [10, 0, 0, 10, 50, 654] },
+        // Greek natural-language prose (anti-false-positive: must NOT be flagged as math!)
+        { str: 'Ελληνικά: Καλημέρα κόσμε, θεωρία αριθμών και', width: 224, fontName: 'f_sym_prose', transform: [10, 0, 0, 10, 50, 620] },
+        { str: 'σύγχρονες εφαρμογές στη μηχανική μάθηση.', width: 212, fontName: 'f_sym_prose', transform: [10, 0, 0, 10, 50, 607] },
+
+        // Right column: prose intro -> monospace Python code listing (with comment line!) -> Courier prose control
+        { str: 'Listing 1 shows the minimal scaled attention layer:', width: 226, fontName: 'f_rm', transform: [10, 0, 0, 10, 330, 710] },
+        { str: 'def forward(self, q, k, v):', width: 175, fontName: 'f_tt', transform: [9.5, 0, 0, 9.5, 338, 692] },
+        { str: '# compute scaled dot-product scores', width: 215, fontName: 'f_tt', transform: [9.5, 0, 0, 9.5, 348, 679] },
+        { str: 'return torch.softmax(q @ k.T, dim=-1) @ v', width: 232, fontName: 'f_tt', transform: [9.5, 0, 0, 9.5, 348, 666] },
+        // Courier-Bold natural prose (anti-false-positive matching eval/dst.mjs: must NOT be flagged as code!)
+        { str: 'Maintenez le dos droit pendant toute la durée', width: 228, fontName: 'f_cour', transform: [10, 0, 0, 10, 330, 620] },
+        { str: 'de cet exercice quotidien avec calme et contrôle.', width: 230, fontName: 'f_cour', transform: [10, 0, 0, 10, 330, 607] },
+      ],
+    },
+  };
+
+  return { paperPage };
+}
+
+// --- Phase 6 Frontier 2: Vertical CJK, Marginalia & Two-Up Spread Fixtures ---
+
+export function makeVerticalCjkAndSpreadFixtures() {
+  const vp = topLeftViewport(595, 842);
+
+  // 1. Native WMode=1 (style.vertical=true, dir='ttb') 3-column Japanese passage + rotated Latin watermarks
+  const wmode1 = {
+    viewport: vp,
+    textContent: {
+      styles: {
+        jpV: { fontFamily: 'serif', vertical: true, ascent: 0.88, descent: -0.12 },
+        wm: { fontFamily: 'sans-serif', vertical: false },
+      },
+      items: [
+        // Rotated Latin watermarks that must stay dropped
+        { str: 'CONFIDENTIAL DRAFT', width: 220, fontName: 'wm', transform: [24, 24, -24, 24, 100, 260] },
+        { str: 'arXiv:2401.12345v1 [cs.CL]', width: 180, fontName: 'wm', transform: [0, 11, -11, 0, 22, 420] },
+        // Rightmost column (read 1st in vertical-rl): x=480, top y_vp=100 (y_pdf=742)
+        { str: '吾輩は猫である名前はまだ無い', dir: 'ttb', width: 14, height: 196, fontName: 'jpV', transform: [14, 0, 0, 14, 480, 742] },
+        // Middle column (read 2nd): x=456
+        { str: 'どこで生れたかとんと見当がつかぬ', dir: 'ttb', width: 14, height: 224, fontName: 'jpV', transform: [14, 0, 0, 14, 456, 742] },
+        // Left column (read 3rd, separate paragraph via 1-em top indent y_pdf=722): x=432
+        { str: '何でも薄暗いじめじめした所だった', dir: 'ttb', width: 14, height: 224, fontName: 'jpV', transform: [14, 0, 0, 14, 432, 722] },
+      ],
+    },
+  };
+
+  // 2. 90-deg rotated CJK spans + rotated Latin SIDEBAR stamp
+  const rotated90Cjk = {
+    viewport: vp,
+    textContent: {
+      items: [
+        { str: 'SIDEBAR', width: 70, fontName: 'Helvetica', transform: [0, 12, -12, 0, 20, 420] },
+        // Right column advancing downward in viewport (tx[1] = +14 -> transform [0, -14, 14, 0] under top-left [1,0,0,-1,0,H]!)
+        { str: '東京の図書館で古い本を読みます', width: 210, fontName: 'Mincho', transform: [0, -14, 14, 0, 460, 740] },
+        { str: '静かな午後に歴史を学びました', width: 196, fontName: 'Mincho', transform: [0, -14, 14, 0, 436, 740] },
+      ],
+    },
+  };
+
+  // 3. Upright single-glyph stacked CJK columns + horizontal single-glyph CJK negative control
+  const colRight = [...'春の風が吹く'];
+  const colLeft = [...'花の香りがする'];
+  const stackedItems = [];
+  for (let i = 0; i < colRight.length; i++) {
+    stackedItems.push({ str: colRight[i], width: 14, fontName: 'Mincho', transform: [14, 0, 0, 14, 460, 720 - i * 16] });
+  }
+  for (let i = 0; i < colLeft.length; i++) {
+    stackedItems.push({ str: colLeft[i], width: 14, fontName: 'Mincho', transform: [14, 0, 0, 14, 434, 720 - i * 16] });
+  }
+  const stackedSingleGlyphCjk = { viewport: vp, textContent: { items: stackedItems } };
+
+  const horizChars = [...'日本語の横書き文章です。'];
+  const horizSingleGlyphCjk = {
+    viewport: vp,
+    textContent: {
+      items: [
+        ...horizChars.map((ch, i) => ({ str: ch, width: 13.5, fontName: 'Mincho', transform: [14, 0, 0, 14, 80 + i * 14.2, 720] })),
+        ...horizChars.map((ch, i) => ({ str: ch, width: 13.5, fontName: 'Mincho', transform: [14, 0, 0, 14, 80 + i * 14.2, 696] })),
+      ],
+    },
+  };
+
+  // 4. OCR vertical CJK boxes + vertical Latin VERTICAL noise
+  const ocrVerticalCjk = {
+    canvasW: 900,
+    canvasH: 1274,
+    pageW: 595,
+    pageH: 842,
+    items: [
+      { text: 'VERTICAL', score: 0.99, x0: 14, y0: 200, x1: 36, y1: 420 },
+      { text: '秋の夜長に名作小説を味わう', score: 0.97, x0: 720, y0: 140, x1: 744, y1: 480 },
+      { text: '月の光が静かに机を照らした', score: 0.97, x0: 682, y0: 140, x1: 706, y1: 480 },
+    ],
+  };
+
+  // 5. Genuine upright side-margin marginalia (right 1-line note + left outer gloss)
+  const rightMarginalia = {
+    viewport: vp,
+    textContent: {
+      items: [
+        { str: 'Main body paragraph line one develops the central', width: 320, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 60, 720] },
+        { str: 'argument across the full width of the book column', width: 320, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 60, 704] },
+        { str: 'while maintaining consistent leading throughout the', width: 320, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 60, 688] },
+        { str: 'opening chapter of this critical annotated edition.', width: 310, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 60, 672] },
+        { str: 'Main second paragraph continues smoothly beneath', width: 320, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 60, 642] },
+        { str: 'without ever colliding with marginal commentary.', width: 312, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 60, 626] },
+        // Single-line right outer marginalia note (previously failed findBestGutter rightCount < 2!)
+        { str: 'Note: see Appendix B.', width: 112, fontName: 'Times-Italic', transform: [9, 0, 0, 9, 438, 704] },
+      ],
+    },
+  };
+
+  const leftMarginalia = {
+    viewport: vp,
+    textContent: {
+      items: [
+        // Narrow left-margin gloss
+        { str: 'Gloss 1: early', width: 92, fontName: 'Times-Italic', transform: [9, 0, 0, 9, 32, 720] },
+        { str: 'manuscript draft.', width: 95, fontName: 'Times-Italic', transform: [9, 0, 0, 9, 32, 707] },
+        // Wide main body column on the right
+        { str: 'The primary narrative opens in the main text block', width: 340, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 188, 720] },
+        { str: 'and must be read before the outer left gloss note', width: 340, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 188, 704] },
+        { str: 'so translation preserves reading continuity cleanly', width: 340, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 188, 688] },
+        { str: 'across annotated scholarly editions and manuals.', width: 330, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 188, 672] },
+      ],
+    },
+  };
+
+  // 6. Landscape two-up spreads (1190 x 842): LTR spread + Vertical-RL Japanese spread
+  const spreadVp = topLeftViewport(1190, 842);
+  const twoUpSpreadLtr = {
+    viewport: spreadVp,
+    textContent: {
+      items: [
+        // Left page (x=70..520)
+        { str: 'Left page opening paragraph introduces the expedition.', width: 420, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 70, 720] },
+        { str: 'It continues across the verso page before the spine.', width: 410, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 70, 704] },
+        // Right page (x=670..1120)
+        { str: 'Right page recto paragraph resumes after the spine.', width: 420, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 670, 720] },
+        { str: 'Both halves share a clean central book spine gutter.', width: 410, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 670, 704] },
+      ],
+    },
+  };
+  const twoUpSpreadVerticalRtl = {
+    viewport: spreadVp,
+    textContent: {
+      styles: { jpV: { fontFamily: 'serif', vertical: true, ascent: 0.88, descent: -0.12 } },
+      items: [
+        // Right page (read FIRST in vertical-rl Japanese spread!)
+        { str: '右ページ第一行の本文が始まります', dir: 'ttb', width: 14, height: 224, fontName: 'jpV', transform: [14, 0, 0, 14, 1080, 740] },
+        { str: '右ページ第二行の文章が続きます', dir: 'ttb', width: 14, height: 210, fontName: 'jpV', transform: [14, 0, 0, 14, 1054, 740] },
+        // Left page (read SECOND!)
+        { str: '左ページ第一行へ自然に続きます', dir: 'ttb', width: 14, height: 210, fontName: 'jpV', transform: [14, 0, 0, 14, 480, 740] },
+        { str: '左ページ第二行で章が結びます', dir: 'ttb', width: 14, height: 196, fontName: 'jpV', transform: [14, 0, 0, 14, 454, 740] },
+      ],
+    },
+  };
+
+  return {
+    wmode1,
+    rotated90Cjk,
+    stackedSingleGlyphCjk,
+    horizSingleGlyphCjk,
+    ocrVerticalCjk,
+    rightMarginalia,
+    leftMarginalia,
+    twoUpSpreadLtr,
+    twoUpSpreadVerticalRtl,
+  };
+}
+
+// --- Phase 6 Color & OCR Preprocessing Fixtures ---
+
+export function makeRealBookColorFixtures() {
+  // 1. Faded low-contrast scan (bg ~186, faint ink ~142 -> dynamicRange ~44)
+  const w = 160, h = 100;
+  const faded = makeSolidRgba(w, h, [186, 183, 177]);
+  paintStripes(faded, w, h, { x: 16, y: 20, w: 128, h: 18 }, [142, 139, 134], 4, 1);
+  paintStripes(faded, w, h, { x: 16, y: 56, w: 128, h: 18 }, [144, 141, 136], 4, 1);
+
+  // 2. Unevenly lit / heavily gutter-shadowed scan (left 118 -> right 240, illumSpread > 50)
+  const shadowed = makeSolidRgba(w, h, [180, 176, 170]);
+  paintHorizontalGradient(shadowed, w, h, [118, 114, 108], [240, 236, 230]);
+  paintStripes(shadowed, w, h, { x: 14, y: 24, w: 132, h: 20 }, [35, 34, 32], 5, 1);
+  paintStripes(shadowed, w, h, { x: 14, y: 58, w: 132, h: 20 }, [35, 34, 32], 5, 1);
+
+  // 3. Crisp evenly-lit clean scan (must pass through untouched: applied === false)
+  const crisp = makeSolidRgba(w, h, [252, 251, 248]);
+  paintStripes(crisp, w, h, { x: 14, y: 20, w: 132, h: 20 }, [18, 18, 20], 4, 1);
+  paintStripes(crisp, w, h, { x: 14, y: 56, w: 132, h: 20 }, [18, 18, 20], 4, 1);
+
+  // 4. Textured dark teal brushstroke cover with crisp white lettering (simulating fem-clean p.1)
+  const bw = 200, bh = 90;
+  const darkTeal = makeSolidRgba(bw, bh, [28, 66, 76]);
+  const rng1 = createRng(601);
+  for (let py = 0; py < bh; py++) {
+    const band = Math.round(Math.sin(py * 0.45) * 28);
+    for (let px = 0; px < bw; px++) {
+      const wave = Math.round(Math.cos(px * 0.18 + py * 0.12) * 18);
+      const jitter = Math.round((rng1() * 2 - 1) * 22) + band + wave;
+      const off = (py * bw + px) * 4;
+      darkTeal[off] = Math.max(6, Math.min(96, 32 + jitter));
+      darkTeal[off + 1] = Math.max(18, Math.min(126, 68 + jitter));
+      darkTeal[off + 2] = Math.max(24, Math.min(136, 80 + jitter));
+      darkTeal[off + 3] = 255;
+    }
+  }
+  const tealBox = { x: 24, y: 20, w: 152, h: 50 };
+  const tealLine = { x: 30, y: 30, w: 140, h: 30 };
+  paintStripes(darkTeal, bw, bh, tealLine, [248, 248, 246], 5, 2);
+
+  // 5. Dark magenta brushstroke banner with ragged bright-white top edge & white text (simulating fem-clean p.21/p.45)
+  const darkMagenta = makeSolidRgba(bw, bh, [250, 248, 245]);
+  const rng2 = createRng(602);
+  for (let py = 24; py < bh; py++) {
+    for (let px = 0; px < bw; px++) {
+      const ragged = 24 + Math.round(Math.sin(px * 0.14) * 5 + (rng2() * 4));
+      if (py < ragged) continue;
+      const jitter = Math.round((rng2() * 2 - 1) * 16);
+      const off = (py * bw + px) * 4;
+      darkMagenta[off] = Math.max(60, Math.min(148, 108 + jitter));
+      darkMagenta[off + 1] = Math.max(12, Math.min(64, 30 + jitter));
+      darkMagenta[off + 2] = Math.max(42, Math.min(118, 78 + jitter));
+      darkMagenta[off + 3] = 255;
+    }
+  }
+  const magentaBox = { x: 20, y: 20, w: 160, h: 48 };
+  const magentaLine = { x: 28, y: 32, w: 144, h: 28 };
+  paintStripes(darkMagenta, bw, bh, magentaLine, [250, 250, 248], 5, 2);
+
+  // 6. Thin-stroke anti-aliased gray ink on light paper (simulating 1.5x OCR scan on fem-clean p.45/p.58)
+  const thinW = 160, thinH = 70;
+  const thinNeutral = makeSolidRgba(thinW, thinH, [248, 246, 242]);
+  const thinBox = { x: 16, y: 14, w: 128, h: 42 };
+  const thinLine = { x: 20, y: 22, w: 120, h: 26 };
+  // Thin 1.5x anti-aliased neutral strokes (mostly [112..116] fringe with sparse [96] core -> washed-out ~[108,106,108] today)
+  paintStripes(thinNeutral, thinW, thinH, thinLine, [114, 112, 114], 4, 2);
+  paintStripes(thinNeutral, thinW, thinH, thinLine, [96, 95, 97], 16, 1);
+
+  const coloredInk = makeSolidRgba(thinW, thinH, [250, 249, 246]);
+  paintStripes(coloredInk, thinW, thinH, thinLine, [24, 72, 156], 4, 2);
+
+  return {
+    faded: { rgba: faded, w, h },
+    shadowed: { rgba: shadowed, w, h },
+    crisp: { rgba: crisp, w, h },
+    darkTeal: { rgba: darkTeal, w: bw, h: bh, box: tealBox, lineBoxesPx: [tealLine] },
+    darkMagenta: { rgba: darkMagenta, w: bw, h: bh, box: magentaBox, lineBoxesPx: [magentaLine] },
+    thinNeutral: { rgba: thinNeutral, w: thinW, h: thinH, box: thinBox, lineBoxesPx: [thinLine] },
+    coloredInk: { rgba: coloredInk, w: thinW, h: thinH, box: thinBox, lineBoxesPx: [thinLine] },
   };
 }
