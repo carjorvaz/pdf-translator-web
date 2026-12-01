@@ -5,6 +5,7 @@
 import {
   LOCAL_MODEL, API_PRESETS, PROMPT_VERSION,
   lookupGlossaryExact, glossaryNoteFor, buildSystemPrompt, cleanOutput, estimateMaxTokens,
+  packTranslationBatches, buildBatchPrompt, parseBatchOutput,
 } from './prompt.js';
 
 export { PROMPT_VERSION };
@@ -210,7 +211,7 @@ function makeTimeoutError(ms) {
   return err;
 }
 
-async function translateApi(text, cfg, glossaryNote, signal = null, timeoutMs = DEFAULT_API_TIMEOUT_MS) {
+async function requestApiChatCompletion(sys, user, cfg, { signal = null, timeoutMs = DEFAULT_API_TIMEOUT_MS, maxTokens = 256 } = {}) {
   const endpoint = String(cfg.endpoint || '').trim().replace(/\/+$/, '');
   const model = String(cfg.model || '').trim();
   if (!endpoint || !model) throw new Error('Set API endpoint and model in Settings');
@@ -220,12 +221,11 @@ async function translateApi(text, cfg, glossaryNote, signal = null, timeoutMs = 
   if (key) headers.Authorization = `Bearer ${key}`;
   else if (preset.needsKey) throw new Error(`Enter an API key for ${preset.label} in Settings`);
 
-  const sys = buildSystemPrompt({ sourceLang: cfg.sourceLang, targetLang: cfg.targetLang, glossaryNote });
   const body = {
     model,
-    messages: [{ role: 'system', content: sys }, { role: 'user', content: text }],
+    messages: [{ role: 'system', content: sys }, { role: 'user', content: user }],
     temperature: 0,
-    max_tokens: estimateMaxTokens(text),
+    max_tokens: maxTokens,
   };
   const mode = cfg.thinkingMode || preset.thinkingMode;
   if (mode === 'deepseek') body.thinking = { type: 'disabled' };
@@ -325,12 +325,22 @@ async function translateApi(text, cfg, glossaryNote, signal = null, timeoutMs = 
     if (!j || typeof j !== 'object') {
       throw new Error('API returned invalid JSON response');
     }
-    return cleanOutput(j?.choices?.[0]?.message?.content || '');
+    return String(j?.choices?.[0]?.message?.content || '');
   } finally {
     clearRequestTimeout();
     activeFetchCtrls.delete(ctrl);
     if (signal) signal.removeEventListener('abort', onExtAbort);
   }
+}
+
+async function translateApi(text, cfg, glossaryNote, signal = null, timeoutMs = DEFAULT_API_TIMEOUT_MS) {
+  const sys = buildSystemPrompt({ sourceLang: cfg.sourceLang, targetLang: cfg.targetLang, glossaryNote });
+  const raw = await requestApiChatCompletion(sys, text, cfg, {
+    signal,
+    timeoutMs,
+    maxTokens: estimateMaxTokens(text),
+  });
+  return cleanOutput(raw);
 }
 
 export async function translateText(text, cfg, glossary = [], { onToken = null, signal = null, timeoutMs } = {}) {
@@ -379,4 +389,119 @@ export async function translateText(text, cfg, glossary = [], { onToken = null, 
       glossaryNote,
     });
   });
+}
+
+// Context-aware batched translation with 0-ms exact glossary fast-path, concurrent API batching,
+// and automatic selective per-block fallback for null/missing/malformed slots (zero index shift).
+export async function translateBatch(blocks, cfg, glossary = [], opts = {}) {
+  const list = Array.isArray(blocks) ? blocks : [];
+  if (!list.length) return [];
+
+  const {
+    signal = null,
+    timeoutMs,
+    pageContext = null,
+    onBlockDone = null,
+    concurrency = 5,
+    maxBlocks = 6,
+    maxChars = 1400,
+  } = opts || {};
+
+  if (signal?.aborted) throw new Error('Cancelled');
+
+  const results = new Array(list.length).fill('');
+  const remaining = [];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    const text = typeof item === 'string' ? item : String(item?.text || '');
+    const exact = lookupGlossaryExact(text, glossary);
+    if (exact !== null) {
+      results[i] = exact;
+      if (onBlockDone) onBlockDone(i, exact);
+    } else {
+      remaining.push({ idx: i, text });
+    }
+  }
+  if (!remaining.length) return results;
+
+  const resolvedTimeoutMs = timeoutMs ?? cfg?.timeoutMs ?? DEFAULT_API_TIMEOUT_MS;
+
+  if (cfg?.provider !== 'api') {
+    for (const entry of remaining) {
+      if (signal?.aborted) throw new Error('Cancelled');
+      const tr = await translateText(entry.text, cfg, glossary, { signal, timeoutMs: resolvedTimeoutMs });
+      results[entry.idx] = tr;
+      if (onBlockDone) onBlockDone(entry.idx, tr);
+    }
+    return results;
+  }
+
+  const batches = packTranslationBatches(remaining, { maxBlocks, maxChars });
+  const poolConc = Math.max(1, Number(concurrency) || 5);
+
+  await runConcurrentPool(batches, poolConc, async (batch, _batchIdx, poolSignal) => {
+    if (poolSignal?.aborted || signal?.aborted) throw new Error('Cancelled');
+
+    if (batch.length === 1) {
+      const entry = batch[0];
+      const tr = await translateText(entry.text, cfg, glossary, {
+        signal: poolSignal,
+        timeoutMs: resolvedTimeoutMs,
+      });
+      results[entry.idx] = tr;
+      if (onBlockDone) onBlockDone(entry.idx, tr);
+      return;
+    }
+
+    const combinedText = batch.map((b) => b.text).join('\n');
+    const glossaryNote = glossaryNoteFor(combinedText, glossary);
+    const { system, user } = buildBatchPrompt(batch, {
+      sourceLang: cfg.sourceLang,
+      targetLang: cfg.targetLang,
+      glossaryNote,
+      pageContext,
+    });
+    const maxTokens = Math.min(
+      4096,
+      batch.reduce((sum, b) => sum + estimateMaxTokens(b.text), 0) + batch.length * 16
+    );
+    const raw = await requestApiChatCompletion(system, user, cfg, {
+      signal: poolSignal,
+      timeoutMs: resolvedTimeoutMs,
+      maxTokens,
+    });
+
+    const parsed = parseBatchOutput(raw, batch.length);
+    const failed = [];
+    if (Array.isArray(parsed) && parsed.length === batch.length) {
+      for (let k = 0; k < batch.length; k++) {
+        const slot = parsed[k];
+        if (slot !== null && slot !== undefined) {
+          results[batch[k].idx] = slot;
+          if (onBlockDone) onBlockDone(batch[k].idx, slot);
+        } else {
+          failed.push(batch[k]);
+        }
+      }
+    } else {
+      failed.push(...batch);
+    }
+
+    if (failed.length > 0) {
+      if (poolSignal?.aborted || signal?.aborted) throw new Error('Cancelled');
+      await runConcurrentPool(failed, poolConc, async (entry, _fi, fbSignal) => {
+        if (fbSignal?.aborted || poolSignal?.aborted || signal?.aborted) throw new Error('Cancelled');
+        const tr = await translateText(entry.text, cfg, glossary, {
+          signal: fbSignal,
+          timeoutMs: resolvedTimeoutMs,
+        });
+        results[entry.idx] = tr;
+        if (onBlockDone) onBlockDone(entry.idx, tr);
+      }, poolSignal);
+      if (poolSignal?.aborted || signal?.aborted) throw new Error('Cancelled');
+    }
+  }, signal);
+
+  if (signal?.aborted) throw new Error('Cancelled');
+  return results;
 }

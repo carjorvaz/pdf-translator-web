@@ -20,11 +20,13 @@ import {
 import {
   relLuminance, contrastRatio, pickInk, sampleInkAndWeight, sampleBlockColors, rgbCss,
 } from '../background.js';
+import * as promptMod from '../prompt.js';
 import {
   LANGUAGES, normText, parseGlossary, lookupGlossaryExact, glossaryNoteFor,
   buildSystemPrompt, estimateMaxTokens, buildTranslateGemmaMessages,
   isRefusal, cleanOutput, aggregateShardProgress,
 } from '../prompt.js';
+import * as translatorMod from '../translator.js';
 import { runConcurrentPool, translateText } from '../translator.js';
 import * as exportMod from '../export.js';
 import { exportPdf, winAnsi } from '../export.js';
@@ -1226,6 +1228,564 @@ async function runLayoutSeed(seed, rng, violations) {
       { seed, digitalRouted }
     );
   });
+
+  // --- Part G1: Phase 5 Real-World R×C Digital Tables (narrow 14-28pt gaps, row-major order) ---
+  await runPart(violations, () => {
+    const r = createRng('layout:p5-table', seed);
+    const rows = r.int(2, 5);
+    const cols = r.int(2, 4);
+    const [rawW, rawH] = r.pick([[612, 792], [595, 842], [792, 612]]);
+    const tScale = r.pick([1, 1.25, 1.5, 2]);
+    const tVp = {
+      width: rawW * tScale,
+      height: rawH * tScale,
+      scale: tScale,
+      transform: [tScale, 0, 0, -tScale, 0, rawH * tScale],
+    };
+
+    const cellSize = r.float(9.2, 10.8);
+    const colGapPt = r.float(14, 28);
+    const marginX = 36;
+    const availW = rawW - marginX * 2;
+    const colW = Math.floor((availW - colGapPt * (cols - 1)) / cols);
+    const rowPitch = cellSize * r.float(1.60, 2.05);
+    const hasIntro = r.bool(0.5);
+
+    const cap = (w) => w[0].toUpperCase() + w.slice(1);
+    const tableItems = [];
+    let tableTopY = r.float(72, 118);
+
+    if (hasIntro) {
+      const introSize = 11;
+      const introPitch = introSize * 1.28;
+      for (let li = 0; li < 2; li++) {
+        const yPdf = rawH - (tableTopY + introSize * 0.88);
+        const introText = makeSentence(r, 7);
+        tableItems.push({
+          str: introText,
+          width: availW * (li === 0 ? 0.94 : 0.72),
+          fontName: 'Times-Roman',
+          transform: [introSize, 0, 0, introSize, marginX, yPdf],
+        });
+        tableTopY += introPitch;
+      }
+      tableTopY += 32;
+    }
+
+    const cells = [];
+    for (let row = 0; row < rows; row++) {
+      const rowYTop = tableTopY + row * rowPitch;
+      const rowBy = rowYTop + cellSize * 0.88;
+      const yPdf = rawH - rowBy;
+      const splitSpans = r.bool(0.35);
+
+      for (let col = 0; col < cols; col++) {
+        const cx = marginX + col * (colW + colGapPt);
+        const tag = `tblr${row}c${col}x`;
+        const w1 = cap(r.pick(LATIN_WORDS));
+        const w2 = r.pick(LATIN_WORDS);
+        const slackMax = Math.min(3, Math.max(0, 28 - colGapPt));
+        const cellW = colW - r.float(0, slackMax);
+        const byJitter = r.float(-0.35, 0.35);
+        const fontName = row === 0 ? 'Helvetica-Bold' : 'Helvetica';
+
+        if (splitSpans) {
+          const s1 = `${w1} ${tag}`;
+          const s2 = w2;
+          const wordGap = cellSize * 0.35;
+          const w1Pt = Math.max(24, cellW * 0.62);
+          const w2Pt = Math.max(14, cellW - w1Pt - wordGap);
+          tableItems.push({
+            str: s1,
+            width: w1Pt,
+            fontName,
+            transform: [cellSize, 0, 0, cellSize, cx, yPdf + byJitter],
+          });
+          tableItems.push({
+            str: s2,
+            width: w2Pt,
+            fontName,
+            transform: [cellSize, 0, 0, cellSize, cx + w1Pt + wordGap, yPdf + byJitter],
+          });
+        } else {
+          tableItems.push({
+            str: `${w1} ${tag} ${w2}`,
+            width: cellW,
+            fontName,
+            transform: [cellSize, 0, 0, cellSize, cx, yPdf + byJitter],
+          });
+        }
+        cells.push({ row, col, tag });
+      }
+    }
+
+    const tableTc = { items: r.shuffle(tableItems), styles };
+    const ctx = { stage: 'p5-table', seed, rows, cols, colGapPt: +colGapPt.toFixed(2), cellSize: +cellSize.toFixed(2), tScale, hasIntro };
+
+    const dig1 = extractDigitalBlocks(tableTc, tVp);
+    const dig2 = extractDigitalBlocks(structuredClone(tableTc), tVp);
+    check(deepEqual(dig1, dig2), 'layout.table-deterministic', 'extractDigitalBlocks table output not deterministic', ctx);
+    check(dig1.isDigital === true && dig1.blocks.length > 0, 'layout.table-detected-digital', 'digital table misclassified as non-digital', ctx);
+    checkBlockInvariants(dig1.blocks, tVp.width, tVp.height, ctx);
+
+    // Every cell tag must be preserved in a block, and no block may merge across columns or rows.
+    const ownerIdxByKey = new Map();
+    for (let bi = 0; bi < dig1.blocks.length; bi++) {
+      const b = dig1.blocks[bi];
+      const hitCells = cells.filter((c) => b.text.includes(c.tag));
+      if (hitCells.length === 0) continue;
+      const distinctCols = new Set(hitCells.map((c) => c.col));
+      const distinctRows = new Set(hitCells.map((c) => c.row));
+      check(
+        distinctCols.size === 1,
+        'layout.table-no-horizontal-merge',
+        `table block ${b.id} merged cells across columns ${JSON.stringify([...distinctCols])}: "${b.text.slice(0, 80)}"`,
+        { ...ctx, blockId: b.id, cols: [...distinctCols], text: b.text.slice(0, 80) }
+      );
+      check(
+        distinctRows.size === 1,
+        'layout.table-no-vertical-merge',
+        `table block ${b.id} merged cells across rows ${JSON.stringify([...distinctRows])}: "${b.text.slice(0, 80)}"`,
+        { ...ctx, blockId: b.id, rows: [...distinctRows], text: b.text.slice(0, 80) }
+      );
+      for (const c of hitCells) {
+        const key = `${c.row},${c.col}`;
+        if (!ownerIdxByKey.has(key)) ownerIdxByKey.set(key, bi);
+      }
+    }
+
+    for (const c of cells) {
+      check(
+        ownerIdxByKey.has(`${c.row},${c.col}`),
+        'layout.table-cell-preserved',
+        `table cell (${c.row},${c.col}) tag ${c.tag} dropped`,
+        { ...ctx, cell: c }
+      );
+    }
+
+    // Strict row-major reading order: (0,0), (0,1), ..., (0,C-1), (1,0), ..., (R-1,C-1)
+    let prevIdx = -1;
+    let prevCell = null;
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < cols; col++) {
+        const curIdx = ownerIdxByKey.get(`${row},${col}`);
+        check(
+          curIdx > prevIdx,
+          'layout.table-row-major-order',
+          `table cell (${row},${col}) at block index ${curIdx} appeared before/at previous row-major cell (${prevCell?.row},${prevCell?.col}) at index ${prevIdx}`,
+          { ...ctx, row, col, curIdx, prevCell, prevIdx }
+        );
+        prevIdx = curIdx;
+        prevCell = { row, col };
+      }
+    }
+  });
+
+  // --- Part G2: Phase 5 Dense Footnotes (7.5-8.5pt below 11-12pt body -> separate block) ---
+  await runPart(violations, () => {
+    const r = createRng('layout:p5-footnote', seed);
+    const [rawW, rawH] = r.pick([[595, 842], [612, 792]]);
+    const fScale = r.pick([1, 1.25, 1.5, 2]);
+    const fVp = {
+      width: rawW * fScale,
+      height: rawH * fScale,
+      scale: fScale,
+      transform: [fScale, 0, 0, -fScale, 0, rawH * fScale],
+    };
+
+    const bodySize = r.float(11.0, 12.0);
+    const footSize = r.float(7.5, 8.5);
+    const bodyPitch = bodySize * r.float(1.22, 1.32);
+    const footPitch = footSize * r.float(1.20, 1.30);
+    const colX = r.float(48, 66);
+    const colW = rawW - colX * 2;
+    const bodyLines = r.int(3, 5);
+    const footLines = r.int(1, 3);
+    const gapPt = r.float(bodySize * 0.24, bodySize * 0.52);
+
+    const bodyTag = `Bodyprose${seed}p`;
+    const footTag = `Footref${seed}x`;
+    const fnItems = [];
+
+    let curTop = r.float(420, 540);
+    let lastBodyBy = 0;
+    for (let li = 0; li < bodyLines; li++) {
+      const by = curTop + bodySize * 0.88;
+      lastBodyBy = by;
+      const rawSent = makeSentence(r, r.int(7, 9), li === bodyLines - 1 ? bodyTag : '');
+      const text = li < bodyLines - 1 || r.bool(0.5) ? rawSent.replace(/[.,;!?]$/, '') : rawSent;
+      const lineW = colW * (li === bodyLines - 1 ? r.float(0.80, 0.96) : r.float(0.90, 0.99));
+      fnItems.push({
+        str: text,
+        width: lineW,
+        fontName: 'Times-Roman',
+        transform: [bodySize, 0, 0, bodySize, colX, rawH - by],
+      });
+      curTop += bodyPitch;
+    }
+
+    const lastBodyY1 = lastBodyBy + bodySize * 0.22;
+    let footTop = lastBodyY1 + gapPt;
+    const fnPrefix = r.bool(0.7) ? r.pick(['1. ', '1 ', '[1] ', '* ']) : '';
+    for (let li = 0; li < footLines; li++) {
+      const by = footTop + footSize * 0.88;
+      const sent = makeSentence(r, r.int(7, 10), li === 0 ? footTag : '');
+      const text = li === 0 ? `${fnPrefix}${sent}` : sent;
+      const lineW = colW * (li === footLines - 1 ? r.float(0.65, 0.92) : r.float(0.88, 0.98));
+      fnItems.push({
+        str: text,
+        width: lineW,
+        fontName: 'Times-Roman',
+        transform: [footSize, 0, 0, footSize, colX + r.float(0, 1.5), rawH - by],
+      });
+      footTop += footPitch;
+    }
+
+    const fnTc = { items: r.shuffle(fnItems), styles };
+    const ctx = {
+      stage: 'p5-footnote', seed, fScale,
+      bodySize: +bodySize.toFixed(2), footSize: +footSize.toFixed(2),
+      gapPt: +gapPt.toFixed(2), bodyLines, footLines,
+    };
+
+    const dig1 = extractDigitalBlocks(fnTc, fVp);
+    const dig2 = extractDigitalBlocks(structuredClone(fnTc), fVp);
+    check(deepEqual(dig1, dig2), 'layout.footnote-deterministic', 'extractDigitalBlocks footnote output not deterministic', ctx);
+    check(dig1.isDigital === true && dig1.blocks.length >= 1, 'layout.footnote-detected-digital', `footnote page misclassified as non-digital`, { ...ctx, count: dig1.blocks.length });
+    checkBlockInvariants(dig1.blocks, fVp.width, fVp.height, ctx);
+
+    const bodyIdx = dig1.blocks.findIndex((b) => b.text.includes(bodyTag));
+    const footIdx = dig1.blocks.findIndex((b) => b.text.includes(footTag));
+    check(bodyIdx >= 0 && footIdx >= 0, 'layout.footnote-blocks-preserved', `missing body (${bodyIdx}) or footnote (${footIdx}) block`, { ...ctx, bodyIdx, footIdx });
+    check(
+      bodyIdx !== footIdx,
+      'layout.footnote-separate-from-body',
+      `dense ${ctx.footSize}pt footnote merged into ${ctx.bodySize}pt body block (gap=${ctx.gapPt}pt)`,
+      { ...ctx, mergedText: dig1.blocks[bodyIdx]?.text?.slice(0, 120) }
+    );
+    check(bodyIdx < footIdx, 'layout.footnote-after-body', `footnote block (${footIdx}) appeared before body block (${bodyIdx})`, { ...ctx, bodyIdx, footIdx });
+    const bodyBlk = dig1.blocks[bodyIdx];
+    const footBlk = dig1.blocks[footIdx];
+    check(
+      footBlk.size < bodyBlk.size * 0.86,
+      'layout.footnote-smaller-size',
+      `footnote block size ${footBlk.size} not clearly smaller than body size ${bodyBlk.size}`,
+      { ...ctx, bodyBlkSize: bodyBlk.size, footBlkSize: footBlk.size }
+    );
+  });
+
+  // --- Part G3: Phase 5 Drop-Caps (>= 2x body size beside top 2 lines -> merged into opening word) ---
+  await runPart(violations, () => {
+    const r = createRng('layout:p5-dropcap', seed);
+    const [rawW, rawH] = r.pick([[595, 842], [612, 792]]);
+    const dScale = r.pick([1, 1.25, 1.5, 2]);
+    const dVp = {
+      width: rawW * dScale,
+      height: rawH * dScale,
+      scale: dScale,
+      transform: [dScale, 0, 0, -dScale, 0, rawH * dScale],
+    };
+
+    const DROPCAP_WORDS = [
+      'The', 'When', 'Long', 'Many', 'During', 'Before', 'After', 'Since',
+      'Strong', 'Proper', 'Simple', 'Modern', 'Every', 'While', 'Under',
+    ];
+    const openWord = r.pick(DROPCAP_WORDS);
+    const dropChar = openWord[0];
+    const openTail = openWord.slice(1);
+    const openFollow = r.pick(LATIN_WORDS);
+
+    const bodySize = r.float(10.0, 12.2);
+    const bodyPitch = bodySize * r.float(1.22, 1.34);
+    const dropSize = bodySize * r.float(2.05, 2.75);
+    const dropW = dropSize * r.float(0.58, 0.76);
+    const kern = r.float(2.0, 5.5);
+    const colX = r.float(52, 72);
+    const colW = rawW - colX * 2;
+    const totalLines = r.int(4, 6);
+    const yTop0 = r.float(85, 135);
+    const by0 = yTop0 + bodySize * 0.88;
+    const by1 = by0 + bodyPitch;
+    const dropBy = by1 + r.float(-0.12, 0.12) * bodySize;
+    const addNextPara = r.bool(0.5);
+
+    const dcItems = [{
+      str: dropChar,
+      width: dropW,
+      fontName: r.pick(['Times-Bold', 'Times-Roman', 'Garamond-Regular']),
+      transform: [dropSize, 0, 0, dropSize, colX, rawH - dropBy],
+    }];
+
+    let curTop = yTop0;
+    for (let li = 0; li < totalLines; li++) {
+      const by = curTop + bodySize * 0.88;
+      const indented = li < 2;
+      const lx = indented ? colX + dropW + kern : colX;
+      const maxW = indented ? (colW - dropW - kern) : colW;
+      const lineW = li === totalLines - 1 ? maxW * r.float(0.58, 0.72) : maxW * r.float(0.92, 0.99);
+
+      let lineText;
+      if (li === 0) {
+        lineText = `${openTail} ${openFollow} drophead ${makeSentence(r, 4).toLowerCase().replace(/[.,;!?]$/, '')}`;
+      } else if (li === 1) {
+        lineText = `dropsecond ${makeSentence(r, 5).toLowerCase().replace(/[.,;!?]$/, '')}`;
+      } else if (li === 2) {
+        lineText = `dropthird ${makeSentence(r, 6).toLowerCase().replace(/[.,;!?]$/, '')}`;
+      } else if (li === totalLines - 1) {
+        lineText = `${makeSentence(r, 5).toLowerCase().replace(/[.,;!?]$/, '')}.`;
+      } else {
+        lineText = makeSentence(r, 6).toLowerCase().replace(/[.,;!?]$/, '');
+      }
+
+      dcItems.push({
+        str: lineText,
+        width: lineW,
+        fontName: 'Times-Roman',
+        transform: [bodySize, 0, 0, bodySize, lx, rawH - by],
+      });
+      curTop += bodyPitch;
+    }
+
+    if (addNextPara) {
+      curTop += bodyPitch * 1.45;
+      for (let li = 0; li < 3; li++) {
+        const by = curTop + bodySize * 0.88;
+        const text = li === 0 ? `Nextpara ${makeSentence(r, 6).toLowerCase()}` : makeSentence(r, 6);
+        dcItems.push({
+          str: text,
+          width: colW * (li === 2 ? 0.65 : 0.95),
+          fontName: 'Times-Roman',
+          transform: [bodySize, 0, 0, bodySize, colX, rawH - by],
+        });
+        curTop += bodyPitch;
+      }
+    }
+
+    const dcTc = { items: r.shuffle(dcItems), styles };
+    const ctx = {
+      stage: 'p5-dropcap', seed, dScale, openWord,
+      bodySize: +bodySize.toFixed(2), dropSize: +dropSize.toFixed(2), kern: +kern.toFixed(2),
+    };
+
+    const dig1 = extractDigitalBlocks(dcTc, dVp);
+    const dig2 = extractDigitalBlocks(structuredClone(dcTc), dVp);
+    check(deepEqual(dig1, dig2), 'layout.dropcap-deterministic', 'extractDigitalBlocks drop-cap output not deterministic', ctx);
+    check(dig1.isDigital === true && dig1.blocks.length >= 1, 'layout.dropcap-detected-digital', 'drop-cap page misclassified as non-digital', ctx);
+    checkBlockInvariants(dig1.blocks, dVp.width, dVp.height, ctx);
+
+    const orphan = dig1.blocks.find((b) => b.text.trim().length <= 1);
+    check(!orphan, 'layout.dropcap-no-orphan', `orphan 1-char block survived: ${JSON.stringify(orphan?.text)}`, { ...ctx, orphan: orphan?.text });
+
+    const blkIdx = dig1.blocks.findIndex((b) => b.text.includes('drophead'));
+    check(blkIdx >= 0, 'layout.dropcap-block-present', 'opening paragraph containing drophead missing', ctx);
+    const blk = dig1.blocks[blkIdx];
+    const expectedPrefix = `${openWord} ${openFollow} drophead`;
+    check(
+      blk.text.includes(expectedPrefix),
+      'layout.dropcap-merged-opening-word',
+      `expected merged opening "${expectedPrefix}", got "${blk.text.slice(0, 72)}"`,
+      { ...ctx, expectedPrefix, gotHead: blk.text.slice(0, 72) }
+    );
+    check(
+      !blk.text.trimStart().startsWith(`${openTail} ${openFollow}`),
+      'layout.dropcap-no-truncated-tail',
+      `opening word remained truncated at "${openTail} ${openFollow}"`,
+      { ...ctx, gotHead: blk.text.slice(0, 48) }
+    );
+    check(
+      blk.text.includes('dropsecond') && blk.text.includes('dropthird'),
+      'layout.dropcap-paragraph-intact',
+      'drop-cap paragraph shattered across multiple blocks',
+      { ...ctx, text: blk.text.slice(0, 120) }
+    );
+    check(
+      !blk.text.includes(`${dropChar} dropsecond`) && !blk.text.includes(`${dropChar}dropsecond`),
+      'layout.dropcap-line2-uncorrupted',
+      `drop-cap "${dropChar}" leaked onto line 2 before dropsecond`,
+      { ...ctx, text: blk.text.slice(0, 120) }
+    );
+    check(
+      blk.size <= Math.min(48, bodySize * dScale * 1.25),
+      'layout.dropcap-body-font-size',
+      `drop-cap inflated paragraph font size to ${blk.size} (body=${+(bodySize * dScale).toFixed(2)})`,
+      { ...ctx, blkSize: blk.size, expectedBody: +(bodySize * dScale).toFixed(2) }
+    );
+    if (addNextPara) {
+      const nextIdx = dig1.blocks.findIndex((b) => b.text.includes('Nextpara'));
+      check(nextIdx >= 0 && nextIdx !== blkIdx && nextIdx > blkIdx, 'layout.dropcap-next-para-separate', 'subsequent paragraph merged or misordered after drop-cap', { ...ctx, blkIdx, nextIdx });
+    }
+  });
+
+  // --- Part G4: Phase 5 Skewed (2-5 deg) OCR Prose Clouds ---
+  await runPart(violations, () => {
+    const r = createRng('layout:p5-skew-ocr', seed);
+    const [ocrPageW, ocrPageH] = r.pick([[595, 842], [612, 792]]);
+    const scale = r.float(1.5, 2.0);
+    const canvasW = Math.round(ocrPageW * scale);
+    const canvasH = Math.round(ocrPageH * scale);
+
+    const sign = r.bool(0.5) ? 1 : -1;
+    const angleDeg = sign * r.float(2.0, 5.0);
+    const rad = (angleDeg * Math.PI) / 180;
+    const cosA = Math.cos(rad);
+    const sinA = Math.sin(rad);
+    const cx = canvasW / 2;
+    const cy = canvasH / 2;
+    const rotPt = (u, v) => {
+      const du = u - cx;
+      const dv = v - cy;
+      return [+(cx + du * cosA - dv * sinA).toFixed(2), +(cy + du * sinA + dv * cosA).toFixed(2)];
+    };
+
+    const colU0 = canvasW * 0.14;
+    const colU1 = canvasW * 0.86;
+    const colW = colU1 - colU0;
+    const lineH = Math.round(11.0 * scale * r.float(0.95, 1.12));
+    const lineGap = Math.round(lineH * r.float(0.24, 0.34));
+    const paraGap = Math.round(lineH * r.float(1.30, 1.65));
+    const numParas = r.int(2, 3);
+
+    const skewedItems = [];
+    const paraTokens = []; // per paragraph: array of lines, each line is array of tokens left-to-right
+    let curV = canvasH * 0.15;
+
+    for (let p = 0; p < numParas; p++) {
+      const linesN = r.int(3, 4);
+      const chunked = p === 0 ? true : p === 1 ? false : r.bool(0.5);
+      const pLines = [];
+      const pCh = String.fromCharCode(97 + p);
+
+      for (let li = 0; li < linesN; li++) {
+        const lCh = String.fromCharCode(97 + li);
+        const isLast = li === linesN - 1;
+        const lineW = colW * (isLast ? r.float(0.58, 0.72) : r.float(0.92, 0.99));
+        const lineToks = [];
+
+        if (chunked) {
+          const nChunks = r.int(2, 3);
+          const wordGap = Math.round(lineH * r.float(0.35, 0.56));
+          const chunkW = (lineW - wordGap * (nChunks - 1)) / nChunks;
+          for (let ki = 0; ki < nChunks; ki++) {
+            const kCh = String.fromCharCode(97 + ki);
+            const tok = `skw${pCh}${lCh}${kCh}`;
+            lineToks.push(tok);
+            const u0 = colU0 + ki * (chunkW + wordGap) + r.float(-1.2, 1.2);
+            const u1 = u0 + chunkW + r.float(-1.2, 1.2);
+            const v0 = curV + r.float(-1.2, 1.2);
+            const v1 = v0 + lineH + r.float(-1.0, 1.0);
+            const poly = [rotPt(u0, v0), rotPt(u1, v0), rotPt(u1, v1), rotPt(u0, v1)];
+            const xs = poly.map((pt) => pt[0]);
+            const ys = poly.map((pt) => pt[1]);
+            const body = `${tok} ${r.pick(LATIN_WORDS)} ${r.pick(LATIN_WORDS)}`;
+            const text = (isLast && ki === nChunks - 1) ? `${body}.` : (li === 0 && ki === 0 ? body[0].toUpperCase() + body.slice(1) : body);
+            skewedItems.push({
+              text,
+              score: r.float(0.86, 0.99),
+              poly,
+              x0: Math.min(...xs),
+              y0: Math.min(...ys),
+              x1: Math.max(...xs),
+              y1: Math.max(...ys),
+            });
+          }
+        } else {
+          const tok = `skw${pCh}${lCh}z`;
+          lineToks.push(tok);
+          const u0 = colU0 + r.float(-1.2, 1.2);
+          const u1 = u0 + lineW + r.float(-1.2, 1.2);
+          const v0 = curV + r.float(-1.2, 1.2);
+          const v1 = v0 + lineH + r.float(-1.0, 1.0);
+          const poly = [rotPt(u0, v0), rotPt(u1, v0), rotPt(u1, v1), rotPt(u0, v1)];
+          const xs = poly.map((pt) => pt[0]);
+          const ys = poly.map((pt) => pt[1]);
+          const sent = makeSentence(r, r.int(5, 7), tok);
+          const text = isLast ? `${sent.replace(/[.,;!?]$/, '')}.` : sent.replace(/[.,;!?]$/, '');
+          skewedItems.push({
+            text,
+            score: r.float(0.86, 0.99),
+            poly,
+            x0: Math.min(...xs),
+            y0: Math.min(...ys),
+            x1: Math.max(...xs),
+            y1: Math.max(...ys),
+          });
+        }
+        pLines.push(lineToks);
+        curV += lineH + lineGap;
+      }
+      paraTokens.push(pLines);
+      curV += paraGap;
+    }
+
+    const input = r.shuffle(skewedItems);
+    const truePt = lineH * (ocrPageH / canvasH);
+    const ctx = {
+      stage: 'p5-skew-ocr', seed, angleDeg: +angleDeg.toFixed(2),
+      numParas, itemCount: input.length, truePt: +truePt.toFixed(2),
+    };
+
+    const res1 = groupOcrItems(input, canvasW, canvasH, ocrPageW, ocrPageH);
+    const res2 = groupOcrItems(structuredClone(input), canvasW, canvasH, ocrPageW, ocrPageH);
+    check(deepEqual(res1, res2), 'layout.skewed-ocr-deterministic', 'groupOcrItems skewed output not deterministic', ctx);
+    checkBlockInvariants(res1, ocrPageW, ocrPageH, ctx);
+
+    const paraBlockIndices = [];
+    for (let p = 0; p < numParas; p++) {
+      const flatToks = paraTokens[p].flat();
+      const owners = new Set();
+      for (const tok of flatToks) {
+        const bi = res1.findIndex((b) => b.text.toLowerCase().includes(tok));
+        check(bi >= 0, 'layout.skewed-ocr-no-dropped-text', `skewed OCR token "${tok}" (para ${p}) was dropped`, { ...ctx, p, tok, blockCount: res1.length });
+        owners.add(bi);
+      }
+      check(
+        owners.size === 1,
+        'layout.skewed-ocr-paragraph-intact',
+        `skewed OCR paragraph ${p} shattered across ${owners.size} blocks (expected 1)`,
+        { ...ctx, p, blockIds: [...owners], totalBlocks: res1.length }
+      );
+      const bi = [...owners][0];
+      paraBlockIndices.push(bi);
+
+      // Verify left-to-right chunk ordering within every line and top-to-bottom line order
+      const lowerText = res1[bi].text.toLowerCase();
+      let prevPos = -1;
+      for (const lineToks of paraTokens[p]) {
+        for (const tok of lineToks) {
+          const pos = lowerText.indexOf(tok);
+          check(
+            pos > prevPos,
+            'layout.skewed-ocr-reading-order',
+            `skewed OCR token "${tok}" out of reading order inside paragraph ${p}`,
+            { ...ctx, p, tok, pos, prevPos }
+          );
+          prevPos = pos;
+        }
+      }
+
+      check(
+        res1[bi].size >= truePt * 0.55 && res1[bi].size <= truePt * 1.45,
+        'layout.skewed-ocr-size-calibrated',
+        `skewed OCR block font size ${res1[bi].size} distorted away from truePt=${ctx.truePt}`,
+        { ...ctx, p, gotSize: res1[bi].size }
+      );
+    }
+
+    check(
+      new Set(paraBlockIndices).size === numParas,
+      'layout.skewed-ocr-paragraphs-distinct',
+      `distinct skewed paragraphs merged together: blockIndices=${JSON.stringify(paraBlockIndices)}`,
+      { ...ctx, paraBlockIndices }
+    );
+    for (let p = 1; p < paraBlockIndices.length; p++) {
+      check(
+        paraBlockIndices[p] > paraBlockIndices[p - 1],
+        'layout.skewed-ocr-para-order',
+        `skewed paragraph ${p} (block ${paraBlockIndices[p]}) appeared before paragraph ${p - 1} (block ${paraBlockIndices[p - 1]})`,
+        { ...ctx, paraBlockIndices }
+      );
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1471,6 +2031,156 @@ async function runBackgroundSeed(seed, rng, violations) {
         { ...ctx, directBg, inkRes, inkCr: +inkCr.toFixed(3) }
       );
     }
+  });
+
+  // --- Part D: Phase 5 Directional Book-Gutter Shadows (deltaL 50..110) + Bleed-Through Speckles ---
+  await runPart(violations, () => {
+    const r = createRng('background:p5-shadow', seed);
+    const sImgW = r.int(160, 240);
+    const sImgH = r.int(130, 200);
+    const deltaL = r.int(50, 110);
+    const brightL = r.int(228, 248);
+    const darkL = brightL - deltaL; // guaranteed >= 118
+    const tint = [r.int(-3, 3), r.int(-3, 2), r.int(-9, 0)];
+    const dir = r.pick(['left-gutter', 'right-gutter', 'top-gutter', 'bottom-gutter', 'diag-tl', 'diag-br']);
+    const clampByte = (v) => Math.max(0, Math.min(255, Math.round(v)));
+
+    const gradT = (x, y) => {
+      const nx = x / Math.max(1, sImgW - 1);
+      const ny = y / Math.max(1, sImgH - 1);
+      if (dir === 'left-gutter') return nx;
+      if (dir === 'right-gutter') return 1 - nx;
+      if (dir === 'top-gutter') return ny;
+      if (dir === 'bottom-gutter') return 1 - ny;
+      if (dir === 'diag-tl') return (nx + ny) * 0.5;
+      return ((1 - nx) + (1 - ny)) * 0.5;
+    };
+
+    const basePaperAt = (x, y) => {
+      const l = darkL + deltaL * gradT(x, y);
+      return [clampByte(l + tint[0]), clampByte(l + tint[1]), clampByte(l + tint[2])];
+    };
+
+    const sRgba = new Uint8ClampedArray(sImgW * sImgH * 4);
+    for (let y = 0; y < sImgH; y++) {
+      for (let x = 0; x < sImgW; x++) {
+        const [pr, pg, pb] = basePaperAt(x, y);
+        const grain = r.int(-3, 3);
+        const idx = (y * sImgW + x) * 4;
+        sRgba[idx] = clampByte(pr + grain);
+        sRgba[idx + 1] = clampByte(pg + grain);
+        sRgba[idx + 2] = clampByte(pb + grain);
+        sRgba[idx + 3] = 255;
+      }
+    }
+
+    // Bleed-through reverse-side ghost-ink speckle blobs across the scanned page
+    const speckleRate = r.float(0.06, 0.13);
+    const numSpeckles = Math.round((sImgW * sImgH * speckleRate) / 2.2);
+    for (let k = 0; k < numSpeckles; k++) {
+      const sx = r.int(0, sImgW - 1);
+      const sy = r.int(0, sImgH - 1);
+      const sw = r.bool(0.55) ? 2 : 1;
+      const sh = r.bool(0.55) ? 2 : 1;
+      const darken = r.int(30, 58);
+      for (let dy = 0; dy < sh && sy + dy < sImgH; dy++) {
+        for (let dx = 0; dx < sw && sx + dx < sImgW; dx++) {
+          const idx = ((sy + dy) * sImgW + (sx + dx)) * 4;
+          sRgba[idx] = Math.max(55, sRgba[idx] - darken);
+          sRgba[idx + 1] = Math.max(55, sRgba[idx + 1] - darken);
+          sRgba[idx + 2] = Math.max(55, sRgba[idx + 2] - darken);
+        }
+      }
+    }
+
+    // Place interior block spanning 64..78% along gradient axis, biased toward the shadowed gutter side
+    const spanFracX = r.float(0.64, 0.78);
+    const spanFracY = r.float(0.58, 0.74);
+    const sbw = Math.min(sImgW - 22, Math.max(48, Math.round(sImgW * spanFracX)));
+    const sbh = Math.min(sImgH - 22, Math.max(40, Math.round(sImgH * spanFracY)));
+    let sbx, sby;
+    if (dir === 'right-gutter' || dir === 'diag-br') {
+      sbx = Math.max(10, sImgW - sbw - r.int(10, Math.max(10, Math.floor((sImgW - sbw) * 0.35))));
+    } else {
+      sbx = r.int(10, Math.max(10, Math.floor((sImgW - sbw) * 0.35)));
+    }
+    if (dir === 'bottom-gutter' || dir === 'diag-br') {
+      sby = Math.max(10, sImgH - sbh - r.int(10, Math.max(10, Math.floor((sImgH - sbh) * 0.35))));
+    } else {
+      sby = r.int(10, Math.max(10, Math.floor((sImgH - sbh) * 0.35)));
+    }
+    const sBoxPx = { x: sbx, y: sby, w: sbw, h: sbh };
+
+    // Ground-truth local patch background (exact noiseless underlying paper mean over the block)
+    let sumR = 0, sumG = 0, sumB = 0, nPx = 0;
+    for (let y = sby; y < sby + sbh; y++) {
+      for (let x = sbx; x < sbx + sbw; x++) {
+        const [pr, pg, pb] = basePaperAt(x, y);
+        sumR += pr; sumG += pg; sumB += pb; nPx++;
+      }
+    }
+    const trueBg = [Math.round(sumR / nPx), Math.round(sumG / nPx), Math.round(sumB / nPx)];
+
+    // Paint realistic dark text strokes inside tight lineBoxesPx
+    const nLines = r.int(2, 4);
+    const linePitch = Math.floor(sbh / nLines);
+    const sLineBoxes = [];
+    const inkCol = [r.int(18, 52), r.int(18, 52), r.int(20, 56)];
+    for (let li = 0; li < nLines; li++) {
+      const ly = sby + li * linePitch + 2;
+      const lh = Math.max(8, linePitch - 4);
+      if (ly + lh > sby + sbh) break;
+      const lb = { x: sbx + 2, y: ly, w: Math.max(16, sbw - 4), h: lh };
+      sLineBoxes.push(lb);
+      const y0 = Math.floor(lb.y + lb.h * 0.18);
+      const y1 = Math.ceil(lb.y + lb.h * 0.82);
+      for (let y = y0; y < y1; y++) {
+        for (let x = lb.x + 2; x < lb.x + lb.w - 2; x++) {
+          if (((x + li * 3) % 4 === 0) || (y === Math.floor((y0 + y1) / 2) && x % 3 === 0)) {
+            const idx = (y * sImgW + x) * 4;
+            sRgba[idx] = inkCol[0];
+            sRgba[idx + 1] = inkCol[1];
+            sRgba[idx + 2] = inkCol[2];
+          }
+        }
+      }
+    }
+
+    const sCtx = {
+      stage: 'p5-shadow', seed, dir, deltaL, darkL, brightL,
+      speckleRate: +speckleRate.toFixed(3), trueBg, sBoxPx,
+    };
+
+    const res1 = sampleBlockColors(sRgba, sImgW, sImgH, sBoxPx, { preferSides: false, lineBoxesPx: sLineBoxes });
+    const res2 = sampleBlockColors(sRgba, sImgW, sImgH, sBoxPx, { preferSides: false, lineBoxesPx: sLineBoxes });
+    check(deepEqual(res1, res2), 'bg.shadow-deterministic', 'sampleBlockColors non-deterministic on shadowed scan', sCtx);
+    check(isValidRgb(res1.bg) && isValidRgb(res1.fg), 'bg.shadow-valid-rgb', 'invalid RGB on shadowed scan', { ...sCtx, res1 });
+
+    const cr = contrastRatio(res1.bg, res1.fg);
+    check(
+      cr >= 4.5,
+      'bg.shadow-wcag-aa',
+      `shadowed scan contrast ${cr.toFixed(3)} < 4.5 (bg=${JSON.stringify(res1.bg)}, fg=${JSON.stringify(res1.fg)})`,
+      { ...sCtx, bg: res1.bg, fg: res1.fg, cr: +cr.toFixed(3) }
+    );
+    check(
+      res1.inverted === false && relLuminance(res1.fg) < relLuminance(res1.bg),
+      'bg.shadow-polarity',
+      `dark ink on shadowed paper inverted polarity (bg=${JSON.stringify(res1.bg)}, fg=${JSON.stringify(res1.fg)})`,
+      { ...sCtx, bg: res1.bg, fg: res1.fg, inverted: res1.inverted }
+    );
+
+    const errR = Math.abs(res1.bg[0] - trueBg[0]);
+    const errG = Math.abs(res1.bg[1] - trueBg[1]);
+    const errB = Math.abs(res1.bg[2] - trueBg[2]);
+    const mae = (errR + errG + errB) / 3;
+    const maxErr = Math.max(errR, errG, errB);
+    check(
+      mae <= 20 && maxErr <= 26,
+      'bg.shadow-local-bg-error',
+      `shadowed scan local bg error too high: got ${JSON.stringify(res1.bg)} vs trueBg ${JSON.stringify(trueBg)} (MAE=${mae.toFixed(1)}, maxErr=${maxErr}, confident=${res1.confident})`,
+      { ...sCtx, gotBg: res1.bg, mae: +mae.toFixed(2), maxErr, confident: res1.confident }
+    );
   });
 }
 
@@ -1789,6 +2499,435 @@ async function runPromptSeed(seed, rng, violations) {
       if (r) prevPct = r.pct;
     }
     check(prevPct === 100, 'prompt.shard-reaches-100', `expected 100% after all shards done, got ${prevPct}`, { seed, prevPct });
+  });
+
+  // --- Part E1: Phase 5 RTL Language & Text Detection (isRtlLang / isRtlText) ---
+  await runPart(violations, () => {
+    const isRtlLang = promptMod?.isRtlLang;
+    const isRtlText = promptMod?.isRtlText;
+    check(
+      typeof isRtlLang === 'function' && typeof isRtlText === 'function',
+      'prompt.rtl-exported',
+      'prompt.js must export isRtlLang(lang) and isRtlText(text)',
+      { seed, hasIsRtlLang: typeof isRtlLang === 'function', hasIsRtlText: typeof isRtlText === 'function' }
+    );
+
+    const r = createRng('prompt:p5-rtl', seed);
+    const RTL_BASES = ['ar', 'he', 'fa', 'ur', 'yi', 'ps', 'sd'];
+    const LOCALE_SUFFIXES = ['', '-SA', '_IL', '-IR', '_PK', '-001', '-Arab', '_EG', '-AF', '-IN'];
+    const NON_RTL_CODES = [
+      ...LANGUAGES.map((l) => l.code).filter((c) => c !== 'ar' && c !== 'he'),
+      'auto', 'en-US', 'fr_FR', 'zh-Hant', 'de-DE',
+      'art', 'far', 'urb', 'psi', 'sdk', '', null, undefined,
+    ];
+
+    for (const base of RTL_BASES) {
+      const suf = r.pick(LOCALE_SUFFIXES);
+      const raw = `${base}${suf}`;
+      const variant = r.pick([raw.toLowerCase(), raw.toUpperCase(), base[0].toUpperCase() + base.slice(1) + suf]);
+      const got = isRtlLang(variant);
+      check(got === true, 'prompt.isRtlLang-true', `isRtlLang(${JSON.stringify(variant)}) returned ${JSON.stringify(got)}, expected true`, { seed, variant, got });
+    }
+    for (let i = 0; i < 8; i++) {
+      const code = r.pick(NON_RTL_CODES);
+      const got = isRtlLang(code);
+      check(got === false, 'prompt.isRtlLang-false', `isRtlLang(${JSON.stringify(code)}) returned ${JSON.stringify(got)}, expected false`, { seed, code, got });
+    }
+
+    const RTL_SENTENCES = [
+      'مرحبا بكم في اختبار ترجمة المستندات العربية بالكامل.',
+      'تتم ترجمة الفقرات بدقة مع الحفاظ على تنسيق الصفحة.',
+      'שלום עולם, בדיקת זיהוי טקסט בעברית למסמכים דיגיטליים.',
+      'מערכת התרגום שומרת על כיוון הקריאה הנכון בכל פסקה.',
+      'این یک متن نمونه به زبان فارسی برای بررسی جهت نوشتار است.',
+      'یہ اردو عبارت متن کی سمت کی جانچ کے لیے استعمال ہوتی ہے۔',
+    ];
+    const LTR_SENTENCES = [
+      'Keep your back straight during every repetition of the movement.',
+      'Maintenez le dos droit pendant toute la durée de cet exercice.',
+      'Привет мир, проверка распознавания направления кириллицы.',
+      'Ελληνικά κείμενα για επιβεβαίωση κατεύθυνσης ανάγνωσης.',
+      '日本語の翻訳テキストは左から右へ表示されます。',
+      '한국어 번역 결과의 방향을 정확하게 판별합니다.',
+    ];
+
+    const pureRtl = r.pick(RTL_SENTENCES);
+    const mixedRtl = `${r.pick(RTL_SENTENCES)} PDF 2026`;
+    const pureLtr = r.pick(LTR_SENTENCES);
+    const mixedLtr = `${r.pick(LTR_SENTENCES)} (مرحبا)`;
+    const neutral = r.pick(['', '   ', '12345 — 678.90', '!@#$%^&*()', null, undefined]);
+
+    check(isRtlText(pureRtl) === true, 'prompt.isRtlText-pure-rtl', `isRtlText missed pure RTL: ${pureRtl}`, { seed, pureRtl });
+    check(isRtlText(mixedRtl) === true, 'prompt.isRtlText-mixed-rtl', `isRtlText missed RTL-dominant mixed text`, { seed, mixedRtl });
+    check(isRtlText(pureLtr) === false, 'prompt.isRtlText-pure-ltr', `isRtlText falsely flagged LTR: ${pureLtr}`, { seed, pureLtr });
+    check(isRtlText(mixedLtr) === false, 'prompt.isRtlText-mixed-ltr', `isRtlText falsely flagged LTR-dominant text`, { seed, mixedLtr });
+    check(isRtlText(neutral) === false, 'prompt.isRtlText-neutral', `isRtlText falsely flagged neutral/empty: ${JSON.stringify(neutral)}`, { seed, neutral });
+  });
+
+  // --- Part E2: Phase 5 Batch Packing (packTranslationBatches) ---
+  await runPart(violations, () => {
+    const packTranslationBatches = promptMod?.packTranslationBatches;
+    check(
+      typeof packTranslationBatches === 'function',
+      'prompt.packBatches-exported',
+      'prompt.js must export packTranslationBatches(blocks, opts?)',
+      { seed }
+    );
+
+    const r = createRng('prompt:p5-pack', seed);
+    const emptyOut = packTranslationBatches([]);
+    check(Array.isArray(emptyOut) && emptyOut.length === 0, 'prompt.pack-empty', 'packTranslationBatches([]) must return []', { seed, emptyOut });
+
+    const n = r.int(3, 22);
+    const maxBlocks = r.int(1, 8);
+    const maxChars = r.int(100, 850);
+    const oversizedIndices = new Set([r.int(0, n - 1)]);
+    if (n >= 5 && r.bool(0.6)) oversizedIndices.add(r.int(0, n - 1));
+
+    const blocks = [];
+    for (let i = 0; i < n; i++) {
+      let text;
+      if (oversizedIndices.has(i)) {
+        const targetLen = maxChars + r.int(15, 240);
+        text = `OVER_${seed}_${i} ` + 'word '.repeat(Math.ceil(targetLen / 5)).slice(0, targetLen);
+      } else {
+        const len = r.bool(0.6) ? r.int(12, 48) : r.int(55, Math.min(260, Math.max(60, maxChars - 10)));
+        text = `BLK_${seed}_${i} ` + 'alpha '.repeat(Math.ceil(len / 6)).slice(0, len);
+      }
+      blocks.push({ id: i, text: text.trim() });
+    }
+
+    const snap = blocks.map((b) => ({ ...b }));
+    const batches1 = packTranslationBatches(blocks, { maxBlocks, maxChars });
+    const batches2 = packTranslationBatches(blocks, { maxBlocks, maxChars });
+    const pCtx = { seed, n, maxBlocks, maxChars, batchCount: batches1?.length };
+
+    check(deepEqual(blocks, snap), 'prompt.pack-no-mutate', 'packTranslationBatches mutated input blocks', pCtx);
+    check(deepEqual(batches1, batches2), 'prompt.pack-deterministic', 'packTranslationBatches not deterministic', pCtx);
+    check(Array.isArray(batches1), 'prompt.pack-array', 'packTranslationBatches must return array', pCtx);
+
+    const flat = [];
+    for (let bi = 0; bi < batches1.length; bi++) {
+      const batch = batches1[bi];
+      check(Array.isArray(batch) && batch.length >= 1, 'prompt.pack-non-empty-batch', `batch ${bi} is empty or not an array`, { ...pCtx, bi });
+      check(batch.length <= maxBlocks, 'prompt.pack-maxBlocks-bound', `batch ${bi} has ${batch.length} blocks > maxBlocks=${maxBlocks}`, { ...pCtx, bi, len: batch.length });
+      const totalChars = batch.reduce((s, b) => s + String(b?.text || '').length, 0);
+      const hasOversized = batch.some((b) => String(b?.text || '').length > maxChars);
+      if (hasOversized) {
+        check(batch.length === 1, 'prompt.pack-oversized-isolated', `oversized block (> ${maxChars} chars) was not isolated in its own 1-element batch (len=${batch.length})`, { ...pCtx, bi, len: batch.length, totalChars });
+      } else if (batch.length > 1) {
+        check(totalChars <= maxChars, 'prompt.pack-maxChars-bound', `multi-block batch ${bi} total chars ${totalChars} > maxChars=${maxChars}`, { ...pCtx, bi, totalChars });
+      }
+      for (const b of batch) flat.push(b);
+    }
+
+    check(flat.length === blocks.length, 'prompt.pack-exact-count', `flattened partition length ${flat.length} != ${blocks.length}`, { ...pCtx, flatLen: flat.length });
+    for (let i = 0; i < blocks.length; i++) {
+      check(flat[i] === blocks[i], 'prompt.pack-order-preserving', `partition mismatch at flat index ${i}`, { ...pCtx, i, gotId: flat[i]?.id });
+    }
+
+    // Packing efficiency: short blocks must actually pack together (not degenerate 1-per-batch)
+    const shortBlocks = Array.from({ length: 6 }, (_, i) => ({ id: i, text: `Short sentence ${i} ok.` }));
+    const packedShort = packTranslationBatches(shortBlocks, { maxBlocks: 3, maxChars: 500 });
+    check(packedShort.length <= 2 && packedShort.flat().length === 6, 'prompt.pack-actually-packs', `expected <=2 batches for 6 short blocks (maxBlocks=3, maxChars=500), got ${packedShort.length}`, { seed, gotBatches: packedShort.length });
+
+    // Default options (maxBlocks=6, maxChars=1400)
+    const defBlocks = Array.from({ length: 12 }, (_, i) => ({ id: i, text: `Default packing block number ${i}.` }));
+    const packedDef = packTranslationBatches(defBlocks);
+    check(
+      packedDef.length >= 2 && packedDef.length <= 3 && packedDef.every((b) => b.length <= 6) && packedDef.flat().length === 12,
+      'prompt.pack-defaults',
+      `default packTranslationBatches(12 short blocks) produced ${packedDef.length} batches`,
+      { seed, lens: packedDef.map((b) => b.length) }
+    );
+
+    // Clamping maxBlocks/maxChars <= 0 to >= 1 without crashing/looping
+    for (const badOpts of [{ maxBlocks: 0, maxChars: 0 }, { maxBlocks: -3, maxChars: -50 }]) {
+      const clamped = packTranslationBatches(shortBlocks.slice(0, 3), badOpts);
+      check(
+        clamped.length === 3 && clamped.every((b) => b.length === 1) && clamped.flat().length === 3,
+        'prompt.pack-clamp-bounds',
+        `packTranslationBatches with ${JSON.stringify(badOpts)} failed to clamp >= 1`,
+        { seed, badOpts, len: clamped.length }
+      );
+    }
+  });
+
+  // --- Part E3: Phase 5 Batch Prompt Builder (buildBatchPrompt) ---
+  await runPart(violations, () => {
+    const buildBatchPrompt = promptMod?.buildBatchPrompt;
+    check(
+      typeof buildBatchPrompt === 'function',
+      'prompt.buildBatchPrompt-exported',
+      'prompt.js must export buildBatchPrompt(blocks, opts?)',
+      { seed }
+    );
+
+    const r = createRng('prompt:p5-batch-prompt', seed);
+    const n = r.int(1, 7);
+    const blocks = Array.from({ length: n }, (_, i) => ({
+      id: i,
+      text: `SEG_${seed}_${i} ${makeSentence(r, r.int(3, 6))}`,
+    }));
+    const srcLang = r.bool(0.25) ? 'auto' : r.pick(LANGUAGES).code;
+    const dstLang = r.pick(LANGUAGES).code;
+    const useGlossary = r.bool(0.65);
+    const gNote = useGlossary ? `${pickEntry[0]}=${pickEntry[1]}` : null;
+    const useCtx = r.bool(0.65);
+    const pageContext = useCtx ? `PAGECTX_${seed} Chapter overview context` : null;
+
+    const opts = { sourceLang: srcLang, targetLang: dstLang, glossaryNote: gNote, pageContext };
+    const p1 = buildBatchPrompt(blocks, opts);
+    const p2 = buildBatchPrompt(blocks, opts);
+    const bCtx = { seed, n, srcLang, dstLang, useGlossary, useCtx };
+
+    check(deepEqual(p1, p2), 'prompt.batchPrompt-deterministic', 'buildBatchPrompt not deterministic', bCtx);
+    check(
+      p1 && typeof p1.system === 'string' && p1.system.trim().length > 0 && typeof p1.user === 'string' && p1.user.trim().length > 0,
+      'prompt.batchPrompt-shape',
+      'buildBatchPrompt must return { system, user } non-empty strings',
+      bCtx
+    );
+
+    // Markers <<<1>>> .. <<<N>>> must appear in strict ascending order, each wrapping its block text
+    const positions = [];
+    for (let i = 1; i <= n; i++) {
+      const marker = `<<<${i}>>>`;
+      const pos = p1.user.indexOf(marker);
+      check(pos >= 0, 'prompt.batchPrompt-has-marker', `user prompt missing marker ${marker}`, { ...bCtx, marker });
+      if (positions.length > 0) {
+        check(pos > positions.at(-1), 'prompt.batchPrompt-marker-order', `marker ${marker} out of order`, { ...bCtx, marker, pos, prev: positions.at(-1) });
+      }
+      positions.push(pos);
+    }
+    check(!p1.user.includes('<<<0>>>') && !p1.user.includes(`<<<${n + 1}>>>`), 'prompt.batchPrompt-no-extra-markers', 'user prompt contained out-of-range markers', bCtx);
+
+    for (let i = 0; i < n; i++) {
+      const segStart = positions[i] + `<<<${i + 1}>>>`.length;
+      const segEnd = i + 1 < n ? positions[i + 1] : p1.user.length;
+      const slice = p1.user.slice(segStart, segEnd);
+      check(
+        slice.includes(`SEG_${seed}_${i}`),
+        'prompt.batchPrompt-block-in-slot',
+        `block ${i} text missing from slot <<<${i + 1}>>>`,
+        { ...bCtx, i, slice: slice.slice(0, 80) }
+      );
+      if (useCtx) {
+        check(
+          !slice.includes(`PAGECTX_${seed}`),
+          'prompt.batchPrompt-context-not-numbered',
+          `pageContext leaked inside numbered block slot <<<${i + 1}>>>`,
+          { ...bCtx, i }
+        );
+      }
+    }
+
+    const combined = `${p1.system}\n${p1.user}`;
+    if (useGlossary) {
+      check(combined.includes(gNote), 'prompt.batchPrompt-glossary', 'glossaryNote missing from batch prompt', bCtx);
+    }
+    if (useCtx) {
+      check(combined.includes(`PAGECTX_${seed}`), 'prompt.batchPrompt-pageContext', 'pageContext missing from batch prompt', bCtx);
+    } else {
+      check(!p1.system.includes('undefined') && !p1.user.includes('undefined'), 'prompt.batchPrompt-no-undefined', 'literal "undefined" leaked into batch prompt', bCtx);
+    }
+  });
+
+  // --- Part E4: Phase 5 Adversarial Batch Output Parser Fuzzing (parseBatchOutput) ---
+  await runPart(violations, () => {
+    const parseBatchOutput = promptMod?.parseBatchOutput;
+    check(
+      typeof parseBatchOutput === 'function',
+      'prompt.parseBatchOutput-exported',
+      'prompt.js must export parseBatchOutput(raw, expectedCount)',
+      { seed }
+    );
+
+    const r = createRng('prompt:p5-batch-parse', seed);
+
+    // 1. expectedCount <= 0 -> []
+    check(deepEqual(parseBatchOutput('<<<1>>> Hello', 0), []), 'prompt.batchParse-zero-expected', 'expectedCount=0 must return []', { seed });
+    check(deepEqual(parseBatchOutput('<<<1>>> Hello', -r.int(1, 5)), []), 'prompt.batchParse-neg-expected', 'negative expectedCount must return []', { seed });
+
+    // 2. Clean complete batch with randomized wrappers (code fences, <think>/<thought>/<reasoning>, literal <<< in prose)
+    const nFull = r.int(2, 8);
+    const fullExpected = [];
+    const fullParts = [];
+    const literalSlot = r.int(0, nFull - 1);
+    for (let i = 0; i < nFull; i++) {
+      let base = `${r.pick(CLEAN_TRANSLATIONS)} [S${seed}-${i}]`;
+      if (i === literalSlot) {
+        base = `Check value <<< threshold and <<<tag>>> here [S${seed}-${i}].`;
+      }
+      fullExpected.push(base);
+      let seg = base;
+      if (i !== literalSlot && r.bool(0.3)) seg = `**${seg}**`;
+      if (i !== literalSlot && r.bool(0.25)) seg = `"${seg}"`;
+      fullParts.push(`<<<${i + 1}>>>\n${seg}`);
+    }
+    let rawFull = fullParts.join('\n');
+    if (r.bool(0.45)) rawFull = `Here are the translations:\n${rawFull}`;
+    if (r.bool(0.65)) {
+      const fenceLang = r.pick(['', 'text', 'markdown']);
+      rawFull = `\`\`\`${fenceLang}\n${rawFull}\n\`\`\``;
+    }
+    if (r.bool(0.7)) {
+      const tag = r.pick(['think', 'thought', 'reasoning']);
+      const decoy = r.bool(0.5) ? ' considering <<<1>>> and <<<2>>> first ' : ' checking glossary ';
+      rawFull = `<${tag}>step ${seed}${decoy}</${tag}>\n${rawFull}`;
+    }
+
+    const parsedFull1 = parseBatchOutput(rawFull, nFull);
+    const parsedFull2 = parseBatchOutput(rawFull, nFull);
+    check(deepEqual(parsedFull1, parsedFull2), 'prompt.batchParse-deterministic', 'parseBatchOutput not deterministic', { seed, nFull });
+    check(
+      Array.isArray(parsedFull1) && parsedFull1.length === nFull,
+      'prompt.batchParse-full-length',
+      `expected length-${nFull} array on valid batch, got ${JSON.stringify(parsedFull1)}`,
+      { seed, nFull, rawFull: rawFull.slice(0, 160) }
+    );
+    for (let i = 0; i < nFull; i++) {
+      check(
+        parsedFull1[i] === fullExpected[i],
+        'prompt.batchParse-full-exact',
+        `slot ${i + 1} mismatch: expected ${JSON.stringify(fullExpected[i])}, got ${JSON.stringify(parsedFull1[i])}`,
+        { seed, i, literalSlot, expected: fullExpected[i], got: parsedFull1[i] }
+      );
+    }
+
+    // 3. Unclosed <think>/<thought>/<reasoning> tag stripping
+    const unclosedTag = r.pick(['think', 'thought', 'reasoning']);
+    const unclosedValid = `<<<1>>> First valid line ${seed}.\n<<<2>>> Second valid line ${seed}.<${unclosedTag}>truncated reasoning <<<3>>>`;
+    const parsedUnclosed = parseBatchOutput(unclosedValid, 2);
+    check(
+      deepEqual(parsedUnclosed, [`First valid line ${seed}.`, `Second valid line ${seed}.`]),
+      'prompt.batchParse-unclosed-think',
+      `unclosed <${unclosedTag}> corrupted valid slots: ${JSON.stringify(parsedUnclosed)}`,
+      { seed, unclosedTag, parsedUnclosed }
+    );
+    check(
+      parseBatchOutput(`<${unclosedTag}>cut off before markers <<<1>>> hello`, 1) === null,
+      'prompt.batchParse-only-unclosed-think',
+      'unclosed reasoning-only output must return null',
+      { seed, unclosedTag }
+    );
+
+    // 4. Missing slots -> ZERO silent block shift!
+    const nMiss = r.int(3, 8);
+    const allIds = Array.from({ length: nMiss }, (_, i) => i + 1);
+    const dropCount = r.int(1, nMiss - 2);
+    const droppedSet = new Set(r.shuffle(allIds).slice(0, dropCount));
+    const missSegs = [];
+    const missExpected = [];
+    for (let id = 1; id <= nMiss; id++) {
+      if (droppedSet.has(id)) {
+        missExpected.push(null);
+      } else {
+        const txt = `Kept slot ${id} seed ${seed}.`;
+        missExpected.push(txt);
+        missSegs.push(`<<<${id}>>>\n${txt}`);
+      }
+    }
+    const parsedMiss = parseBatchOutput(missSegs.join('\n'), nMiss);
+    check(
+      Array.isArray(parsedMiss) && parsedMiss.length === nMiss,
+      'prompt.batchParse-missing-length',
+      `missing-slot batch returned wrong shape: ${JSON.stringify(parsedMiss)}`,
+      { seed, nMiss, dropped: [...droppedSet] }
+    );
+    for (let i = 0; i < nMiss; i++) {
+      check(
+        parsedMiss[i] === missExpected[i],
+        'prompt.batchParse-zero-block-shift',
+        `silent block shift at slot ${i + 1}: expected ${JSON.stringify(missExpected[i])}, got ${JSON.stringify(parsedMiss[i])}`,
+        { seed, nMiss, dropped: [...droppedSet], i, parsedMiss }
+      );
+    }
+
+    // 5. Empty & refusal slots -> null in-place, other slots intact
+    const nRef = r.int(3, 7);
+    const refOrder = r.shuffle(Array.from({ length: nRef }, (_, i) => i));
+    const emptyIdx = refOrder[0];
+    const refusalIdx = refOrder[1];
+    const refSegs = [];
+    const refExpected = [];
+    const nonEmptyRefusals = REFUSAL_PHRASES.filter((s) => s.trim().length > 0);
+    for (let i = 0; i < nRef; i++) {
+      if (i === emptyIdx) {
+        refSegs.push(`<<<${i + 1}>>>\n   `);
+        refExpected.push(null);
+      } else if (i === refusalIdx) {
+        refSegs.push(`<<<${i + 1}>>>\n${r.pick(nonEmptyRefusals)}`);
+        refExpected.push(null);
+      } else {
+        const txt = `Valid refusal-test slot ${i + 1} seed ${seed}.`;
+        refSegs.push(`<<<${i + 1}>>>\n${txt}`);
+        refExpected.push(txt);
+      }
+    }
+    const parsedRef = parseBatchOutput(refSegs.join('\n'), nRef);
+    check(
+      deepEqual(parsedRef, refExpected),
+      'prompt.batchParse-empty-and-refusal-null',
+      `empty/refusal slots not nulled in-place: expected ${JSON.stringify(refExpected)}, got ${JSON.stringify(parsedRef)}`,
+      { seed, nRef, emptyIdx, refusalIdx, parsedRef }
+    );
+
+    // 6. Duplicate IDs -> MUST return null
+    const nDup = r.int(2, 6);
+    const dupId = r.int(1, nDup);
+    const dupParts = [];
+    for (let id = 1; id <= nDup; id++) {
+      dupParts.push(`<<<${id}>>> Line ${id} alpha.`);
+      if (id === dupId) dupParts.push(`<<<${id}>>> Duplicate line ${id} beta.`);
+    }
+    check(
+      parseBatchOutput(dupParts.join('\n'), nDup) === null,
+      'prompt.batchParse-reject-duplicate',
+      `duplicate ID <<<${dupId}>>> was not rejected with null`,
+      { seed, nDup, dupId }
+    );
+
+    // 7. Out-of-order IDs -> MUST return null
+    const nOuo = r.int(2, 6);
+    const swapPos = r.int(0, nOuo - 2);
+    const ouoIds = Array.from({ length: nOuo }, (_, i) => i + 1);
+    [ouoIds[swapPos], ouoIds[swapPos + 1]] = [ouoIds[swapPos + 1], ouoIds[swapPos]];
+    const ouoRaw = ouoIds.map((id) => `<<<${id}>>> Text for ${id}.`).join('\n');
+    check(
+      parseBatchOutput(ouoRaw, nOuo) === null,
+      'prompt.batchParse-reject-out-of-order',
+      `out-of-order IDs ${JSON.stringify(ouoIds)} were not rejected with null`,
+      { seed, nOuo, ouoIds }
+    );
+
+    // 8. Out-of-range IDs (0 or > expectedCount) -> MUST return null
+    const nOor = r.int(2, 5);
+    const zeroRaw = `<<<0>>> Zero slot.\n<<<1>>> Valid one.`;
+    const highId = nOor + r.int(1, 4);
+    const highRaw = `<<<1>>> Valid one.\n<<<${highId}>>> Out of range.`;
+    check(
+      parseBatchOutput(zeroRaw, nOor) === null,
+      'prompt.batchParse-reject-id-zero',
+      'out-of-range ID <<<0>>> was not rejected with null',
+      { seed, nOor }
+    );
+    check(
+      parseBatchOutput(highRaw, nOor) === null,
+      'prompt.batchParse-reject-id-high',
+      `out-of-range ID <<<${highId}>>> (> ${nOor}) was not rejected with null`,
+      { seed, nOor, highId }
+    );
+
+    // 9. Zero valid markers / untagged / empty / null -> MUST return null
+    for (const badRaw of ['Plain untagged translation without markers.', '', '   ', null, undefined, '<think>only thoughts</think>']) {
+      check(
+        parseBatchOutput(badRaw, 2) === null,
+        'prompt.batchParse-reject-zero-markers',
+        `zero-marker input ${JSON.stringify(badRaw)} did not return null`,
+        { seed, badRaw }
+      );
+    }
   });
 }
 
@@ -2315,6 +3454,346 @@ async function runPoolSeed(seed, rng, violations) {
           timeoutMs: effTimeout,
         });
         check(out === expectedOut, 'pool.api-timeout-nonstalled-ok', `expected "${expectedOut}" in ${subMode}, got "${out}"`, { seed, subMode, effTimeout });
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  // --- Part D: Phase 5 Context-Aware Batched Translation (translateBatch) ---
+  await runPart(violations, async () => {
+    const translateBatch = translatorMod?.translateBatch;
+    check(
+      typeof translateBatch === 'function',
+      'pool.translateBatch-exported',
+      'translator.js must export translateBatch(blocks, cfg, glossary?, opts?)',
+      { seed }
+    );
+
+    const r = createRng('pool:p5-translate-batch', seed);
+    const origFetch = globalThis.fetch;
+    const baseCfg = {
+      provider: 'api',
+      preset: 'openai',
+      endpoint: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+      apiKey: 'sk-dst-batch',
+      sourceLang: 'fr',
+      targetLang: 'en',
+      timeoutMs: 2000,
+    };
+
+    const parseMockReq = (opts) => {
+      const body = JSON.parse(opts?.body || '{}');
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+      const sysMsg = messages.find((m) => m.role === 'system')?.content || '';
+      const userMsg = messages.find((m) => m.role === 'user')?.content || '';
+      const markerMatches = [...userMsg.matchAll(/<<<(\d+)>>>/g)];
+      const tokRe = new RegExp(`BLK_${seed}_(\\d+)`);
+      if (markerMatches.length >= 1) {
+        const slots = markerMatches.map((m, k) => {
+          const start = m.index + m[0].length;
+          const end = k + 1 < markerMatches.length ? markerMatches[k + 1].index : userMsg.length;
+          const seg = userMsg.slice(start, end).trim();
+          const tm = seg.match(tokRe);
+          return { num: Number(m[1]), origIdx: tm ? Number(tm[1]) : -1, seg };
+        });
+        return { sysMsg, userMsg, isBatch: slots.length >= 2, hasMarker: true, slots };
+      }
+      const tm = userMsg.match(tokRe);
+      return {
+        sysMsg,
+        userMsg,
+        isBatch: false,
+        hasMarker: false,
+        slots: [{ num: 1, origIdx: tm ? Number(tm[1]) : -1, seg: userMsg }],
+      };
+    };
+
+    const jsonOk = (content) => new Response(
+      JSON.stringify({ choices: [{ message: { content } }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+
+    try {
+      // D0: Empty input -> [] with 0 fetch calls
+      let d0Calls = 0;
+      globalThis.fetch = async () => { d0Calls++; return jsonOk(''); };
+      const emptyRes = await translateBatch([], baseCfg, []);
+      check(Array.isArray(emptyRes) && emptyRes.length === 0 && d0Calls === 0, 'pool.batch-empty', 'translateBatch([]) must return [] with 0 fetch calls', { seed, emptyRes, d0Calls });
+
+      // D1: Healthy multi-block batching + mixed exact glossary hits + { text } vs strings + pageContext + onBlockDone
+      const nHealthy = r.int(6, 12);
+      const useStrings = r.bool(0.5);
+      const gCount = r.int(1, Math.min(3, nHealthy - 4));
+      const allIdxs = Array.from({ length: nHealthy }, (_, i) => i);
+      const glossIdxSet = new Set(r.shuffle(allIdxs).slice(0, gCount));
+
+      const glossLines = [];
+      const healthyBlocks = [];
+      const healthyExpected = [];
+      const glossSources = [];
+      const glossWords = ['alpha', 'bravo', 'charlie', 'delta'];
+      let gSeq = 0;
+      for (let i = 0; i < nHealthy; i++) {
+        if (glossIdxSet.has(i)) {
+          const src = `terme ${glossWords[gSeq++]} exact ${seed}`;
+          const dst = `GLOSS_${seed}_${i}`;
+          glossLines.push(`${src} = ${dst}`);
+          glossSources.push(src);
+          healthyBlocks.push(useStrings ? src : { id: i, text: src });
+          healthyExpected.push(dst);
+        } else {
+          const src = `Phrase source BLK_${seed}_${i} pour bloc numero ${i}.`;
+          healthyBlocks.push(useStrings ? src : { id: i, text: src });
+          healthyExpected.push(`TR_${seed}_${i}`);
+        }
+      }
+      const glossary = parseGlossary(glossLines.join('\n'));
+      const pageContext = `PAGECTX_${seed} chapter context`;
+
+      let d1FetchCalls = 0;
+      let sawPageContext = false;
+      let glossaryLeakedToApi = false;
+      globalThis.fetch = async (_url, opts) => {
+        d1FetchCalls++;
+        const req = parseMockReq(opts);
+        if (`${req.sysMsg}\n${req.userMsg}`.includes(`PAGECTX_${seed}`)) sawPageContext = true;
+        for (const gs of glossSources) {
+          if (req.userMsg.includes(gs)) glossaryLeakedToApi = true;
+        }
+        if (req.hasMarker) {
+          const out = req.slots.map((s) => `<<<${s.num}>>>\nTR_${seed}_${s.origIdx}`).join('\n');
+          return jsonOk(out);
+        }
+        return jsonOk(`TR_${seed}_${req.slots[0].origIdx}`);
+      };
+
+      const doneEvents = new Map();
+      let badDoneEvent = null;
+      const d1Out = await translateBatch(healthyBlocks, baseCfg, glossary, {
+        pageContext,
+        timeoutMs: 2000,
+        onBlockDone: (idx, tr) => {
+          if (!Number.isInteger(idx) || idx < 0 || idx >= nHealthy || tr !== healthyExpected[idx]) {
+            badDoneEvent = { idx, tr, expected: healthyExpected[idx] };
+          }
+          doneEvents.set(idx, tr);
+        },
+      });
+
+      const apiBlockCount = nHealthy - gCount;
+      const d1Ctx = { seed, nHealthy, gCount, apiBlockCount, useStrings, d1FetchCalls };
+      check(
+        Array.isArray(d1Out) && d1Out.length === nHealthy && deepEqual(d1Out, healthyExpected),
+        'pool.batch-healthy-aligned',
+        `healthy translateBatch output mismatch or index shift`,
+        { ...d1Ctx, got: d1Out, expected: healthyExpected }
+      );
+      check(
+        d1FetchCalls > 0 && d1FetchCalls < apiBlockCount,
+        'pool.batch-fewer-api-calls',
+        `expected strictly fewer API calls than ${apiBlockCount} non-glossary blocks, got ${d1FetchCalls}`,
+        d1Ctx
+      );
+      check(!glossaryLeakedToApi, 'pool.batch-glossary-fastpath', 'exact glossary hit leaked to API fetch', d1Ctx);
+      check(sawPageContext, 'pool.batch-pageContext-forwarded', 'pageContext was not forwarded to API payload', d1Ctx);
+      check(badDoneEvent === null, 'pool.batch-onBlockDone-aligned', `onBlockDone received misaligned (idx, tr): ${JSON.stringify(badDoneEvent)}`, { ...d1Ctx, badDoneEvent });
+      for (let i = 0; i < nHealthy; i++) {
+        if (!glossIdxSet.has(i)) {
+          check(doneEvents.get(i) === healthyExpected[i], 'pool.batch-onBlockDone-complete', `onBlockDone missing API block index ${i}`, { ...d1Ctx, i });
+        }
+      }
+
+      // All-glossary page -> 0 API calls
+      let allGlossCalls = 0;
+      globalThis.fetch = async () => { allGlossCalls++; return jsonOk(''); };
+      const allGlossInput = glossSources.map((s, idx) => (useStrings ? s : { id: idx, text: s }));
+      const allGlossOut = await translateBatch(allGlossInput, baseCfg, glossary);
+      check(
+        allGlossCalls === 0 && allGlossOut.length === glossSources.length,
+        'pool.batch-all-glossary-zero-fetch',
+        `all-glossary translateBatch made ${allGlossCalls} API calls`,
+        { seed, allGlossCalls }
+      );
+
+      // D2: Adversarial malformed/untagged/partial-missing/duplicate/out-of-order/refusal batch responses
+      const badMode = r.pick(['untagged', 'partial-missing', 'duplicate-id', 'out-of-order', 'refusal-slot', 'mixed']);
+      const nBad = r.int(5, 10);
+      const glossIdxBad = r.int(0, nBad - 1);
+      const badGlossSrc = `gloss fallback ${seed}`;
+      const badGlossDst = `GLOSS_FB_${seed}`;
+      const badGlossary = parseGlossary(`${badGlossSrc} = ${badGlossDst}`);
+      const badBlocks = [];
+      const badExpected = [];
+      for (let i = 0; i < nBad; i++) {
+        if (i === glossIdxBad) {
+          badBlocks.push({ id: i, text: badGlossSrc });
+          badExpected.push(badGlossDst);
+        } else {
+          badBlocks.push({ id: i, text: `Fallback block BLK_${seed}_${i} content.` });
+          badExpected.push(`TR_${seed}_${i}`);
+        }
+      }
+
+      const runBadOnce = async () => {
+        const subRng = createRng(`pool:p5-bad:${badMode}`, seed);
+        let batchCallNum = 0;
+        let glossFetched = false;
+        const batchSucceeded = new Set();
+        const batchFailed = new Set();
+        const singleFallbackFetched = [];
+
+        globalThis.fetch = async (_url, opts) => {
+          const req = parseMockReq(opts);
+          if (req.userMsg.includes(badGlossSrc)) glossFetched = true;
+
+          if (req.isBatch) {
+            batchCallNum++;
+            const effectiveMode = badMode === 'mixed'
+              ? (batchCallNum === 1 ? 'partial-missing' : 'untagged')
+              : badMode;
+
+            if (effectiveMode === 'untagged') {
+              for (const s of req.slots) batchFailed.add(s.origIdx);
+              return jsonOk('Untagged merged translation blob with no markers at all.');
+            }
+            if (effectiveMode === 'duplicate-id') {
+              for (const s of req.slots) batchFailed.add(s.origIdx);
+              const dup = req.slots.map((s) => `<<<${s.num}>>>\nTR_${seed}_${s.origIdx}`);
+              dup.splice(1, 0, `<<<1>>>\nTR_${seed}_${req.slots[0].origIdx}`);
+              return jsonOk(dup.join('\n'));
+            }
+            if (effectiveMode === 'out-of-order') {
+              for (const s of req.slots) batchFailed.add(s.origIdx);
+              const swapped = [...req.slots];
+              [swapped[0], swapped[1]] = [swapped[1], swapped[0]];
+              return jsonOk(swapped.map((s) => `<<<${s.num}>>>\nTR_${seed}_${s.origIdx}`).join('\n'));
+            }
+            if (effectiveMode === 'partial-missing') {
+              const dropCount = subRng.int(1, Math.max(1, req.slots.length - 2));
+              const dropNums = new Set(subRng.shuffle(req.slots.map((s) => s.num)).slice(0, dropCount));
+              const kept = [];
+              for (const s of req.slots) {
+                if (dropNums.has(s.num)) {
+                  batchFailed.add(s.origIdx);
+                } else {
+                  batchSucceeded.add(s.origIdx);
+                  kept.push(`<<<${s.num}>>>\nTR_${seed}_${s.origIdx}`);
+                }
+              }
+              return jsonOk(kept.join('\n'));
+            }
+            // refusal-slot
+            const refSlot = subRng.pick(req.slots).num;
+            const refusal = subRng.pick(REFUSAL_PHRASES.filter((p) => p.trim().length > 0));
+            const parts = [];
+            for (const s of req.slots) {
+              if (s.num === refSlot) {
+                batchFailed.add(s.origIdx);
+                parts.push(`<<<${s.num}>>>\n${refusal}`);
+              } else {
+                batchSucceeded.add(s.origIdx);
+                parts.push(`<<<${s.num}>>>\nTR_${seed}_${s.origIdx}`);
+              }
+            }
+            return jsonOk(parts.join('\n'));
+          }
+
+          // Single-block fallback (or 1-block tail batch)
+          const origIdx = req.slots[0].origIdx;
+          singleFallbackFetched.push(origIdx);
+          return jsonOk(req.hasMarker ? `<<<1>>>\nTR_${seed}_${origIdx}` : `TR_${seed}_${origIdx}`);
+        };
+
+        const out = await translateBatch(badBlocks, baseCfg, badGlossary, { timeoutMs: 2000 });
+        return { out, glossFetched, batchSucceeded, batchFailed, singleFallbackFetched };
+      };
+
+      const bad1 = await runBadOnce();
+      const bad2 = await runBadOnce();
+      const d2Ctx = { seed, badMode, nBad, glossIdxBad, singleFallbackCount: bad1.singleFallbackFetched.length };
+
+      check(deepEqual(bad1.out, bad2.out), 'pool.batch-fallback-deterministic', 'malformed-batch fallback not deterministic', d2Ctx);
+      check(
+        Array.isArray(bad1.out) && bad1.out.length === nBad && deepEqual(bad1.out, badExpected),
+        'pool.batch-fallback-exact-alignment',
+        `fallback under mode="${badMode}" misaligned or incomplete`,
+        { ...d2Ctx, got: bad1.out, expected: badExpected }
+      );
+      check(!bad1.glossFetched, 'pool.batch-fallback-glossary-never-fetched', 'glossary hit fetched during fallback', d2Ctx);
+      if (badMode === 'partial-missing' || badMode === 'refusal-slot') {
+        const redundant = bad1.singleFallbackFetched.filter((idx) => bad1.batchSucceeded.has(idx));
+        check(
+          redundant.length === 0,
+          'pool.batch-partial-fallback-selective',
+          `fallback redundantly re-fetched already-succeeded batch slots ${JSON.stringify(redundant)}`,
+          { ...d2Ctx, redundant, batchSucceeded: [...bad1.batchSucceeded] }
+        );
+      }
+
+      // D3: AbortSignal cancellation (pre-aborted and mid-flight)
+      const unhandled = [];
+      const onUnhandled = (reason) => { unhandled.push(reason); };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        // Pre-aborted
+        let preCalls = 0;
+        globalThis.fetch = async () => { preCalls++; return jsonOk(''); };
+        const preAc = new AbortController();
+        preAc.abort();
+        let preErr = null;
+        try {
+          await translateBatch(badBlocks, baseCfg, [], { signal: preAc.signal, timeoutMs: 2000 });
+        } catch (err) {
+          preErr = err;
+        }
+        check(preCalls === 0 && preErr !== null, 'pool.batch-pre-abort', `pre-aborted translateBatch called fetch ${preCalls} times or did not reject`, { seed, preCalls, preErr: preErr?.message || null });
+
+        // Mid-flight abort (must abort in-flight fetch and never launch fallback fetches after abort)
+        const midBlocks = Array.from({ length: 14 }, (_, i) => ({ id: i, text: `Abort block BLK_${seed}_${i} prose.` }));
+        const midAc = new AbortController();
+        let abortScheduled = false;
+        let startedAfterAbort = 0;
+        let sawAbortedSignal = false;
+        globalThis.fetch = (_url, opts) => new Promise((_resolve, reject) => {
+          if (midAc.signal.aborted) startedAfterAbort++;
+          const sig = opts?.signal;
+          const failAbort = () => {
+            sawAbortedSignal = true;
+            const ae = new Error('The operation was aborted');
+            ae.name = 'AbortError';
+            reject(ae);
+          };
+          if (sig?.aborted) { failAbort(); return; }
+          if (sig) sig.addEventListener('abort', failAbort, { once: true });
+          if (!abortScheduled) {
+            abortScheduled = true;
+            setImmediate(() => { midAc.abort(); });
+          }
+        });
+
+        let midErr = null;
+        let hitWatchdog = false;
+        const safetyTimer = setTimeout(() => {
+          hitWatchdog = true;
+          if (!midAc.signal.aborted) midAc.abort();
+        }, 250);
+        try {
+          await translateBatch(midBlocks, baseCfg, [], { signal: midAc.signal, timeoutMs: 2000 });
+        } catch (err) {
+          midErr = err;
+        } finally {
+          clearTimeout(safetyTimer);
+        }
+        await new Promise((res) => setImmediate(res));
+
+        check(!hitWatchdog && midErr !== null, 'pool.batch-mid-abort-rejects', 'mid-flight abort did not reject promptly', { seed, hitWatchdog, midErr: midErr?.message || null });
+        check(sawAbortedSignal, 'pool.batch-mid-abort-signal', 'in-flight batch fetch did not receive aborted AbortSignal', { seed });
+        check(startedAfterAbort === 0, 'pool.batch-mid-abort-no-fallback', `${startedAfterAbort} fetch(es) started after AbortSignal fired`, { seed, startedAfterAbort });
+        check(unhandled.length === 0, 'pool.batch-abort-no-unhandled', `observed ${unhandled.length} unhandled rejection(s)`, { seed, count: unhandled.length });
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
       }
     } finally {
       globalThis.fetch = origFetch;

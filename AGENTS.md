@@ -18,17 +18,17 @@ Keep **Pure Core** modules strictly free of top-level DOM/browser/network global
 ### Pure Core (Node-importable)
 | File | Responsibility |
 |---|---|
-| `layout.js` | Native-PDF-point extraction (`extractDigitalBlocks` incl. sparse digital vs scan heuristic, `detectFullPageImage`, `groupOcrItems`), reading order, dehyphenation (`dehyphenate`), noise/rotation filtering (`isNoiseText`), typography calibration (`measureTypography`, `harmonizeTiers`, `computeSafeSlack`, `coordinateTierSizes`, `harmonizeBlockWeights`). |
-| `background.js` | Perimeter-ring median/inlier background sampling (`sampleBlockColors`), split-banner & interior-bg recovery, ink/weight estimation (`sampleInkAndWeight`), WCAG contrast (`relLuminance`, `contrastRatio`, `pickInk`, `rgbCss`). |
-| `prompt.js` | Language catalog (`LANGUAGES`, `isNonLatinLang`), `API_PRESETS`, NFD glossary (`parseGlossary`, `lookupGlossaryExact`, `glossaryNoteFor`), prompts (`buildSystemPrompt`, `buildTranslateGemmaMessages`), sanitizer (`cleanOutput`, `isRefusal`), `estimateMaxTokens`, `aggregateShardProgress`. |
+| `layout.js` | Native-PDF-point extraction (`extractDigitalBlocks` incl. sparse digital vs scan heuristic, `detectFullPageImage`, `groupOcrItems`), tabular grid cell separation/row-major order, footnote/size-drop separation, drop-cap merging, ±2°–5° skewed OCR clustering, reading order, dehyphenation (`dehyphenate`), noise/rotation filtering (`isNoiseText`), typography calibration (`measureTypography`, `harmonizeTiers`, `computeSafeSlack`, `coordinateTierSizes`, `harmonizeBlockWeights`). |
+| `background.js` | Perimeter-ring median/inlier background sampling (`sampleBlockColors`), planar book-gutter shadow gradient & bleed-through recovery (preserving photo-gradient fallback), split-banner & interior-bg recovery, ink/weight estimation (`sampleInkAndWeight`), WCAG contrast (`relLuminance`, `contrastRatio`, `pickInk`, `rgbCss`). |
+| `prompt.js` | Language catalog (`LANGUAGES`, `isNonLatinLang`, `isRtlLang`, `isRtlText`), `API_PRESETS`, NFD glossary (`parseGlossary`, `lookupGlossaryExact`, `glossaryNoteFor`), prompts (`buildSystemPrompt`, `buildTranslateGemmaMessages`), batch protocol (`packTranslationBatches`, `buildBatchPrompt`, zero-shift `parseBatchOutput`), sanitizer (`cleanOutput`, `isRefusal`), `estimateMaxTokens`, `aggregateShardProgress`. |
 | `state.js` | Content-addressed sync FIPS 180-4 SHA-256 `computeDocId`, bounded LRU page cache (`createPageCache`), pure immutable reader state machine (`createReaderState`, `transition`), and guards (`canLoadDoc`, `canStartBatch`, `canStartExport`, `isNavCurrent`). |
 | `export.js` | Non-destructive `pdf-lib` vector in-place & spread export (`exportPdf`), WinAnsi sanitization (`winAnsi`), Unicode plate detection (`needsUnicodePlate`) & optional `renderUnicodeBlock` PNG XObject embedding, JPEG catch fallback. (`downloadBytes` is the sole DOM helper.) |
-| `translator.js` | Pure bounded fail-fast `AbortSignal` worker pool (`runConcurrentPool`), `providerCacheId`, and browser `fetch` (OpenAI-compatible with `timeoutMs`) & Web Worker (`local` WebGPU) translation client. |
+| `translator.js` | Pure bounded fail-fast `AbortSignal` worker pool (`runConcurrentPool`), concurrent `translateBatch` with 0-ms glossary fast-path and selective per-block fallback, `providerCacheId`, and browser `fetch` (OpenAI-compatible with `timeoutMs`) & Web Worker (`local` WebGPU) translation client. |
 
 ### Browser / DOM / Worker Shell
 | File | Responsibility |
 |---|---|
-| `index.html`, `style.css`, `app.js` | Reader chrome, `state.js`-driven lifecycle, bounded LRU `pageState` with active-page pinning, canvas & `pdfPage.cleanup()` release, `window.__pdfTranslatorDiag`, DOM overlay fitting (`fitText`, `upsertBlockEl`, `harmonizeOverlayTiers`), 2× Unicode canvas plates (`renderUnicodeBlockCanvas`), popover, batch, prioritized prefetch, outline, shortcuts. |
+| `index.html`, `style.css`, `app.js` | Reader chrome, `state.js`-driven lifecycle, bounded LRU `pageState` with active-page pinning, canvas & `pdfPage.cleanup()` release, `window.__pdfTranslatorDiag`, DOM overlay fitting (`fitText`, `upsertBlockEl`, `harmonizeOverlayTiers`), RTL DOM/popover/canvas layout (`dir="rtl"`), batched API page translation with `pageContext`, 2× Unicode canvas plates (`renderUnicodeBlockCanvas`), popover, batch, prioritized prefetch, outline, shortcuts. |
 | `cache.js` | Self-healing IndexedDB (`pdf-translator-v2`: `translations`, `pages`, `docs`) and SHA-256 `hashKey`. |
 | `ocr.js` | Node-importable prioritized/cancellable serial queue (`createOcrQueue`) and lazy PP-OCRv6 wrapper (`ocrCanvas`, CDN ESM). |
 | `workers/translate.worker.js` | Serialized WebGPU `TranslateGemma-4B` (`q4`) inference worker with `TextStreamer` (CDN ESM). |
@@ -39,7 +39,7 @@ Keep **Pure Core** modules strictly free of top-level DOM/browser/network global
 | `vendor/` | `pdf.js`, `pdf.worker.js` (`pdfjs-dist@6.5.438`), `pdf-lib.esm.min.js` (`pdf-lib@1.17.1`). |
 | `_headers`, `wrangler.toml`, `.assetsignore` | Production CSP/caching headers, Cloudflare assets config, deploy exclusions. |
 | `test/core.test.mjs`, `test/dst.test.mjs` | Fast pure-core unit tests and bounded DST (`node:test`). |
-| `test/e2e.mjs` | 7-subtest headless Chromium/Brave E2E invariants under exact `_headers` CSP. |
+| `test/e2e.mjs` | 10-subtest headless Chromium/Brave E2E invariants under exact `_headers` CSP. |
 | `eval/scoreboard.mjs`, `eval/corpus.mjs` | Deterministic 0–1000 Swarm Reward Scoreboard (incl. `hygiene.deploy-manifest-audit`) and synthetic evaluation corpus/helpers. |
 | `eval/dst.mjs` | Seeded Deterministic Simulation Testing across 7 suites (`layout`, `background`, `prompt`, `pool`, `export`, `ocr`, `state`). |
 
@@ -79,11 +79,11 @@ node eval/dst.mjs --seeds 200 --json
 ## 5. Current Gate & Next Frontier Targets
 
 **Verified Baseline Gate (must never regress):**
-- `node eval/scoreboard.mjs`: **1000 / 1000** (0 variance; `layout` 230/230, `color` 110/110, `prompt` 110/110, `concurrency` 150/150, `export` 180/180, `state` 125/125, `hygiene` 95/95 incl. on-disk `.assetsignore` `hygiene.deploy-manifest-audit`).
+- `node eval/scoreboard.mjs`: **1000 / 1000** (0 variance; `layout` 240/240, `color` 120/120, `prompt` 125/125, `concurrency` 160/160, `export` 155/155, `state` 115/115, `hygiene` 85/85 incl. on-disk `.assetsignore` `hygiene.deploy-manifest-audit`).
 - `node eval/dst.mjs --seeds 200`: **1400 / 1400** passed (`layout`, `background`, `prompt`, `pool`, `export`, `ocr`, `state` each 200/200).
-- `node --test test/core.test.mjs test/dst.test.mjs`: **24 / 24** pass.
-- `node test/e2e.mjs`: **7 / 7** subtests pass in headless Brave under production `_headers` CSP (core reader/OCR, DOM zero-overlap/overflow/WCAG visual invariants, JP/AR/RU PNG plate PDF export, rename-invariant `computeDocId` cache reuse, sparse digital chapter page, full-page scan-with-stamp OCR routing, 30-page bounded-memory batch).
+- `node --test test/core.test.mjs test/dst.test.mjs`: **25 / 25** pass.
+- `node test/e2e.mjs`: **10 / 10** subtests pass in headless Brave under production `_headers` CSP (core reader/OCR, DOM zero-overlap/overflow/WCAG visual invariants, JP/AR/RU PNG plate PDF export, rename-invariant `computeDocId` cache reuse, sparse digital chapter page, full-page scan-with-stamp OCR routing, 30-page bounded-memory batch, real-world ugly PDF archetypes, Arabic RTL DOM layout & export, context-aware batched API translation + malformed-batch fallback).
 
 **Next Frontier Targets (add new scoreboard/DST/E2E invariants first before editing):**
-- **Optional subsetted Unicode vector fonts for non-Latin PDF export (`export.js:255-294`, `app.js:1195-1292`)**: Non-Latin blocks currently export cleanly as 2× offscreen canvas PNG Image XObjects; adding optional client-side subsetted TrueType embedding (within zero-build and strict `_headers` CSP limits) would make CJK/Arabic/Cyrillic/Greek PDFs selectable and resolution-independent.
-- **Real-world multi-book visual & OCR corpus benchmarking (`eval/corpus.mjs:1-638`, `test/e2e.mjs:752-870`)**: Add public-domain multi-column books, skewed/noisy scans, tables, and dense footnotes as deterministic eval/E2E fixtures to stress reading order, split-banner recovery, and DOM overlay density beyond synthetic single-page layouts.
+- **Optional subsetted Unicode vector fonts for non-Latin PDF export (`export.js:255-294`, `app.js:1283-1380`)**: Non-Latin/RTL blocks currently export cleanly as 2× offscreen canvas PNG Image XObjects; adding optional client-side subsetted TrueType embedding (within zero-build and strict `_headers` CSP limits) would make CJK/Arabic/Cyrillic/Greek PDFs selectable and resolution-independent.
+- **Public-domain multi-book visual & OCR corpus benchmarking (`eval/corpus.mjs:1-922`, `test/e2e.mjs:1304-1579`)**: Expand beyond synthetic real-world archetypes to multi-page public-domain books and scans with mixed multi-column/table spreads, vertical CJK/marginalia, and dense equations to stress layout fidelity and DOM overlay density at book scale.

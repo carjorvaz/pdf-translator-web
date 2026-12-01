@@ -22,23 +22,27 @@ const {
 import {
   sampleBlockColors, sampleInkAndWeight, contrastRatio,
 } from '../background.js';
-import {
+import * as promptMod from '../prompt.js';
+const {
   LOCAL_MODEL, isNonLatinLang, langInfo, parseGlossary, lookupGlossaryExact,
   glossaryNoteFor, buildSystemPrompt, estimateMaxTokens, buildTranslateGemmaMessages,
   isRefusal, cleanOutput, aggregateShardProgress,
-} from '../prompt.js';
-import {
+} = promptMod;
+import * as translatorMod from '../translator.js';
+const {
   runConcurrentPool, translateText, cancelActive, providerCacheId,
-} from '../translator.js';
+} = translatorMod;
 import * as exportMod from '../export.js';
 const { exportPdf, winAnsi } = exportMod;
 
 import {
   VirtualClock, topLeftViewport, rotated90Viewport,
   makeSolidRgba, paintRect, paintStripes, paintBorder,
-  paintVerticalGradient, paintScanNoise, paintCheckerboard, channelMaxDiff,
+  paintVerticalGradient, paintHorizontalGradient, paintBleedThroughNoise,
+  paintScanNoise, paintCheckerboard, channelMaxDiff, rgbMae, sampleTrueLocalBg,
   MINIMAL_1X1_JPEG, makeSolidPng, buildVariedGeometryPdf, buildDenseMultiPagePdf, extractPdfPageOps,
   DEFAULT_PDF_OPS, buildOpList, makeFullPageImageOpLists,
+  makeTable3x4Fixture, makeDenseFootnoteFixture, makeDropCapFixture, makeSkewedOcrScanFixture,
 } from './corpus.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -100,7 +104,7 @@ function boxOverlapArea(a, b) {
 }
 
 // ============================================================================
-// Category 1: Layout & Typography Fidelity (230 pts)
+// Category 1: Layout & Typography Fidelity (240 pts)
 // ============================================================================
 
 async function evalLayout() {
@@ -168,9 +172,9 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.2 Asymmetric columns, mid-page spanning heading, and narrow-gutter 2-col (18 pts)
-  cases.push(await runCase('layout.digital-asymmetric-and-midspan', 'Asymmetric columns, mid-page section break & narrow gutter', 18, [
-    ['asymmetric 65/35 layout keeps wide main column before narrow sidebar', 7, () => {
+  // 1.2 Asymmetric columns, mid-page spanning heading, and narrow-gutter 2-col (16 pts)
+  cases.push(await runCase('layout.digital-asymmetric-and-midspan', 'Asymmetric columns, mid-page section break & narrow gutter', 16, [
+    ['asymmetric 65/35 layout keeps wide main column before narrow sidebar', 6, () => {
       const vp = topLeftViewport(612, 792);
       // Wide main column x=48..388 (crosses pageW/2=306!), narrow right sidebar x=424..564
       const tc = {
@@ -197,7 +201,7 @@ async function evalLayout() {
       const ok = noMerge && iM1 >= 0 && iM1 < iM2 && iM2 < iS1 && iS1 < iS2;
       return { pass: ok, detail: ok ? '' : `order M1=${iM1} M2=${iM2} S1=${iS1} S2=${iS2} noMerge=${noMerge}` };
     }],
-    ['mid-page spanning heading stays between upper and lower 2-column sections', 7, () => {
+    ['mid-page spanning heading stays between upper and lower 2-column sections', 6, () => {
       const vp = topLeftViewport(612, 792);
       const tc = {
         items: [
@@ -246,9 +250,9 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.3 Scan detection, upside-down 180-deg stamp filtering, and rotated-page upright extraction (18 pts)
-  cases.push(await runCase('layout.digital-rotated-and-scan-detection', 'Scan detection, 180-deg artifact filtering & rotated viewport', 18, [
-    ['URL footer + page number + symbol junk triggers scan OCR fallback (isDigital=false)', 7, () => {
+  // 1.3 Scan detection, upside-down 180-deg stamp filtering, and rotated-page upright extraction (16 pts)
+  cases.push(await runCase('layout.digital-rotated-and-scan-detection', 'Scan detection, 180-deg artifact filtering & rotated viewport', 16, [
+    ['URL footer + page number + symbol junk triggers scan OCR fallback (isDigital=false)', 6, () => {
       const vp = topLeftViewport(595, 842);
       const res = extractDigitalBlocks({
         items: [
@@ -260,7 +264,7 @@ async function evalLayout() {
       }, vp);
       return { pass: res.isDigital === false && res.blocks.length === 0, detail: `isDigital=${res.isDigital} blocks=${res.blocks.length}` };
     }],
-    ['filters 180-deg upside-down stamp alongside 90-deg and 45-deg artifacts', 7, () => {
+    ['filters 180-deg upside-down stamp alongside 90-deg and 45-deg artifacts', 6, () => {
       const vp = topLeftViewport(612, 792);
       const res = extractDigitalBlocks({
         items: [
@@ -328,9 +332,9 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.5 Noise filtering precision & recall (16 pts)
-  cases.push(await runCase('layout.noise-filtering', 'Pre-LLM noise & URL/page-number discrimination', 16, [
-    ['flags low OCR confidence, ASCII soup, pure digits, page fractions, URLs, and single letters', 8, () => {
+  // 1.5 Noise filtering precision & recall (14 pts)
+  cases.push(await runCase('layout.noise-filtering', 'Pre-LLM noise & URL/page-number discrimination', 14, [
+    ['flags low OCR confidence, ASCII soup, pure digits, page fractions, URLs, and single letters', 7, () => {
       const mustReject = [
         ['Bonjour le monde', 0.55],
         ['=[8 |(', 0.99],
@@ -344,7 +348,7 @@ async function evalLayout() {
       const bad = mustReject.filter(([t, s]) => isNoiseText(t, s) !== true);
       return { pass: bad.length === 0, detail: bad.length ? `missed noise: ${bad.map(([t]) => t).join(', ')}` : '' };
     }],
-    ['preserves real prose, figure refs, unit labels, Roman chapters, and CJK headings', 8, () => {
+    ['preserves real prose, figure refs, unit labels, Roman chapters, and CJK headings', 7, () => {
       const mustKeep = [
         ['Bonjour le monde', 0.95],
         ['Figure 3', 0.96],
@@ -414,9 +418,9 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.7 Non-overlapping overlay geometry & computeSafeSlack collision safety (20 pts)
-  cases.push(await runCase('layout.non-overlapping-geometry', 'Non-overlapping block boxes & safe vertical slack', 20, [
-    ['tightly spaced sibling labels & paragraphs do not overlap after padding', 8, () => {
+  // 1.7 Non-overlapping overlay geometry & computeSafeSlack collision safety (18 pts)
+  cases.push(await runCase('layout.non-overlapping-geometry', 'Non-overlapping block boxes & safe vertical slack', 18, [
+    ['tightly spaced sibling labels & paragraphs do not overlap after padding', 6, () => {
       // Two dark-bar labels only 4pt apart horizontally + two paragraphs separated tightly vertically
       const raw = [
         { text: 'LEFT BAR', score: 0.99, x0: 100, y0: 200, x1: 240, y1: 224 },
@@ -470,25 +474,25 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.8 Typography calibration & PDF font style hints (20 pts)
-  cases.push(await runCase('layout.typography-calibration', 'Optical font calibration, pitch capping & font hints', 20, [
-    ['calibrates multi-line OCR pitch & optical fontSize accurately', 5, () => {
+  // 1.8 Typography calibration & PDF font style hints (16 pts)
+  cases.push(await runCase('layout.typography-calibration', 'Optical font calibration, pitch capping & font hints', 16, [
+    ['calibrates multi-line OCR pitch & optical fontSize accurately', 4, () => {
       const t = measureTypography([{ y0: 100, y1: 118, h: 18 }, { y0: 121, y1: 139, h: 18 }, { y0: 142, y1: 160, h: 18 }], 'ocr');
       const ok = t.hasPitch && t.pitch === 21 && t.fontSize >= 17 && t.fontSize <= 19.2 && t.lineHeight >= 1.12 && t.lineHeight <= 1.38;
       return { pass: ok, detail: ok ? '' : JSON.stringify(t) };
     }],
-    ['caps double-spaced OCR pitch so fontSize never inflates above line height', 5, () => {
+    ['caps double-spaced OCR pitch so fontSize never inflates above line height', 4, () => {
       const t = measureTypography([{ y0: 100, y1: 114, h: 14 }, { y0: 134, y1: 148, h: 14 }], 'ocr');
       const ok = t.fontSize <= 14.5 && t.fontSize >= 10;
       return { pass: ok, detail: ok ? '' : JSON.stringify(t) };
     }],
-    ['preserves native PDF fontSize and conservative single-line OCR scale', 5, () => {
+    ['preserves native PDF fontSize and conservative single-line OCR scale', 4, () => {
       const pdfT = measureTypography([{ y0: 10, y1: 22, h: 12 }, { y0: 25, y1: 37, h: 12 }], 'pdf');
       const oneOcr = measureTypography([{ y0: 10, y1: 25, h: 15 }], 'ocr');
       const ok = pdfT.fontSize === 12 && !oneOcr.hasPitch && oneOcr.fontSize >= 12 && oneOcr.fontSize <= 13.5;
       return { pass: ok, detail: ok ? '' : `pdf=${pdfT.fontSize} oneOcr=${oneOcr.fontSize}` };
     }],
-    ['recovers serif/sans/mono family and bold/italic hints from PDF font names', 5, () => {
+    ['recovers serif/sans/mono family and bold/italic hints from PDF font names', 4, () => {
       const vp = topLeftViewport(612, 792);
       const dig = extractDigitalBlocks({
         styles: { f1: { fontFamily: 'sans-serif' }, f2: { fontFamily: 'monospace' }, f3: { fontFamily: 'serif' } },
@@ -508,9 +512,9 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.9 Tier harmonization, anti-chaining drift, and relative boldness (20 pts)
-  cases.push(await runCase('layout.tier-harmonization', 'Typographic tier harmonization & weight consistency', 20, [
-    ['unifies jittered OCR siblings (including 1-line body) while separating headings', 8, () => {
+  // 1.9 Tier harmonization, anti-chaining drift, and relative boldness (18 pts)
+  cases.push(await runCase('layout.tier-harmonization', 'Typographic tier harmonization & weight consistency', 18, [
+    ['unifies jittered OCR siblings (including 1-line body) while separating headings', 7, () => {
       const blocks = harmonizeTiers([
         { id: 0, kind: 'prose', source: 'ocr', lines: [{}, {}, {}], size: 10.8, lineHeight: 1.40, pitch: 15.1, hasPitch: true },
         { id: 1, kind: 'prose', source: 'ocr', lines: [{}, {}, {}, {}], size: 9.8, lineHeight: 1.46, pitch: 14.3, hasPitch: true },
@@ -523,7 +527,7 @@ async function evalLayout() {
       const sepHead = blocks[4].tier !== blocks[0].tier && blocks[4].size > 19;
       return { pass: sameTier && sameSize && sepHead, detail: `tiers=${blocks.map((b) => b.tier).join(',')}` };
     }],
-    ['prevents transitive chaining drift across 8pt footnote -> 10pt body -> 12.5pt lead -> 15.5pt subhead', 8, () => {
+    ['prevents transitive chaining drift across 8pt footnote -> 10pt body -> 12.5pt lead -> 15.5pt subhead', 7, () => {
       const orig = [
         { id: 0, kind: 'prose', source: 'ocr', lines: [{}], size: 8.0, lineHeight: 1.25, pitch: 10.0, hasPitch: true },
         { id: 1, kind: 'prose', source: 'ocr', lines: [{}, {}, {}, {}, {}, {}], size: 10.0, lineHeight: 1.28, pitch: 12.8, hasPitch: true },
@@ -559,9 +563,9 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.10 Tier size coordination across multi-tier pages (15 pts)
-  cases.push(await runCase('layout.tier-size-coordination', 'Coordinated per-tier fitting & outlier isolation', 15, [
-    ['unifies modest sibling shrinks while isolating extreme cramped outliers', 6, () => {
+  // 1.10 Tier size coordination across multi-tier pages (14 pts)
+  cases.push(await runCase('layout.tier-size-coordination', 'Coordinated per-tier fitting & outlier isolation', 14, [
+    ['unifies modest sibling shrinks while isolating extreme cramped outliers', 5, () => {
       const blocks = [
         { id: 1, kind: 'prose', tier: 0, size: 11.4 },
         { id: 2, kind: 'prose', tier: 0, size: 11.4 },
@@ -597,9 +601,9 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.11 Frontier: Sparse born-digital pages vs scan-only margin stamps & full-page image override (25 pts)
-  cases.push(await runCase('layout.sparse-digital-vs-scan-heuristic', 'Sparse born-digital title pages vs scan stamps & image override', 25, [
-    ['recognizes short born-digital cover/chapter/dedication pages (4-39 alpha chars) as digital', 9, () => {
+  // 1.11 Frontier: Sparse born-digital pages vs scan-only margin stamps & full-page image override (22 pts)
+  cases.push(await runCase('layout.sparse-digital-vs-scan-heuristic', 'Sparse born-digital title pages vs scan stamps & image override', 22, [
+    ['recognizes short born-digital cover/chapter/dedication pages (4-39 alpha chars) as digital', 8, () => {
       const pages = [
         {
           name: 'chapter-cover',
@@ -643,7 +647,7 @@ async function evalLayout() {
       }
       return { pass: bad.length === 0, detail: bad.join('; ') };
     }],
-    ['discriminates interior sparse digital text from tiny <=10pt top/bottom 8% edge scan stamps', 8, () => {
+    ['discriminates interior sparse digital text from tiny <=10pt top/bottom 8% edge scan stamps', 7, () => {
       const vp = topLeftViewport(595, 842);
       // Scan with <=10pt stamps only in top/bottom 8% margin edges + URL + page number (29 alpha chars)
       const scanRes = extractDigitalBlocks({
@@ -668,7 +672,7 @@ async function evalLayout() {
         detail: (scanOk && digOk) ? '' : `scan=(isDigital=${scanRes.isDigital},blocks=${scanRes.blocks.length}) dig=(isDigital=${digRes.isDigital},blocks=${digRes.blocks.length})`,
       };
     }],
-    ['honors { hasFullPageImage: true } override on <40-char pages while keeping >=40-char digital pages', 8, () => {
+    ['honors { hasFullPageImage: true } override on <40-char pages while keeping >=40-char digital pages', 7, () => {
       const vp = topLeftViewport(612, 792);
       const sparseTc = {
         items: [
@@ -694,15 +698,15 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.12 Frontier: PDF operator-list full-page image detection & CTM stack fidelity (30 pts)
+  // 1.12 Frontier: PDF operator-list full-page image detection & CTM stack fidelity (26 pts)
   const detectFullPageImage = layoutMod.detectFullPageImage;
   const missingDetectMsg = 'detectFullPageImage not exported from layout.js';
-  cases.push(await runCase('layout.detect-full-page-image', 'PDF CTM stack full-page scan image detection & extractDigitalBlocks integration', 30, (() => {
+  cases.push(await runCase('layout.detect-full-page-image', 'PDF CTM stack full-page scan image detection & extractDigitalBlocks integration', 26, (() => {
     const pageW = 612;
     const pageH = 792;
     const fx = makeFullPageImageOpLists(pageW, pageH, DEFAULT_PDF_OPS);
     return [
-      ['detects full-page scaled, nested-CTM, 90°/270° rotated, inline/mask/repeat & custom-OPS scans (>=65%)', 8, () => {
+      ['detects full-page scaled, nested-CTM, 90°/270° rotated, inline/mask/repeat & custom-OPS scans (>=65%)', 7, () => {
         if (typeof detectFullPageImage !== 'function') return { pass: false, detail: missingDetectMsg };
         const mustBeTrue = [
           ['fullScaled', fx.fullScaled],
@@ -732,7 +736,7 @@ async function evalLayout() {
         }
         return { pass: failed.length === 0, detail: failed.length ? `failed: ${failed.join(', ')}` : '' };
       }],
-      ['rejects 20% logos, 4x22% multi-image pages, restored-CTM traps, 64% threshold & text-only pages', 8, () => {
+      ['rejects 20% logos, 4x22% multi-image pages, restored-CTM traps, 64% threshold & text-only pages', 7, () => {
         if (typeof detectFullPageImage !== 'function') return { pass: false, detail: missingDetectMsg };
         const mustBeFalse = [
           ['smallLogo20Pct', fx.smallLogo20Pct],
@@ -748,7 +752,7 @@ async function evalLayout() {
         }
         return { pass: failed.length === 0, detail: failed.length ? `false positives: ${failed.join(', ')}` : '' };
       }],
-      ['handles empty, malformed, unmatched restore & non-positive page dimensions safely without throwing', 7, () => {
+      ['handles empty, malformed, unmatched restore & non-positive page dimensions safely without throwing', 6, () => {
         if (typeof detectFullPageImage !== 'function') return { pass: false, detail: missingDetectMsg };
         const badCases = [];
         const expectFalse = [
@@ -772,7 +776,7 @@ async function evalLayout() {
         }
         return { pass: badCases.length === 0, detail: badCases.join(', ') };
       }],
-      ['integrates with extractDigitalBlocks({ hasFullPageImage }) to route scans-with-stamp to OCR while keeping sparse covers digital', 7, () => {
+      ['integrates with extractDigitalBlocks({ hasFullPageImage }) to route scans-with-stamp to OCR while keeping sparse covers digital', 6, () => {
         if (typeof detectFullPageImage !== 'function') return { pass: false, detail: missingDetectMsg };
         const vp = topLeftViewport(pageW, pageH);
         const sparseScanStampTc = {
@@ -813,19 +817,144 @@ async function evalLayout() {
     ];
   })()));
 
+  // 1.13 Frontier (Phase 5): Real-world ugly PDF archetypes (tables, footnotes, drop-caps, skewed OCR) (32 pts)
+  cases.push(await runCase('layout.realworld-archetypes', 'Real-world ugly PDF archetypes (3x4 tables, footnotes, drop-caps & 3.5-deg skewed OCR)', 32, [
+    ['3x4 digital table with narrow 14-18pt gaps keeps all 12 cells separate in strict row-major order', 8, () => {
+      const fx = makeTable3x4Fixture();
+      const res = extractDigitalBlocks(fx.textContent, fx.viewport);
+      if (!res.isDigital) return { pass: false, detail: 'table page misclassified as scan' };
+      const texts = res.blocks.map((b) => b.text);
+      // No block may merge two distinct table cells (horizontally across columns or vertically across rows)
+      const mergedBlocks = res.blocks.filter((b) =>
+        fx.expectedCells.filter((cell) => b.text.includes(cell)).length > 1
+      );
+      if (mergedBlocks.length > 0) {
+        return { pass: false, detail: `merged table cells in ${mergedBlocks.length} block(s): "${mergedBlocks[0].text.slice(0, 60)}"` };
+      }
+      const titleIdx = texts.findIndex((t) => t === fx.title);
+      const cellIndices = fx.expectedCells.map((cell) => texts.findIndex((t) => t === cell));
+      const missing = fx.expectedCells.filter((_, i) => cellIndices[i] < 0);
+      if (missing.length > 0) {
+        return { pass: false, detail: `missing ${missing.length}/12 separate cells (${missing.slice(0, 4).join(', ')})` };
+      }
+      let rowMajor = titleIdx >= 0 && titleIdx < cellIndices[0];
+      for (let i = 1; i < cellIndices.length; i++) {
+        if (cellIndices[i] <= cellIndices[i - 1]) { rowMajor = false; break; }
+      }
+      if (!rowMajor) {
+        return { pass: false, detail: `non-row-major order: title=${titleIdx} cells=[${cellIndices.join(',')}]` };
+      }
+      let maxOverlap = 0;
+      const cellBlocks = cellIndices.map((idx) => res.blocks[idx]);
+      for (let i = 0; i < cellBlocks.length; i++) {
+        for (let j = i + 1; j < cellBlocks.length; j++) {
+          maxOverlap = Math.max(maxOverlap, boxOverlapArea(cellBlocks[i].box, cellBlocks[j].box));
+        }
+      }
+      return {
+        pass: maxOverlap <= 0.5,
+        detail: maxOverlap <= 0.5 ? '' : `table cell boxes overlap by ${maxOverlap.toFixed(1)} pt^2`,
+      };
+    }],
+    ['dense 8.0pt & 8.5pt footnotes tightly below 11pt body column stay separate with smaller size', 8, () => {
+      const fx = makeDenseFootnoteFixture();
+      const failures = [];
+      for (const [label, sub] of [['8.0pt', fx.tight8pt], ['8.5pt', fx.tight85pt]]) {
+        const res = extractDigitalBlocks(sub.textContent, sub.viewport);
+        const bodyIdx = res.blocks.findIndex((b) => b.text.includes(sub.bodyNeedle));
+        const footIdx = res.blocks.findIndex((b) => b.text.includes(sub.footnoteNeedle));
+        if (!res.isDigital || bodyIdx < 0 || footIdx < 0) {
+          failures.push(`${label}: missing block (body=${bodyIdx}, foot=${footIdx})`);
+          continue;
+        }
+        if (bodyIdx === footIdx) {
+          failures.push(`${label}: footnote merged into 11pt body block`);
+          continue;
+        }
+        const bodyBlk = res.blocks[bodyIdx];
+        const footBlk = res.blocks[footIdx];
+        if (bodyBlk.text.includes(sub.footnoteNeedle) || footBlk.text.includes(sub.bodyNeedle)) {
+          failures.push(`${label}: cross-contaminated body/footnote text`);
+        } else if (bodyIdx >= footIdx) {
+          failures.push(`${label}: footnote ordered before body (${footIdx} < ${bodyIdx})`);
+        } else if (!(footBlk.size < bodyBlk.size - 1.5)) {
+          failures.push(`${label}: footnote size=${footBlk.size} not distinct from body size=${bodyBlk.size}`);
+        }
+      }
+      return { pass: failures.length === 0, detail: failures.join('; ') };
+    }],
+    ['2-line and 3-line ornamental drop-caps merge cleanly into opening word with zero orphan 1-char block', 8, () => {
+      const fx = makeDropCapFixture();
+      const failures = [];
+      for (const [label, sub] of [['2-line', fx.twoLine], ['3-line', fx.threeLine]]) {
+        const res = extractDigitalBlocks(sub.textContent, sub.viewport);
+        if (!res.isDigital || res.blocks.length === 0) {
+          failures.push(`${label}: no digital blocks extracted`);
+          continue;
+        }
+        const orphans = res.blocks.filter((b) => b.text.trim().length <= 1);
+        if (orphans.length > 0) {
+          failures.push(`${label}: orphan 1-char block(s)`);
+          continue;
+        }
+        const p = res.blocks[0];
+        if (res.blocks.length !== 1) {
+          failures.push(`${label}: expected 1 merged paragraph, got ${res.blocks.length} ("${p.text.slice(0, 32)}")`);
+        } else if (!p.text.startsWith(sub.expectedPrefix)) {
+          failures.push(`${label}: expected "${sub.expectedPrefix}...", got "${p.text.slice(0, 42)}"`);
+        } else if (!(p.size >= 9.5 && p.size <= 13)) {
+          failures.push(`${label}: body size inflated/corrupted (${p.size}pt)`);
+        } else if (p.box.x > 62) {
+          failures.push(`${label}: box.x=${p.box.x.toFixed(1)} misses drop-cap left margin`);
+        }
+      }
+      return { pass: failures.length === 0, detail: failures.join('; ') };
+    }],
+    ['3.5-degree skewed OCR scans (+3.5 deg chunked 2-para & -3.5 deg full-line) cluster intact without shattering', 8, () => {
+      const fx = makeSkewedOcrScanFixture(3.5);
+      const failures = [];
+
+      const bChunk = groupOcrItems(fx.chunked.items, fx.canvasW, fx.canvasH, fx.pageW, fx.pageH);
+      if (bChunk.length !== 2) {
+        failures.push(`+3.5deg chunked: expected 2 paragraphs, got ${bChunk.length}`);
+      } else {
+        if (bChunk[0].text !== fx.chunked.expectedP1) {
+          failures.push(`+3.5deg P1 mismatch ("${bChunk[0].text.slice(0, 48)}")`);
+        }
+        if (bChunk[1].text !== fx.chunked.expectedP2) {
+          failures.push(`+3.5deg P2 mismatch ("${bChunk[1].text.slice(0, 48)}")`);
+        }
+        if (!bChunk.every((b) => b.size >= 8 && b.size <= 18)) {
+          failures.push(`+3.5deg chunked size out of range (${bChunk.map((b) => b.size).join(',')})`);
+        }
+      }
+
+      const bFull = groupOcrItems(fx.fullLines.items, fx.canvasW, fx.canvasH, fx.pageW, fx.pageH);
+      if (bFull.length !== 1) {
+        failures.push(`-3.5deg full-lines: expected 1 paragraph, got ${bFull.length}`);
+      } else if (bFull[0].text !== fx.fullLines.expectedText) {
+        failures.push(`-3.5deg full-lines text mismatch ("${bFull[0].text.slice(0, 48)}")`);
+      } else if (!(bFull[0].size >= 8 && bFull[0].size <= 18)) {
+        failures.push(`-3.5deg full-lines optical size inflated (${bFull[0].size}pt)`);
+      }
+
+      return { pass: failures.length === 0, detail: failures.join('; ') };
+    }],
+  ]));
+
   return cases;
 }
 
 // ============================================================================
-// Category 2: Color & Contrast Safety (110 pts)
+// Category 2: Color & Contrast Safety (120 pts)
 // ============================================================================
 
 async function evalColor() {
   const cases = [];
 
-  // 2.1 Solid light/cream/dark banners & thin dark bar (18 pts)
-  cases.push(await runCase('color.solid-paper-and-dark-banners', 'Light, cream, dark & thin-bar color recovery', 18, [
-    ['recovers white & warm cream paper with dark ink and WCAG >= 4.5', 7, () => {
+  // 2.1 Solid light/cream/dark banners & thin dark bar (16 pts)
+  cases.push(await runCase('color.solid-paper-and-dark-banners', 'Light, cream, dark & thin-bar color recovery', 16, [
+    ['recovers white & warm cream paper with dark ink and WCAG >= 4.5', 6, () => {
       const surfaces = [
         { bg: [255, 255, 255], ink: [28, 28, 30] },
         { bg: [244, 236, 218], ink: [42, 34, 26] },
@@ -840,7 +969,7 @@ async function evalColor() {
       }
       return true;
     }],
-    ['recovers dark charcoal & deep navy banners with light ink and WCAG >= 4.5', 7, () => {
+    ['recovers dark charcoal & deep navy banners with light ink and WCAG >= 4.5', 6, () => {
       const surfaces = [
         { bg: [22, 24, 28], ink: [248, 248, 246] },
         { bg: [20, 42, 78], ink: [242, 245, 250] },
@@ -864,9 +993,9 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.2 Noisy scan paper, gentle gradient & chaotic photo fallback (18 pts)
-  cases.push(await runCase('color.noisy-and-gradient-surfaces', 'Noisy scan grain, gentle gradients & photo fallback', 18, [
-    ['recovers cream paper accurately under realistic +-12 grain + 2% dust specks', 7, () => {
+  // 2.2 Noisy scan paper, gentle gradient & chaotic photo fallback (16 pts)
+  cases.push(await runCase('color.noisy-and-gradient-surfaces', 'Noisy scan grain, gentle gradients & photo fallback', 16, [
+    ['recovers cream paper accurately under realistic +-12 grain + 2% dust specks', 6, () => {
       const img = makeSolidRgba(100, 60, [240, 235, 224]);
       paintScanNoise(img, 100, 60, [240, 235, 224], 12, 0.02, 1337);
       paintStripes(img, 100, 60, { x: 18, y: 18, w: 64, h: 24 }, [32, 30, 28], 5, 1);
@@ -874,7 +1003,7 @@ async function evalColor() {
       const ok = r.confident && !r.dark && channelMaxDiff(r.bg, [240, 235, 224]) <= 12 && contrastRatio(r.bg, r.fg) >= 4.5;
       return { pass: ok, detail: ok ? '' : `bg=${r.bg} confident=${r.confident} cr=${contrastRatio(r.bg, r.fg).toFixed(2)}` };
     }],
-    ['handles subtle vertical panel shading gradient confidently', 6, () => {
+    ['handles subtle vertical panel shading gradient confidently', 5, () => {
       const img = makeSolidRgba(100, 60, [230, 234, 242]);
       paintVerticalGradient(img, 100, 60, [238, 242, 248], [220, 226, 238]);
       const r = sampleBlockColors(img, 100, 60, { x: 16, y: 14, w: 68, h: 32 });
@@ -896,9 +1025,9 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.3 Bordered callout frames & tightly-cropped shaded/dark badges (18 pts)
-  cases.push(await runCase('color.bordered-and-framed-callouts', 'Framed callout borders & tight highlight/dark badges', 18, [
-    ['white callout box framed by 3px black border recovers light interior (never black border)', 7, () => {
+  // 2.3 Bordered callout frames & tightly-cropped shaded/dark badges (16 pts)
+  cases.push(await runCase('color.bordered-and-framed-callouts', 'Framed callout borders & tight highlight/dark badges', 16, [
+    ['white callout box framed by 3px black border recovers light interior (never black border)', 6, () => {
       // White page + 3px black frame directly hugging boxPx perimeter + white interior + dark text
       const img = makeSolidRgba(140, 70, [255, 255, 255]);
       paintBorder(img, 140, 70, { x: 17, y: 17, w: 106, h: 36 }, 3, [20, 20, 22]);
@@ -909,7 +1038,7 @@ async function evalColor() {
       const ok = !r.dark && r.bg[0] >= 220 && r.fg[0] <= 60 && contrastRatio(r.bg, r.fg) >= 4.5;
       return { pass: ok, detail: ok ? '' : `border poisoned sampler: bg=${JSON.stringify(r.bg)} fg=${JSON.stringify(r.fg)} dark=${r.dark}` };
     }],
-    ['tightly-cropped dark navy badge with white text on white paper recovers dark bg & white ink', 7, () => {
+    ['tightly-cropped dark navy badge with white text on white paper recovers dark bg & white ink', 6, () => {
       // White outer paper; dark navy pill [28,48,88] fills the tight box; 25% white text inside
       const img = makeSolidRgba(140, 60, [255, 255, 255]);
       paintRect(img, 140, 60, { x: 16, y: 20, w: 108, h: 20 }, [28, 48, 88]);
@@ -932,29 +1061,29 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.4 Ink hue preservation, stroke weight, and faint-ink contrast boost (18 pts)
-  cases.push(await runCase('color.ink-hue-and-stroke-weight', 'Foreground ink hue, boldness & faint-ink contrast repair', 18, [
-    ['preserves slate-navy bold heading hue and detects bold=true', 5, () => {
+  // 2.4 Ink hue preservation, stroke weight, and faint-ink contrast boost (14 pts)
+  cases.push(await runCase('color.ink-hue-and-stroke-weight', 'Foreground ink hue, boldness & faint-ink contrast repair', 14, [
+    ['preserves slate-navy bold heading hue and detects bold=true', 4, () => {
       const img = makeSolidRgba(100, 60, [248, 247, 244]);
       paintStripes(img, 100, 60, { x: 14, y: 20, w: 72, h: 18 }, [32, 54, 92], 5, 2);
       const r = sampleBlockColors(img, 100, 60, { x: 10, y: 16, w: 80, h: 26 }, { lineBoxesPx: [{ x: 12, y: 18, w: 76, h: 22 }] });
       const ok = r.bold && r.fg[2] > r.fg[0] + 25 && contrastRatio(r.bg, r.fg) >= 4.5;
       return { pass: ok, detail: ok ? '' : `fg=${r.fg} bold=${r.bold}` };
     }],
-    ['preserves dark crimson heading hue with WCAG >= 4.5', 5, () => {
+    ['preserves dark crimson heading hue with WCAG >= 4.5', 4, () => {
       const img = makeSolidRgba(100, 60, [252, 250, 246]);
       paintStripes(img, 100, 60, { x: 14, y: 20, w: 72, h: 18 }, [148, 24, 28], 5, 2);
       const r = sampleInkAndWeight(img, 100, 60, [252, 250, 246], [{ x: 12, y: 18, w: 76, h: 22 }]);
       const ok = r.fg[0] > r.fg[2] + 60 && contrastRatio(r.bg, r.fg) >= 4.5;
       return { pass: ok, detail: ok ? '' : `fg=${r.fg} cr=${contrastRatio(r.bg, r.fg).toFixed(2)}` };
     }],
-    ['keeps thin 16% prose strokes non-bold', 4, () => {
+    ['keeps thin 16% prose strokes non-bold', 3, () => {
       const img = makeSolidRgba(100, 60, [252, 252, 250]);
       paintStripes(img, 100, 60, { x: 14, y: 20, w: 72, h: 18 }, [40, 40, 44], 6, 1);
       const r = sampleInkAndWeight(img, 100, 60, [252, 252, 250], [{ x: 12, y: 18, w: 76, h: 22 }]);
       return { pass: r.bold === false && contrastRatio(r.bg, r.fg) >= 4.5, detail: `bold=${r.bold} inkRatio=${r.inkRatio}` };
     }],
-    ['repairs faint low-contrast gray ink on white paper to WCAG >= 4.5', 4, () => {
+    ['repairs faint low-contrast gray ink on white paper to WCAG >= 4.5', 3, () => {
       const img = makeSolidRgba(100, 60, [252, 252, 252]);
       paintStripes(img, 100, 60, { x: 14, y: 20, w: 72, h: 18 }, [185, 185, 185], 4, 1);
       const r = sampleInkAndWeight(img, 100, 60, [252, 252, 252], [{ x: 12, y: 18, w: 76, h: 22 }]);
@@ -963,9 +1092,9 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.5 Inverted polarity, split banner seam & edge-of-image safety (18 pts)
-  cases.push(await runCase('color.inverted-polarity-and-split-banner', 'Inverted mid-gray polarity, split banner & image-edge bounds', 18, [
-    ['preserves white-on-mid-gray inverted label polarity with >= 3.4 contrast', 7, () => {
+  // 2.5 Inverted polarity, split banner seam & edge-of-image safety (16 pts)
+  cases.push(await runCase('color.inverted-polarity-and-split-banner', 'Inverted mid-gray polarity, split banner & image-edge bounds', 16, [
+    ['preserves white-on-mid-gray inverted label polarity with >= 3.4 contrast', 6, () => {
       const img = makeSolidRgba(120, 60, [152, 155, 157]);
       paintStripes(img, 120, 60, { x: 16, y: 20, w: 88, h: 20 }, [248, 249, 248], 4, 1);
       const r = sampleBlockColors(img, 120, 60, { x: 12, y: 16, w: 96, h: 28 }, {
@@ -976,7 +1105,7 @@ async function evalColor() {
       const ok = r.inverted && r.fg[0] > 240 && r.bg[0] < 150 && cr >= 3.4;
       return { pass: ok, detail: ok ? '' : `inv=${r.inverted} bg=${r.bg} fg=${r.fg} cr=${cr.toFixed(2)}` };
     }],
-    ['detects split top-banner / bottom-paper seam ratio and colors accurately', 7, () => {
+    ['detects split top-banner / bottom-paper seam ratio and colors accurately', 6, () => {
       const img = makeSolidRgba(160, 70, [255, 255, 255]);
       paintRect(img, 160, 70, { x: 0, y: 0, w: 160, h: 28 }, [156, 159, 161]);
       const r = sampleBlockColors(img, 160, 70, { x: 40, y: 18, w: 80, h: 30 }, {
@@ -998,8 +1127,8 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.6 Universal WCAG >= 4.5:1 prose sweep across full luminance spectrum including mid-tones (20 pts)
-  cases.push(await runCase('color.wcag-universal-contrast-sweep', 'Universal WCAG >= 4.5:1 compliance across mid-tones & colors', 20, (() => {
+  // 2.6 Universal WCAG >= 4.5:1 prose sweep across full luminance spectrum including mid-tones (18 pts)
+  cases.push(await runCase('color.wcag-universal-contrast-sweep', 'Universal WCAG >= 4.5:1 compliance across mid-tones & colors', 18, (() => {
     const swatches = [
       { name: 'pure-white', bg: [250, 248, 244], ink: [30, 30, 32] },
       { name: 'near-black', bg: [15, 15, 18], ink: [242, 242, 240] },
@@ -1015,7 +1144,7 @@ async function evalColor() {
       { name: 'muted-violet', bg: [130, 105, 160], ink: [248, 246, 250] },
     ];
     return [
-      ['sampleBlockColors prose output satisfies WCAG >= 4.5:1 across all 12 surfaces', 12, () => {
+      ['sampleBlockColors prose output satisfies WCAG >= 4.5:1 across all 12 surfaces', 11, () => {
         const failed = [];
         for (const s of swatches) {
           const img = makeSolidRgba(80, 50, s.bg);
@@ -1027,14 +1156,14 @@ async function evalColor() {
           const cr = contrastRatio(r.bg, r.fg);
           if (cr < 4.5) failed.push(`${s.name}:${cr.toFixed(2)}`);
         }
-        const score = Math.round(12 * ((swatches.length - failed.length) / swatches.length));
+        const score = Math.round(11 * ((swatches.length - failed.length) / swatches.length));
         return {
           pass: failed.length === 0,
           score,
           detail: failed.length ? `${failed.length}/${swatches.length} below 4.5:1 (${failed.join(', ')})` : '',
         };
       }],
-      ['sampleBlockColors without lineBoxes (pickInk path) satisfies WCAG >= 4.5:1 on mid-tones', 8, () => {
+      ['sampleBlockColors without lineBoxes (pickInk path) satisfies WCAG >= 4.5:1 on mid-tones', 7, () => {
         const midBgs = [
           [118, 118, 118],
           [124, 124, 124],
@@ -1049,7 +1178,7 @@ async function evalColor() {
           const cr = contrastRatio(r.bg, r.fg);
           if (cr < 4.5) failed.push(`[${bg}]:${cr.toFixed(2)}`);
         }
-        const score = Math.round(8 * ((midBgs.length - failed.length) / midBgs.length));
+        const score = Math.round(7 * ((midBgs.length - failed.length) / midBgs.length));
         return {
           pass: failed.length === 0,
           score,
@@ -1059,18 +1188,102 @@ async function evalColor() {
     ];
   })()));
 
+  // 2.7 Frontier (Phase 5): Shadowed book-gutter gradients & verso bleed-through scans (24 pts)
+  cases.push(await runCase('color.shadowed-scan-gradients', 'Book-gutter linear shadows, bleed-through speckle & local bg fidelity', 24, [
+    ['horizontal book-gutter shadow (155->245) recovers accurate local block bg (MAE <= 18) & WCAG >= 4.5', 8, () => {
+      const imgW = 360, imgH = 180;
+      const clean = makeSolidRgba(imgW, imgH, [200, 196, 189]);
+      paintHorizontalGradient(clean, imgW, imgH, [155, 151, 144], [245, 241, 234]);
+      const img = clean.slice();
+      const boxPx = { x: 20, y: 32, w: 320, h: 116 };
+      const lineBoxesPx = [
+        { x: 22, y: 36, w: 316, h: 24 },
+        { x: 22, y: 74, w: 316, h: 24 },
+        { x: 22, y: 112, w: 316, h: 24 },
+      ];
+      for (const lb of lineBoxesPx) paintStripes(img, imgW, imgH, lb, [28, 28, 30], 5, 1);
+      const trueBg = sampleTrueLocalBg(clean, imgW, imgH, boxPx);
+      const r = sampleBlockColors(img, imgW, imgH, boxPx, { lineBoxesPx });
+      const mae = rgbMae(r.bg, trueBg);
+      const cr = contrastRatio(r.bg, r.fg);
+      const ok = r.confident && !r.dark && mae <= 18 && cr >= 4.5;
+      return {
+        pass: ok,
+        detail: ok ? '' : `conf=${r.confident} bg=${JSON.stringify(r.bg)} trueBg=${JSON.stringify(trueBg)} mae=${mae.toFixed(1)} cr=${cr.toFixed(2)}`,
+      };
+    }],
+    ['vertical uneven lighting (158->246) + bleed-through speckle recovers local bg & repairs faint ink to WCAG >= 4.5', 8, () => {
+      const imgW = 240, imgH = 260;
+      const clean = makeSolidRgba(imgW, imgH, [202, 198, 190]);
+      paintVerticalGradient(clean, imgW, imgH, [158, 154, 146], [246, 242, 234]);
+      const img = clean.slice();
+      paintBleedThroughNoise(img, imgW, imgH, { grain: 6, coverage: 0.09, spotW: 3, spotH: 2, spotDarken: 44, seed: 505 });
+      const boxPx = { x: 20, y: 20, w: 200, h: 220 };
+      const lineBoxesPx = [
+        { x: 24, y: 28, w: 192, h: 26 },
+        { x: 24, y: 74, w: 192, h: 26 },
+        { x: 24, y: 120, w: 192, h: 26 },
+        { x: 24, y: 166, w: 192, h: 26 },
+        { x: 24, y: 206, w: 192, h: 26 },
+      ];
+      for (const lb of lineBoxesPx) paintStripes(img, imgW, imgH, lb, [88, 86, 82], 5, 1);
+      const trueBg = sampleTrueLocalBg(clean, imgW, imgH, boxPx);
+      const r = sampleBlockColors(img, imgW, imgH, boxPx, { lineBoxesPx });
+      const mae = rgbMae(r.bg, trueBg);
+      const cr = contrastRatio(r.bg, r.fg);
+      const ok = r.confident && !r.dark && mae <= 18 && cr >= 4.5;
+      return {
+        pass: ok,
+        detail: ok ? '' : `conf=${r.confident} bg=${JSON.stringify(r.bg)} trueBg=${JSON.stringify(trueBg)} mae=${mae.toFixed(1)} cr=${cr.toFixed(2)}`,
+      };
+    }],
+    ['staggered spine-to-margin blocks across shadowed scan (145->245) + bleed-through track monotonic local bg & WCAG >= 4.5', 8, () => {
+      const imgW = 320, imgH = 240;
+      const clean = makeSolidRgba(imgW, imgH, [195, 191, 184]);
+      paintHorizontalGradient(clean, imgW, imgH, [145, 141, 134], [245, 241, 234]);
+      const img = clean.slice();
+      paintBleedThroughNoise(img, imgW, imgH, { grain: 6, coverage: 0.09, spotW: 3, spotH: 2, spotDarken: 42, seed: 777 });
+      const specs = [
+        { name: 'spine', box: { x: 12, y: 16, w: 160, h: 52 } },
+        { name: 'mid', box: { x: 80, y: 92, w: 160, h: 52 } },
+        { name: 'margin', box: { x: 148, y: 168, w: 160, h: 52 } },
+      ];
+      const results = [];
+      const bad = [];
+      for (const s of specs) {
+        const lb = { x: s.box.x + 4, y: s.box.y + 12, w: s.box.w - 8, h: s.box.h - 24 };
+        paintStripes(img, imgW, imgH, lb, [28, 28, 30], 5, 1);
+        const trueBg = sampleTrueLocalBg(clean, imgW, imgH, s.box);
+        const r = sampleBlockColors(img, imgW, imgH, s.box, { lineBoxesPx: [lb] });
+        const mae = rgbMae(r.bg, trueBg);
+        const cr = contrastRatio(r.bg, r.fg);
+        results.push({ name: s.name, r, trueBg, mae, cr });
+        if (!r.confident || r.dark || mae > 18 || cr < 4.5) {
+          bad.push(`${s.name}(conf=${r.confident},mae=${mae.toFixed(1)},cr=${cr.toFixed(2)})`);
+        }
+      }
+      const lum = ([r, g, b]) => 0.299 * r + 0.587 * g + 0.114 * b;
+      const l0 = lum(results[0].r.bg);
+      const l1 = lum(results[1].r.bg);
+      const l2 = lum(results[2].r.bg);
+      const mono = (l0 + 10 < l1) && (l1 + 10 < l2);
+      if (!mono) bad.push(`non-monotonic lum=[${l0.toFixed(0)},${l1.toFixed(0)},${l2.toFixed(0)}]`);
+      return { pass: bad.length === 0, detail: bad.join('; ') };
+    }],
+  ]));
+
   return cases;
 }
 
 // ============================================================================
-// Category 3: Prompt, Glossary & Output Sanitizer (110 pts)
+// Category 3: Prompt, Glossary & Output Sanitizer (125 pts)
 // ============================================================================
 
 async function evalPrompt() {
   const cases = [];
 
-  // 3.1 Glossary NFD, whole-word boundaries & OCR typo tolerance (18 pts)
-  cases.push(await runCase('prompt.glossary-nfd-boundaries-and-typos', 'NFD glossary matching, boundaries & OCR typo tolerance', 18, (() => {
+  // 3.1 Glossary NFD, whole-word boundaries & OCR typo tolerance (16 pts)
+  cases.push(await runCase('prompt.glossary-nfd-boundaries-and-typos', 'NFD glossary matching, boundaries & OCR typo tolerance', 16, (() => {
     const entries = parseGlossary([
       '# fitness glossary',
       '',
@@ -1087,7 +1300,7 @@ async function evalPrompt() {
         const eqEntry = entries.find((e) => e.dst === 'E=mc²');
         return { pass: entries.length === 7 && Boolean(eqEntry), detail: `entries=${entries.length}` };
       }],
-      ['matches NFD combining marks, uppercase/title case & 1-edit OCR typos on >=7-char labels', 7, () => {
+      ['matches NFD combining marks, uppercase/title case & 1-edit OCR typos on >=7-char labels', 6, () => {
         const c1 = lookupGlossaryExact('se\u0301ries', entries) === 'sets';
         const c2 = lookupGlossaryExact('POSITION BASSE', entries) === 'BOTTOM POSITION';
         const c3 = lookupGlossaryExact('Position basse', entries) === 'Bottom position';
@@ -1097,7 +1310,7 @@ async function evalPrompt() {
         const ok = c1 && c2 && c3 && c4 && c5 && c6;
         return { pass: ok, detail: ok ? '' : `flags=[${[c1, c2, c3, c4, c5, c6].join(',')}]` };
       }],
-      ['enforces whole-word boundaries while matching French elisions & hyphenated terms', 7, () => {
+      ['enforces whole-word boundaries while matching French elisions & hyphenated terms', 6, () => {
         const note = glossaryNoteFor(
           "L'entraînement comprend 3 series de 12 répétitions pour les avant-bras sans adipose ni ellipsis.",
           entries
@@ -1113,9 +1326,9 @@ async function evalPrompt() {
     ];
   })()));
 
-  // 3.2 CJK & non-Latin language classification + spaceless CJK glossary matching (20 pts)
-  cases.push(await runCase('prompt.glossary-cjk-and-nonlatin', 'CJK & non-Latin language handling and glossary matching', 20, [
-    ['accurately classifies all 8 non-Latin and 8 Latin language codes', 6, () => {
+  // 3.2 CJK & non-Latin language classification + spaceless CJK glossary matching (16 pts)
+  cases.push(await runCase('prompt.glossary-cjk-and-nonlatin', 'CJK & non-Latin language handling and glossary matching', 16, [
+    ['accurately classifies all 8 non-Latin and 8 Latin language codes', 5, () => {
       const nonLatin = ['ru', 'uk', 'el', 'ar', 'he', 'ja', 'zh-CN', 'ko'];
       const latin = ['fr', 'en', 'es', 'de', 'it', 'pt', 'nl', 'pl'];
       const ok = nonLatin.every((c) => isNonLatinLang(c) === true) &&
@@ -1123,7 +1336,7 @@ async function evalPrompt() {
         langInfo('ja').ocr === 'japan' && langInfo('zh-CN').ocr === 'ch' && langInfo('fr').tg === 'fr_FR';
       return { pass: ok, detail: ok ? '' : 'non-Latin or langInfo mismatch' };
     }],
-    ['matches Japanese & Chinese glossary terms in spaceless CJK sentences and preserves case on caseless lookup', 9, () => {
+    ['matches Japanese & Chinese glossary terms in spaceless CJK sentences and preserves case on caseless lookup', 6, () => {
       const cjkEntries = parseGlossary([
         '人工知能 = artificial intelligence',
         '深層学習 = deep learning',
@@ -1137,7 +1350,7 @@ async function evalPrompt() {
       const caseOk = exactCjk === 'artificial intelligence';
       return {
         pass: jaOk && zhOk && caseOk,
-        score: (jaOk ? 3 : 0) + (zhOk ? 3 : 0) + (caseOk ? 3 : 0),
+        score: (jaOk ? 2 : 0) + (zhOk ? 2 : 0) + (caseOk ? 2 : 0),
         detail: (jaOk && zhOk && caseOk) ? '' : `jaNote=${JSON.stringify(jaNote)} zhNote=${JSON.stringify(zhNote)} exactCjk=${JSON.stringify(exactCjk)}`,
       };
     }],
@@ -1204,9 +1417,9 @@ async function evalPrompt() {
     }],
   ]));
 
-  // 3.4 Refusals vs valid-prose false positives (20 pts)
-  cases.push(await runCase('prompt.sanitizer-refusals-and-false-positives', 'Refusal suppression vs valid-translation preservation', 20, [
-    ['suppresses NONE, N/A, standard apologies & nonsensical refusals', 5, () => {
+  // 3.4 Refusals vs valid-prose false positives (17 pts)
+  cases.push(await runCase('prompt.sanitizer-refusals-and-false-positives', 'Refusal suppression vs valid-translation preservation', 17, [
+    ['suppresses NONE, N/A, standard apologies & nonsensical refusals', 4, () => {
       const inputs = [
         'NONE',
         'N/A',
@@ -1230,7 +1443,7 @@ async function evalPrompt() {
         detail: blocked.length === inputs.length ? '' : `leaked ${inputs.length - blocked.length}/3 refusal variants`,
       };
     }],
-    ['preserves valid translations starting with "None of...", "This appears to be...", "It seems..."', 5, () => {
+    ['preserves valid translations starting with "None of...", "This appears to be...", "It seems..."', 3, () => {
       const valid = [
         'None of the athletes skipped warm-up.',
         'This appears to be the most effective routine.',
@@ -1253,16 +1466,16 @@ async function evalPrompt() {
     }],
   ]));
 
-  // 3.5 Prompt builders & token budgeting including CJK (16 pts)
-  cases.push(await runCase('prompt.builders-and-max-tokens', 'System/TranslateGemma prompt builders & token budgeting', 16, [
-    ['buildSystemPrompt handles auto source, explicit source & conditional glossary', 4, () => {
+  // 3.5 Prompt builders & token budgeting including CJK (12 pts)
+  cases.push(await runCase('prompt.builders-and-max-tokens', 'System/TranslateGemma prompt builders & token budgeting', 12, [
+    ['buildSystemPrompt handles auto source, explicit source & conditional glossary', 3, () => {
       const sAuto = buildSystemPrompt({ sourceLang: 'auto', targetLang: 'en', glossaryNote: null });
       const sExplicit = buildSystemPrompt({ sourceLang: 'fr', targetLang: 'de', glossaryNote: 'séries=Sätze' });
       const ok = !/from auto/i.test(sAuto) && /into English/.test(sAuto) && !/terminology/i.test(sAuto) &&
         /from French into German/.test(sExplicit) && sExplicit.includes('séries=Sätze');
       return { pass: ok, detail: ok ? '' : 'system prompt contract mismatch' };
     }],
-    ['buildTranslateGemmaMessages appends Terminology only on >=36-char prose and maps locales', 4, () => {
+    ['buildTranslateGemmaMessages appends Terminology only on >=36-char prose and maps locales', 3, () => {
       const prose = buildTranslateGemmaMessages(
         'Faites trois séries complètes de douze répétitions avec le dos parfaitement droit.',
         { sourceLang: 'fr', targetLang: 'zh-CN', glossaryNote: 'séries=组' }
@@ -1276,7 +1489,7 @@ async function evalPrompt() {
         !short[0].content[0].text.includes('Terminology:');
       return { pass: ok, detail: ok ? '' : 'TranslateGemma message formatting mismatch' };
     }],
-    ['estimateMaxTokens scales monotonically for Latin and respects [48, 768] bounds', 4, () => {
+    ['estimateMaxTokens scales monotonically for Latin and respects [48, 768] bounds', 3, () => {
       const lens = [0, 9, 50, 250, 1200, 5000];
       const vals = lens.map((n) => estimateMaxTokens('a'.repeat(n)));
       let mono = true;
@@ -1284,28 +1497,28 @@ async function evalPrompt() {
       const ok = mono && vals[0] === 48 && estimateMaxTokens('EXERCICES') <= 60 && vals[4] >= 550 && vals[5] === 768;
       return { pass: ok, detail: ok ? '' : `vals=${JSON.stringify(vals)}` };
     }],
-    ['estimateMaxTokens allocates adequate English token budget (>=320) for 420-char CJK prose', 4, () => {
+    ['estimateMaxTokens allocates adequate English token budget (>=320) for 420-char CJK prose', 3, () => {
       const cjk = '人工知能技術の発展により'.repeat(35); // 420 CJK chars -> ~320-450 English tokens
       const budget = estimateMaxTokens(cjk);
       return { pass: budget >= 320 && budget <= 768, detail: budget >= 320 ? '' : `only allocated ${budget} tokens for ${cjk.length} CJK chars` };
     }],
   ]));
 
-  // 3.6 Parallel shard progress aggregation (16 pts)
-  cases.push(await runCase('prompt.shard-progress-aggregation', 'Monotonic model-shard download progress aggregation', 16, [
-    ['ignores invalid/unknown/zero-total events safely', 4, () => {
+  // 3.6 Parallel shard progress aggregation (12 pts)
+  cases.push(await runCase('prompt.shard-progress-aggregation', 'Monotonic model-shard download progress aggregation', 12, [
+    ['ignores invalid/unknown/zero-total events safely', 3, () => {
       const shards = new Map();
       return aggregateShardProgress(shards, null, 0) === null &&
         aggregateShardProgress(shards, { status: 'initiate', file: 'x' }, 0) === null &&
         aggregateShardProgress(shards, { status: 'progress', file: 'x', loaded: 10, total: 0 }, 0) === null;
     }],
-    ['resets floor when huge weight shard joins after tiny tokenizer metadata finishes', 4, () => {
+    ['resets floor when huge weight shard joins after tiny tokenizer metadata finishes', 3, () => {
       const shards = new Map();
       const t = aggregateShardProgress(shards, { status: 'progress', file: 'tokenizer.json', loaded: 30, total: 30 }, 0);
       const w = aggregateShardProgress(shards, { status: 'progress', file: 'model_q4.onnx_data', loaded: 100, total: 2000 }, t.pct);
       return { pass: t.pct === 100 && w.pct < 20, detail: `tok=${t?.pct} shard=${w?.pct}` };
     }],
-    ['aggregates interleaved multi-shard progress monotonically to 100% and clamps overflow', 4, () => {
+    ['aggregates interleaved multi-shard progress monotonically to 100% and clamps overflow', 3, () => {
       const shards = new Map();
       const evs = [
         { status: 'progress', file: 's0', loaded: 500, total: 2000 },
@@ -1325,10 +1538,201 @@ async function evalPrompt() {
       }
       return { pass: prev === 100, detail: `final=${prev}` };
     }],
-    ['clamps negative/corrupted loaded bytes so pct never drops below 0', 4, () => {
+    ['clamps negative/corrupted loaded bytes so pct never drops below 0', 3, () => {
       const shards = new Map();
       const res = aggregateShardProgress(shards, { status: 'progress', file: 's0', loaded: -250, total: 1000 }, 0);
       return { pass: Boolean(res && res.pct >= 0 && res.loaded >= 0), detail: res ? `pct=${res.pct} loaded=${res.loaded}` : 'null' };
+    }],
+  ]));
+
+  // 3.7 Frontier (Phase 5): RTL detection & context-aware batch translation protocol (32 pts)
+  const isRtlLang = promptMod.isRtlLang;
+  const isRtlText = promptMod.isRtlText;
+  const packTranslationBatches = promptMod.packTranslationBatches;
+  const buildBatchPrompt = promptMod.buildBatchPrompt;
+  const parseBatchOutput = promptMod.parseBatchOutput;
+  cases.push(await runCase('prompt.rtl-and-batch-protocol', 'RTL detection & context-aware batched translation protocol', 32, [
+    ['isRtlLang classifies RTL & locale-suffixed codes case-insensitively and rejects non-RTL', 6, () => {
+      if (typeof isRtlLang !== 'function') return { pass: false, detail: 'isRtlLang not exported from prompt.js' };
+      const mustTrue = ['ar', 'he', 'fa', 'ur', 'yi', 'ps', 'sd', 'ar-SA', 'ar_EG', 'he_IL', 'HE-IL', 'FA', 'Fa-IR', 'ur_PK'];
+      const mustFalse = ['en', 'fr', 'de', 'es', 'ja', 'zh-CN', 'ko', 'ru', 'el', 'hy', 'arp', 'auto', '', null, undefined];
+      const badTrue = mustTrue.filter((c) => isRtlLang(c) !== true);
+      const badFalse = mustFalse.filter((c) => isRtlLang(c) !== false);
+      const ok = badTrue.length === 0 && badFalse.length === 0;
+      return {
+        pass: ok,
+        detail: ok ? '' : `missedRtl=${JSON.stringify(badTrue)} falsePos=${JSON.stringify(badFalse)}`,
+      };
+    }],
+    ['isRtlText distinguishes Arabic/Hebrew RTL dominance from LTR, CJK, digits & mixed prose', 6, () => {
+      if (typeof isRtlText !== 'function') return { pass: false, detail: 'isRtlText not exported from prompt.js' };
+      const mustTrue = [
+        'الفصل الأول: مقدمة في الأنظمة الموزعة',
+        'שלום עולם וברוכים הבאים למערכת',
+        'الفصل 4: 120 كم/ساعة (2026)',
+        'استخدام WebGPU مع PDF للترجمة الفورية',
+        'שלום API',
+      ];
+      const mustFalse = [
+        'Chapter 1: Distributed Systems',
+        'Les systèmes distribués modernes',
+        'こんにちは世界',
+        'Привет мир',
+        'Καλημέρα κόσμε',
+        '12345 — (2026)',
+        'The Arabic greeting مرحبا is used across the region in everyday speech.',
+        '',
+        '   ',
+        null,
+        undefined,
+      ];
+      const badTrue = mustTrue.filter((s) => isRtlText(s) !== true);
+      const badFalse = mustFalse.filter((s) => isRtlText(s) !== false);
+      const ok = badTrue.length === 0 && badFalse.length === 0;
+      return {
+        pass: ok,
+        detail: ok ? '' : `missedRtl=${badTrue.length} falsePos=${badFalse.length}`,
+      };
+    }],
+    ['packTranslationBatches enforces maxBlocks/maxChars bounds, oversized isolation & clamping', 6, () => {
+      if (typeof packTranslationBatches !== 'function') {
+        return { pass: false, detail: 'packTranslationBatches not exported from prompt.js' };
+      }
+      const empty = packTranslationBatches([]);
+      if (!Array.isArray(empty) || empty.length !== 0) {
+        return { pass: false, detail: `empty input returned ${JSON.stringify(empty)}` };
+      }
+
+      // 1. Default maxBlocks=6, maxChars=1400 on 10x100-char blocks -> [6, 4]
+      const ten = Array.from({ length: 10 }, (_, i) => ({ id: i, text: `Block ${i}: ` + 'x'.repeat(90) }));
+      const bTen = packTranslationBatches(ten);
+      const flatTen = bTen.flat();
+      const tenOk = bTen.length === 2 && bTen[0].length === 6 && bTen[1].length === 4 &&
+        flatTen.length === ten.length && flatTen.every((b, i) => b === ten[i]);
+      if (!tenOk) return { pass: false, detail: `default 10-block pack sizes=${JSON.stringify(bTen.map((b) => b.length))}` };
+
+      // 2. Char-budget splitting (5x500 chars with maxChars=1100 -> every multi-block batch <= 1100 chars)
+      const five = Array.from({ length: 5 }, (_, i) => ({ id: i, text: 'a'.repeat(500) }));
+      const bFive = packTranslationBatches(five, { maxBlocks: 6, maxChars: 1100 });
+      const flatFive = bFive.flat();
+      const charOk = bFive.length === 3 &&
+        bFive.every((batch) => batch.length <= 6 && (batch.length === 1 || batch.reduce((s, x) => s + x.text.length, 0) <= 1100)) &&
+        flatFive.length === 5 && flatFive.every((b, i) => b === five[i]);
+      if (!charOk) return { pass: false, detail: `char-budget pack sizes=${JSON.stringify(bFive.map((b) => b.length))}` };
+
+      // 3. Single oversized block (> maxChars) isolated in its own 1-element batch
+      const mixed = [
+        { id: 0, text: 'Short intro block.' },
+        { id: 1, text: 'M'.repeat(2200) },
+        { id: 2, text: 'Short closing block.' },
+      ];
+      const bMix = packTranslationBatches(mixed, { maxBlocks: 6, maxChars: 1400 });
+      const mixOk = bMix.length === 3 && bMix[0].length === 1 && bMix[1].length === 1 && bMix[2].length === 1 &&
+        bMix[0][0] === mixed[0] && bMix[1][0] === mixed[1] && bMix[2][0] === mixed[2];
+      if (!mixOk) return { pass: false, detail: `oversized pack sizes=${JSON.stringify(bMix.map((b) => b.length))}` };
+
+      // 4. Clamping maxBlocks <= 0 and maxChars <= 0 -> >= 1, disjoint exact partition
+      const bClamp = packTranslationBatches(mixed, { maxBlocks: 0, maxChars: -50 });
+      const flatClamp = bClamp.flat();
+      const clampOk = bClamp.length === 3 && bClamp.every((b) => b.length === 1) &&
+        flatClamp.every((b, i) => b === mixed[i]);
+      return { pass: clampOk, detail: clampOk ? '' : `clamp pack sizes=${JSON.stringify(bClamp.map((b) => b.length))}` };
+    }],
+    ['buildBatchPrompt formats <<<1>>>..<<<N>>> markers, language/glossary rules & untranslated pageContext', 6, () => {
+      if (typeof buildBatchPrompt !== 'function') {
+        return { pass: false, detail: 'buildBatchPrompt not exported from prompt.js' };
+      }
+      const blocks = [
+        { id: 0, text: 'Premier bloc technique.' },
+        { id: 1, text: 'Deuxième bloc avec 12 kg.' },
+        { id: 2, text: 'Troisième bloc final.' },
+      ];
+      const ctx = 'Chapter 4: Distributed Consensus Algorithms';
+      const p1 = buildBatchPrompt(blocks, {
+        sourceLang: 'fr',
+        targetLang: 'en',
+        glossaryNote: 'séries=sets',
+        pageContext: ctx,
+      });
+      const pAuto = buildBatchPrompt(['Alpha', 'Beta'], { sourceLang: 'auto', targetLang: 'ar' });
+
+      const i1 = p1?.user?.indexOf('<<<1>>>') ?? -1;
+      const i2 = p1?.user?.indexOf('<<<2>>>') ?? -1;
+      const i3 = p1?.user?.indexOf('<<<3>>>') ?? -1;
+      const hasExtraSlot = p1?.user?.includes('<<<4>>>');
+      const hasCtx = (p1?.system?.includes(ctx) || p1?.user?.includes(ctx));
+      const p1Ok = typeof p1?.system === 'string' && typeof p1?.user === 'string' &&
+        /French/.test(p1.system) && /English/.test(p1.system) && p1.system.includes('séries=sets') &&
+        /<<<[^>]+>>>/.test(p1.system) &&
+        i1 >= 0 && i2 > i1 && i3 > i2 && !hasExtraSlot && hasCtx &&
+        p1.user.includes(blocks[0].text) && p1.user.includes(blocks[1].text) && p1.user.includes(blocks[2].text);
+
+      const pAutoOk = typeof pAuto?.system === 'string' && typeof pAuto?.user === 'string' &&
+        !/from auto/i.test(pAuto.system) && /Arabic/.test(pAuto.system) &&
+        pAuto.user.includes('<<<1>>>') && pAuto.user.includes('<<<2>>>') &&
+        pAuto.user.includes('Alpha') && pAuto.user.includes('Beta');
+
+      return {
+        pass: p1Ok && pAutoOk,
+        detail: (p1Ok && pAutoOk) ? '' : `p1Ok=${p1Ok} pAutoOk=${pAutoOk} markers=[${i1},${i2},${i3}] ctx=${hasCtx}`,
+      };
+    }],
+    ['parseBatchOutput strips wrappers, flags missing/refusal slots as null & rejects malformed markers with zero shift', 8, () => {
+      if (typeof parseBatchOutput !== 'function') {
+        return { pass: false, detail: 'parseBatchOutput not exported from prompt.js' };
+      }
+      const failures = [];
+
+      // 1. expectedCount <= 0 -> []
+      const z0 = parseBatchOutput('<<<1>>> hi', 0);
+      const zNeg = parseBatchOutput('<<<1>>> hi', -2);
+      if (!Array.isArray(z0) || z0.length !== 0 || !Array.isArray(zNeg) || zNeg.length !== 0) {
+        failures.push('expectedCount<=0 did not return []');
+      }
+
+      // 2. Healthy batch + <think>/<thought>/<reasoning> + markdown code fence + literal <<<shift>>>
+      const wrapped = '<think>planning order...</think>\n```text\n<<<1>>>\nUse <<<shift>>> carefully.\n<<<2>>>\n**Second block**\n<<<3>>>\n"Third block"\n```';
+      const rWrap = parseBatchOutput(wrapped, 3);
+      if (!Array.isArray(rWrap) || rWrap.length !== 3 ||
+        rWrap[0] !== 'Use <<<shift>>> carefully.' || rWrap[1] !== 'Second block' || rWrap[2] !== 'Third block') {
+        failures.push(`wrapped parse mismatch: ${JSON.stringify(rWrap)}`);
+      }
+      const rAltTags = parseBatchOutput('<thought>checking</thought><reasoning>step 1</reasoning>\n<<<1>>> Alpha\n<<<2>>> Beta', 2);
+      if (!Array.isArray(rAltTags) || rAltTags.length !== 2 || rAltTags[0] !== 'Alpha' || rAltTags[1] !== 'Beta') {
+        failures.push(`alt reasoning tags mismatch: ${JSON.stringify(rAltTags)}`);
+      }
+
+      // 3. Partial missing slot (slot 2 omitted) -> exact length 4 with null at idx 1, zero shift!
+      const rMissing = parseBatchOutput('<<<1>>> One\n<<<3>>> Three\n<<<4>>> Four', 4);
+      if (!Array.isArray(rMissing) || rMissing.length !== 4 ||
+        rMissing[0] !== 'One' || rMissing[1] !== null || rMissing[2] !== 'Three' || rMissing[3] !== 'Four') {
+        failures.push(`missing slot shifted/corrupted: ${JSON.stringify(rMissing)}`);
+      }
+
+      // 4. Refusal & empty slot inside batch -> null in that slot, siblings intact
+      const rRefusal = parseBatchOutput("<<<1>>> First valid\n<<<2>>> I'm sorry, I cannot translate garbled text.\n<<<3>>> NONE\n<<<4>>> Fourth valid", 4);
+      if (!Array.isArray(rRefusal) || rRefusal.length !== 4 ||
+        rRefusal[0] !== 'First valid' || rRefusal[1] !== null || rRefusal[2] !== null || rRefusal[3] !== 'Fourth valid') {
+        failures.push(`refusal slot mismatch: ${JSON.stringify(rRefusal)}`);
+      }
+
+      // 5. Adversarial corruption MUST return null (duplicate, out-of-order, out-of-range, untagged, unclosed think)
+      const mustBeNull = [
+        ['duplicate', '<<<1>>> A\n<<<2>>> B\n<<<2>>> C', 3],
+        ['out-of-order', '<<<1>>> A\n<<<3>>> C\n<<<2>>> B', 3],
+        ['id-zero', '<<<0>>> A\n<<<1>>> B', 2],
+        ['out-of-range', '<<<1>>> A\n<<<4>>> D', 3],
+        ['untagged', 'First line without markers\nSecond line without markers', 2],
+        ['unclosed-think', '<think>still thinking about <<<1>>> Alpha', 1],
+        ['empty', '', 2],
+        ['null-raw', null, 2],
+      ];
+      for (const [name, raw, n] of mustBeNull) {
+        const got = parseBatchOutput(raw, n);
+        if (got !== null) failures.push(`${name}: expected null, got ${JSON.stringify(got)}`);
+      }
+
+      return { pass: failures.length === 0, detail: failures.join('; ') };
     }],
   ]));
 
@@ -1336,7 +1740,7 @@ async function evalPrompt() {
 }
 
 // ============================================================================
-// Category 4: Concurrency, Timeouts & OCR Queue (150 pts)
+// Category 4: Concurrency, Timeouts & OCR Queue (160 pts)
 // ============================================================================
 
 async function evalConcurrency() {
@@ -1346,9 +1750,9 @@ async function evalConcurrency() {
   process.on('unhandledRejection', onUnhandled);
 
   try {
-    // 4.1 Concurrency bound & exact-once execution across varied limits (14 pts)
-    cases.push(await runCase('concurrency.pool-bound-and-exact-once', 'Bounded concurrency & exact-once dispatch', 14, [
-      ['enforces peak active concurrency across limits 1, 2, 5, 12 and achieves full utilization', 7, async () => {
+    // 4.1 Concurrency bound & exact-once execution across varied limits (12 pts)
+    cases.push(await runCase('concurrency.pool-bound-and-exact-once', 'Bounded concurrency & exact-once dispatch', 12, [
+      ['enforces peak active concurrency across limits 1, 2, 5, 12 and achieves full utilization', 6, async () => {
         const latencies = [17, 3, 29, 1, 11, 7, 23, 5, 13, 2, 19, 4, 8, 15, 6, 21, 9, 12, 3, 14, 18, 2, 10, 5];
         for (const limit of [1, 2, 5, 12]) {
           const clock = new VirtualClock();
@@ -1367,7 +1771,7 @@ async function evalConcurrency() {
         }
         return true;
       }],
-      ['handles empty array, concurrency <= 0, NaN, and concurrency > items.length cleanly', 7, async () => {
+      ['handles empty array, concurrency <= 0, NaN, and concurrency > items.length cleanly', 6, async () => {
         let emptyCalls = 0;
         await runConcurrentPool([], 5, async () => { emptyCalls++; });
 
@@ -1395,9 +1799,9 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.2 Mixed-latency ordering preservation (14 pts)
-    cases.push(await runCase('concurrency.mixed-latency-ordering', 'Mixed-latency index & dispatch ordering preservation', 14, [
-      ['preserves exact (item, idx) mapping under heavily inverted latencies', 8, async () => {
+    // 4.2 Mixed-latency ordering preservation (12 pts)
+    cases.push(await runCase('concurrency.mixed-latency-ordering', 'Mixed-latency index & dispatch ordering preservation', 12, [
+      ['preserves exact (item, idx) mapping under heavily inverted latencies', 7, async () => {
         const clock = new VirtualClock();
         const items = Array.from({ length: 30 }, (_, i) => ({ id: i, ticks: i % 2 === 0 ? (60 - i) : (i % 5) + 1 }));
         const results = new Array(items.length);
@@ -1411,7 +1815,7 @@ async function evalConcurrency() {
         const actuallyOutOfOrder = completions.some((v, i) => v !== i);
         return { pass: orderMatches && actuallyOutOfOrder, detail: orderMatches ? '' : 'result index mismatch' };
       }],
-      ['dispatches queue items in strictly ascending index order', 6, async () => {
+      ['dispatches queue items in strictly ascending index order', 5, async () => {
         const clock = new VirtualClock();
         const dispatched = [];
         const items = Array.from({ length: 16 }, (_, i) => i);
@@ -1424,9 +1828,9 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.3 Error isolation, concurrent failure settling & synchronous throw handling (15 pts)
-    cases.push(await runCase('concurrency.error-isolation-and-propagation', 'Error propagation, isolation & zero unhandled rejections', 15, [
-      ['stops queueing remaining items and propagates first async error cleanly', 5, async () => {
+    // 4.3 Error isolation, concurrent failure settling & synchronous throw handling (12 pts)
+    cases.push(await runCase('concurrency.error-isolation-and-propagation', 'Error propagation, isolation & zero unhandled rejections', 12, [
+      ['stops queueing remaining items and propagates first async error cleanly', 4, async () => {
         const clock = new VirtualClock();
         const items = Array.from({ length: 20 }, (_, i) => i);
         let started = 0;
@@ -1443,7 +1847,7 @@ async function evalConcurrency() {
         const ok = caught?.message === 'boom-item-2' && started <= 6;
         return { pass: ok, detail: ok ? '' : `caught=${caught?.message} started=${started}` };
       }],
-      ['settles multiple simultaneous worker rejections with zero unhandled rejections', 5, async () => {
+      ['settles multiple simultaneous worker rejections with zero unhandled rejections', 4, async () => {
         const beforeUnhandled = unhandled.length;
         const clock = new VirtualClock();
         let activeAfterThrow = 0;
@@ -1468,7 +1872,7 @@ async function evalConcurrency() {
         const ok = caught?.message === 'err-1' && activeAfterThrow === 0 && unhandled.length === beforeUnhandled;
         return { pass: ok, detail: ok ? '' : `caught=${caught?.message} activeAfter=${activeAfterThrow} unhandled=${unhandled.length - beforeUnhandled}` };
       }],
-      ['catches synchronous throw inside workerFn without leaking unhandled rejections', 5, async () => {
+      ['catches synchronous throw inside workerFn without leaking unhandled rejections', 4, async () => {
         const beforeUnhandled = unhandled.length;
         const clock = new VirtualClock();
         let started = 0;
@@ -1487,16 +1891,16 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.4 AbortSignal cancellation (pool + API fetch) (15 pts)
-    cases.push(await runCase('concurrency.abort-signal-cancellation', 'AbortSignal pre-abort, mid-flight pool & API fetch cancellation', 15, [
-      ['pre-aborted AbortSignal dispatches 0 items', 5, async () => {
+    // 4.4 AbortSignal cancellation (pool + API fetch) (12 pts)
+    cases.push(await runCase('concurrency.abort-signal-cancellation', 'AbortSignal pre-abort, mid-flight pool & API fetch cancellation', 12, [
+      ['pre-aborted AbortSignal dispatches 0 items', 4, async () => {
         const ac = new AbortController();
         ac.abort();
         let ran = 0;
         await runConcurrentPool([1, 2, 3, 4, 5], 3, async () => { ran++; }, () => ac.signal.aborted);
         return { pass: ran === 0, detail: ran ? `ran ${ran} items after pre-abort` : '' };
       }],
-      ['mid-flight AbortSignal halts pool dispatch promptly and settles cleanly', 5, async () => {
+      ['mid-flight AbortSignal halts pool dispatch promptly and settles cleanly', 4, async () => {
         const clock = new VirtualClock();
         const ac = new AbortController();
         let started = 0;
@@ -1514,7 +1918,7 @@ async function evalConcurrency() {
         const ok = ac.signal.aborted && started <= 7;
         return { pass: ok, detail: ok ? '' : `started=${started} completed=${completed}` };
       }],
-      ['translateText API respects pre-aborted signal, mid-flight signal & cancelActive()', 5, async () => {
+      ['translateText API respects pre-aborted signal, mid-flight signal & cancelActive()', 4, async () => {
         const origFetch = globalThis.fetch;
         let calls = 0;
         try {
@@ -1674,9 +2078,9 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.6 Provider cache ID normalization & preset payload invariants (16 pts)
-    cases.push(await runCase('concurrency.pool-and-cache-invariants', 'Provider cache IDs, key guards & thinking-mode payloads', 16, [
-      ['providerCacheId normalizes trailing slashes and separates models/endpoints', 6, () => {
+    // 4.6 Provider cache ID normalization & preset payload invariants (14 pts)
+    cases.push(await runCase('concurrency.pool-and-cache-invariants', 'Provider cache IDs, key guards & thinking-mode payloads', 14, [
+      ['providerCacheId normalizes trailing slashes and separates models/endpoints', 5, () => {
         const a = providerCacheId({ provider: 'local' });
         const b = providerCacheId({ provider: 'api', endpoint: 'https://api.openai.com/v1///', model: 'gpt-4o-mini' });
         const c = providerCacheId({ provider: 'api', endpoint: 'https://api.openai.com/v1', model: 'gpt-4o-mini' });
@@ -1706,7 +2110,7 @@ async function evalConcurrency() {
           globalThis.fetch = origFetch;
         }
       }],
-      ['sends DeepSeek thinking=disabled and Ollama chat_template_kwargs without API key', 5, async () => {
+      ['sends DeepSeek thinking=disabled and Ollama chat_template_kwargs without API key', 4, async () => {
         const origFetch = globalThis.fetch;
         const bodies = [];
         try {
@@ -1732,9 +2136,9 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.7 Frontier: Fail-fast pool sibling abort & per-request API timeout (30 pts)
-    cases.push(await runCase('concurrency.failfast-pool-and-api-timeout', 'Fail-fast sibling poolSignal abort & API timeoutMs enforcement', 30, [
-      ['runConcurrentPool passes per-run poolSignal as 3rd arg and aborts in-flight siblings immediately on firstErr', 10, async () => {
+    // 4.7 Frontier: Fail-fast pool sibling abort & per-request API timeout (25 pts)
+    cases.push(await runCase('concurrency.failfast-pool-and-api-timeout', 'Fail-fast sibling poolSignal abort & API timeoutMs enforcement', 25, [
+      ['runConcurrentPool passes per-run poolSignal as 3rd arg and aborts in-flight siblings immediately on firstErr', 9, async () => {
         const beforeUnhandled = unhandled.length;
         const clock = new VirtualClock();
         let started = 0;
@@ -1779,7 +2183,7 @@ async function evalConcurrency() {
           detail: ok ? '' : `missingSignal=${missingSignal} caught=${caught?.message} siblingAborts=${siblingAborts} clockNow=${clock.now} started=${started}`,
         };
       }],
-      ['runConcurrentPool accepts external AbortSignal as 4th arg and propagates abort into poolSignal', 8, async () => {
+      ['runConcurrentPool accepts external AbortSignal as 4th arg and propagates abort into poolSignal', 7, async () => {
         const beforeUnhandled = unhandled.length;
         // 1. Pre-aborted AbortSignal -> 0 items dispatched
         const preAc = new AbortController();
@@ -1834,7 +2238,7 @@ async function evalConcurrency() {
           detail: ok ? '' : `missingSignal=${missingSignal} siblingAborts=${siblingAborts} clockNow=${clock.now} started=${started}`,
         };
       }],
-      ['API request enforces timeoutMs (aborts stalled fetch with TimeoutError) and 0/Infinity disables timeout', 12, async () => {
+      ['API request enforces timeoutMs (aborts stalled fetch with TimeoutError) and 0/Infinity disables timeout', 9, async () => {
         const origFetch = globalThis.fetch;
         const baseCfg = {
           provider: 'api', preset: 'openai', endpoint: 'https://api.openai.com/v1', model: 'gpt-4o-mini',
@@ -1910,11 +2314,11 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.8 Frontier: Cancellable prioritized serial OCR queue (30 pts)
+    // 4.8 Frontier: Cancellable prioritized serial OCR queue (25 pts)
     const ocrMod = await import('../ocr.js').catch(() => null);
     const createOcrQueue = ocrMod?.createOcrQueue;
-    cases.push(await runCase('concurrency.ocr-priority-queue', 'Cancellable prioritized serial OCR queue (createOcrQueue)', 30, [
-      ['enforces strict serial execution (activeCount <= 1) and tracks pendingCount accurately', 8, async () => {
+    cases.push(await runCase('concurrency.ocr-priority-queue', 'Cancellable prioritized serial OCR queue (createOcrQueue)', 25, [
+      ['enforces strict serial execution (activeCount <= 1) and tracks pendingCount accurately', 7, async () => {
         if (typeof createOcrQueue !== 'function') {
           return { pass: false, detail: 'createOcrQueue not exported from ocr.js' };
         }
@@ -1942,7 +2346,7 @@ async function evalConcurrency() {
           results.every((r, i) => r === `r${i}`);
         return { pass: ok, detail: ok ? '' : `maxActive=${maxActive} reported=${maxReportedActive} sawPending=${sawPending} end=(${q.activeCount()},${q.pendingCount()})` };
       }],
-      ['high-priority tasks preempt queued low-priority tasks with FIFO order within each priority', 8, async () => {
+      ['high-priority tasks preempt queued low-priority tasks with FIFO order within each priority', 7, async () => {
         if (typeof createOcrQueue !== 'function') {
           return { pass: false, detail: 'createOcrQueue not exported from ocr.js' };
         }
@@ -1970,7 +2374,7 @@ async function evalConcurrency() {
         const got = order.join(',');
         return { pass: got === exp, detail: got === exp ? '' : `expected ${exp}, got ${got}` };
       }],
-      ['AbortSignal rejects pre-aborted & queued tasks immediately with AbortError without running fn', 8, async () => {
+      ['AbortSignal rejects pre-aborted & queued tasks immediately with AbortError without running fn', 6, async () => {
         if (typeof createOcrQueue !== 'function') {
           return { pass: false, detail: 'createOcrQueue not exported from ocr.js' };
         }
@@ -2030,7 +2434,7 @@ async function evalConcurrency() {
           detail: ok ? '' : `immediate=${immediateRes !== NOT_IMMEDIATE} err=${settledAborted?.e?.name} called=${queuedCalled} pending=${pendingBeforeAbort}->${pendingAfterAbort}`,
         };
       }],
-      ['task rejections and synchronous throws never wedge subsequent queued OCR tasks', 6, async () => {
+      ['task rejections and synchronous throws never wedge subsequent queued OCR tasks', 5, async () => {
         if (typeof createOcrQueue !== 'function') {
           return { pass: false, detail: 'createOcrQueue not exported from ocr.js' };
         }
@@ -2055,6 +2459,291 @@ async function evalConcurrency() {
         };
       }],
     ]));
+
+    // 4.9 Frontier (Phase 5): Context-aware batched API translation & automatic fallback resilience (32 pts)
+    const translateBatch = translatorMod.translateBatch;
+    const missingBatchMsg = 'translateBatch not exported from translator.js';
+    const extractTaggedSegments = (userContent) => {
+      const s = String(userContent || '');
+      const matches = [...s.matchAll(/<<<(\d+)>>>/g)];
+      if (!matches.length) return null;
+      return matches.map((m, idx) => {
+        const start = m.index + m[0].length;
+        const end = idx + 1 < matches.length ? matches[idx + 1].index : s.length;
+        return { id: Number(m[1]), text: s.slice(start, end).trim() };
+      });
+    };
+    const apiBatchCfg = {
+      provider: 'api', preset: 'openai', endpoint: 'https://api.openai.com/v1', model: 'gpt-4o-mini',
+      apiKey: 'sk-test', sourceLang: 'fr', targetLang: 'en',
+    };
+    cases.push(await runCase('concurrency.translate-batch-resilience', 'Context-aware batched API translation, glossary fast-path & fallback resilience', 32, [
+      ['translateBatch packs multi-block pages into fewer HTTP calls, forwards pageContext & fires onBlockDone', 8, async () => {
+        if (typeof translateBatch !== 'function') return { pass: false, detail: missingBatchMsg };
+        const origFetch = globalThis.fetch;
+        let fetchCalls = 0;
+        let sawContext = false;
+        const ctx = 'Chapter 2: Distributed Consensus Protocols';
+        try {
+          globalThis.fetch = async (_url, opts) => {
+            fetchCalls++;
+            const body = JSON.parse(opts.body);
+            const allContent = (body.messages || []).map((m) => String(m.content || '')).join('\n');
+            if (allContent.includes(ctx)) sawContext = true;
+            const userMsg = (body.messages || []).find((m) => m.role === 'user')?.content || '';
+            const segs = extractTaggedSegments(userMsg);
+            const reply = segs
+              ? segs.map((seg) => `<<<${seg.id}>>>\nTR(${seg.text})`).join('\n')
+              : `TR(${userMsg.trim()})`;
+            return new Response(JSON.stringify({ choices: [{ message: { content: reply } }] }), { status: 200 });
+          };
+
+          const blocks = Array.from({ length: 8 }, (_, i) => ({
+            id: i,
+            text: `Paragraphe technique numéro ${i + 1} sur les algorithmes distribués.`,
+          }));
+          const doneMap = new Map();
+          const out = await translateBatch(blocks, apiBatchCfg, [], {
+            pageContext: ctx,
+            onBlockDone: (idx, tr) => doneMap.set(idx, tr),
+          });
+          const objCalls = fetchCalls;
+
+          // Plain-string blocks & empty input
+          fetchCalls = 0;
+          const strBlocks = ['Premier texte court.', 'Deuxième texte court.', 'Troisième texte court.'];
+          const strOut = await translateBatch(strBlocks, apiBatchCfg);
+          const strCalls = fetchCalls;
+          fetchCalls = 0;
+          const emptyOut = await translateBatch([], apiBatchCfg);
+          const emptyCalls = fetchCalls;
+
+          const alignedObj = Array.isArray(out) && out.length === 8 &&
+            blocks.every((b, i) => out[i] === `TR(${b.text})` && doneMap.get(i) === out[i]);
+          const alignedStr = Array.isArray(strOut) && strOut.length === 3 &&
+            strBlocks.every((t, i) => strOut[i] === `TR(${t})`);
+          const ok = alignedObj && objCalls >= 1 && objCalls <= 2 && sawContext &&
+            alignedStr && strCalls === 1 &&
+            Array.isArray(emptyOut) && emptyOut.length === 0 && emptyCalls === 0;
+          return {
+            pass: ok,
+            detail: ok ? '' : `alignedObj=${alignedObj} objCalls=${objCalls} sawCtx=${sawContext} alignedStr=${alignedStr} strCalls=${strCalls} emptyCalls=${emptyCalls}`,
+          };
+        } finally {
+          globalThis.fetch = origFetch;
+        }
+      }],
+      ['translateBatch applies 0-ms exact glossary fast-path and batches only remaining blocks with zero shift', 8, async () => {
+        if (typeof translateBatch !== 'function') return { pass: false, detail: missingBatchMsg };
+        const origFetch = globalThis.fetch;
+        const glossary = parseGlossary([
+          'position basse = bottom position',
+          'position haute = top position',
+          'exercices = exercises',
+        ].join('\n'));
+        let fetchCalls = 0;
+        let sentGlossaryText = false;
+        try {
+          globalThis.fetch = async (_url, opts) => {
+            fetchCalls++;
+            const body = JSON.parse(opts.body);
+            const userMsg = (body.messages || []).find((m) => m.role === 'user')?.content || '';
+            if (/POSITION BASSE|Position haute|EXERCICES/.test(userMsg)) sentGlossaryText = true;
+            const segs = extractTaggedSegments(userMsg);
+            const reply = segs
+              ? segs.map((seg) => `<<<${seg.id}>>>\nAPI(${seg.text})`).join('\n')
+              : `API(${userMsg.trim()})`;
+            return new Response(JSON.stringify({ choices: [{ message: { content: reply } }] }), { status: 200 });
+          };
+
+          const blocks = [
+            { id: 0, text: 'POSITION BASSE' },
+            { id: 1, text: 'Premier paragraphe de prose technique.' },
+            { id: 2, text: 'Position haute' },
+            { id: 3, text: 'Deuxième paragraphe sur les séries.' },
+            { id: 4, text: 'Troisième paragraphe sur le repos.' },
+            { id: 5, text: 'EXERCICES' },
+          ];
+          const doneMap = new Map();
+          const out = await translateBatch(blocks, apiBatchCfg, glossary, {
+            onBlockDone: (idx, tr) => doneMap.set(idx, tr),
+          });
+          const mixedCalls = fetchCalls;
+
+          // All-glossary page must make 0 HTTP calls (even without API key)
+          fetchCalls = 0;
+          const allGloss = await translateBatch(
+            [{ text: 'POSITION BASSE' }, { text: 'EXERCICES' }],
+            { ...apiBatchCfg, apiKey: '' },
+            glossary
+          );
+          const glossOnlyCalls = fetchCalls;
+
+          const expected = [
+            'BOTTOM POSITION',
+            'API(Premier paragraphe de prose technique.)',
+            'Top position',
+            'API(Deuxième paragraphe sur les séries.)',
+            'API(Troisième paragraphe sur le repos.)',
+            'EXERCISES',
+          ];
+          const ok = Array.isArray(out) && out.length === 6 &&
+            expected.every((v, i) => out[i] === v && doneMap.get(i) === v) &&
+            mixedCalls === 1 && !sentGlossaryText &&
+            Array.isArray(allGloss) && allGloss[0] === 'BOTTOM POSITION' && allGloss[1] === 'EXERCISES' &&
+            glossOnlyCalls === 0;
+          return {
+            pass: ok,
+            detail: ok ? '' : `mixedCalls=${mixedCalls} sentGloss=${sentGlossaryText} glossOnlyCalls=${glossOnlyCalls} out=${JSON.stringify(out)}`,
+          };
+        } finally {
+          globalThis.fetch = origFetch;
+        }
+      }],
+      ['translateBatch falls back automatically to per-block calls only for missing/refusal/malformed slots', 8, async () => {
+        if (typeof translateBatch !== 'function') return { pass: false, detail: missingBatchMsg };
+        const origFetch = globalThis.fetch;
+        try {
+          // A. Partial missing + refusal slots: only the 2 failed slots (indices 1 & 2) should be retried
+          let batchCallsA = 0;
+          const singleRetriesA = [];
+          globalThis.fetch = async (_url, opts) => {
+            const body = JSON.parse(opts.body);
+            const userMsg = (body.messages || []).find((m) => m.role === 'user')?.content || '';
+            const segs = extractTaggedSegments(userMsg);
+            if (segs && segs.length > 1) {
+              batchCallsA++;
+              // Slot 2 is refusal ('NONE'), slot 3 is omitted completely; slots 1, 4, 5 succeed!
+              const reply = '<<<1>>>\nTR0\n<<<2>>>\nNONE\n<<<4>>>\nTR3\n<<<5>>>\nTR4';
+              return new Response(JSON.stringify({ choices: [{ message: { content: reply } }] }), { status: 200 });
+            }
+            const cleanText = segs ? segs[0].text : userMsg.trim();
+            singleRetriesA.push(cleanText);
+            return new Response(JSON.stringify({ choices: [{ message: { content: `FB:${cleanText}` } }] }), { status: 200 });
+          };
+
+          const blocksA = ['Alpha zero', 'Beta one', 'Gamma two', 'Delta three', 'Epsilon four'].map((text, id) => ({ id, text }));
+          const doneA = new Map();
+          const outA = await translateBatch(blocksA, apiBatchCfg, [], {
+            onBlockDone: (idx, tr) => doneA.set(idx, tr),
+          });
+          const expA = ['TR0', 'FB:Beta one', 'FB:Gamma two', 'TR3', 'TR4'];
+          const okA = Array.isArray(outA) && outA.length === 5 &&
+            expA.every((v, i) => outA[i] === v && doneA.get(i) === v) &&
+            batchCallsA === 1 &&
+            singleRetriesA.length === 2 &&
+            singleRetriesA.includes('Beta one') && singleRetriesA.includes('Gamma two');
+
+          // B. Malformed untagged batch response -> full automatic per-block fallback with zero shift
+          let batchCallsB = 0;
+          let singleCallsB = 0;
+          globalThis.fetch = async (_url, opts) => {
+            const body = JSON.parse(opts.body);
+            const userMsg = (body.messages || []).find((m) => m.role === 'user')?.content || '';
+            const segs = extractTaggedSegments(userMsg);
+            if (segs && segs.length > 1) {
+              batchCallsB++;
+              return new Response(JSON.stringify({ choices: [{ message: { content: 'Untagged merged prose response' } }] }), { status: 200 });
+            }
+            singleCallsB++;
+            const cleanText = segs ? segs[0].text : userMsg.trim();
+            return new Response(JSON.stringify({ choices: [{ message: { content: `SOLO:${cleanText}` } }] }), { status: 200 });
+          };
+
+          const blocksB = ['Cell A', 'Cell B', 'Cell C', 'Cell D'].map((text, id) => ({ id, text }));
+          const doneB = new Map();
+          const outB = await translateBatch(blocksB, apiBatchCfg, [], {
+            onBlockDone: (idx, tr) => doneB.set(idx, tr),
+          });
+          const expB = ['SOLO:Cell A', 'SOLO:Cell B', 'SOLO:Cell C', 'SOLO:Cell D'];
+          const okB = Array.isArray(outB) && outB.length === 4 &&
+            expB.every((v, i) => outB[i] === v && doneB.get(i) === v) &&
+            batchCallsB === 1 && singleCallsB === 4;
+
+          return {
+            pass: okA && okB,
+            detail: (okA && okB) ? '' : `okA=${okA}(batch=${batchCallsA},retries=${JSON.stringify(singleRetriesA)},outA=${JSON.stringify(outA)}) okB=${okB}(batch=${batchCallsB},single=${singleCallsB})`,
+          };
+        } finally {
+          globalThis.fetch = origFetch;
+        }
+      }],
+      ['translateBatch enforces pre-abort, mid-flight AbortSignal cancellation & timeoutMs with zero unhandled rejections', 8, async () => {
+        if (typeof translateBatch !== 'function') return { pass: false, detail: missingBatchMsg };
+        const origFetch = globalThis.fetch;
+        const beforeUnhandled = unhandled.length;
+        try {
+          // A. Pre-aborted signal -> 0 fetch calls
+          let preCalls = 0;
+          globalThis.fetch = async () => { preCalls++; throw new Error('should not fetch'); };
+          const preAc = new AbortController();
+          preAc.abort();
+          let preErr = null;
+          try {
+            await translateBatch(['Un', 'Deux', 'Trois', 'Quatre'], apiBatchCfg, [], { signal: preAc.signal });
+          } catch (e) { preErr = e; }
+          if (preCalls !== 0 || !preErr) {
+            return { pass: false, detail: `pre-abort: calls=${preCalls} err=${preErr?.message}` };
+          }
+
+          // B. Mid-flight abort on 12-block page -> aborts fetch signal promptly & halts dispatch
+          let midCalls = 0;
+          let midAborted = false;
+          globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
+            midCalls++;
+            opts.signal.addEventListener('abort', () => {
+              midAborted = true;
+              const e = new Error('aborted');
+              e.name = 'AbortError';
+              rej(e);
+            }, { once: true });
+          });
+          const midAc = new AbortController();
+          const twelve = Array.from({ length: 12 }, (_, i) => ({ id: i, text: `Ligne ${i + 1} du document.` }));
+          const pMid = translateBatch(twelve, apiBatchCfg, [], { signal: midAc.signal });
+          queueMicrotask(() => midAc.abort());
+          let midErr = null;
+          try { await pMid; } catch (e) { midErr = e; }
+          if (!midErr || !midAborted || midCalls > 4) {
+            return { pass: false, detail: `mid-abort: err=${midErr?.message} aborted=${midAborted} calls=${midCalls}` };
+          }
+
+          // C. timeoutMs=25 aborts stalled batch fetch with TimeoutError
+          let toAborted = false;
+          globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
+            opts.signal.addEventListener('abort', () => {
+              toAborted = true;
+              const e = new Error('aborted');
+              e.name = 'AbortError';
+              rej(e);
+            }, { once: true });
+          });
+          const WATCHDOG = Symbol('watchdog');
+          let wdTimer = null;
+          const reqTo = translateBatch(['Bloc un', 'Bloc deux'], { ...apiBatchCfg, timeoutMs: 25 }, [], { timeoutMs: 25 })
+            .then((val) => ({ ok: true, val }), (err) => ({ ok: false, err }));
+          const resTo = await Promise.race([
+            reqTo,
+            new Promise((resolve) => { wdTimer = setTimeout(() => resolve(WATCHDOG), 250); }),
+          ]);
+          clearTimeout(wdTimer);
+          if (resTo === WATCHDOG) {
+            cancelActive('watchdog-cleanup', { keepWorker: true });
+            await reqTo;
+            return { pass: false, detail: 'stalled batch fetch did not time out within 250ms (timeoutMs=25)' };
+          }
+          await Promise.resolve();
+          const okTo = !resTo.ok && resTo.err?.name === 'TimeoutError' && toAborted && unhandled.length === beforeUnhandled;
+          return {
+            pass: okTo,
+            detail: okTo ? '' : `timeout: ok=${resTo.ok} err=${resTo.err?.name}:${resTo.err?.message} aborted=${toAborted} unhandled=${unhandled.length - beforeUnhandled}`,
+          };
+        } finally {
+          cancelActive('cleanup', { keepWorker: true });
+          globalThis.fetch = origFetch;
+        }
+      }],
+    ]));
   } finally {
     process.off('unhandledRejection', onUnhandled);
   }
@@ -2063,24 +2752,24 @@ async function evalConcurrency() {
 }
 
 // ============================================================================
-// Category 5: Lossless PDF Export Quality & Efficiency (180 pts)
+// Category 5: Lossless PDF Export Quality & Efficiency (155 pts)
 // ============================================================================
 
 async function evalExport(diagnostics) {
   const cases = [];
   const varied = await buildVariedGeometryPdf();
 
-  // 5.1 Varied page geometries in-place (overlay) mode (20 pts)
-  cases.push(await runCase('export.varied-page-geometries-inplace', 'In-place export across US Letter, A4, landscape & CropBox', 20, (() => {
+  // 5.1 Varied page geometries in-place (overlay) mode (17 pts)
+  cases.push(await runCase('export.varied-page-geometries-inplace', 'In-place export across US Letter, A4, landscape & CropBox', 17, (() => {
     let outBytes = null;
     let outDoc = null;
     return [
-      ['exports 4-geometry PDF in-place and reloads cleanly via pdf-lib', 7, async () => {
+      ['exports 4-geometry PDF in-place and reloads cleanly via pdf-lib', 6, async () => {
         outBytes = await exportPdf(varied.bytes, varied.pageMap, { mode: 'overlay', title: 'Varied Geometry' });
         outDoc = await PDFDocument.load(outBytes);
         return { pass: outDoc.getPageCount() === 4, detail: `pages=${outDoc.getPageCount()}` };
       }],
-      ['preserves exact native width & height on US Letter, A4, landscape & compact trim', 9, () => {
+      ['preserves exact native width & height on US Letter, A4, landscape & compact trim', 7, () => {
         if (!outDoc) return false;
         for (let i = 0; i < varied.expectedSizes.length; i++) {
           const got = outDoc.getPage(i).getSize();
@@ -2098,17 +2787,17 @@ async function evalExport(diagnostics) {
     ];
   })()));
 
-  // 5.2 Side-by-side spread mode fidelity (20 pts)
-  cases.push(await runCase('export.spread-mode-fidelity', 'Side-by-side spread export geometry & efficiency', 20, (() => {
+  // 5.2 Side-by-side spread mode fidelity (17 pts)
+  cases.push(await runCase('export.spread-mode-fidelity', 'Side-by-side spread export geometry & efficiency', 17, (() => {
     let spreadBytes = null;
     let spreadDoc = null;
     return [
-      ['exports 4-geometry PDF in spread mode and reloads cleanly', 6, async () => {
+      ['exports 4-geometry PDF in spread mode and reloads cleanly', 5, async () => {
         spreadBytes = await exportPdf(varied.bytes, varied.pageMap, { mode: 'spread', title: 'Spread Geometry' });
         spreadDoc = await PDFDocument.load(spreadBytes);
         return { pass: spreadDoc.getPageCount() === 4, detail: `pages=${spreadDoc.getPageCount()}` };
       }],
-      ['doubles native page width accurately for Letter, A4, landscape & compact trim pages', 6, () => {
+      ['doubles native page width accurately for Letter, A4, landscape & compact trim pages', 5, () => {
         if (!spreadDoc) return false;
         const expVisible = [
           { w: 612 * 2, h: 792 },
@@ -2135,7 +2824,7 @@ async function evalExport(diagnostics) {
         const loaded = await PDFDocument.load(sp);
         return { pass: loaded.getPageCount() === 2, detail: `pages=${loaded.getPageCount()}` };
       }],
-      ['spread export shares XObjects without rasterization byte bloat', 4, () => {
+      ['spread export shares XObjects without rasterization byte bloat', 3, () => {
         if (!spreadBytes) return false;
         const limit = varied.bytes.byteLength * 3 + 25000;
         const ok = spreadBytes.byteLength <= limit;
@@ -2144,9 +2833,9 @@ async function evalExport(diagnostics) {
     ];
   })()));
 
-  // 5.3 Dense 1p + 30p efficiency & byte-overhead ratio (20 pts)
-  cases.push(await runCase('export.dense-30-page-efficiency', 'Dense 1-page & 30-page lossless overhead efficiency', 20, [
-    ['1-page overlay overhead stays under 15 KB', 6, async () => {
+  // 5.3 Dense 1p + 30p efficiency & byte-overhead ratio (17 pts)
+  cases.push(await runCase('export.dense-30-page-efficiency', 'Dense 1-page & 30-page lossless overhead efficiency', 17, [
+    ['1-page overlay overhead stays under 15 KB', 5, async () => {
       const p1 = await buildDenseMultiPagePdf(1);
       const out = await exportPdf(p1.bytes, p1.pageMap, { mode: 'overlay', title: '1p' });
       const overhead = out.byteLength - p1.bytes.byteLength;
@@ -2157,7 +2846,7 @@ async function evalExport(diagnostics) {
       const ok = doc.getPageCount() === 1 && overhead < 15000;
       return { pass: ok, detail: ok ? '' : `1p overhead=${overhead}B` };
     }],
-    ['30-page dense in-place export (240 overlays) reloads and stays under 120 KB overhead', 8, async () => {
+    ['30-page dense in-place export (240 overlays) reloads and stays under 120 KB overhead', 7, async () => {
       const p30 = await buildDenseMultiPagePdf(30);
       const t0 = performance.now();
       const out = await exportPdf(p30.bytes, p30.pageMap, { mode: 'overlay', title: '30p Dense' });
@@ -2171,7 +2860,7 @@ async function evalExport(diagnostics) {
       const ok = doc.getPageCount() === 30 && overhead < 120000;
       return { pass: ok, detail: ok ? '' : `30p overlay overhead=${overhead}B` };
     }],
-    ['30-page dense spread export reloads cleanly with compact byte ratio', 6, async () => {
+    ['30-page dense spread export reloads cleanly with compact byte ratio', 5, async () => {
       const p30 = await buildDenseMultiPagePdf(30);
       const t0 = performance.now();
       const spread = await exportPdf(p30.bytes, p30.pageMap, { mode: 'spread', title: '30p Spread' });
@@ -2184,9 +2873,9 @@ async function evalExport(diagnostics) {
     }],
   ]));
 
-  // 5.4 WinAnsi / Unicode fidelity & StandardFonts crash-safety (26 pts)
-  cases.push(await runCase('export.winansi-unicode-fidelity', 'WinAnsi sanitization, ligatures, Polish & control-char safety', 26, [
-    ['preserves Western accents, smart quotes, em/en-dashes, guillemets & euro and encodes cleanly', 7, async () => {
+  // 5.4 WinAnsi / Unicode fidelity & StandardFonts crash-safety (22 pts)
+  cases.push(await runCase('export.winansi-unicode-fidelity', 'WinAnsi sanitization, ligatures, Polish & control-char safety', 22, [
+    ['preserves Western accents, smart quotes, em/en-dashes, guillemets & euro and encodes cleanly', 6, async () => {
       const sample = '«Café» — “l’été” … 10€ – naïve œuvre · VARIANT≡三 č';
       const clean = winAnsi(sample);
       const doc = await PDFDocument.create();
@@ -2195,7 +2884,7 @@ async function evalExport(diagnostics) {
       const ok = clean === '«Café» — “l’été” … 10€ – naïve œuvre · VARIANTE3 c';
       return { pass: ok, detail: ok ? '' : `got "${clean}"` };
     }],
-    ['sanitizes \\t, \\n, \\r safely so StandardFonts and label exportPdf never crash', 7, async () => {
+    ['sanitizes \\t, \\n, \\r safely so StandardFonts and label exportPdf never crash', 6, async () => {
       const doc = await PDFDocument.create();
       const font = await doc.embedFont(StandardFonts.Helvetica);
       const p = doc.addPage([400, 300]);
@@ -2226,15 +2915,15 @@ async function evalExport(diagnostics) {
         detail: (ligOk && polOk) ? '' : `lig="${lig}" pol="${pol}"`,
       };
     }],
-    ['preserves spacing for French narrow NBSP (U+202F), thin space (U+2009) & non-breaking hyphen (U+2011)', 6, () => {
+    ['preserves spacing for French narrow NBSP (U+202F), thin space (U+2009) & non-breaking hyphen (U+2011)', 4, () => {
       const got = winAnsi('10\u202F000 €\u2009! co\u2011worker −5');
       const exp = '10 000 € ! co-worker -5';
       return { pass: got === exp, detail: got === exp ? '' : `got "${got}" (exp "${exp}")` };
     }],
   ]));
 
-  // 5.5 Non-Latin fallback safety & non-destructive blank-plate guard (22 pts)
-  cases.push(await runCase('export.non-latin-fallback-safety', 'Non-Latin export crash safety & non-destructive blank-plate guard', 22, (() => {
+  // 5.5 Non-Latin fallback safety & non-destructive blank-plate guard (18 pts)
+  cases.push(await runCase('export.non-latin-fallback-safety', 'Non-Latin export crash safety & non-destructive blank-plate guard', 18, (() => {
     let basePdf = null;
     return [
       ['never crashes in overlay or spread mode on Japanese, Chinese, Russian, Arabic & emoji text', 6, async () => {
@@ -2261,7 +2950,7 @@ async function evalExport(diagnostics) {
         const d2 = await PDFDocument.load(sp);
         return { pass: d1.getPageCount() === 2 && d2.getPageCount() === 2, detail: '' };
       }],
-      ['does not paint blank cover rectangles erasing source text when winAnsi(tr) is empty', 16, async () => {
+      ['does not paint blank cover rectangles erasing source text when winAnsi(tr) is empty', 12, async () => {
         if (!basePdf) return false;
         const pm = new Map([
           // Page 1: ONLY purely non-Latin blocks -> 0 cover rects should be painted!
@@ -2282,16 +2971,16 @@ async function evalExport(diagnostics) {
         const p2Clean = ops2.fillCount === 1 && ops2.textOps >= 2;
         return {
           pass: p1Clean && p2Clean,
-          score: (p1Clean ? 8 : 0) + (p2Clean ? 8 : 0),
+          score: (p1Clean ? 6 : 0) + (p2Clean ? 6 : 0),
           detail: (p1Clean && p2Clean) ? '' : `page1 fills=${ops1.fillCount} (exp 0); page2 fills=${ops2.fillCount} textOps=${ops2.textOps} (exp 1 fill)`,
         };
       }],
     ];
   })()));
 
-  // 5.6 PDF layout fit, horizontal long-word overflow guard & tier parity (18 pts)
-  cases.push(await runCase('export.layout-fit-and-overflow-guards', 'PDF fit-to-box horizontal overflow guard & tier parity', 18, [
-    ['shrinks font size (or wraps) so a long unbreakable word fits horizontally inside box width', 6, async () => {
+  // 5.6 PDF layout fit, horizontal long-word overflow guard & tier parity (15 pts)
+  cases.push(await runCase('export.layout-fit-and-overflow-guards', 'PDF fit-to-box horizontal overflow guard & tier parity', 15, [
+    ['shrinks font size (or wraps) so a long unbreakable word fits horizontally inside box width', 5, async () => {
       const d = await PDFDocument.create();
       d.addPage([400, 400]);
       const orig = await d.save();
@@ -2313,7 +3002,7 @@ async function evalExport(diagnostics) {
         detail: fits ? '' : `word rendered at ${emittedSize}pt (${renderedW.toFixed(1)}pt wide > ${boxW - 4}pt inner box)`,
       };
     }],
-    ['coordinates same-tier prose sizes in PDF output while isolating cramped outliers', 6, async () => {
+    ['coordinates same-tier prose sizes in PDF output while isolating cramped outliers', 5, async () => {
       const d = await PDFDocument.create();
       d.addPage([595, 842]);
       const orig = await d.save();
@@ -2333,7 +3022,7 @@ async function evalExport(diagnostics) {
       const ok = firstSize < 12 && firstSize >= 9.6 && lastSize <= 9.0 && uniq.length === 2;
       return { pass: ok, detail: ok ? '' : `emitted Tf sizes=${JSON.stringify(uniq)}` };
     }],
-    ['handles empty pageMap, plain-object pageMap, empty tr strings & fontPref overrides', 6, async () => {
+    ['handles empty pageMap, plain-object pageMap, empty tr strings & fontPref overrides', 5, async () => {
       const d = await PDFDocument.create();
       d.addPage([400, 400]);
       const orig = await d.save();
@@ -2345,8 +3034,8 @@ async function evalExport(diagnostics) {
     }],
   ]));
 
-  // 5.7 Corrupt PDF error propagation & JPEG fallback (14 pts)
-  cases.push(await runCase('export.corrupt-pdf-fallback', 'Corrupt PDF error propagation & JPEG raster fallback', 14, [
+  // 5.7 Corrupt PDF error propagation & JPEG fallback (13 pts)
+  cases.push(await runCase('export.corrupt-pdf-fallback', 'Corrupt PDF error propagation & JPEG raster fallback', 13, [
     ['re-throws error on corrupt PDF bytes when no fallback renderer is provided', 5, async () => {
       let threw = false;
       try {
@@ -2356,7 +3045,7 @@ async function evalExport(diagnostics) {
       }
       return threw;
     }],
-    ['builds valid multi-page fallback PDF via renderFallbackPage when PDFDocument.load fails', 9, async () => {
+    ['builds valid multi-page fallback PDF via renderFallbackPage when PDFDocument.load fails', 8, async () => {
       const out = await exportPdf(new Uint8Array([0, 1, 2, 3]), new Map([
         [1, [{ id: 1, kind: 'prose', box: { x: 20, y: 20, w: 200, h: 40 }, size: 12, tr: 'Fallback page one', bg: { bg: [255, 255, 255], fg: [20, 20, 20] } }]],
         [2, [{ id: 1, kind: 'label', box: { x: 20, y: 20, w: 120, h: 24 }, size: 11, tr: 'PAGE TWO', bg: { bg: [24, 24, 24], fg: [250, 250, 250] } }]],
@@ -2377,10 +3066,10 @@ async function evalExport(diagnostics) {
     }],
   ]));
 
-  // 5.8 Frontier: Non-Latin Unicode plate detection & PNG XObject export (40 pts)
+  // 5.8 Frontier: Non-Latin Unicode plate detection & PNG XObject export (36 pts)
   const needsUnicodePlate = exportMod.needsUnicodePlate;
-  cases.push(await runCase('export.unicode-plate-rendering', 'Non-Latin Unicode plate detection & PNG XObject export', 40, [
-    ['needsUnicodePlate distinguishes WinAnsi Latin from CJK, Arabic, Cyrillic, Greek, Hebrew, Devanagari & mixed text', 10, () => {
+  cases.push(await runCase('export.unicode-plate-rendering', 'Non-Latin Unicode plate detection & PNG XObject export', 36, [
+    ['needsUnicodePlate distinguishes WinAnsi Latin from CJK, Arabic, Cyrillic, Greek, Hebrew, Devanagari & mixed text', 9, () => {
       if (typeof needsUnicodePlate !== 'function') {
         return { pass: false, detail: 'needsUnicodePlate not exported from export.js' };
       }
@@ -2410,7 +3099,7 @@ async function evalExport(diagnostics) {
         detail: ok ? '' : `falsePos=${JSON.stringify(falsePos)} falseNeg=${JSON.stringify(falseNeg)}`,
       };
     }],
-    ['exportPdf embeds & draws PNG plates via renderUnicodeBlock in overlay mode (Image XObject + Do op)', 12, async () => {
+    ['exportPdf embeds & draws PNG plates via renderUnicodeBlock in overlay mode (Image XObject + Do op)', 11, async () => {
       if (typeof needsUnicodePlate !== 'function') {
         return { pass: false, detail: 'needsUnicodePlate not exported from export.js' };
       }
@@ -2451,7 +3140,7 @@ async function evalExport(diagnostics) {
         detail: ok ? '' : `called=[${calledSet}] badArgs=${badArgs} imgXObj=${ops.imageXObjectCount} imgDo=${ops.imageDoOps} textOps=${ops.textOps}`,
       };
     }],
-    ['exportPdf renders Unicode PNG plates cleanly in spread mode and on /Rotate 90 pages', 10, async () => {
+    ['exportPdf renders Unicode PNG plates cleanly in spread mode and on /Rotate 90 pages', 9, async () => {
       if (typeof needsUnicodePlate !== 'function') {
         return { pass: false, detail: 'needsUnicodePlate not exported from export.js' };
       }
@@ -2500,7 +3189,7 @@ async function evalExport(diagnostics) {
         detail: ok ? '' : `ov=(${ov0.imageDoOps},${ov1.imageDoOps}) sp=(${sp0.imageDoOps},${sp1.imageDoOps}) sp1Size=${sp1Size.width}x${sp1Size.height}`,
       };
     }],
-    ['renderUnicodeBlock returning null falls back non-destructively (0 Image XObjects & 0 blank cover rects)', 8, async () => {
+    ['renderUnicodeBlock returning null falls back non-destructively (0 Image XObjects & 0 blank cover rects)', 7, async () => {
       if (typeof needsUnicodePlate !== 'function') {
         return { pass: false, detail: 'needsUnicodePlate not exported from export.js' };
       }
@@ -2541,7 +3230,7 @@ async function evalExport(diagnostics) {
 }
 
 // ============================================================================
-// Category 6: Content-Addressed Identity, State Machine & Page Cache (125 pts)
+// Category 6: Content-Addressed Identity, State Machine & Page Cache (115 pts)
 // ============================================================================
 
 async function evalState() {
@@ -2562,9 +3251,9 @@ async function evalState() {
 
   const freezeStep = (st, ev) => transition(Object.freeze({ ...st }), ev);
 
-  // 6.1 Content-addressed docId hashing (30 pts)
-  cases.push(await runCase('state.content-addressed-doc-id', 'Content-addressed SHA-256 docId over length + head/mid/tail slices', 30, [
-    ['computeDocId returns sync deterministic 64-char hex SHA-256 across Uint8Array, ArrayBuffer, subviews & empty input', 10, () => {
+  // 6.1 Content-addressed docId hashing (27 pts)
+  cases.push(await runCase('state.content-addressed-doc-id', 'Content-addressed SHA-256 docId over length + head/mid/tail slices', 27, [
+    ['computeDocId returns sync deterministic 64-char hex SHA-256 across Uint8Array, ArrayBuffer, subviews & empty input', 9, () => {
       if (typeof computeDocId !== 'function') return { pass: false, detail: missingStateMsg };
       const buf = new Uint8Array(4096);
       for (let i = 0; i < buf.length; i++) buf[i] = (i * 31 + 7) & 0xff;
@@ -2591,7 +3280,7 @@ async function evalState() {
         detail: ok ? '' : `id1=${String(id1).slice(0, 20)} match=${id1 === id2 && id2 === id3} emptyMatch=${empty1 === empty2}`,
       };
     }],
-    ['computeDocId incorporates byteLength so equal-content different-size buffers never collide', 9, () => {
+    ['computeDocId incorporates byteLength so equal-content different-size buffers never collide', 8, () => {
       if (typeof computeDocId !== 'function') return { pass: false, detail: missingStateMsg };
       const a = computeDocId(new Uint8Array(65536));
       const b = computeDocId(new Uint8Array(65537));
@@ -2599,7 +3288,7 @@ async function evalState() {
       const ok = HEX64_RE.test(a) && HEX64_RE.test(b) && HEX64_RE.test(c) && a !== b && b !== c && a !== c;
       return { pass: ok, detail: ok ? '' : `collision across lengths: a=${a.slice(0, 12)} b=${b.slice(0, 12)} c=${c.slice(0, 12)}` };
     }],
-    ['computeDocId detects single-byte edits across head, centered middle & tail 16KB slices of large buffers', 11, () => {
+    ['computeDocId detects single-byte edits across head, centered middle & tail 16KB slices of large buffers', 10, () => {
       if (typeof computeDocId !== 'function') return { pass: false, detail: missingStateMsg };
       const len = 131072; // 128 KB (> 3 * 16 KB)
       const baseBytes = new Uint8Array(len);
@@ -2628,9 +3317,9 @@ async function evalState() {
     }],
   ]));
 
-  // 6.2 Core reader state lifecycle, clamping & mutual-exclusion guards (32 pts)
-  cases.push(await runCase('state.reader-transitions-and-guards', 'Pure reader state transitions, clamping & batch/export exclusion guards', 32, [
-    ['createReaderState returns exact initial shape and pure guards match initial & loaded states', 8, () => {
+  // 6.2 Core reader state lifecycle, clamping & mutual-exclusion guards (28 pts)
+  cases.push(await runCase('state.reader-transitions-and-guards', 'Pure reader state transitions, clamping & batch/export exclusion guards', 28, [
+    ['createReaderState returns exact initial shape and pure guards match initial & loaded states', 7, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function' ||
         typeof canLoadDoc !== 'function' || typeof canStartExport !== 'function' ||
         typeof canStartBatch !== 'function' || typeof isNavCurrent !== 'function') {
@@ -2655,7 +3344,7 @@ async function evalState() {
 
       return { pass: keysMatch && g0 && loadedOk, detail: (keysMatch && g0 && loadedOk) ? '' : `keys=${keysMatch} g0=${g0} loaded=${loadedOk}` };
     }],
-    ['NAVIGATE clamps page bounds, bumps navSeq, clears active translate/prefetch & never mutates input', 8, () => {
+    ['NAVIGATE clamps page bounds, bumps navSeq, clears active translate/prefetch & never mutates input', 7, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -2678,7 +3367,7 @@ async function evalState() {
         detail: ok ? '' : `sHigh=(p=${sHigh.currentPage},seq=${sHigh.navSeq},tr=${sHigh.translating},pf=${sHigh.prefetchingPage}) sLow=(p=${sLow.currentPage})`,
       };
     }],
-    ['batchRunning and exporting enforce strict mutual exclusion and block LOAD_DOC', 8, () => {
+    ['batchRunning and exporting enforce strict mutual exclusion and block LOAD_DOC', 7, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function' ||
         typeof canLoadDoc !== 'function' || typeof canStartExport !== 'function' || typeof canStartBatch !== 'function') {
         return { pass: false, detail: missingStateMsg };
@@ -2710,7 +3399,7 @@ async function evalState() {
         afterFinishExport.exporting === false && canStartBatch(afterFinishExport) && canStartExport(afterFinishExport);
       return { pass: ok, detail: ok ? '' : 'batch/export mutual exclusion or LOAD_DOC block failed' };
     }],
-    ['CANCEL_ACTIVE and INVALIDATE_TRANSLATIONS bump navSeq, clear translate/prefetch & bump pageVersion', 8, () => {
+    ['CANCEL_ACTIVE and INVALIDATE_TRANSLATIONS bump navSeq, clear translate/prefetch & bump pageVersion', 7, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -2737,9 +3426,9 @@ async function evalState() {
     }],
   ]));
 
-  // 6.3 Stale navSeq & race-condition resistance (28 pts)
-  cases.push(await runCase('state.stale-nav-and-race-resistance', 'Stale navSeq rejection & adversarial interleaved event invariants', 28, [
-    ['stale navSeq START_TRANSLATE and FINISH_TRANSLATE events are strictly ignored', 10, () => {
+  // 6.3 Stale navSeq & race-condition resistance (26 pts)
+  cases.push(await runCase('state.stale-nav-and-race-resistance', 'Stale navSeq rejection & adversarial interleaved event invariants', 26, [
+    ['stale navSeq START_TRANSLATE and FINISH_TRANSLATE events are strictly ignored', 9, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -2785,7 +3474,7 @@ async function evalState() {
         detail: ok ? '' : `staleStart=${afterStalePrefetch.prefetchingPage} validStart=${afterValidPrefetch.prefetchingPage} staleFin=${afterStaleFinish.prefetchingPage} validFin=${afterValidFinish.prefetchingPage}`,
       };
     }],
-    ['unknown events and adversarial 24-step interleaved trace preserve all safety invariants', 9, () => {
+    ['unknown events and adversarial 24-step interleaved trace preserve all safety invariants', 8, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -2842,8 +3531,8 @@ async function evalState() {
     }],
   ]));
 
-  // 6.4 Frontier: Bounded LRU page cache with active-page pinning & eviction telemetry (35 pts)
-  cases.push(await runCase('state.bounded-lru-page-cache', 'Bounded LRU page cache (500-page stream, touch-on-get, pin/unpin & stats)', 35, [
+  // 6.4 Frontier: Bounded LRU page cache with active-page pinning & eviction telemetry (34 pts)
+  cases.push(await runCase('state.bounded-lru-page-cache', 'Bounded LRU page cache (500-page stream, touch-on-get, pin/unpin & stats)', 34, [
     ['500-page batch & reading simulation enforces size() <= 24 at every step with exact evictions & stats()', 10, () => {
       if (typeof createPageCache !== 'function') return { pass: false, detail: missingCacheMsg };
       const evicted = [];
@@ -2933,7 +3622,7 @@ async function evalState() {
         detail: ok ? '' : `evAfterUpdate=${evAfterUpdate} evKeys=[${evKeys}] g3=${g3} stats=${JSON.stringify(st)}`,
       };
     }],
-    ['pin/unpin protects active reader page across 50-page batch and falls back cleanly when all keys are pinned', 9, () => {
+    ['pin/unpin protects active reader page across 50-page batch and falls back cleanly when all keys are pinned', 8, () => {
       if (typeof createPageCache !== 'function') return { pass: false, detail: missingCacheMsg };
       // A. Active page 1 pinned across 50-page batch in cap-5 cache
       const evicted = [];
@@ -3022,7 +3711,7 @@ async function evalState() {
 }
 
 // ============================================================================
-// Category 7: Static / CSP / Deploy Hygiene (95 pts)
+// Category 7: Static / CSP / Deploy Hygiene (85 pts)
 // ============================================================================
 
 function parseHeadersFile(text) {
@@ -3158,8 +3847,8 @@ async function evalHygiene() {
   const aiPath = resolve(REPO_ROOT, '.assetsignore');
   const ignorePatterns = existsSync(aiPath) ? parseAssetsIgnore(readFileSync(aiPath, 'utf8')) : [];
 
-  // 7.1 _headers CSP & security headers (20 pts)
-  cases.push(await runCase('hygiene.csp-and-security-headers', '_headers CSP directives, security headers & vendor caching', 20, (() => {
+  // 7.1 _headers CSP & security headers (18 pts)
+  cases.push(await runCase('hygiene.csp-and-security-headers', '_headers CSP directives, security headers & vendor caching', 18, (() => {
     const hdrPath = resolve(REPO_ROOT, '_headers');
     const text = existsSync(hdrPath) ? readFileSync(hdrPath, 'utf8') : '';
     const sections = parseHeadersFile(text);
@@ -3169,7 +3858,7 @@ async function evalHygiene() {
     const vendorHdrs = sections.get('/vendor/*') || [];
 
     return [
-      ['enforces strict CSP directives (default-src, object-src, frame-ancestors, base-uri, script-src, worker-src)', 10, () => {
+      ['enforces strict CSP directives (default-src, object-src, frame-ancestors, base-uri, script-src, worker-src)', 9, () => {
         const scriptSrc = csp.get('script-src') || [];
         const workerSrc = csp.get('worker-src') || [];
         const connectSrc = csp.get('connect-src') || [];
@@ -3185,7 +3874,7 @@ async function evalHygiene() {
         if (!imgSrc.includes("'self'")) issues.push('img-src');
         return { pass: issues.length === 0, detail: issues.length ? `CSP issues: ${issues.join(', ')}` : '' };
       }],
-      ['sets nosniff, X-Frame-Options DENY, no-referrer and omits COOP/COEP', 6, () => {
+      ['sets nosniff, X-Frame-Options DENY, no-referrer and omits COOP/COEP', 5, () => {
         const nosniff = getHdr(rootHdrs, 'X-Content-Type-Options').toLowerCase() === 'nosniff';
         const frame = getHdr(rootHdrs, 'X-Frame-Options').toUpperCase() === 'DENY';
         const ref = getHdr(rootHdrs, 'Referrer-Policy').toLowerCase() === 'no-referrer';
@@ -3201,8 +3890,8 @@ async function evalHygiene() {
     ];
   })()));
 
-  // 7.2 Zero unvendored runtime imports & pure-core isolation (25 pts)
-  cases.push(await runCase('hygiene.zero-unvendored-runtime-imports', 'Zero unvendored imports, pinned lazy CDNs & pure-core boundaries', 25, (() => {
+  // 7.2 Zero unvendored runtime imports & pure-core isolation (22 pts)
+  cases.push(await runCase('hygiene.zero-unvendored-runtime-imports', 'Zero unvendored imports, pinned lazy CDNs & pure-core boundaries', 22, (() => {
     const prodFiles = [
       'app.js', 'layout.js', 'background.js', 'prompt.js', 'ocr.js',
       'translator.js', 'cache.js', 'export.js', 'workers/translate.worker.js',
@@ -3211,7 +3900,7 @@ async function evalHygiene() {
     const pureCoreFiles = ['layout.js', 'background.js', 'prompt.js'];
 
     return [
-      ['every static import/export in production JS resolves to a local vendored/repo file', 8, () => {
+      ['every static import/export in production JS resolves to a local vendored/repo file', 7, () => {
         const bad = [];
         for (const rel of prodFiles) {
           const full = resolve(REPO_ROOT, rel);
@@ -3229,7 +3918,7 @@ async function evalHygiene() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['dynamic CDN imports are pinned to exact semver on allowed jsdelivr origin', 6, () => {
+      ['dynamic CDN imports are pinned to exact semver on allowed jsdelivr origin', 5, () => {
         const bad = [];
         for (const rel of prodFiles) {
           const full = resolve(REPO_ROOT, rel);
@@ -3256,7 +3945,7 @@ async function evalHygiene() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['pure core modules (layout, background, prompt) have zero DOM/browser/CDN coupling & index.html is local-only', 6, () => {
+      ['pure core modules (layout, background, prompt) have zero DOM/browser/CDN coupling & index.html is local-only', 5, () => {
         const bad = [];
         for (const rel of pureCoreFiles) {
           const code = stripJsComments(readFileSync(resolve(REPO_ROOT, rel), 'utf8'));
@@ -3298,8 +3987,8 @@ async function evalHygiene() {
     ];
   })()));
 
-  // 7.3 .assetsignore exclusions & runtime preservation (20 pts)
-  cases.push(await runCase('hygiene.assetsignore-exclusions', '.assetsignore excludes dev/eval/repo files without hiding runtime assets', 20, (() => {
+  // 7.3 .assetsignore exclusions & runtime preservation (18 pts)
+  cases.push(await runCase('hygiene.assetsignore-exclusions', '.assetsignore excludes dev/eval/repo files without hiding runtime assets', 18, (() => {
     const patterns = ignorePatterns;
     const mustExclude = [
       'test/core.test.mjs',
@@ -3322,16 +4011,16 @@ async function evalHygiene() {
       'vendor/pdf.js', 'vendor/pdf.worker.js', 'vendor/pdf-lib.esm.min.js',
     ];
     return [
-      ['excludes test/, eval/, AGENTS.md, .git/, .wrangler/, node_modules/, *.pdf, .env, README & config', 12, () => {
+      ['excludes test/, eval/, AGENTS.md, .git/, .wrangler/, node_modules/, *.pdf, .env, README & config', 11, () => {
         const leaked = mustExclude.filter((p) => !isIgnoredByAssetsIgnore(p, patterns));
-        const score = Math.round(12 * ((mustExclude.length - leaked.length) / mustExclude.length));
+        const score = Math.round(11 * ((mustExclude.length - leaked.length) / mustExclude.length));
         return {
           pass: leaked.length === 0,
           score,
           detail: leaked.length ? `NOT excluded by .assetsignore: ${leaked.join(', ')}` : '',
         };
       }],
-      ['never accidentally excludes any required runtime static asset', 8, () => {
+      ['never accidentally excludes any required runtime static asset', 7, () => {
         const hidden = mustInclude.filter((p) => isIgnoredByAssetsIgnore(p, patterns));
         return {
           pass: hidden.length === 0,
@@ -3341,8 +4030,8 @@ async function evalHygiene() {
     ];
   })()));
 
-  // 7.4 wrangler.toml static-assets-only & vendored runtime presence (10 pts)
-  cases.push(await runCase('hygiene.wrangler-assets-only', 'wrangler.toml static-assets config & vendored files present', 10, [
+  // 7.4 wrangler.toml static-assets-only & vendored runtime presence (9 pts)
+  cases.push(await runCase('hygiene.wrangler-assets-only', 'wrangler.toml static-assets config & vendored files present', 9, [
     ['wrangler.toml deploys static assets only ([assets] directory = ".", no main worker script)', 5, () => {
       const wPath = resolve(REPO_ROOT, 'wrangler.toml');
       if (!existsSync(wPath)) return { pass: false, detail: 'wrangler.toml missing' };
@@ -3351,15 +4040,15 @@ async function evalHygiene() {
       const hasMain = /^\s*main\s*=/m.test(text);
       return { pass: hasAssets && !hasMain, detail: !hasAssets ? 'missing [assets] directory="."' : (hasMain ? 'unexpected main worker script' : '') };
     }],
-    ['all vendored browser runtimes exist on disk (pdf.js, pdf.worker.js, pdf-lib.esm.min.js)', 5, () => {
+    ['all vendored browser runtimes exist on disk (pdf.js, pdf.worker.js, pdf-lib.esm.min.js)', 4, () => {
       const req = ['vendor/pdf.js', 'vendor/pdf.worker.js', 'vendor/pdf-lib.esm.min.js'];
       const missing = req.filter((p) => !existsSync(resolve(REPO_ROOT, p)));
       return { pass: missing.length === 0, detail: missing.length ? `missing: ${missing.join(', ')}` : '' };
     }],
   ]));
 
-  // 7.5 Frontier: Real-disk Cloudflare Workers Static Assets deploy manifest audit (20 pts)
-  cases.push(await runCase('hygiene.deploy-manifest-audit', 'Real-disk .assetsignore deploy manifest audit (100% runtime, 0 non-runtime leaks)', 20, (() => {
+  // 7.5 Frontier: Real-disk Cloudflare Workers Static Assets deploy manifest audit (18 pts)
+  cases.push(await runCase('hygiene.deploy-manifest-audit', 'Real-disk .assetsignore deploy manifest audit (100% runtime, 0 non-runtime leaks)', 18, (() => {
     const requiredRuntime = [
       'index.html', 'style.css', 'app.js', 'state.js', 'layout.js',
       'background.js', 'prompt.js', 'ocr.js', 'translator.js', 'cache.js', 'export.js',
@@ -3380,7 +4069,7 @@ async function evalHygiene() {
     ];
 
     return [
-      ['100% of 16 required runtime assets exist on disk and are included in deploy manifest', 8, () => {
+      ['100% of 16 required runtime assets exist on disk and are included in deploy manifest', 7, () => {
         const missingDisk = requiredRuntime.filter((p) => !diskSet.has(p));
         const excluded = requiredRuntime.filter((p) => diskSet.has(p) && !deployedSet.has(p));
         const issues = [];
@@ -3388,7 +4077,7 @@ async function evalHygiene() {
         if (excluded.length) issues.push(`excluded by .assetsignore: ${excluded.join(', ')}`);
         return { pass: issues.length === 0, detail: issues.join('; ') };
       }],
-      ['0 non-runtime files (AGENTS.md, README.md, wrangler.toml, eval/*, test/*, .git/*, .jj/*, *.pdf, *.png) leak', 7, () => {
+      ['0 non-runtime files (AGENTS.md, README.md, wrangler.toml, eval/*, test/*, .git/*, .jj/*, *.pdf, *.png) leak', 6, () => {
         const diskLeaks = deployedFiles.filter((p) => forbiddenRe.test(p));
         const probeLeaks = nonRuntimeProbes.filter((p) => !isIgnoredByAssetsIgnore(p, ignorePatterns));
         const allLeaks = [...new Set([...diskLeaks, ...probeLeaks])];
@@ -3419,13 +4108,13 @@ export async function runScoreboard() {
   const tStart = performance.now();
 
   const categories = [
-    await runCategory('layout', 'Layout & Typography Fidelity', 230, evalLayout, diagnostics),
-    await runCategory('color', 'Color & Contrast Safety', 110, evalColor, diagnostics),
-    await runCategory('prompt', 'Prompt, Glossary & Output Sanitizer', 110, evalPrompt, diagnostics),
-    await runCategory('concurrency', 'Concurrency, Timeouts & OCR Queue', 150, evalConcurrency, diagnostics),
-    await runCategory('export', 'Lossless PDF Export Quality & Efficiency', 180, evalExport, diagnostics),
-    await runCategory('state', 'Content-Addressed ID, State & Page Cache', 125, evalState, diagnostics),
-    await runCategory('hygiene', 'Static / CSP / Deploy Hygiene', 95, evalHygiene, diagnostics),
+    await runCategory('layout', 'Layout & Typography Fidelity', 240, evalLayout, diagnostics),
+    await runCategory('color', 'Color & Contrast Safety', 120, evalColor, diagnostics),
+    await runCategory('prompt', 'Prompt, Glossary & Output Sanitizer', 125, evalPrompt, diagnostics),
+    await runCategory('concurrency', 'Concurrency, Timeouts & OCR Queue', 160, evalConcurrency, diagnostics),
+    await runCategory('export', 'Lossless PDF Export Quality & Efficiency', 155, evalExport, diagnostics),
+    await runCategory('state', 'Content-Addressed ID, State & Page Cache', 115, evalState, diagnostics),
+    await runCategory('hygiene', 'Static / CSP / Deploy Hygiene', 85, evalHygiene, diagnostics),
   ];
 
   diagnostics.timingsMs.total = +(performance.now() - tStart).toFixed(2);

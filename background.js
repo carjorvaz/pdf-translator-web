@@ -8,6 +8,21 @@ const INLIER_DIST = 30;
 const MAX_P90 = 22;
 const MIN_INLIER_RATIO = 0.72;
 
+// Planar lighting recovery for low-chroma directional book-gutter shadows + bleed-through speckle.
+const PLANE_MIN_SAMPLES = 16;
+const PLANE_INLIER_DIST = 24;
+const PLANE_MIN_INLIER_RATIO = 0.72;
+const PLANE_MAX_P90 = 16;
+const PLANE_STRIP_MIN_INLIER_RATIO = 0.65;
+const PLANE_STRIP_MAX_P90 = 18;
+const PLANE_MAX_CORNER_CHROMA = 44;
+const PLANE_MAX_INLIER_CHROMA_P90 = 48;
+const PLANE_MAX_CHROMA_DRIFT = 24;
+const PLANE_MIN_CENTER_LUM = 120;
+const PLANE_MIN_CORNER_LUM = 85;
+const PLANE_MAX_SPAN_LUM = 145;
+const PLANE_MIN_SPAN_LUM = 10;
+
 const FALLBACK_BG = [252, 251, 248];
 const DARK_INK = [22, 22, 24];
 const LIGHT_INK = [250, 250, 248];
@@ -26,6 +41,206 @@ function medianRgb(samples) {
 
 function colorDist(a, b) {
   return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
+}
+
+function clampByte(v) {
+  return Math.max(0, Math.min(255, Math.round(v)));
+}
+
+function rgbChroma(r, g, b) {
+  return Math.max(r, g, b) - Math.min(r, g, b);
+}
+
+function rgbLum(r, g, b) {
+  return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+
+function evalPlaneRgb(plane, x, y) {
+  const u = (x + 0.5 - plane.cx) / plane.hw;
+  const v = (y + 0.5 - plane.cy) / plane.hh;
+  return [
+    clampByte(plane.r[0] + plane.r[1] * u + plane.r[2] * v),
+    clampByte(plane.g[0] + plane.g[1] * u + plane.g[2] * v),
+    clampByte(plane.b[0] + plane.b[1] * u + plane.b[2] * v),
+  ];
+}
+
+function fitRgbPlane(pts) {
+  const n = pts.length;
+  if (n < 6) return null;
+  let su = 0, sv = 0, suu = 0, suv = 0, svv = 0;
+  let sr = 0, sru = 0, srv = 0;
+  let sg = 0, sgu = 0, sgv = 0;
+  let sb = 0, sbu = 0, sbv = 0;
+
+  for (let i = 0; i < n; i++) {
+    const p = pts[i];
+    const r = p[0], g = p[1], b = p[2], u = p[3], v = p[4];
+    su += u; sv += v;
+    suu += u * u; suv += u * v; svv += v * v;
+    sr += r; sru += r * u; srv += r * v;
+    sg += g; sgu += g * u; sgv += g * v;
+    sb += b; sbu += b * u; sbv += b * v;
+  }
+
+  const invN = 1 / n;
+  su *= invN; sv *= invN;
+  suu *= invN; suv *= invN; svv *= invN;
+  sr *= invN; sru *= invN; srv *= invN;
+  sg *= invN; sgu *= invN; sgv *= invN;
+  sb *= invN; sbu *= invN; sbv *= invN;
+
+  const c00 = suu * svv - suv * suv;
+  const c01 = -(su * svv - suv * sv);
+  const c02 = su * suv - suu * sv;
+  const c11 = svv - sv * sv;
+  const c12 = -(suv - su * sv);
+  const c22 = suu - su * su;
+  const det = c00 + su * c01 + sv * c02;
+  if (!Number.isFinite(det) || Math.abs(det) < 0.02) return null;
+
+  const invDet = 1 / det;
+  const solve = (y0, y1, y2) => [
+    (c00 * y0 + c01 * y1 + c02 * y2) * invDet,
+    (c01 * y0 + c11 * y1 + c12 * y2) * invDet,
+    (c02 * y0 + c12 * y1 + c22 * y2) * invDet,
+  ];
+  return {
+    r: solve(sr, sru, srv),
+    g: solve(sg, sgu, sgv),
+    b: solve(sb, sbu, sbv),
+  };
+}
+
+// Fit a robust 2D linear lighting plane to perimeter ring samples to recover smooth,
+// low-chroma directional book-gutter shadows (horizontal/vertical/diagonal) + verso
+// bleed-through speckle while rejecting checkerboards, sharp seams, and photo gradients.
+function evalShadowPlane(ringSamples, left, top, right, bottom) {
+  if (ringSamples.length < PLANE_MIN_SAMPLES) return null;
+  const w = right - left;
+  const h = bottom - top;
+  if (w < 12 && h < 12) return null;
+
+  const cx = (left + right) * 0.5;
+  const cy = (top + bottom) * 0.5;
+  const hw = Math.max(1, w * 0.5);
+  const hh = Math.max(1, h * 0.5);
+
+  const pts = ringSamples.map((s) => [
+    s[0], s[1], s[2],
+    (s[3] + 0.5 - cx) / hw,
+    (s[4] + 0.5 - cy) / hh,
+    s[5],
+  ]);
+
+  let plane = fitRgbPlane(pts);
+  if (!plane) return null;
+
+  // Median-center Pass-1 residuals so one-sided dark bleed-through speckles do not skew trimming.
+  const dRs = [], dGs = [], dBs = [];
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    const u = p[3], v = p[4];
+    dRs.push(p[0] - (plane.r[0] + plane.r[1] * u + plane.r[2] * v));
+    dGs.push(p[1] - (plane.g[0] + plane.g[1] * u + plane.g[2] * v));
+    dBs.push(p[2] - (plane.b[0] + plane.b[1] * u + plane.b[2] * v));
+  }
+  dRs.sort((a, b) => a - b);
+  dGs.sort((a, b) => a - b);
+  dBs.sort((a, b) => a - b);
+  const mid = pts.length >> 1;
+  plane.r[0] += dRs[mid];
+  plane.g[0] += dGs[mid];
+  plane.b[0] += dBs[mid];
+
+  // Two trimmed OLS refits reject dark bleed-through speckles and dust cleanly.
+  const minInliers = Math.max(PLANE_MIN_SAMPLES, pts.length * PLANE_MIN_INLIER_RATIO);
+  for (let pass = 0; pass < 2; pass++) {
+    const inliers = [];
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      const u = p[3], v = p[4];
+      const dr = Math.abs(p[0] - (plane.r[0] + plane.r[1] * u + plane.r[2] * v));
+      const dg = Math.abs(p[1] - (plane.g[0] + plane.g[1] * u + plane.g[2] * v));
+      const db = Math.abs(p[2] - (plane.b[0] + plane.b[1] * u + plane.b[2] * v));
+      if (Math.max(dr, dg, db) <= PLANE_INLIER_DIST) inliers.push(p);
+    }
+    if (inliers.length < minInliers) return null;
+    const refit = fitRgbPlane(inliers);
+    if (!refit) return null;
+    plane = refit;
+  }
+
+  const allDevs = [];
+  const inlierChromas = [];
+  let hTotal = 0, vTotal = 0;
+  const hDevs = [], vDevs = [];
+
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    const u = p[3], v = p[4];
+    const dr = Math.abs(p[0] - (plane.r[0] + plane.r[1] * u + plane.r[2] * v));
+    const dg = Math.abs(p[1] - (plane.g[0] + plane.g[1] * u + plane.g[2] * v));
+    const db = Math.abs(p[2] - (plane.b[0] + plane.b[1] * u + plane.b[2] * v));
+    const dev = Math.max(dr, dg, db);
+    const isH = p[5] < 2;
+    if (isH) hTotal++; else vTotal++;
+    if (dev <= PLANE_INLIER_DIST) {
+      allDevs.push(dev);
+      inlierChromas.push(rgbChroma(p[0], p[1], p[2]));
+      if (isH) hDevs.push(dev); else vDevs.push(dev);
+    }
+  }
+
+  if (allDevs.length < minInliers) return null;
+  allDevs.sort((a, b) => a - b);
+  if (allDevs[Math.floor((allDevs.length - 1) * 0.9)] > PLANE_MAX_P90) return null;
+
+  // Reject sharp step seams (e.g., split banner across left/right strips on wide boxes).
+  if (hTotal >= MIN_SAMPLES) {
+    if (hDevs.length < hTotal * PLANE_STRIP_MIN_INLIER_RATIO) return null;
+    hDevs.sort((a, b) => a - b);
+    if (hDevs[Math.floor((hDevs.length - 1) * 0.9)] > PLANE_STRIP_MAX_P90) return null;
+  }
+  if (vTotal >= MIN_SAMPLES) {
+    if (vDevs.length < vTotal * PLANE_STRIP_MIN_INLIER_RATIO) return null;
+    vDevs.sort((a, b) => a - b);
+    if (vDevs[Math.floor((vDevs.length - 1) * 0.9)] > PLANE_STRIP_MAX_P90) return null;
+  }
+
+  inlierChromas.sort((a, b) => a - b);
+  if (inlierChromas[Math.floor((inlierChromas.length - 1) * 0.9)] > PLANE_MAX_INLIER_CHROMA_P90) return null;
+
+  // True illumination shadows shift R, G, B together along both axes (low chromatic drift).
+  const driftU = 2 * (Math.max(plane.r[1], plane.g[1], plane.b[1]) - Math.min(plane.r[1], plane.g[1], plane.b[1]));
+  const driftV = 2 * (Math.max(plane.r[2], plane.g[2], plane.b[2]) - Math.min(plane.r[2], plane.g[2], plane.b[2]));
+  if (driftU > PLANE_MAX_CHROMA_DRIFT || driftV > PLANE_MAX_CHROMA_DRIFT) return null;
+
+  const centerRgb = [clampByte(plane.r[0]), clampByte(plane.g[0]), clampByte(plane.b[0])];
+  const centerLum = rgbLum(centerRgb[0], centerRgb[1], centerRgb[2]);
+  if (centerLum < PLANE_MIN_CENTER_LUM || rgbChroma(centerRgb[0], centerRgb[1], centerRgb[2]) > PLANE_MAX_CORNER_CHROMA) {
+    return null;
+  }
+
+  let minCornerLum = Infinity;
+  let maxCornerLum = -Infinity;
+  for (const su of [-1, 1]) {
+    for (const sv of [-1, 1]) {
+      const cr = plane.r[0] + plane.r[1] * su + plane.r[2] * sv;
+      const cg = plane.g[0] + plane.g[1] * su + plane.g[2] * sv;
+      const cb = plane.b[0] + plane.b[1] * su + plane.b[2] * sv;
+      const clum = rgbLum(cr, cg, cb);
+      if (clum < minCornerLum) minCornerLum = clum;
+      if (clum > maxCornerLum) maxCornerLum = clum;
+      if (rgbChroma(cr, cg, cb) > PLANE_MAX_CORNER_CHROMA) return null;
+    }
+  }
+  const spanLum = maxCornerLum - minCornerLum;
+  if (minCornerLum < PLANE_MIN_CORNER_LUM || spanLum < PLANE_MIN_SPAN_LUM || spanLum > PLANE_MAX_SPAN_LUM) {
+    return null;
+  }
+
+  return { bg: centerRgb, cx, cy, hw, hh, r: plane.r, g: plane.g, b: plane.b };
 }
 
 export function relLuminance([r, g, b]) {
@@ -156,7 +371,7 @@ function detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) {
 }
 
 // Sample foreground ink color, polarity, and stroke coverage (inkRatio) inside tight line boxes.
-export function sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, { isLabel = false } = {}) {
+export function sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, { isLabel = false, bgPlane = null } = {}) {
   if (!lineBoxesPx?.length || imgW <= 0 || imgH <= 0) {
     return { bg, fg: pickInk(bg), bold: false, inverted: false, inkRatio: 0 };
   }
@@ -178,7 +393,8 @@ export function sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, { isLabel 
       for (let x = x0 + xOff; x < x1; x += step) {
         const i = (y * imgW + x) * 4;
         const px = [rgba[i], rgba[i + 1], rgba[i + 2]];
-        const d = colorDist(px, bg);
+        const refBg = bgPlane ? evalPlaneRgb(bgPlane, x, y) : bg;
+        const d = colorDist(px, refBg);
         total++;
         if (d >= 36) {
           strongCount++;
@@ -291,28 +507,28 @@ export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false
     const xOff = step > 1 ? ((y - y0) % step) : 0;
     for (let x = x0 + xOff; x < x1; x += step) {
       const i = (y * imgW + x) * 4;
-      ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
+      ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2], x, y, 0]);
     }
   }
   for (let y = clBottom; y < y1; y++) {
     const xOff = step > 1 ? ((y - clBottom) % step) : 0;
     for (let x = x0 + xOff; x < x1; x += step) {
       const i = (y * imgW + x) * 4;
-      ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
+      ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2], x, y, 1]);
     }
   }
   for (let x = x0; x < clLeft; x++) {
     const yOff = step > 1 ? ((x - x0) % step) : 0;
     for (let y = clTop + yOff; y < clBottom; y += step) {
       const i = (y * imgW + x) * 4;
-      ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
+      ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2], x, y, 2]);
     }
   }
   for (let x = clRight; x < x1; x++) {
     const yOff = step > 1 ? ((x - clRight) % step) : 0;
     for (let y = clTop + yOff; y < clBottom; y += step) {
       const i = (y * imgW + x) * 4;
-      ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
+      ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2], x, y, 3]);
     }
   }
 
@@ -320,15 +536,20 @@ export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false
   const sideColor = (preferSides || (!ringColor && (bottom - top) <= 46)) ? evalCluster(sideSamples) : null;
   const splitBg = preferSides ? detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) : null;
   const matched = splitBg ? splitBg.bottom : (preferSides ? (sideColor || ringColor) : (ringColor || sideColor));
-  let bg = matched || FALLBACK_BG;
-  const confident = !!matched;
+  const shadowPlane = !matched ? evalShadowPlane(ringSamples, left, top, right, bottom) : null;
+  const resolved = matched || (shadowPlane ? shadowPlane.bg : null);
+  let bg = resolved || FALLBACK_BG;
+  const confident = !!resolved;
 
   let fg = pickInk(bg);
   let bold = false;
   let inverted = false;
   let inkRatio = 0;
   if (confident && lineBoxesPx?.length) {
-    let sampled = sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, { isLabel: preferSides });
+    let sampled = sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, {
+      isLabel: preferSides,
+      bgPlane: shadowPlane,
+    });
     if (!splitBg && sampled.inkRatio >= 0.58) {
       const candidates = detectInteriorBgCandidates(rgba, imgW, imgH, lineBoxesPx, bg);
       let best = sampled;
