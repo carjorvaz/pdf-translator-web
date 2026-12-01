@@ -10,7 +10,10 @@ import {
   parseGlossary, lookupGlossaryExact, glossaryNoteFor, isNonLatinLang,
   cleanOutput, isRefusal, buildTranslateGemmaMessages, aggregateShardProgress, estimateMaxTokens,
 } from '../prompt.js';
-import { runConcurrentPool } from '../translator.js';
+import { runConcurrentPool, cancelActive, isLocalWorkerReady, resetWorker, translateText } from '../translator.js';
+import {
+  OCR_MODEL_CACHE_NAME, shouldReuseOcrEngine, hasCachedOcrModels, createCachedOcrFetch,
+} from '../ocr.js';
 import { exportPdf, winAnsi } from '../export.js';
 
 // Helper: identity PDF top-left viewport transform for a page of size (W, H).
@@ -739,5 +742,278 @@ test('bidirectional splitBg detects top-text banner with 1-px AA bottom overhang
     const sz = reloaded.getPage(0).getSize();
     assert.equal(sz.width, mode === 'spread' ? 1190 : 595, `${mode} must preserve page width`);
     assert.equal(sz.height, 842, `${mode} must preserve page height`);
+  }
+});
+
+test('PP-OCRv6 CacheStorage fetch wrapper, engine language reuse, and cached model detection', async () => {
+  assert.equal(OCR_MODEL_CACHE_NAME, 'paddleocr-cache-v1');
+
+  const DET_URL = 'https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/PP-OCRv6_small_det_onnx_infer.tar';
+  const REC_URL = 'https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/PP-OCRv6_small_rec_onnx_infer.tar';
+  const POST_URL = 'https://paddle-model-ecology.bj.bcebos.com/paddlex/upload';
+  const URL_404 = 'https://paddle-model-ecology.bj.bcebos.com/paddlex/missing.tar';
+  const URL_500 = 'https://paddle-model-ecology.bj.bcebos.com/paddlex/error.tar';
+  const URL_OPAQUE = 'https://paddle-model-ecology.bj.bcebos.com/paddlex/opaque.tar';
+
+  const makeMockCache = ({ failPut = false, initialUrls = [] } = {}) => {
+    const store = new Map();
+    const normKey = (req) => (typeof req === 'string' ? req : (req instanceof URL ? req.href : req?.url || ''));
+    for (const u of initialUrls) {
+      store.set(u, { bytes: new Uint8Array([1, 2, 3]), status: 200, statusText: 'OK', headers: [['content-type', 'application/x-tar']] });
+    }
+    return {
+      store,
+      async match(req) {
+        const entry = store.get(normKey(req));
+        if (!entry) return null;
+        return new Response(entry.bytes.slice(), {
+          status: entry.status,
+          statusText: entry.statusText,
+          headers: new Headers(entry.headers),
+        });
+      },
+      async put(req, res) {
+        if (failPut) {
+          const err = new Error('Storage quota exceeded');
+          err.name = 'QuotaExceededError';
+          throw err;
+        }
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        store.set(normKey(req), {
+          bytes,
+          status: res.status,
+          statusText: res.statusText || 'OK',
+          headers: [...res.headers.entries()],
+        });
+      },
+      async keys() {
+        return [...store.keys()].map((u) => new Request(u));
+      },
+    };
+  };
+
+  // 1. createCachedOcrFetch: cold miss -> persist -> warm hit (0 fetch calls) + POST/404/500/opaque/quota/fallback
+  const detPayload = new Uint8Array([0x50, 0x50, 0x06, 0x00, 0xde, 0xad, 0xbe, 0xef, 0x42]);
+  const postPayload = new Uint8Array([10, 20, 30, 40]);
+  const errPayload = new TextEncoder().encode('not found');
+  const mockCache = makeMockCache();
+  const openedNames = [];
+  const hitUrls = [];
+  const missUrls = [];
+  let fetchCalls = 0;
+
+  const fetchImpl = async (input, init = {}) => {
+    fetchCalls++;
+    const url = typeof input === 'string' ? input : (input instanceof URL ? input.href : input?.url || '');
+    const method = String(init?.method || 'GET').toUpperCase();
+    if (url === URL_404) return new Response(errPayload, { status: 404, statusText: 'Not Found' });
+    if (url === URL_500) return new Response('server error', { status: 500, statusText: 'Internal Server Error' });
+    if (url === URL_OPAQUE) {
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        type: 'opaque',
+        headers: new Headers(),
+        async arrayBuffer() { return detPayload.buffer.slice(0); },
+      };
+    }
+    if (method === 'POST') {
+      return new Response(postPayload.slice(), { status: 200, headers: { 'content-type': 'application/octet-stream' } });
+    }
+    return new Response(detPayload.slice(), {
+      status: 200,
+      statusText: 'OK',
+      headers: {
+        'content-type': 'application/x-tar',
+        'content-length': String(detPayload.byteLength),
+        etag: '"det-v6-etag"',
+        'last-modified': 'Wed, 01 Jan 2026 00:00:00 GMT',
+      },
+    });
+  };
+
+  const cachedFetch = createCachedOcrFetch({
+    fetchImpl,
+    openCache: async (name) => { openedNames.push(name); return mockCache; },
+    onCacheHit: (u) => hitUrls.push(u),
+    onCacheMiss: (u) => missUrls.push(u),
+  });
+
+  // Cold miss
+  const r1 = await cachedFetch(DET_URL);
+  assert.equal(r1.status, 200);
+  assert.equal(fetchCalls, 1, 'cold GET miss must invoke fetchImpl once');
+  assert.deepEqual(new Uint8Array(await r1.arrayBuffer()), detPayload, 'cold miss must return exact payload bytes');
+  assert.equal(r1.headers.get('content-type'), 'application/x-tar');
+  assert.equal(r1.headers.get('etag'), '"det-v6-etag"');
+  assert.equal(mockCache.store.has(DET_URL), true, '200 GET response must persist in Cache');
+  assert.deepEqual(missUrls, [DET_URL]);
+  assert.deepEqual(hitUrls, []);
+  assert.ok(openedNames.every((n) => n === OCR_MODEL_CACHE_NAME), `expected cache name ${OCR_MODEL_CACHE_NAME}, got ${JSON.stringify(openedNames)}`);
+
+  // Warm hit (string URL + URL instance): 0 fetchImpl calls
+  const r2 = await cachedFetch(DET_URL);
+  assert.equal(r2.status, 200);
+  assert.equal(fetchCalls, 1, 'warm GET hit must make 0 fetchImpl calls');
+  assert.deepEqual(new Uint8Array(await r2.arrayBuffer()), detPayload, 'warm hit must return exact payload bytes');
+  assert.equal(r2.headers.get('content-type'), 'application/x-tar');
+  assert.equal(r2.headers.get('etag'), '"det-v6-etag"');
+
+  const r3 = await cachedFetch(new URL(DET_URL));
+  assert.equal(fetchCalls, 1, 'warm GET hit via URL instance must make 0 fetchImpl calls');
+  assert.deepEqual(new Uint8Array(await r3.arrayBuffer()), detPayload);
+  assert.deepEqual(hitUrls, [DET_URL, DET_URL]);
+
+  // POST bypasses cache (both on already-cached URL and fresh URL)
+  const rPostCached = await cachedFetch(DET_URL, { method: 'POST', body: 'ping' });
+  assert.equal(fetchCalls, 2, 'POST to cached URL must bypass cache and hit fetchImpl');
+  assert.deepEqual(new Uint8Array(await rPostCached.arrayBuffer()), postPayload);
+
+  const rPostFresh = await cachedFetch(POST_URL, { method: 'POST', body: 'data' });
+  assert.equal(fetchCalls, 3, 'POST to fresh URL must hit fetchImpl');
+  assert.deepEqual(new Uint8Array(await rPostFresh.arrayBuffer()), postPayload);
+  assert.equal(mockCache.store.has(POST_URL), false, 'POST response must never be stored in Cache');
+
+  // HTTP 404 / 500 not cached
+  const r404a = await cachedFetch(URL_404);
+  assert.equal(r404a.status, 404);
+  assert.equal(mockCache.store.has(URL_404), false, 'HTTP 404 must not be cached');
+  const callsAfter404 = fetchCalls;
+  const r404b = await cachedFetch(URL_404);
+  assert.equal(r404b.status, 404);
+  assert.equal(fetchCalls, callsAfter404 + 1, 'repeat GET on 404 must hit fetchImpl again');
+
+  const r500a = await cachedFetch(URL_500);
+  assert.equal(r500a.status, 500);
+  assert.equal(mockCache.store.has(URL_500), false, 'HTTP 500 must not be cached');
+  const callsAfter500 = fetchCalls;
+  const r500b = await cachedFetch(URL_500);
+  assert.equal(r500b.status, 500);
+  assert.equal(fetchCalls, callsAfter500 + 1, 'repeat GET on 500 must hit fetchImpl again');
+
+  // Opaque response not cached
+  const rOpaque = await cachedFetch(URL_OPAQUE);
+  assert.equal(rOpaque.type, 'opaque');
+  assert.equal(mockCache.store.has(URL_OPAQUE), false, 'opaque response must not be cached');
+
+  // QuotaExceededError in cache.put() must NOT fail the fetch
+  const quotaCache = makeMockCache({ failPut: true });
+  const quotaFetch = createCachedOcrFetch({
+    fetchImpl,
+    openCache: async () => quotaCache,
+  });
+  const rQuota = await quotaFetch(DET_URL);
+  assert.equal(rQuota.status, 200);
+  assert.deepEqual(new Uint8Array(await rQuota.arrayBuffer()), detPayload, 'QuotaExceededError in cache.put must still return exact bytes');
+  assert.equal(quotaCache.store.size, 0);
+
+  // Missing or throwing openCache falls back cleanly to fetchImpl
+  for (const brokenOpen of [
+    async () => null,
+    async () => { throw new Error('CacheStorage unavailable'); },
+    null,
+  ]) {
+    const fallbackFetch = createCachedOcrFetch({ fetchImpl, openCache: brokenOpen });
+    const rf = await fallbackFetch(DET_URL);
+    assert.equal(rf.status, 200);
+    assert.deepEqual(new Uint8Array(await rf.arrayBuffer()), detPayload, 'fallback fetch must return exact bytes when openCache fails/absent');
+  }
+
+  // 2. shouldReuseOcrEngine
+  assert.equal(shouldReuseOcrEngine('fr', 'en', 'PP-OCRv6'), true);
+  assert.equal(shouldReuseOcrEngine('ja', 'de', 'PP-OCRv6'), true);
+  assert.equal(shouldReuseOcrEngine('fr', 'en'), true, 'default ocrVersion must be PP-OCRv6');
+  assert.equal(shouldReuseOcrEngine('fr', 'fr', 'PP-OCRv5'), true);
+  assert.equal(shouldReuseOcrEngine('fr', 'en', 'PP-OCRv5'), false);
+  assert.equal(shouldReuseOcrEngine(null, 'fr', 'PP-OCRv6'), false);
+  assert.equal(shouldReuseOcrEngine('fr', '', 'PP-OCRv6'), false);
+
+  // 3. hasCachedOcrModels
+  const emptyCache = makeMockCache();
+  assert.equal(await hasCachedOcrModels(async () => emptyCache), false, 'empty cache must return false');
+
+  const detOnlyCache = makeMockCache({ initialUrls: [DET_URL] });
+  assert.equal(await hasCachedOcrModels(async () => detOnlyCache), false, 'det-only cache must return false');
+
+  const recOnlyCache = makeMockCache({ initialUrls: [REC_URL] });
+  assert.equal(await hasCachedOcrModels(async () => recOnlyCache), false, 'rec-only cache must return false');
+
+  let checkedName = null;
+  const bothCache = makeMockCache({ initialUrls: [DET_URL, REC_URL] });
+  assert.equal(
+    await hasCachedOcrModels(async (name) => { checkedName = name; return bothCache; }),
+    true,
+    'cache with both PP-OCRv6 det and rec tars must return true'
+  );
+  assert.equal(checkedName, OCR_MODEL_CACHE_NAME);
+
+  assert.equal(
+    await hasCachedOcrModels(async () => { throw new Error('CacheStorage blocked'); }),
+    false,
+    'throwing openCache must safely return false'
+  );
+  assert.equal(await hasCachedOcrModels(), false, 'absent global caches in Node must safely return false');
+});
+
+test('warm local worker Cancel preserves ready worker while cold Cancel terminates it', async () => {
+  const prevWorker = globalThis.Worker;
+  const hasPrevWorker = Object.prototype.hasOwnProperty.call(globalThis, 'Worker');
+  const workers = [];
+
+  class FakeWorker {
+    constructor(url, opts) {
+      this.url = url;
+      this.opts = opts;
+      this.posted = [];
+      this.terminated = false;
+      this.onmessage = null;
+      this.onerror = null;
+      workers.push(this);
+    }
+    postMessage(msg) { this.posted.push(msg); }
+    terminate() { this.terminated = true; }
+  }
+
+  globalThis.Worker = FakeWorker;
+  try {
+    resetWorker();
+    const localCfg = { provider: 'local', sourceLang: 'fr', targetLang: 'en' };
+
+    // 1. Cold worker (not yet ready): Cancel with keepWorker = isLocalWorkerReady() (false) terminates worker
+    const pCold = translateText('Bonjour', localCfg);
+    assert.equal(workers.length, 1);
+    assert.equal(isLocalWorkerReady(), false);
+    cancelActive('Cancelled', { keepWorker: isLocalWorkerReady() });
+    await assert.rejects(pCold, /Cancelled/);
+    assert.equal(workers[0].terminated, true, 'cold Cancel must terminate unready worker');
+    assert.equal(isLocalWorkerReady(), false);
+
+    // 2. Warm worker (after ready phase): Cancel with keepWorker = isLocalWorkerReady() (true) keeps worker alive
+    const pWarm = translateText('Bonsoir', localCfg);
+    assert.equal(workers.length, 2);
+    const warmWorker = workers[1];
+    warmWorker.onmessage({ data: { type: 'phase', phase: 'ready' } });
+    assert.equal(isLocalWorkerReady(), true);
+
+    cancelActive('Cancelled', { keepWorker: isLocalWorkerReady() });
+    await assert.rejects(pWarm, /Cancelled/);
+    assert.equal(warmWorker.terminated, false, 'warm Cancel must NOT terminate ready WebGPU worker');
+    assert.equal(isLocalWorkerReady(), true, 'warm worker must stay ready after Cancel');
+    assert.ok(
+      warmWorker.posted.some((m) => m.type === 'cancel' && Array.isArray(m.ids) && m.ids.length === 1),
+      `warm Cancel must post cancel message to worker, got: ${JSON.stringify(warmWorker.posted)}`
+    );
+
+    // 3. Subsequent translation reuses exact same warm worker without respawning
+    const pNext = translateText('Merci', localCfg);
+    assert.equal(workers.length, 2, 'follow-up translation must reuse warm worker');
+    const reqMsg = warmWorker.posted.at(-1);
+    warmWorker.onmessage({ data: { id: reqMsg.id, text: 'Thanks' } });
+    assert.equal(await pNext, 'Thanks');
+  } finally {
+    resetWorker();
+    if (hasPrevWorker) globalThis.Worker = prevWorker;
+    else delete globalThis.Worker;
   }
 });

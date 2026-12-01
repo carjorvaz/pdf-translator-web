@@ -1437,6 +1437,9 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
 
     let seq = 0;
     const inflight = new Map();
+    let recordModelRequests = false;
+    const recordedModelUrls = [];
+    const MODEL_URL_RE = /bcebos\.com|PP-OCRv6.*\.tar/i;
     const cdp = (method, params = {}) => new Promise((res, rej) => {
       const id = ++seq;
       inflight.set(id, { res, rej });
@@ -1449,8 +1452,12 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         inflight.delete(d.id);
         if (d.error) p.rej(new Error(d.error.message));
         else p.res(d.result);
+      } else if (d.method === 'Network.requestWillBeSent') {
+        const reqUrl = d.params?.request?.url || '';
+        if (recordModelRequests && MODEL_URL_RE.test(reqUrl)) recordedModelUrls.push(reqUrl);
       } else if (d.method === 'Fetch.requestPaused') {
         const { requestId, request } = d.params;
+        if (recordModelRequests && MODEL_URL_RE.test(request?.url || '')) recordedModelUrls.push(request.url);
         fetchCachedModel(request.url)
           .then((buf) => cdp('Fetch.fulfillRequest', {
             requestId,
@@ -1769,6 +1776,97 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     const expScanDoc = await PDFDocument.load(expScanBytes);
     assert.deepEqual(expScanDoc.getPage(0).getSize(), { width: 595, height: 842 });
     assert.ok(expScanBytes.byteLength - fixtures['/fixtures/scan.pdf'].byteLength < 25000, 'scan export must stay lossless without PNG bloat');
+
+    // --- 2b. Persistent PP-OCRv6 CacheStorage + hard-reload 0-network + engine language reuse ---
+    const ocrCacheKeys = await evalJs(`(async () => {
+      const cache = await caches.open('paddleocr-cache-v1');
+      return (await cache.keys()).map((r) => r.url);
+    })()`);
+    assert.ok(
+      ocrCacheKeys.some((u) => u.includes('PP-OCRv6') && /_det_/i.test(u)),
+      `paddleocr-cache-v1 must contain PP-OCRv6 det entry after scan OCR, got: ${JSON.stringify(ocrCacheKeys)}`
+    );
+    assert.ok(
+      ocrCacheKeys.some((u) => u.includes('PP-OCRv6') && /_rec_/i.test(u)),
+      `paddleocr-cache-v1 must contain PP-OCRv6 rec entry after scan OCR, got: ${JSON.stringify(ocrCacheKeys)}`
+    );
+
+    // Clear IndexedDB 'pages' store so warm reload genuinely re-runs PP-OCRv6 instead of reusing IDB layout cache
+    await evalJs(`new Promise((res, rej) => {
+      const req = indexedDB.open('pdf-translator-v2');
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction('pages', 'readwrite');
+        tx.objectStore('pages').clear();
+        tx.oncomplete = () => { db.close(); res(true); };
+        tx.onerror = () => { db.close(); rej(tx.error); };
+      };
+      req.onerror = () => rej(req.error);
+    })`);
+
+    await cdp('Network.enable');
+    recordedModelUrls.length = 0;
+    recordModelRequests = true;
+    try {
+      await evalJs(`window.__e2eReloading = true`);
+      await cdp('Page.reload', { ignoreCache: true });
+      await waitFor(
+        `window.__e2eReloading !== true && document.getElementById('bootOverlay')?.hidden === true && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`,
+        60000
+      );
+      await evalJs(`(() => {
+        window.__e2eActivityMsgs = [];
+        const el = document.getElementById('activityText');
+        if (el) {
+          const obs = new MutationObserver(() => {
+            const t = (el.textContent || '').trim();
+            if (t) window.__e2eActivityMsgs.push(t);
+          });
+          obs.observe(el, { childList: true, characterData: true, subtree: true });
+        }
+      })()`);
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(
+        `document.getElementById('status')?.textContent.includes('(OCR)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`,
+        60000
+      );
+      assert.deepEqual(
+        recordedModelUrls,
+        [],
+        `warm hard reload (ignoreCache: true) must make 0 network requests for PP-OCRv6 .tar models, saw: ${JSON.stringify(recordedModelUrls)}`
+      );
+      const warmReloadCheck = await evalJs(`({
+        blks: [...document.querySelectorAll('#overlay .blk')].map((el) => ({ src: el.title, tr: el.textContent })),
+        activityMsgs: window.__e2eActivityMsgs || [],
+        modelRes: performance.getEntriesByType('resource').map((e) => e.name).filter((n) => /bcebos\\.com|PP-OCRv6.*\\.tar/i.test(n)),
+      })`);
+      assert.deepEqual(warmReloadCheck.modelRes, [], `PerformanceResourceTiming must record 0 PP-OCRv6 .tar requests on warm reload, saw: ${JSON.stringify(warmReloadCheck.modelRes)}`);
+      assert.ok(warmReloadCheck.blks.some((b) => /prot[eé]ger/i.test(b.src)), `warm-cached PP-OCRv6 must still extract scan prose, got: ${JSON.stringify(warmReloadCheck.blks)}`);
+      assert.ok(
+        !warmReloadCheck.activityMsgs.some((m) => /downloading\s+PP-OCRv6/i.test(m)),
+        `warm-cached PP-OCRv6 must not display misleading downloading copy, saw: ${JSON.stringify(warmReloadCheck.activityMsgs)}`
+      );
+
+      // Same-session language switch (fr -> en) changes modeCacheKey() -> forces OCR pass with 0 network calls (engine reused)
+      await evalJs(`(() => { const s = document.getElementById('srcLang'); s.value = 'en'; s.dispatchEvent(new Event('change')); })()`);
+      await waitFor(
+        `document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('status')?.textContent.includes('(OCR)') && !document.getElementById('btnTranslate').disabled`,
+        30000
+      );
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(
+        `document.getElementById('status')?.textContent.includes('(OCR)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`,
+        60000
+      );
+      assert.deepEqual(
+        recordedModelUrls,
+        [],
+        `same-session fr -> en OCR switch must reuse PP-OCRv6 engine with 0 model network requests, saw: ${JSON.stringify(recordedModelUrls)}`
+      );
+    } finally {
+      recordModelRequests = false;
+      await cdp('Network.disable').catch(() => {});
+    }
 
     // --- 3. Settings invalidation & lastPage resume ---
     await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/two.pdf&api=${encodeURIComponent(base + '/mock/v1')}&model=mock` });

@@ -11,8 +11,41 @@ let activeId = null;
 let queue = Promise.resolve();
 const cancelledIds = new Set();
 
-function postPhase(phase, text) {
-  self.postMessage({ type: 'phase', phase, text });
+function postPhase(phase, text, extra = null) {
+  self.postMessage({ type: 'phase', phase, text, ...(extra || {}) });
+}
+
+async function snapshotCachedModelUrls() {
+  const urls = new Set();
+  try {
+    if (!('caches' in self)) return urls;
+    const names = await caches.keys();
+    if (!names.includes('transformers-cache')) return urls;
+    const cache = await caches.open('transformers-cache');
+    const keys = await cache.keys();
+    for (const req of keys) {
+      if (req?.url) urls.add(req.url);
+    }
+  } catch {}
+  return urls;
+}
+
+function isFileCached(cachedUrls, file) {
+  if (!file || !cachedUrls || cachedUrls.size === 0) return false;
+  const modelLower = LOCAL_MODEL.hf.toLowerCase();
+  const cleanFile = String(file).replace(/^\/+/, '');
+  const encodedFile = encodeURI(cleanFile);
+  const suffixRaw = `/${cleanFile}`.toLowerCase();
+  const suffixEnc = `/${encodedFile}`.toLowerCase();
+  for (const url of cachedUrls) {
+    const lower = url.toLowerCase();
+    if (!lower.includes(modelLower)) continue;
+    const pathOnly = lower.split(/[?#]/, 1)[0];
+    if (pathOnly.endsWith(suffixRaw) || pathOnly.endsWith(suffixEnc)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 self.addEventListener('unhandledrejection', (ev) => {
@@ -42,12 +75,27 @@ self.addEventListener('error', (ev) => {
 async function loadPipeline(pipeline) {
   const shards = new Map();
   let announcedCompile = false;
-  postPhase('download', `Preparing ${LOCAL_MODEL.label} (${LOCAL_MODEL.dtype})…`);
+  const cachedUrls = await snapshotCachedModelUrls();
+  const hasMainShards =
+    isFileCached(cachedUrls, 'onnx/model_q4.onnx_data') &&
+    isFileCached(cachedUrls, 'onnx/model_q4.onnx_data_1');
+  let anyNetworkDownload = false;
+  postPhase(
+    'download',
+    hasMainShards
+      ? `Loading cached TranslateGemma-4B (${LOCAL_MODEL.dtype})…`
+      : `Preparing TranslateGemma-4B (${LOCAL_MODEL.dtype})…`,
+    { fromCache: hasMainShards }
+  );
   return pipeline('text-generation', LOCAL_MODEL.hf, {
     device: 'webgpu',
     dtype: LOCAL_MODEL.dtype,
     progress_callback: (p) => {
-      self.postMessage({ type: 'progress', p });
+      const fromCache = p?.file ? isFileCached(cachedUrls, p.file) : false;
+      if (p?.file && !fromCache && (p.status === 'download' || p.status === 'progress')) {
+        anyNetworkDownload = true;
+      }
+      self.postMessage({ type: 'progress', p: { ...p, fromCache } });
       if (p?.status === 'progress' && p.file && p.total > 0) {
         shards.set(p.file, p.loaded >= p.total);
       } else if (p?.status === 'done' && p.file) {
@@ -56,7 +104,13 @@ async function loadPipeline(pipeline) {
           const allDone = shards.size > 0 && [...shards.values()].every(Boolean);
           if (allDone) {
             announcedCompile = true;
-            postPhase('compile', 'Caching weights & compiling WebGPU shaders (first run ~15–40 s)…');
+            postPhase(
+              'compile',
+              anyNetworkDownload
+                ? 'Caching weights & compiling WebGPU shaders (first run ~15–40 s)…'
+                : 'Loaded cached weights — compiling WebGPU shaders…',
+              { fromCache: !anyNetworkDownload }
+            );
           }
         }
       }
