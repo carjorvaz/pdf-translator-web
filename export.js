@@ -575,13 +575,20 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
       const seamRatio = split ? Math.max(0, Math.min(1, Number(split.seamRatio) || 0)) : 0;
       const topOffset = split ? h * seamRatio : 0;
       const availH = Math.max(6, h - topOffset);
-      let size = Math.max(5.5, Math.min((b.size || 10) * 1.05, availH * 0.84));
-      while (size > 5 && font.widthOfTextAtSize(text, size) > Math.max(8, w - 4)) {
-        size = Math.max(5, +(size - 0.4).toFixed(2));
+      const minLabelSize = 2.0;
+      const maxW = Math.max(4, (w - 4) * 0.94);
+      let size = Math.max(minLabelSize, Math.min((b.size || 10) * 1.05, availH * 0.84));
+      const curW = font.widthOfTextAtSize(text, size);
+      if (curW > maxW && curW > 0) {
+        size = Math.max(minLabelSize, Math.floor((size * (maxW / curW)) * 100) / 100);
+        while (size > minLabelSize && font.widthOfTextAtSize(text, size) > maxW) {
+          size = Math.max(minLabelSize, +(size - 0.05).toFixed(2));
+        }
       }
       const tw = font.widthOfTextAtSize(text, size);
+      const drawX = x + Math.max(0, Math.min(w - tw, (w - tw) / 2));
       page.drawText(text, {
-        x: x + Math.max(2, (w - tw) / 2),
+        x: drawX,
         y: (yTop - topOffset) - availH / 2 - size * 0.34,
         size,
         font,

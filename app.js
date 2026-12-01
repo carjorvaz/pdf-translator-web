@@ -506,8 +506,12 @@ function fitText(el, start, min, oneLine, lineHeight, maxH = null, { vertical = 
       lo = mid;
     }
   }
-  best = +Math.max(min, best).toFixed(2);
+  best = Math.max(min, Math.floor(best * 100) / 100);
   el.style.fontSize = `${best}px`;
+  for (let s = 0; s < 12 && best > min && overflows(); s++) {
+    best = Math.max(min, Math.floor((best - 0.05) * 100) / 100);
+    el.style.fontSize = `${best}px`;
+  }
   return best;
 }
 
@@ -1741,19 +1745,29 @@ async function runSuggestGlossary() {
     const MAX_MINE_PAGES = 30;
     const total = Math.min(reader.totalPages || 0, MAX_MINE_PAGES);
     const modeKey = modeCacheKey();
-    const pagesForMiner = [];
-    for (let p = 1; p <= total; p++) {
-      if (reader.docId !== activeDocId || !doc) return;
+    const pagesByNum = new Map();
+
+    // Union ALL IndexedDB cached pages & in-memory pageState pages (including pages > 30 and OCR scans).
+    const storedPages = await getAllPageBlocks(activeDocId, modeKey).catch(() => null);
+    if (reader.docId !== activeDocId || !doc) return;
+    if (storedPages instanceof Map) {
+      for (const [p, cached] of storedPages.entries()) {
+        if (cached?.blocks?.length) {
+          pagesByNum.set(p, { blocks: applyOverridesToBlocks(cached.blocks, p, blockOverrides) });
+        }
+      }
+    }
+    for (const p of [...pageState.keys()]) {
       const mem = pageState.get(p);
       if (mem?.blocks?.length) {
-        pagesForMiner.push({ blocks: applyOverridesToBlocks(mem.blocks, p, blockOverrides) });
-        continue;
+        pagesByNum.set(p, { blocks: applyOverridesToBlocks(mem.blocks, p, blockOverrides) });
       }
-      const cached = await getPageBlocks(activeDocId, p, modeKey).catch(() => null);
-      if (cached?.blocks?.length) {
-        pagesForMiner.push({ blocks: applyOverridesToBlocks(cached.blocks, p, blockOverrides) });
-        continue;
-      }
+    }
+
+    // Also scan uncached born-digital pages 1..Math.min(totalPages, 30) without triggering OCR.
+    for (let p = 1; p <= total; p++) {
+      if (reader.docId !== activeDocId || !doc) return;
+      if (pagesByNum.has(p)) continue;
       let pdfPage = null;
       try {
         pdfPage = await doc.getPage(p);
@@ -1770,18 +1784,21 @@ async function runSuggestGlossary() {
           preserveTechnical: cfg.preserveTechnical,
         });
         if (res.isDigital && res.blocks?.length) {
-          pagesForMiner.push({ blocks: applyOverridesToBlocks(res.blocks, p, blockOverrides) });
+          pagesByNum.set(p, { blocks: applyOverridesToBlocks(res.blocks, p, blockOverrides) });
         }
       } finally {
         cleanupPdfPage(pdfPage);
       }
     }
     if (reader.docId !== activeDocId) return;
+    const pagesForMiner = [...pagesByNum.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, entry]) => entry);
     const candidates = extractGlossaryCandidates(pagesForMiner, {
       existingGlossary: parseGlossary(glossaryRaw),
       maxCandidates: 20,
       minCount: 2,
-      minLabelCount: 1,
+      minLabelCount: pagesForMiner.length >= 2 ? 2 : 1,
       sourceLang: cfg.sourceLang,
     });
     renderGlossarySuggestions(candidates);

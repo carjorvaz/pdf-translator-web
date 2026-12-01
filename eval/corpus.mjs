@@ -2,7 +2,7 @@
 // for eval/scoreboard.mjs. Pure Node.js ESM with zero npm dependencies.
 import { inflateSync, deflateSync } from 'node:zlib';
 import {
-  PDFDocument, StandardFonts, rgb,
+  PDFDocument, StandardFonts, rgb, degrees,
   PDFName, PDFArray, PDFDict, PDFRawStream,
 } from '../vendor/pdf-lib.esm.min.js';
 
@@ -2057,5 +2057,530 @@ export async function buildExportRoundtripFixture() {
       'SUPPRESSED_HIDDEN_TEXT',
       'SUPPRESSED_OBSTACLE_HIDDEN',
     ],
+  };
+}
+
+// ============================================================================
+// Phase 8B: Anonymized Real-World arXiv & Real-Book Regression Fixtures
+// ============================================================================
+
+export function makePhase8ArxivFixtures() {
+  const pageW = 612, pageH = 792;
+  const vp = topLeftViewport(pageW, pageH);
+  // Real pdf.js output on LaTeX Type1 fonts frequently sets generic style.fontFamily = 'sans-serif'.
+  const styles = {
+    fReg: { fontName: 'ABCDEF+NimbusRomNo9L-Regu', fontFamily: 'sans-serif' },
+    fBold: { fontName: 'ABCDEF+NimbusRomNo9L-Medi', fontFamily: 'sans-serif' },
+    fItal: { fontName: 'ABCDEF+NimbusRomNo9L-ReguItal', fontFamily: 'sans-serif' },
+    fCmr: { fontName: 'ABCDEF+CMR10', fontFamily: 'sans-serif' },
+    fCmbx: { fontName: 'ABCDEF+CMBX10', fontFamily: 'sans-serif' },
+    fCmti: { fontName: 'ABCDEF+CMTI10', fontFamily: 'sans-serif' },
+    fCmmi: { fontName: 'ABCDEF+CMMI10', fontFamily: 'sans-serif', italic: true },
+    fCmsy: { fontName: 'ABCDEF+CMSY10', fontFamily: 'sans-serif' },
+    fCmbsy: { fontName: 'ABCDEF+CMBSY10', fontFamily: 'sans-serif' },
+  };
+  const sp = (str, x, by, h, w, fontName = 'fReg') => ({
+    str,
+    width: w,
+    fontName,
+    transform: [h, 0, 0, h, x, pageH - by],
+  });
+
+  // 1. LaTeX prose with -3.6pt lifted 0.7x superscripts (d^2, 10^{-9}), +2pt subscript (d_k), and -7.5pt \surd (√).
+  const inlineScriptsProse = {
+    viewport: vp,
+    textContent: {
+      styles,
+      items: [
+        // Line 1 (by=120): 1 / √d_k
+        sp('We scale the dot products by 1/', 108, 120, 10, 138, 'fReg'),
+        sp('√', 246.5, 112.5, 10, 8.3, 'fCmsy'), // -7.5pt lifted \surd
+        sp('d', 255.2, 120, 10, 5.2, 'fCmmi'),
+        sp('k', 260.4, 122.0, 7, 3.8, 'fCmmi'), // +2.0pt 0.7x subscript
+        sp(' to keep variance bounded when projecting', 265, 120, 10, 239, 'fReg'),
+        // Line 2 (by=132): d^2 and 10^{-9}
+        sp('inputs with complexity ', 108, 132, 10, 102, 'fReg'),
+        sp('d', 211, 132, 10, 5.2, 'fCmmi'),
+        sp('2', 216.2, 128.4, 7, 3.6, 'fCmr'), // -3.6pt 0.7x superscript
+        sp(' and numerical epsilon ', 221, 132, 10, 100, 'fReg'),
+        sp('10', 322, 132, 10, 10, 'fCmr'),
+        sp('−9', 332, 128.4, 7, 8.5, 'fCmsy'), // -3.6pt 0.7x superscript
+        sp(' during optimization of layers.', 341.5, 132, 10, 162, 'fReg'),
+        // Lines 3-4: continuing body prose
+        sp('Across every training epoch the normalized gradients remain stable without exploding', 108, 144, 10, 396, 'fReg'),
+        sp('even when sequence lengths double across multi-head attention sublayers.', 108, 156, 10, 340, 'fReg'),
+      ],
+    },
+  };
+
+  // 2. Tight 1.15x 4-col booktabs table with n^2 / 10^{20} superscript cells, 2-line headers & following heading.
+  const tightBooktabsTable = {
+    viewport: vp,
+    headingNeedle: '4 Why Self-Attention',
+    expectedRowCells: [
+      'Self-Attention', 'O(n', 'Constant Ops', '1020 FLOPs',
+      'Recurrent', 'O(n · d', 'Linear Ops', '1019 FLOPs',
+      'Convolutional', 'O(k · n · d', 'Local Kernel', '1018 FLOPs',
+    ],
+    textContent: {
+      styles,
+      items: [
+        // 2-line bold column headers (h=9pt, pitch=10.4pt = 1.155x)
+        sp('Layer', 80, 140, 9, 26, 'fBold'),
+        sp('Complexity', 206, 140, 9, 48, 'fBold'),
+        sp('Sequential', 318, 140, 9, 46, 'fBold'),
+        sp('Maximum', 426, 140, 9, 42, 'fBold'),
+
+        sp('Type', 80, 150.4, 9, 22, 'fBold'),
+        sp('per Layer', 206, 150.4, 9, 42, 'fBold'),
+        sp('Operations', 318, 150.4, 9, 46, 'fBold'),
+        sp('FLOPS', 426, 150.4, 9, 32, 'fBold'), // ALL-CAPS header cell: must NOT become kind='label'
+
+        // Data row 0 (by=165.0)
+        sp('Self-Attention', 80, 165.0, 9, 58, 'fReg'),
+        sp('O(n', 206, 165.0, 9, 18, 'fCmmi'),
+        sp('2', 224.2, 161.8, 6.3, 3.2, 'fCmr'),
+        sp(' · d)', 227.6, 165.0, 9, 18, 'fCmmi'),
+        sp('Constant Ops', 318, 165.0, 9, 54, 'fReg'),
+        sp('10', 426, 165.0, 9, 9, 'fCmr'),
+        sp('20', 435.2, 161.8, 6.3, 6.4, 'fCmr'),
+        sp(' FLOPs', 442.0, 165.0, 9, 30, 'fReg'),
+
+        // Data row 1 (by=175.5, pitch=10.5pt = 1.167x)
+        sp('Recurrent', 80, 175.5, 9, 42, 'fReg'),
+        sp('O(n · d', 206, 175.5, 9, 28, 'fCmmi'),
+        sp('2', 234.2, 172.3, 6.3, 3.2, 'fCmr'),
+        sp(')', 237.6, 175.5, 9, 4, 'fCmr'),
+        sp('Linear Ops', 318, 175.5, 9, 46, 'fReg'),
+        sp('10', 426, 175.5, 9, 9, 'fCmr'),
+        sp('19', 435.2, 172.3, 6.3, 6.4, 'fCmr'),
+        sp(' FLOPs', 442.0, 175.5, 9, 30, 'fReg'),
+
+        // Data row 2 (by=186.0, pitch=10.5pt = 1.167x)
+        sp('Convolutional', 80, 186.0, 9, 56, 'fReg'),
+        sp('O(k · n · d', 206, 186.0, 9, 40, 'fCmmi'),
+        sp('2', 246.2, 182.8, 6.3, 3.2, 'fCmr'),
+        sp(')', 249.6, 186.0, 9, 4, 'fCmr'),
+        sp('Local Kernel', 318, 186.0, 9, 52, 'fReg'),
+        sp('10', 426, 186.0, 9, 9, 'fCmr'),
+        sp('18', 435.2, 182.8, 6.3, 6.4, 'fCmr'),
+        sp(' FLOPs', 442.0, 186.0, 9, 30, 'fReg'),
+
+        // Following section heading & body prose strictly below table
+        sp('4 Why Self-Attention', 80, 218, 12, 120, 'fBold'),
+        sp('In this section we compare various aspects of self-attention layers to recurrent layers.', 80, 236, 10, 390, 'fReg'),
+      ],
+    },
+  };
+
+  // 3. Multi-function display equations (MultiHead + where head_i), split exponent PE, and flush-left inline-math tail.
+  const equationsAndInlineTail = {
+    viewport: vp,
+    textContent: {
+      styles,
+      items: [
+        // Lead-in prose
+        sp('Multi-head attention allows the model to jointly attend to information from different', 108, 110, 10, 390, 'fReg'),
+        sp('representation subspaces at different positions:', 108, 122, 10, 210, 'fReg'),
+
+        // Multi-function display equation 1 (centered)
+        sp('MultiHead(Q, K, V ) = Concat(head', 176, 148, 10, 142, 'fCmr'),
+        sp('1', 318.2, 150, 7, 3.6, 'fCmr'),
+        sp(', ..., head', 322, 148, 10, 40, 'fCmr'),
+        sp('h', 362.2, 150, 7, 4.2, 'fCmmi'),
+        sp(')W', 366.8, 148, 10, 13, 'fCmmi'),
+        sp('O', 380, 144.4, 7, 5.2, 'fCmmi'),
+
+        // Continuation line: where head_i = Attention(...)
+        sp('where head', 188, 164, 10, 48, 'fCmr'),
+        sp('i', 236.2, 166, 7, 2.8, 'fCmmi'),
+        sp(' = Attention(QW', 240, 164, 10, 72, 'fCmr'),
+        sp('Q', 312.2, 160.4, 7, 5.4, 'fCmmi'),
+        sp('i', 312.2, 166, 7, 2.8, 'fCmmi'),
+        sp(', KW', 318, 164, 10, 24, 'fCmmi'),
+        sp('K', 342.2, 160.4, 7, 5.6, 'fCmmi'),
+        sp('i', 342.2, 166, 7, 2.8, 'fCmmi'),
+        sp(', V W', 348, 164, 10, 26, 'fCmmi'),
+        sp('V', 374.2, 160.4, 7, 5.2, 'fCmmi'),
+        sp('i', 374.2, 166, 7, 2.8, 'fCmmi'),
+        sp(')', 380, 164, 10, 4, 'fCmr'),
+
+        // Display equation 2 with elevated split exponent 2i/d_model (Roman 2, /, model as in real LaTeX \mathrm{model})
+        sp('PE', 196, 200, 10, 13, 'fCmr'),
+        sp('(pos,2i)', 209.2, 202, 7, 28, 'fCmmi'),
+        sp(' = sin(pos / 10000', 238, 200, 10, 82, 'fCmr'),
+        sp('2', 320.2, 194.5, 7, 3.6, 'fCmr'), // -5.5pt elevated exponent
+        sp('i', 323.8, 194.5, 7, 2.8, 'fCmmi'),
+        sp('/', 326.8, 194.5, 7, 3.6, 'fCmr'),
+        sp('d', 330.4, 194.5, 7, 4.0, 'fCmmi'),
+        sp('model', 334.6, 196.0, 5.5, 18, 'fCmr'),
+        sp(')', 355, 200, 10, 4, 'fCmr'),
+
+        // Flush-left prose paragraph ending in an inline math tail below a non-terminal line
+        sp('We varied the learning rate over the course of training according to the schedule, increasing', 108, 238, 10, 396, 'fReg'),
+        sp('the learning rate linearly for the first warmup steps and decreasing it proportionally using', 108, 250, 10, 394, 'fReg'),
+        sp('warmup_steps = 4000.', 108, 262, 10, 96, 'fReg'),
+      ],
+    },
+  };
+
+  // 4. Dropped isNoiseText cells (O(1), 28.4) sitting right below prose/header blocks as invisible slack obstacles.
+  const droppedNoiseObstacles = {
+    viewport: vp,
+    o1TopY: 128 - 8.8, // 119.2
+    numTopY: 128 - 8.8, // 119.2
+    o1Box: { x: 120, y: 128 - 8.8, w: 22, h: 11 },
+    numBox: { x: 262, y: 128 - 8.8, w: 20, h: 11 },
+    textContent: {
+      styles,
+      items: [
+        // Column 1: header above dropped O(1)
+        sp('Sequential Operations', 90, 110, 10, 105, 'fBold'),
+        sp('O(1)', 120, 128, 10, 22, 'fCmmi'),
+        // Column 2: header above dropped numeric cell 28.4
+        sp('BLEU Score', 250, 110, 10, 68, 'fBold'),
+        sp('28.4', 262, 128, 10, 20, 'fCmr'),
+        // Column 3: unobstructed control block (empty space down to y=320)
+        sp('Unobstructed Summary', 400, 110, 10, 110, 'fReg'),
+        // Lower body paragraph far below so page is solidly born-digital
+        sp('Lower section body paragraph describing evaluation protocol across translation benchmarks.', 90, 340, 10, 410, 'fReg'),
+      ],
+    },
+  };
+
+  // 5. Font hint cases under generic pdf.js style.fontFamily === 'sans-serif'.
+  const fontHintCases = [
+    { name: 'NimbusRomNo9L-Regu', fontName: 'g_d0_f1', style: styles.fReg, exp: { family: 'serif', bold: false, italic: false, isMathFont: false } },
+    { name: 'NimbusRomNo9L-Medi', fontName: 'g_d0_f2', style: styles.fBold, exp: { family: 'serif', bold: true, italic: false, isMathFont: false } },
+    { name: 'NimbusRomNo9L-ReguItal', fontName: 'g_d0_f3', style: styles.fItal, exp: { family: 'serif', bold: false, italic: true, isMathFont: false } },
+    { name: 'CMR10', fontName: 'g_d0_f4', style: styles.fCmr, exp: { family: 'serif', bold: false, italic: false, isMathFont: false } },
+    { name: 'CMBX10', fontName: 'g_d0_f5', style: styles.fCmbx, exp: { family: 'serif', bold: true, italic: false, isMathFont: false } },
+    { name: 'CMTI10', fontName: 'g_d0_f6', style: styles.fCmti, exp: { family: 'serif', bold: false, italic: true, isMathFont: false } },
+    { name: 'CMBSY10', fontName: 'g_d0_f7', style: styles.fCmbsy, exp: { family: 'serif', bold: true, italic: false, isMathFont: true } },
+  ];
+
+  // 6. Born-digital tier preservation (12pt heading, 10pt body, 9pt footnote) + inferAlign center floor.
+  const digitalTiersAndAlign = {
+    viewport: vp,
+    textContent: {
+      styles,
+      items: [
+        // Genuinely centered 2-line 14pt title (lSpread=56, rSpread=56, cSpread=0 -> MUST stay align='center')
+        sp('Attention Mechanisms for Neural Sequence Modeling', 180, 56, 14, 252, 'fBold'),
+        sp('An Empirical Architecture Study', 236, 74, 14, 140, 'fBold'),
+        // 12pt section heading
+        sp('3 Model Architecture', 108, 114, 12, 128, 'fBold'),
+        // 10pt full-width 4-line justified prose with tiny sub-point overhang jitter (lSpread=0.8pt, rSpread=0.8pt, cSpread=0.1pt)
+        sp('Most competitive neural sequence transduction models have an encoder-decoder structure.', 107.6, 138, 10, 396.8, 'fReg'),
+        sp('Here the encoder maps an input sequence of symbol representations to continuous vectors.', 108.0, 150, 10, 396.0, 'fReg'),
+        sp('Given the continuous representations, the decoder generates an output sequence one step', 108.4, 162, 10, 395.2, 'fReg'),
+        sp('at a time while consuming the previously generated symbols as additional model input.', 108.0, 174, 10, 396.0, 'fReg'),
+        // 9pt 2-line footnote far below
+        sp('1Equal contribution. Author ordering was determined randomly; both authors designed the', 108, 690, 9, 360, 'fReg'),
+        sp('core experiments and verified all ablation results on standard benchmarks.', 108, 701, 9, 310, 'fReg'),
+      ],
+    },
+    directTierBlocks: [
+      { id: 0, kind: 'prose', source: 'pdf', lines: [{}], size: 12.0, lineHeight: 1.24, pitch: 14.9, hasPitch: false },
+      { id: 1, kind: 'prose', source: 'pdf', lines: [{}, {}, {}, {}], size: 10.0, lineHeight: 1.20, pitch: 12.0, hasPitch: true },
+      { id: 2, kind: 'prose', source: 'pdf', lines: [{}, {}, {}], size: 10.0, lineHeight: 1.20, pitch: 12.0, hasPitch: true },
+      { id: 3, kind: 'prose', source: 'pdf', lines: [{}, {}], size: 9.0, lineHeight: 1.22, pitch: 11.0, hasPitch: true },
+    ],
+  };
+
+  return {
+    inlineScriptsProse,
+    tightBooktabsTable,
+    equationsAndInlineTail,
+    droppedNoiseObstacles,
+    fontHintCases,
+    digitalTiersAndAlign,
+  };
+}
+
+export function makePhase8RealBookOcrFixtures() {
+  // 1. Tightly-leaded 10-line OCR paragraph (h=18pt, pitch=15pt -> 3pt raw overlap) + a)/b)/c) guard.
+  const pageW = 595, pageH = 842;
+  const canvasW = 1190, canvasH = 1684; // 2x scale (sx = sy = 0.5)
+  const ptToPx = (x0, y0, x1, y1, text, score = 0.98) => ({
+    text,
+    score,
+    x0: x0 * 2,
+    y0: y0 * 2,
+    x1: x1 * 2,
+    y1: y1 * 2,
+  });
+
+  const tightTexts = [
+    'La progression régulière repose sur une préparation phy-',
+    'sique méthodique qui respecte la récupération complète-',
+    'ment adaptée au rythme individuel de chaque pratiquant',
+    'afin de construire une endurance solide et systémati-',
+    'quement mesurée au fil des séances hebdomadaires sans',
+    'brûler les étapes essentielles de la charge progres-',
+    'sive ni compromettre la stabilité articulaire et équili-',
+    'brée du buste pendant les mouvements polyarticulaires',
+    'exécutés à amplitude contrôlée avec une respiration',
+    'calme et régulière du début à la fin.',
+  ];
+  const tightItems = tightTexts.map((t, idx) => {
+    const y0 = 120 + idx * 15; // pitch = 15pt
+    const y1 = y0 + 18;        // h = 18pt -> 3pt raw overlap with next line!
+    const x1 = idx === tightTexts.length - 1 ? 330 : 518;
+    return ptToPx(72, y0, x1, y1, t);
+  });
+  // Add a wide multi-choice prompt + a)/b)/c) row lower on the page to guard against swallowing regressions.
+  const multiChoiceItems = [
+    ptToPx(72, 420, 518, 438, 'Comment évaluez-vous la difficulté globale de cette série ?'),
+    ptToPx(72, 444, 196, 462, 'a) très difficile'),
+    ptToPx(232, 444, 354, 462, 'b) assez dur'),
+    ptToPx(394, 444, 496, 462, 'c) facile'),
+  ];
+
+  // 2. OCR extreme-edge scanner-URL footer (h=14pt, cy=0.989*H) with body + standalone.
+  const footerCy = pageH * 0.989; // 832.738
+  const footerY0 = footerCy - 7;  // h = 14pt -> >11pt digital cutoff!
+  const footerY1 = footerCy + 7;
+  const ocrScannerUrlWithBody = {
+    canvasW,
+    canvasH,
+    pageW,
+    pageH,
+    items: [
+      ptToPx(72, 160, 510, 176, 'Maintenez un rythme contrôlé pendant chaque répétition complète.'),
+      ptToPx(72, 180, 508, 196, 'Gardez le dos droit et respirez calmement entre les séries.'),
+      ptToPx(72, 420, 490, 434, 'Consultez www.example.org/guide pour vérifier les repères visuels.'),
+      ptToPx(130, footerY0, 465, footerY1, 'www.scanpapyrus.com - Scan document to PDF'),
+    ],
+  };
+  const ocrScannerUrlEdgeOnly = {
+    canvasW,
+    canvasH,
+    pageW,
+    pageH,
+    items: [
+      ptToPx(140, 5.0, 450, 18.5, 'https://www.scanpapyrus.com - Trial Edition'), // h=13.5pt, cy=0.014*H
+      ptToPx(130, footerY0, 465, footerY1, 'www.scanpapyrus.com - Scan document to PDF'),
+    ],
+  };
+
+  // 3. Wide (w > 0.45*pageW) 4-line stacked dark brushstroke OCR callout vs narrow POSITION BASSE label.
+  const brushPageW = 594, brushPageH = 841;
+  const brushCanvasW = 1188, brushCanvasH = 1682;
+  const bPt = (x0, y0, x1, y1, text) => ({
+    text,
+    score: 0.98,
+    x0: x0 * 2,
+    y0: y0 * 2,
+    x1: x1 * 2,
+    y1: y1 * 2,
+  });
+  const wideDarkBrushstroke = {
+    canvasW: brushCanvasW,
+    canvasH: brushCanvasH,
+    pageW: brushPageW,
+    pageH: brushPageH,
+    items: [
+      // Narrow dark badge (w=110pt = 18.5% pageW) -> MUST stay kind='label'
+      bPt(60, 120, 170, 136, 'POSITION BASSE'),
+      // White-paper body prose above
+      bPt(72, 220, 510, 234, 'Descendez lentement en contrôlant la phase excentrique du mouvement.'),
+      bPt(72, 238, 492, 252, 'Remontez ensuite sans à-coup tout en conservant le gainage abdominal.'),
+      // Wide 4-line stacked dark brushstroke callout (w=310..405pt > 0.45*594=267.3pt) -> MUST cluster into 1 prose block!
+      bPt(80, 560, 485, 574, 'Maintenez toujours le buste droit et les épaules basses'),
+      bPt(80, 578, 482, 592, 'pendant toute la durée du mouvement pour protéger le dos'),
+      bPt(80, 596, 484, 610, 'et favoriser une contraction régulière des muscles profonds'),
+      bPt(80, 614, 390, 628, 'sans jamais bloquer votre respiration naturelle.'),
+    ],
+    isDarkFn: (rectPx) => {
+      const yPt = rectPx.y / 2;
+      // Dark on narrow badge (y ~120..136) and on the 4-line wide brushstroke callout (y ~560..628)
+      return (yPt >= 115 && yPt <= 145) || (yPt >= 555 && yPt <= 635);
+    },
+  };
+
+  return {
+    tightLeadingOcr: {
+      canvasW,
+      canvasH,
+      pageW,
+      pageH,
+      items: [...tightItems, ...multiChoiceItems],
+      expectedJoinedWords: ['physique', 'complètement', 'systématiquement', 'progressive', 'équilibrée'],
+    },
+    ocrScannerUrlWithBody,
+    ocrScannerUrlEdgeOnly,
+    wideDarkBrushstroke,
+  };
+}
+
+export function makePhase8TallCoverColorFixture() {
+  const buildTallCover = (coverRgb, seed) => {
+    const w = 420, h = 320;
+    const rgba = makeSolidRgba(w, h, [238, 222, 206]);
+    // Heterogeneous cover artwork above (y < 118) and below (y >= 209) so outer perimeter ring fails evalCluster.
+    paintRect(rgba, w, h, { x: 0, y: 0, w: 140, h: 118 }, [246, 244, 240]);
+    paintRect(rgba, w, h, { x: 140, y: 0, w: 140, h: 118 }, [206, 98, 122]);
+    paintRect(rgba, w, h, { x: 280, y: 0, w: 140, h: 118 }, [232, 212, 186]);
+    paintRect(rgba, w, h, { x: 0, y: 209, w: 160, h: 111 }, [218, 178, 154]);
+    paintRect(rgba, w, h, { x: 160, y: 209, w: 120, h: 111 }, [248, 246, 242]);
+    paintRect(rgba, w, h, { x: 280, y: 209, w: 140, h: 111 }, [192, 86, 108]);
+
+    // Mid-tone colored cover band behind the tall h=87px display headline (including side margins).
+    paintRect(rgba, w, h, { x: 0, y: 118, w, h: 91 }, coverRgb);
+    const rng = createRng(seed);
+    for (let y = 118; y < 209; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        const d = Math.round((rng() * 2 - 1) * 7);
+        rgba[o] = Math.max(0, Math.min(255, coverRgb[0] + d));
+        rgba[o + 1] = Math.max(0, Math.min(255, coverRgb[1] + d));
+        rgba[o + 2] = Math.max(0, Math.min(255, coverRgb[2] + d));
+      }
+    }
+    const box = { x: 40, y: 120, w: 340, h: 87 };
+    const lineBoxesPx = [{ x: 44, y: 124, w: 332, h: 79 }];
+    // Crisp white display headline strokes (~20% coverage)
+    paintStripes(rgba, w, h, { x: 46, y: 132, w: 328, h: 64 }, [250, 250, 248], 5, 1);
+    return { rgba, w, h, box, lineBoxesPx, targetRgb: coverRgb };
+  };
+
+  // Guardrail fixtures: tall h=87px boxes on chaotic checkerboard & bright steep photo gradient.
+  const chkW = 200, chkH = 180;
+  const tallChecker = makeSolidRgba(chkW, chkH, [0, 0, 0]);
+  paintCheckerboard(tallChecker, chkW, chkH, [20, 120, 220], [235, 65, 30], 2);
+
+  const gradW = 200, gradH = 180;
+  const tallSteepGrad = makeSolidRgba(gradW, gradH, [0, 0, 0]);
+  paintVerticalGradient(tallSteepGrad, gradW, gradH, [25, 55, 175], [240, 195, 45]);
+
+  return {
+    tallTealCover: buildTallCover([36, 134, 128], 8081),  // rgbLum=104.0 (mid-tone teal, lum 85..110)
+    tallSlateCover: buildTallCover([48, 112, 138], 8082), // rgbLum=95.8 (mid-tone steel-teal, lum 85..110)
+    tallChecker: {
+      rgba: tallChecker,
+      w: chkW,
+      h: chkH,
+      box: { x: 24, y: 40, w: 152, h: 87 },
+      lineBoxesPx: [{ x: 28, y: 44, w: 144, h: 79 }],
+    },
+    tallSteepGrad: {
+      rgba: tallSteepGrad,
+      w: gradW,
+      h: gradH,
+      box: { x: 24, y: 40, w: 152, h: 87 },
+      lineBoxesPx: [{ x: 28, y: 44, w: 144, h: 79 }],
+    },
+  };
+}
+
+export function makePhase8GlossaryOcrNoiseFixture() {
+  const pages = [
+    {
+      page: 1,
+      blocks: [
+        { id: 0, kind: 'label', text: '@mphora', size: 12, bold: true },
+        { id: 1, kind: 'label', text: '8O EXERCICES', size: 13, bold: true },
+        { id: 2, kind: 'label', text: '0PTIMAL GAIN', size: 12, bold: true },
+        { id: 3, kind: 'label', text: 'VARIANTE 1', size: 11, bold: true },
+        { id: 4, kind: 'label', text: 'NIVEAU 2', size: 11, bold: true },
+        { id: 5, kind: 'label', text: 'POSITION BASSE', size: 11, bold: true },
+        { id: 6, kind: 'prose', text: 'TESTS CUISSES', size: 16, bold: true },
+      ],
+    },
+    {
+      page: 36,
+      blocks: [
+        { id: 0, kind: 'label', text: '@mphora', size: 12, bold: true },
+        { id: 1, kind: 'label', text: '8O EXERCICES', size: 13, bold: true },
+        { id: 2, kind: 'label', text: '0PTIMAL GAIN', size: 12, bold: true },
+        { id: 3, kind: 'prose', text: 'a) très dur ?', size: 10.5, bold: false },
+        { id: 4, kind: 'prose', text: 'b) assez facile ?', size: 10.5, bold: false },
+        { id: 5, kind: 'prose', text: 'c) facile ?', size: 10.5, bold: false },
+        { id: 6, kind: 'label', text: 'NIVEAU 2', size: 11, bold: true },
+        { id: 7, kind: 'label', text: 'Position basse', size: 11, bold: true },
+      ],
+    },
+    {
+      page: 118,
+      blocks: [
+        { id: 0, kind: 'prose', text: 'a) très dur ?', size: 10.5, bold: false },
+        { id: 1, kind: 'prose', text: 'b) assez facile ?', size: 10.5, bold: false },
+        { id: 2, kind: 'prose', text: 'c) facile ?', size: 10.5, bold: false },
+        { id: 3, kind: 'label', text: 'POSITION BASSE', size: 11, bold: true },
+        { id: 4, kind: 'prose', text: 'TESTS CUISSES', size: 16, bold: true },
+      ],
+    },
+    {
+      page: 442,
+      blocks: [
+        { id: 0, kind: 'prose', text: 'a) très dur ?', size: 10.5, bold: false },
+        { id: 1, kind: 'prose', text: 'c) facile ?', size: 10.5, bold: false },
+      ],
+    },
+  ];
+  return {
+    pages,
+    bannedNormKeys: [
+      'mphora',
+      '8o exercices',
+      '0ptimal gain',
+      'a tres dur',
+      'b assez facile',
+      'c facile',
+    ],
+    requiredNormKeys: [
+      'variante 1',
+      'niveau 2',
+      'position basse',
+      'tests cuisses',
+    ],
+  };
+}
+
+export async function buildPhase8LabelSafetyFixture() {
+  const pageW = 594, pageH = 841;
+  const dUpright = await PDFDocument.create();
+  dUpright.addPage([pageW, pageH]);
+  const uprightBytes = await dUpright.save();
+
+  const dRot180 = await PDFDocument.create();
+  const pRot = dRot180.addPage([595, 842]);
+  pRot.setRotation(degrees(180));
+  const rot180Bytes = await dRot180.save();
+
+  const wideLabelBlock = {
+    id: 1,
+    kind: 'label',
+    box: { x: 60, y: 120, w: 407, h: 18 },
+    size: 11,
+    bold: true,
+    family: 'sans',
+    align: 'center',
+    tr: 'Maintain a neutral spine and steady breathing throughout every single repetition and alignment',
+    bg: { bg: [28, 30, 34], fg: [252, 252, 250], confident: true },
+  };
+
+  const narrowLabelBlock = {
+    id: 2,
+    kind: 'label',
+    box: { x: 100, y: 200, w: 45, h: 16 },
+    size: 10,
+    bold: true,
+    family: 'sans',
+    align: 'center',
+    tr: 'FLEXIBILITY GUIDE',
+    bg: { bg: [28, 30, 34], fg: [252, 252, 250], confident: true },
+  };
+
+  return {
+    pageW,
+    pageH,
+    uprightBytes,
+    rot180Bytes,
+    wideLabelBlock,
+    narrowLabelBlock,
+    widePageMap: new Map([[1, [wideLabelBlock]]]),
+    narrowPageMap: new Map([[1, [narrowLabelBlock]]]),
   };
 }

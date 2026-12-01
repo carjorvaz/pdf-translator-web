@@ -2663,6 +2663,785 @@ async function runLayoutSeed(seed, rng, violations) {
       check(maxLeftIdx < minRightIdx, 'layout.spread-ltr-reading-order', `LTR two-up spread did not order left-half before right-half`, { ...spCtx, maxLeftIdx, minRightIdx });
     }
   });
+
+  // --- Part H (Phase 8): Real-Document arXiv + Exported-Book DST Invariants (layout:p8-realdoc) ---
+
+  // H-P8.1: LaTeX prose with -3.4..-4.2pt lifted 0.65-0.75x superscripts & +1.8..+2.5pt subscripts
+  await runPart(violations, () => {
+    const r = createRng('layout:p8-realdoc:sup-sub', seed);
+    const rawW = 612, rawH = 792;
+    const sc = r.pick([1, 1.5]);
+    const vp = { width: rawW * sc, height: rawH * sc, scale: sc, transform: [sc, 0, 0, -sc, 0, rawH * sc] };
+    const bodyH = +r.float(9.5, 10.0).toFixed(2);
+    const supRatio = r.float(0.65, 0.75);
+    const subRatio = r.float(0.65, 0.75);
+    const supH = +(bodyH * supRatio).toFixed(2);
+    const subH = +(bodyH * subRatio).toFixed(2);
+    const supLift = +r.float(3.4, 4.2).toFixed(2);
+    const subDrop = +r.float(1.8, 2.5).toFixed(2);
+    const pitch = +(bodyH * r.float(1.24, 1.32)).toFixed(2);
+    const colX = 72;
+
+    const sup1 = r.pick(['2', '-9', 'Q', 'T']);
+    const sub1 = r.pick(['k', 'model', 'pos', 'head']);
+    const sup2 = r.pick(['dmodel', '2i/dk', 'k+1', 'n+1']);
+    const sup1W = Math.max(5.5, sup1.length * supH * 0.62);
+    const sub1W = Math.max(5.5, sub1.length * subH * 0.56);
+    // Wide superscript (>= 27pt) whose detachment leaves a >= hardColGap (25pt) hole on host line
+    const sup2W = +r.float(27.0, 32.0).toFixed(1);
+
+    const p8Styles = {
+      fRom: { fontFamily: 'serif', fontName: 'Times-Roman' },
+    };
+
+    const items = [];
+    let yTop = r.float(84, 132);
+    const addSpan = (str, x, w, sz, byTop) => {
+      items.push({ str, width: w, fontName: 'fRom', transform: [sz, 0, 0, sz, x, rawH - byTop] });
+    };
+
+    // Line 0: host prose opening line
+    const by0 = yTop + bodyH * 0.88;
+    addSpan(`LtxL0${seed} Standard residual layers project contextual representations across each encoder stage`, colX, 438, bodyH, by0);
+    yTop += pitch;
+
+    // Line 1: host prose with lifted superscript (sup1) and lowered subscript (sub1)
+    const by1 = yTop + bodyH * 0.88;
+    let cx = colX;
+    const p1a = `LtxL1${seed} Each projection maps states into space R`;
+    const p1aW = 205;
+    addSpan(p1a, cx, p1aW, bodyH, by1);
+    cx += p1aW + 0.4;
+    addSpan(sup1, cx, sup1W, supH, by1 - supLift);
+    cx += sup1W + 2.2;
+    const p1b = 'and weight tensor W';
+    const p1bW = 92;
+    addSpan(p1b, cx, p1bW, bodyH, by1);
+    cx += p1bW + 0.3;
+    addSpan(sub1, cx, sub1W, subH, by1 + subDrop);
+    cx += sub1W + 2.2;
+    addSpan('with stable gradients', cx, 102, bodyH, by1);
+    yTop += pitch;
+
+    // Line 2: host prose with wide lifted superscript (sup2 >= 27pt) testing no fake column split
+    const by2 = yTop + bodyH * 0.88;
+    cx = colX;
+    const p2a = `LtxL2${seed} Residual scaling over domain R`;
+    const p2aW = 166;
+    addSpan(p2a, cx, p2aW, bodyH, by2);
+    cx += p2aW + 0.4;
+    addSpan(sup2, cx, sup2W, supH, by2 - supLift);
+    cx += sup2W + 2.4;
+    addSpan('preserves numerical convergence throughout training', cx, 232, bodyH, by2);
+    yTop += pitch;
+
+    // Line 3: closing line of the same paragraph
+    const by3 = yTop + bodyH * 0.88;
+    addSpan(`LtxL3${seed} without fragmenting sentences across neighboring baselines.`, colX, 310, bodyH, by3);
+
+    const res = extractDigitalBlocks({ items: r.shuffle(items), styles: p8Styles }, vp);
+    const ov = computePairwiseMaxOverlapArea(res.blocks);
+    const ctx = {
+      stage: 'p8-realdoc:sup-sub', seed, sc, bodyH, supH, subH, supLift, subDrop,
+      sup1, sub1, sup2, blockCount: res.blocks.length,
+    };
+
+    check(res.isDigital === true, 'layout.p8-sup-digital', 'LaTeX sup/sub page misclassified as scan', ctx);
+    checkBlockInvariants(res.blocks, vp.width, vp.height, ctx);
+    check(ov.maxArea <= 0.5, 'layout.p8-sup-zero-overlap', `LaTeX sup/sub overlap ${ov.maxArea} pt²`, { ...ctx, ov });
+    check(
+      res.blocks.length === 1,
+      'layout.p8-sup-single-intact-block',
+      `LaTeX prose with -${supLift}pt superscripts shattered or split into ${res.blocks.length} blocks`,
+      { ...ctx, texts: res.blocks.map((b) => b.text.slice(0, 70)) }
+    );
+    const blk = res.blocks[0];
+    check(!blk.preserve, 'layout.p8-sup-prose-translatable', 'LaTeX prose with inline sup/sub falsely marked preserve=true', { ...ctx, blk });
+    const t = blk.text;
+    const p0 = t.indexOf(`LtxL0${seed}`);
+    const p1 = t.indexOf(`LtxL1${seed}`);
+    const p2 = t.indexOf(`LtxL2${seed}`);
+    const p3 = t.indexOf(`LtxL3${seed}`);
+    check(p0 >= 0 && p1 > p0 && p2 > p1 && p3 > p2, 'layout.p8-sup-line-order', 'LaTeX sup/sub lines lost or out of reading order', { ...ctx, t });
+    check(t.includes(sup1) && t.includes(sup2), 'layout.p8-sup-tokens-preserved', `superscript token(s) dropped from host baseline (sup1=${sup1}, sup2=${sup2})`, { ...ctx, t });
+    check(t.includes(sub1), 'layout.p8-sub-token-preserved', `subscript token "${sub1}" dropped from host baseline`, { ...ctx, t });
+  });
+
+  // H-P8.2: 3-4 col LaTeX booktabs tables at tight 1.10-1.25x row pitch (with superscript cells)
+  await runPart(violations, () => {
+    const r = createRng('layout:p8-realdoc:booktabs-table', seed);
+    const rawW = 612, rawH = 792;
+    const sc = r.pick([1, 1.5]);
+    const vp = { width: rawW * sc, height: rawH * sc, scale: sc, transform: [sc, 0, 0, -sc, 0, rawH * sc] };
+    const numCols = r.pick([3, 4]);
+    const numRows = r.int(4, 5); // row 0 header + 3..4 data rows
+    const cellSize = +r.float(8.6, 9.5).toFixed(2);
+    const rowPitch = +(cellSize * r.float(1.10, 1.25)).toFixed(2);
+    const boldHeader = r.bool(0.5);
+    const supH = +(cellSize * 0.70).toFixed(2);
+    const supLift = +r.float(3.4, 3.8).toFixed(2);
+
+    const marginX = 52;
+    const colGap = +r.float(16, 22).toFixed(1);
+    const colW = Math.floor((rawW - marginX * 2 - colGap * (numCols - 1)) / numCols);
+    const colStarts = Array.from({ length: numCols }, (_, c) => marginX + c * (colW + colGap));
+
+    const btStyles = {
+      fReg: { fontFamily: 'serif', fontName: 'Times-Roman' },
+      fBold: { fontFamily: 'serif', fontName: 'Times-Bold' },
+    };
+
+    const hdrLabels = ['LAYER TYPE', 'COST RATE', 'PATH LEN', 'SEQ OPS'];
+    const items = [];
+    const expectedCells = [];
+    let yTop = r.float(105, 165);
+
+    for (let row = 0; row < numRows; row++) {
+      const by = yTop + cellSize * 0.88;
+      for (let col = 0; col < numCols; col++) {
+        const x0 = colStarts[col];
+        if (row === 0) {
+          const hText = hdrLabels[col];
+          const w = Math.min(colW - 6, Math.max(46, hText.length * cellSize * 0.56));
+          items.push({
+            str: hText,
+            width: w,
+            fontName: boldHeader ? 'fBold' : 'fReg',
+            transform: [cellSize, 0, 0, cellSize, x0, rawH - by],
+          });
+          expectedCells.push({ row, col, marker: hText, supToken: null });
+        } else if (row === 1 && col === 1) {
+          const pre = 'Cost n';
+          const preW = 28;
+          const sW = 5;
+          const post = ` Bkr1c1x`;
+          const postW = 36;
+          items.push({ str: pre, width: preW, fontName: 'fReg', transform: [cellSize, 0, 0, cellSize, x0, rawH - by] });
+          items.push({ str: '2', width: sW, fontName: 'fReg', transform: [supH, 0, 0, supH, x0 + preW + 0.3, rawH - (by - supLift)] });
+          items.push({ str: post, width: postW, fontName: 'fReg', transform: [cellSize, 0, 0, cellSize, x0 + preW + sW + 0.6, rawH - by] });
+          expectedCells.push({ row, col, marker: 'Bkr1c1x', supToken: '2' });
+        } else if (row === 2 && col === 2) {
+          const pre = 'Ops 10';
+          const preW = 29;
+          const sW = 9;
+          const post = ` Bkr2c2x`;
+          const postW = 36;
+          items.push({ str: pre, width: preW, fontName: 'fReg', transform: [cellSize, 0, 0, cellSize, x0, rawH - by] });
+          items.push({ str: '20', width: sW, fontName: 'fReg', transform: [supH, 0, 0, supH, x0 + preW + 0.3, rawH - (by - supLift)] });
+          items.push({ str: post, width: postW, fontName: 'fReg', transform: [cellSize, 0, 0, cellSize, x0 + preW + sW + 0.6, rawH - by] });
+          expectedCells.push({ row, col, marker: 'Bkr2c2x', supToken: '20' });
+        } else {
+          const tag = `Bkr${row}c${col}x`;
+          const w1 = r.pick(LATIN_WORDS);
+          const txt = `${w1[0].toUpperCase()}${w1.slice(1, 5)} ${tag}`;
+          const w = Math.min(colW - 6, Math.max(46, txt.length * cellSize * 0.52));
+          items.push({
+            str: txt,
+            width: w,
+            fontName: 'fReg',
+            transform: [cellSize, 0, 0, cellSize, x0, rawH - by],
+          });
+          expectedCells.push({ row, col, marker: tag, supToken: null });
+        }
+      }
+      yTop += rowPitch;
+    }
+
+    // Following section heading + prose below the booktabs table (must appear AFTER all table cells)
+    const afterHeadY = yTop + cellSize * 2.3;
+    const afterHeading = `3.5 Positional Encoding ${seed}`;
+    items.push({ str: afterHeading, width: 175, fontName: 'fBold', transform: [12, 0, 0, 12, marginX, rawH - (afterHeadY + 12 * 0.88)] });
+    items.push({ str: 'Since our model contains no recurrence we inject positional signals cleanly.', width: 420, fontName: 'fReg', transform: [10, 0, 0, 10, marginX, rawH - (afterHeadY + 26 + 10 * 0.88)] });
+
+    const res = extractDigitalBlocks({ items: r.shuffle(items), styles: btStyles }, vp);
+    const ov = computePairwiseMaxOverlapArea(res.blocks);
+    const ctx = {
+      stage: 'p8-realdoc:booktabs-table', seed, sc, numCols, numRows, cellSize,
+      pitchRatio: +(rowPitch / cellSize).toFixed(3), boldHeader, blockCount: res.blocks.length,
+    };
+
+    check(res.isDigital === true, 'layout.p8-booktabs-digital', 'booktabs table page misclassified as scan', ctx);
+    checkBlockInvariants(res.blocks, vp.width, vp.height, ctx);
+    check(ov.maxArea <= 0.5, 'layout.p8-booktabs-zero-overlap', `booktabs table overlap ${ov.maxArea} pt²`, { ...ctx, ov });
+
+    const ownerByCell = new Map();
+    for (let bi = 0; bi < res.blocks.length; bi++) {
+      const b = res.blocks[bi];
+      const hits = expectedCells.filter((c) => b.text.includes(c.marker));
+      if (!hits.length) continue;
+      const dCols = new Set(hits.map((c) => c.col));
+      const dRows = new Set(hits.map((c) => c.row));
+      check(dCols.size === 1, 'layout.p8-booktabs-no-col-merge', `booktabs cell block merged columns ${JSON.stringify([...dCols])}`, { ...ctx, text: b.text.slice(0, 70) });
+      check(dRows.size === 1, 'layout.p8-booktabs-no-row-merge', `booktabs cell block merged rows ${JSON.stringify([...dRows])}`, { ...ctx, text: b.text.slice(0, 70) });
+      check(b.kind !== 'label', 'layout.p8-booktabs-not-label', `booktabs table cell "${b.text}" falsely promoted to label`, { ...ctx, id: b.id, kind: b.kind, text: b.text });
+      for (const c of hits) {
+        ownerByCell.set(`${c.row},${c.col}`, bi);
+        if (c.supToken) {
+          check(b.text.includes(c.supToken), 'layout.p8-booktabs-sup-preserved', `table cell (${c.row},${c.col}) dropped superscript "${c.supToken}"`, { ...ctx, text: b.text });
+        }
+      }
+    }
+
+    for (const c of expectedCells) {
+      check(ownerByCell.has(`${c.row},${c.col}`), 'layout.p8-booktabs-cell-present', `booktabs table cell (${c.row},${c.col}) "${c.marker}" missing`, { ...ctx, c });
+    }
+
+    let prevIdx = -1;
+    for (let row = 0; row < numRows; row++) {
+      for (let col = 0; col < numCols; col++) {
+        const cur = ownerByCell.get(`${row},${col}`);
+        check(cur > prevIdx, 'layout.p8-booktabs-row-major', `booktabs cell (${row},${col}) at block ${cur} out of row-major order after ${prevIdx}`, { ...ctx, row, col, cur, prevIdx });
+        prevIdx = cur;
+      }
+    }
+
+    const headIdx = res.blocks.findIndex((b) => b.text.includes(afterHeading));
+    check(headIdx > prevIdx, 'layout.p8-booktabs-before-next-section', `following heading (idx=${headIdx}) interleaved before booktabs table end (idx=${prevIdx})`, { ...ctx, headIdx, prevIdx });
+  });
+
+  // H-P8.3: Multi-function centered display equations (preserve:true) vs flush-left inline math tails (preserve:false)
+  await runPart(violations, async () => {
+    const r = createRng('layout:p8-realdoc:display-vs-tail', seed);
+    const rawW = 612, rawH = 792;
+    const sc = r.pick([1, 1.5]);
+    const vp = { width: rawW * sc, height: rawH * sc, scale: sc, transform: [sc, 0, 0, -sc, 0, rawH * sc] };
+
+    const [fnA, fnB, fnC, varName] = r.pick([
+      ['MultiHead', 'Concat', 'Attention', 'head'],
+      ['BlockAttn', 'Combine', 'Project', 'slot'],
+      ['ScaledMap', 'Aggregate', 'Transform', 'unit'],
+      ['LayerFuse', 'Compose', 'Normalize', 'part'],
+    ]);
+    const tailText = r.pick([
+      'warmup_steps = 4000.',
+      'drop_rate = 0.1.',
+      'beta_2 = 0.98.',
+      'step_limit = 5000.',
+    ]);
+
+    const eqStyles = {
+      fRom: { fontFamily: 'serif', fontName: 'Times-Roman' },
+      fMath: { fontFamily: 'serif', fontName: 'ABCDEF+CMMI10' },
+    };
+
+    const sz = 10;
+    const items = [];
+    const pushLine = (str, fontName, x, w, yTop, s = sz) => {
+      items.push({ str, width: w, fontName, transform: [s, 0, 0, s, x, rawH - (yTop + s * 0.88)] });
+    };
+
+    // Prose above centered display equation
+    pushLine(`AboveEq${seed} Multi-head projections allow the model to attend jointly to information`, 'fRom', 72, 464, 78);
+    pushLine('from different representation subspaces across positions in parallel layers:', 'fRom', 72, 442, 90.5);
+
+    // Centered 2-line multi-function display equation (real arXiv p.5 geometry & mixed roman/math spans)
+    const eq1Y = 114;
+    const eq1Parts = [
+      { s: `${fnA}(`, f: 'fRom', w: 54 },
+      { s: 'Q, K, V', f: 'fMath', w: 36 },
+      { s: `) = ${fnB}(${varName}1, ..., ${varName}h)`, f: 'fRom', w: 148 },
+      { s: 'WO', f: 'fMath', w: 18 },
+    ];
+    let ex = 178;
+    for (const part of eq1Parts) {
+      pushLine(part.s, part.f, ex, part.w, eq1Y);
+      ex += part.w + 0.5;
+    }
+
+    const eq2Y = 128;
+    const eq2Parts = [
+      { s: `where ${varName}i = ${fnC}(`, f: 'fRom', w: 118 },
+      { s: 'QWi, KWi, VWi', f: 'fMath', w: 74 },
+      { s: ')', f: 'fRom', w: 5 },
+    ];
+    ex = 207;
+    for (const part of eq2Parts) {
+      pushLine(part.s, part.f, ex, part.w, eq2Y);
+      ex += part.w + 0.5;
+    }
+
+    // Prose paragraph below display equation ending in a flush-left inline math tail
+    const p2Y = 156;
+    const p2Pitch = 12.2;
+    pushLine(`BelowEq${seed} We increase the learning rate linearly during early training steps and select`, 'fRom', 72, 466, p2Y);
+    pushLine('the schedule threshold consistently across every experimental run using', 'fRom', 72, 452, p2Y + p2Pitch);
+    pushLine(tailText, 'fRom', 72, 108, p2Y + p2Pitch * 2);
+
+    const res = extractDigitalBlocks({ items: r.shuffle(items), styles: eqStyles }, vp, { preserveTechnical: true });
+    const ov = computePairwiseMaxOverlapArea(res.blocks);
+    const ctx = { stage: 'p8-realdoc:display-vs-tail', seed, sc, fnA, fnB, fnC, varName, tailText, blockCount: res.blocks.length };
+
+    check(res.isDigital === true, 'layout.p8-eq-digital', 'display-vs-tail page misclassified as scan', ctx);
+    checkBlockInvariants(res.blocks, vp.width, vp.height, ctx);
+    check(ov.maxArea <= 0.5, 'layout.p8-eq-zero-overlap', `display-vs-tail overlap ${ov.maxArea} pt²`, { ...ctx, ov });
+
+    await runPart(violations, () => {
+      const eqBlk = res.blocks.find((b) => b.text.includes(fnA) && b.text.includes(fnB));
+      const whereBlk = res.blocks.find((b) => b.text.includes(`where ${varName}i`) && b.text.includes(fnC));
+      check(
+        eqBlk && eqBlk.preserve === true && eqBlk.preserveReason === 'math',
+        'layout.p8-multifn-display-eq-preserved',
+        `centered multi-function display equation "${fnA}(...)=${fnB}(...)" not preserved as math`,
+        { ...ctx, eqBlk }
+      );
+      check(
+        whereBlk && whereBlk.preserve === true && whereBlk.preserveReason === 'math',
+        'layout.p8-where-display-eq-preserved',
+        `centered display companion line "where ${varName}i = ${fnC}(...)" not preserved as math`,
+        { ...ctx, whereBlk }
+      );
+      check(
+        !eqBlk.text.includes(`AboveEq${seed}`) && !eqBlk.text.includes(`BelowEq${seed}`),
+        'layout.p8-display-eq-isolated',
+        'preserved display equation merged with surrounding prose',
+        { ...ctx, eqText: eqBlk?.text }
+      );
+    });
+
+    await runPart(violations, () => {
+      const tailBlk = res.blocks.find((b) => b.text.includes(tailText));
+      check(
+        tailBlk && !tailBlk.preserve,
+        'layout.p8-inline-tail-not-preserved',
+        `flush-left inline math tail "${tailText}" below non-terminal prose falsely marked preserve=true`,
+        { ...ctx, tailBlk }
+      );
+      check(
+        tailBlk.text.includes(`BelowEq${seed}`),
+        'layout.p8-inline-tail-attached-to-prose',
+        `flush-left inline math tail "${tailText}" detached from its host prose paragraph`,
+        { ...ctx, tailText: tailBlk?.text }
+      );
+    });
+  });
+
+  // H-P8.4: Dropped isNoiseText cells (O(1), numeric cells) respected as computeSafeSlack obstacles
+  await runPart(violations, () => {
+    const r = createRng('layout:p8-realdoc:dropped-obstacle', seed);
+    const rawW = 612, rawH = 792;
+    const sc = r.pick([1, 1.5]);
+    const vp = { width: rawW * sc, height: rawH * sc, scale: sc, transform: [sc, 0, 0, -sc, 0, rawH * sc] };
+    const sz = 10;
+    const dropText = r.pick(['O(1)', '28.4', '42.7', '(1)', '100', '9.8']);
+    const gap = +r.float(6.0, 9.5).toFixed(2);
+    const aboveY0 = r.float(110, 170);
+    const aboveY1 = aboveY0 + 12.2;
+    const dropYTop = +(aboveY1 + sz * 1.10 + gap).toFixed(2);
+
+    const obsStyles = { fReg: { fontFamily: 'serif', fontName: 'Times-Roman' } };
+    const items = [
+      { str: `SlackTopTag${seed} Sequential`, width: 132, fontName: 'fReg', transform: [sz, 0, 0, sz, 180, rawH - (aboveY0 + sz * 0.88)] },
+      { str: 'Operations Count', width: 118, fontName: 'fReg', transform: [sz, 0, 0, sz, 180, rawH - (aboveY1 + sz * 0.88)] },
+      { str: dropText, width: 42, fontName: 'fReg', transform: [sz, 0, 0, sz, 206, rawH - (dropYTop + sz * 0.88)] },
+      { str: 'Additional substantive prose paragraph ensuring the born-digital page crosses threshold cleanly.', width: 420, fontName: 'fReg', transform: [sz, 0, 0, sz, 72, rawH - (340 + sz * 0.88)] },
+    ];
+
+    const res = extractDigitalBlocks({ items: r.shuffle(items), styles: obsStyles }, vp);
+    const ctx = { stage: 'p8-realdoc:dropped-obstacle', seed, sc, dropText, gap, dropYTopPx: +(dropYTop * sc).toFixed(2) };
+    check(res.isDigital === true, 'layout.p8-obs-digital', 'dropped-obstacle page misclassified as scan', ctx);
+    checkBlockInvariants(res.blocks, vp.width, vp.height, ctx);
+
+    const topBlk = res.blocks.find((b) => b.text.includes(`SlackTopTag${seed}`));
+    check(Boolean(topBlk), 'layout.p8-obs-prose-present', 'prose block above dropped cell missing', ctx);
+    check(!res.blocks.some((b) => b.text.includes(dropText)), 'layout.p8-obs-noise-dropped', `noise cell "${dropText}" unexpectedly survived in blocks`, ctx);
+
+    const withBg = res.blocks.map((b) => ({ ...b, bg: { confident: true, inkRatio: 0.25 } }));
+    const slack = computeSafeSlack(withBg, vp.height);
+    const expandedBottom = topBlk.box.y + topBlk.box.h + (slack.get(topBlk.id) || 0);
+    check(
+      expandedBottom <= dropYTop * sc + 1e-6,
+      'layout.p8-slack-respects-dropped-noise-cell',
+      `cover box expanded downward to ${expandedBottom.toFixed(2)} over dropped noise cell "${dropText}" at y=${(dropYTop * sc).toFixed(2)}`,
+      { ...ctx, box: topBlk.box, slack: slack.get(topBlk.id), expandedBottom: +expandedBottom.toFixed(2) }
+    );
+  });
+
+  // H-P8.5: parseFontHints on LaTeX Type1 fonts with pdf.js fallback style.fontFamily === 'sans-serif'
+  await runPart(violations, async () => {
+    const parseFontHints = layoutMod?.parseFontHints;
+    check(typeof parseFontHints === 'function', 'layout.p8-parseFontHints-exported', 'parseFontHints not exported', { seed });
+    const r = createRng('layout:p8-realdoc:font-hints', seed);
+    const mkPrefix = () => Array.from({ length: 6 }, () => String.fromCharCode(65 + r.int(0, 25))).join('') + '+';
+    const invoke = (rawName) => {
+      const fullName = r.bool(0.75) ? `${mkPrefix()}${rawName}` : rawName;
+      return r.bool(0.5)
+        ? parseFontHints(`g_d0_f${r.int(1, 30)}`, { fontFamily: 'sans-serif', fontName: fullName })
+        : parseFontHints(fullName, { fontFamily: 'sans-serif' });
+    };
+
+    const cases = [
+      { name: 'NimbusRomNo9L-Regu', family: 'serif', bold: false, italic: false, isMathFont: false },
+      { name: 'NimbusRomNo9L-Medi', family: 'serif', bold: true, italic: false, isMathFont: false },
+      { name: 'NimbusRomNo9L-ReguItal', family: 'serif', bold: false, italic: true, isMathFont: false },
+      { name: 'CMR10', family: 'serif', bold: false, italic: false, isMathFont: false },
+      { name: 'CMBX10', family: 'serif', bold: true, italic: false, isMathFont: false },
+      { name: 'CMTI10', family: 'serif', bold: false, italic: true, isMathFont: false },
+      { name: 'CMBSY10', family: null, bold: null, italic: null, isMathFont: true },
+    ];
+    const results = cases.map((c) => ({ c, got: invoke(c.name) }));
+
+    await runPart(violations, () => {
+      for (const { c, got } of results) {
+        if (c.family !== null) {
+          check(got.family === c.family, 'layout.p8-font-serif-family', `${c.name} with style.fontFamily='sans-serif' got family=${got.family}, expected ${c.family}`, { seed, c, got });
+        }
+      }
+    });
+    await runPart(violations, () => {
+      for (const { c, got } of results) {
+        if (c.bold !== null) {
+          check(got.bold === c.bold, 'layout.p8-font-bold', `${c.name} got bold=${got.bold}, expected ${c.bold}`, { seed, c, got });
+        }
+      }
+    });
+    await runPart(violations, () => {
+      for (const { c, got } of results) {
+        if (c.italic !== null) {
+          check(got.italic === c.italic, 'layout.p8-font-italic', `${c.name} got italic=${got.italic}, expected ${c.italic}`, { seed, c, got });
+        }
+      }
+    });
+    await runPart(violations, () => {
+      for (const { c, got } of results) {
+        check(got.isMathFont === c.isMathFont, 'layout.p8-font-math', `${c.name} got isMathFont=${got.isMathFont}, expected ${c.isMathFont}`, { seed, c, got });
+      }
+    });
+    await runPart(violations, () => {
+      // Anti-regression: genuine sans-serif and monospace fonts retain sans/mono
+      const sansGot = invoke(r.pick(['Helvetica', 'ArialMT', 'NimbusSanL-Regu']));
+      check(sansGot.family === 'sans' && sansGot.isMathFont === false, 'layout.p8-font-sans-preserved', 'genuine sans-serif font misclassified', { seed, sansGot });
+      const monoGot = parseFontHints(`${mkPrefix()}CMTT10`, { fontFamily: 'sans-serif' });
+      check(monoGot.family === 'mono' && monoGot.isMathFont === false, 'layout.p8-font-mono-preserved', 'CMTT10 misclassified', { seed, monoGot });
+    });
+  });
+
+  // H-P8.6: Born-digital harmonizeTiers (12pt heading / 10pt body / 9pt footnote) + inferAlign sub-point overhang
+  await runPart(violations, async () => {
+    const r = createRng('layout:p8-realdoc:tiers-align', seed);
+    const rawW = 612, rawH = 792;
+    const sc = r.pick([1, 1.5]);
+    const vp = { width: rawW * sc, height: rawH * sc, scale: sc, transform: [sc, 0, 0, -sc, 0, rawH * sc] };
+    const headSz = +r.float(11.85, 12.15).toFixed(2);
+    const bodySz = +r.float(9.90, 10.10).toFixed(2);
+    const footSz = +r.float(8.85, 9.10).toFixed(2);
+    const overhang = +r.float(0.4, 1.8).toFixed(2);
+    const tStyles = {
+      fBold: { fontFamily: 'serif', fontName: 'Times-Bold' },
+      fReg: { fontFamily: 'serif', fontName: 'Times-Roman' },
+    };
+
+    const items = [];
+    const push = (str, fontName, sz, x, w, yTop) => {
+      items.push({ str, width: w, fontName, transform: [sz, 0, 0, sz, x, rawH - (yTop + sz * 0.88)] });
+    };
+
+    // Centered 2-line title control (genuine center: lSpread/rSpread >= 50pt)
+    push(`CenteredTitle${seed} Sequence Models`, 'fBold', 15, 176, 260, 56);
+    push('Architecture Study', 'fBold', 15, 231, 150, 75);
+
+    // 12pt section heading
+    push(`1 Introduction Overview ${seed}`, 'fBold', headSz, 72, 185, 122);
+
+    // 10pt body paragraph 1 (3 full-width lines with tiny symmetric sub-point overhang)
+    const p1Y = 152;
+    push(`BodyOne${seed} Recurrent neural networks have been firmly established as state of the art`, 'fReg', bodySz, 72, 468, p1Y);
+    push('approaches in sequence modeling and transduction problems such as language modeling', 'fReg', bodySz, 72 + overhang, 468 - 2 * overhang, p1Y + 12.2);
+    push('and machine translation across standard benchmarks and multilingual evaluation sets.', 'fReg', bodySz, 72 + overhang * 0.5, 468 - overhang, p1Y + 24.4);
+
+    // 10pt body paragraph 2 (2 full-width reference lines with tiny symmetric sub-point overhang)
+    const p2Y = 212;
+    push(`BodyTwo${seed} Attention mechanisms allow modeling of dependencies without regard to`, 'fReg', bodySz, 72, 468, p2Y);
+    push('their distance in the input or output sequences across every evaluation split today.', 'fReg', bodySz, 72 + overhang, 468 - 2 * overhang, p2Y + 12.2);
+
+    // 9pt footnote at bottom
+    const fnY = 690;
+    push(`FootNote${seed} Equal contribution. Listing order is random and work performed while visiting.`, 'fReg', footSz, 72, 445, fnY);
+    push('Supplementary ablation tables appear in the appendix with full training schedules.', 'fReg', footSz, 72, 410, fnY + 11.0);
+
+    const res = extractDigitalBlocks({ items: r.shuffle(items), styles: tStyles }, vp);
+    const ov = computePairwiseMaxOverlapArea(res.blocks);
+    const ctx = { stage: 'p8-realdoc:tiers-align', seed, sc, headSz, bodySz, footSz, overhang };
+
+    check(res.isDigital === true, 'layout.p8-tiers-digital', 'tiers/align page misclassified as scan', ctx);
+    checkBlockInvariants(res.blocks, vp.width, vp.height, ctx);
+    check(ov.maxArea <= 0.5, 'layout.p8-tiers-zero-overlap', `tiers/align overlap ${ov.maxArea} pt²`, { ...ctx, ov });
+
+    const titleBlk = res.blocks.find((b) => b.text.includes(`CenteredTitle${seed}`));
+    const headBlk = res.blocks.find((b) => b.text.includes(`1 Introduction Overview ${seed}`));
+    const body1Blk = res.blocks.find((b) => b.text.includes(`BodyOne${seed}`));
+    const body2Blk = res.blocks.find((b) => b.text.includes(`BodyTwo${seed}`));
+    const footBlk = res.blocks.find((b) => b.text.includes(`FootNote${seed}`));
+
+    check(Boolean(titleBlk && headBlk && body1Blk && body2Blk && footBlk), 'layout.p8-tiers-blocks-present', 'one or more hierarchy blocks missing', { ...ctx, texts: res.blocks.map((b) => b.text.slice(0, 35)) });
+
+    await runPart(violations, () => {
+      check(
+        headBlk.tier !== body1Blk.tier && body1Blk.tier !== footBlk.tier && headBlk.tier !== footBlk.tier && titleBlk.tier !== headBlk.tier,
+        'layout.p8-digital-distinct-tiers',
+        `born-digital 15pt/12pt/10pt/9pt tiers collapsed: title=${titleBlk.tier}(${titleBlk.size}), head=${headBlk.tier}(${headBlk.size}), body=${body1Blk.tier}(${body1Blk.size}), foot=${footBlk.tier}(${footBlk.size})`,
+        { ...ctx, title: { tier: titleBlk.tier, size: titleBlk.size }, head: { tier: headBlk.tier, size: headBlk.size }, body: { tier: body1Blk.tier, size: body1Blk.size }, foot: { tier: footBlk.tier, size: footBlk.size } }
+      );
+      check(
+        body1Blk.tier === body2Blk.tier,
+        'layout.p8-digital-same-size-shared-tier',
+        `equal-size born-digital body paragraphs split across tiers ${body1Blk.tier} vs ${body2Blk.tier}`,
+        ctx
+      );
+      check(
+        headBlk.size > body1Blk.size + 1.0 * sc && body1Blk.size > footBlk.size + 0.5 * sc,
+        'layout.p8-digital-tier-sizes-preserved',
+        `born-digital tier sizes crushed/inflated: head=${headBlk.size}, body=${body1Blk.size}, foot=${footBlk.size}`,
+        { ...ctx, sizes: [headBlk.size, body1Blk.size, footBlk.size] }
+      );
+    });
+
+    await runPart(violations, () => {
+      check(
+        body1Blk.align !== 'center' && body2Blk.align !== 'center',
+        'layout.p8-inferAlign-no-overhang-center',
+        `full-width lines with ${overhang}pt overhang falsely flagged as align="center" (body1=${body1Blk.align}, body2=${body2Blk.align})`,
+        { ...ctx, align1: body1Blk.align, align2: body2Blk.align }
+      );
+    });
+
+    await runPart(violations, () => {
+      check(
+        titleBlk.align === 'center',
+        'layout.p8-inferAlign-true-center-preserved',
+        `genuinely centered 2-line title lost center alignment (got ${titleBlk.align})`,
+        { ...ctx, titleAlign: titleBlk.align }
+      );
+      // Anti-regression: OCR blocks with modest jitter (10.8pt vs 11.9pt) still harmonize to one tier
+      const ocrHarm = harmonizeTiers([
+        { id: 0, kind: 'prose', source: 'ocr', size: 10.8, lineHeight: 1.24, pitch: 13.39, hasPitch: true, lines: [{}, {}, {}] },
+        { id: 1, kind: 'prose', source: 'ocr', size: 11.9, lineHeight: 1.24, pitch: 14.76, hasPitch: false, lines: [{}] },
+      ]);
+      check(ocrHarm[0].tier === ocrHarm[1].tier, 'layout.p8-ocr-tiers-still-harmonize', 'OCR tier harmonization regressed while tightening digital PDF tiers', { seed, ocrHarm });
+    });
+  });
+
+  // H-P8.7: Tightly-leaded OCR prose (h=17..19pt, pitch=14.5..15.8pt, raw overlap 2.2..3.5pt) + a)/b)/c) guard
+  await runPart(violations, async () => {
+    const r = createRng('layout:p8-realdoc:ocr-tight-prose', seed);
+    const canvasW = 900, canvasH = 1274, pW = 595, pH = 842;
+    const toCx = (pt) => pt * (canvasW / pW);
+    const toCy = (pt) => pt * (canvasH / pH);
+
+    const pitch = +r.float(14.5, 15.8).toFixed(2);
+    const minH = Math.max(17.0, pitch + 2.2);
+    const maxH = Math.min(19.0, pitch + 3.5);
+    const lineH = +r.float(minH, maxH).toFixed(2);
+    const rawOv = +(lineH - pitch).toFixed(2);
+
+    const hyp1 = r.pick(HYPHEN_PAIRS);
+    const hyp2 = r.pick(HYPHEN_PAIRS.filter((p) => p !== hyp1));
+    const joined1 = hyp1[0].slice(0, -1) + hyp1[1];
+    const joined2 = hyp2[0].slice(0, -1) + hyp2[1];
+
+    const paraLines = [
+      `TightOcrL0${seed} La progression naturelle permet un ${hyp1[0]}`,
+      `${hyp1[1]} efficace sans contrainte inutile pour les articulations`,
+      `TightOcrL2${seed} Chaque mouvement exige un controle et une ${hyp2[0]}`,
+      `${hyp2[1]} reguliere pour developper la souplesse globale du corps`,
+      `TightOcrL4${seed} La respiration demeure calme et constante durant toute`,
+      `TightOcrL5${seed} la seance complete afin de garantir une posture stable.`,
+    ];
+    const raw = [];
+    let yPt = r.float(86, 128);
+    for (let i = 0; i < paraLines.length; i++) {
+      const wPt = i === paraLines.length - 1 ? r.float(340, 410) : r.float(445, 472);
+      raw.push({
+        text: paraLines[i],
+        score: r.float(0.91, 0.99),
+        x0: toCx(60),
+        y0: toCy(yPt),
+        x1: toCx(60 + wPt),
+        y1: toCy(yPt + lineH),
+      });
+      yPt += pitch;
+    }
+
+    // Anti-regression multi-choice row below (prompt must NOT swallow a)/b)/c))
+    const qY = yPt + 44;
+    const mcH = 15.5;
+    const mcGap = 6.5;
+    raw.push({ text: `Quelle option choisissez vous pour ce bloc ${seed} ?`, score: 0.96, x0: toCx(60), y0: toCy(qY), x1: toCx(535), y1: toCy(qY + mcH) });
+    const cY = qY + mcH + mcGap;
+    raw.push({ text: 'a) Dos bien droit', score: 0.95, x0: toCx(60), y0: toCy(cY), x1: toCx(195), y1: toCy(cY + mcH) });
+    raw.push({ text: 'b) Genoux flechis', score: 0.95, x0: toCx(232), y0: toCy(cY), x1: toCx(368), y1: toCy(cY + mcH) });
+    raw.push({ text: 'c) Bras tendus haut', score: 0.95, x0: toCx(404), y0: toCy(cY), x1: toCx(535), y1: toCy(cY + mcH) });
+
+    const blocks = groupOcrItems(r.shuffle(raw), canvasW, canvasH, pW, pH);
+    const ov = computePairwiseMaxOverlapArea(blocks);
+    const ctx = { stage: 'p8-realdoc:ocr-tight-prose', seed, lineH, pitch, rawOv, blockCount: blocks.length };
+
+    checkBlockInvariants(blocks, pW, pH, ctx);
+    check(ov.maxArea <= 0.5, 'layout.p8-ocr-tight-zero-overlap', `tight OCR prose overlap ${ov.maxArea} pt²`, { ...ctx, ov });
+
+    await runPart(violations, () => {
+      const paraTags = [`TightOcrL0${seed}`, `TightOcrL2${seed}`, `TightOcrL4${seed}`, `TightOcrL5${seed}`];
+      const owners = new Set(paraTags.map((tag) => blocks.findIndex((b) => b.text.includes(tag))));
+      check(
+        owners.size === 1 && ![...owners].includes(-1),
+        'layout.p8-ocr-tight-single-block',
+        `tightly-leaded OCR prose (h=${lineH}, pitch=${pitch}, ov=${rawOv}pt) shattered across ${owners.size} blocks`,
+        { ...ctx, owners: [...owners], texts: blocks.map((b) => b.text.slice(0, 50)) }
+      );
+      const pBlk = blocks[[...owners][0]];
+      check(
+        pBlk.text.includes(joined1) && pBlk.text.includes(joined2),
+        'layout.p8-ocr-tight-dehyphenated',
+        `mid-word hyphen shatter in tightly-leaded OCR prose: expected "${joined1}" & "${joined2}"`,
+        { ...ctx, text: pBlk.text }
+      );
+    });
+
+    await runPart(violations, () => {
+      const bA = blocks.find((b) => b.text.includes('Dos bien droit'));
+      const bB = blocks.find((b) => b.text.includes('Genoux flechis'));
+      const bC = blocks.find((b) => b.text.includes('Bras tendus haut'));
+      check(
+        bA && bB && bC && bA.id !== bB.id && bB.id !== bC.id && bA.id !== bC.id && !bA.text.includes('Quelle option'),
+        'layout.p8-ocr-tight-multichoice-guard',
+        'tight-OCR fix broke wide-prompt multi-choice a)/b)/c) separation',
+        { ...ctx, aText: bA?.text, ids: [bA?.id, bB?.id, bC?.id] }
+      );
+    });
+  });
+
+  // H-P8.8: OCR extreme-edge (cy >= 0.965*H or <= 0.035*H, h=12..17pt) scanner-URL footers dropped
+  await runPart(violations, () => {
+    const r = createRng('layout:p8-realdoc:ocr-scanner-url', seed);
+    const canvasW = 900, canvasH = 1274, pW = 595, pH = 842;
+    const toCx = (pt) => pt * (canvasW / pW);
+    const toCy = (pt) => pt * (canvasH / pH);
+
+    const footerH = +r.float(12.0, 17.0).toFixed(2);
+    const isBottom = r.bool(0.75);
+    const cyPt = isBottom
+      ? +r.float(pH * 0.967, Math.min(pH * 0.989, pH - footerH / 2 - 1)).toFixed(2)
+      : +r.float(Math.max(pH * 0.012, footerH / 2 + 1), pH * 0.033).toFixed(2);
+    const footerText = r.pick([
+      'www.scanpapyrus.com - Scan document to PDF',
+      'https://scan-utility.example/app - Scanned PDF copy',
+      'Scanned with www.pdfscanner.test free edition',
+    ]);
+
+    const raw = [
+      { text: `BodyKeep${seed} La methode progressive developpe force et mobilite.`, score: 0.96, x0: toCx(62), y0: toCy(140), x1: toCx(510), y1: toCy(155) },
+      { text: 'Respirez calmement pendant toute la duree de chaque serie.', score: 0.95, x0: toCx(62), y0: toCy(159), x1: toCx(490), y1: toCy(174) },
+      { text: `MidUrlKeep${seed} Consultez www.reference-guide.example pour les annexes.`, score: 0.95, x0: toCx(62), y0: toCy(412), x1: toCx(515), y1: toCy(426) },
+      { text: footerText, score: 0.94, x0: toCx(155), y0: toCy(cyPt - footerH / 2), x1: toCx(445), y1: toCy(cyPt + footerH / 2) },
+    ];
+
+    const blocks = groupOcrItems(r.shuffle(raw), canvasW, canvasH, pW, pH);
+    const ctx = { stage: 'p8-realdoc:ocr-scanner-url', seed, footerH, isBottom, cyRatio: +(cyPt / pH).toFixed(4), footerText };
+
+    checkBlockInvariants(blocks, pW, pH, ctx);
+    check(blocks.some((b) => b.text.includes(`BodyKeep${seed}`)), 'layout.p8-ocr-url-body-kept', 'body text dropped alongside OCR scanner footer', ctx);
+    check(blocks.some((b) => b.text.includes(`MidUrlKeep${seed}`)), 'layout.p8-ocr-url-midpage-kept', 'legitimate mid-page URL prose falsely dropped', ctx);
+    check(
+      !blocks.some((b) => /(?:scanpapyrus|scan-utility|pdfscanner)/i.test(b.text)),
+      'layout.p8-ocr-edge-scanner-url-dropped',
+      `OCR extreme-edge scanner-URL footer (h=${footerH}pt, cy=${(cyPt / pH).toFixed(3)}H) leaked into blocks`,
+      { ...ctx, texts: blocks.map((b) => b.text) }
+    );
+  });
+
+  // H-P8.9: Wide (w > 0.45*pageW) 3-4 line stacked dark OCR callouts -> 1 prose block (narrow badges stay label)
+  await runPart(violations, async () => {
+    const r = createRng('layout:p8-realdoc:ocr-dark-callout', seed);
+    const canvasW = 900, canvasH = 1274, pW = 595, pH = 842;
+    const toCx = (pt) => pt * (canvasW / pW);
+    const toCy = (pt) => pt * (canvasH / pH);
+
+    const badgeText = r.pick(['POSITION BASSE', 'POSITION HAUTE', 'VARIANTE 2', 'CONSEIL CLE']);
+    const badgeW = +(pW * r.float(0.18, 0.30)).toFixed(1);
+    const badgeH = +r.float(14.0, 17.5).toFixed(1);
+    const badgeY = r.float(72, 104);
+
+    const numCalloutLines = r.int(3, 4);
+    const calloutW = +(pW * r.float(0.55, 0.76)).toFixed(1);
+    const calloutX = +r.float(52, Math.min(96, pW - calloutW - 36)).toFixed(1);
+    const calloutH = +r.float(13.0, 15.8).toFixed(1);
+    const calloutPitch = +(calloutH * r.float(1.18, 1.32)).toFixed(2);
+    const calloutY0 = r.float(540, 610);
+    const calloutY1 = calloutY0 + (numCalloutLines - 1) * calloutPitch + calloutH;
+
+    const raw = [
+      // Narrow dark badge at top (must remain kind:'label')
+      { text: badgeText, score: 0.97, x0: toCx(62), y0: toCy(badgeY), x1: toCx(62 + badgeW), y1: toCy(badgeY + badgeH) },
+      // Light-paper body prose in middle
+      { text: `LightMid${seed} Gardez les epaules relachees pendant toute la phase de descente`, score: 0.96, x0: toCx(62), y0: toCy(240), x1: toCx(510), y1: toCy(255) },
+      { text: 'puis poussez de maniere reguliere sans bloquer les coudes en haut.', score: 0.96, x0: toCx(62), y0: toCy(259), x1: toCx(470), y1: toCy(274) },
+    ];
+
+    const calloutTags = [];
+    for (let i = 0; i < numCalloutLines; i++) {
+      const tag = `DarkCallL${i}s${seed}`;
+      calloutTags.push(tag);
+      const y = calloutY0 + i * calloutPitch;
+      const wFactor = i === numCalloutLines - 1 ? r.float(0.68, 0.84) : r.float(0.92, 1.0);
+      const sent = makeSentence(r, 7, tag).replace(/[.,;!?]$/, '');
+      const text = i === numCalloutLines - 1 ? `${sent}.` : sent;
+      raw.push({
+        text,
+        score: r.float(0.92, 0.98),
+        x0: toCx(calloutX),
+        y0: toCy(y),
+        x1: toCx(calloutX + calloutW * wFactor),
+        y1: toCy(y + calloutH),
+      });
+    }
+
+    const badgeBandCy0 = toCy(badgeY - 4);
+    const badgeBandCy1 = toCy(badgeY + badgeH + 4);
+    const calloutBandCy0 = toCy(calloutY0 - 4);
+    const calloutBandCy1 = toCy(calloutY1 + 4);
+    const isDarkFn = (b) => {
+      const cy = b.y + b.h / 2;
+      return (cy >= badgeBandCy0 && cy <= badgeBandCy1) || (cy >= calloutBandCy0 && cy <= calloutBandCy1);
+    };
+
+    const blocks = groupOcrItems(r.shuffle(raw), canvasW, canvasH, pW, pH, isDarkFn);
+    const ov = computePairwiseMaxOverlapArea(blocks);
+    const ctx = {
+      stage: 'p8-realdoc:ocr-dark-callout', seed, numCalloutLines, calloutW,
+      badgeW, badgeText, blockCount: blocks.length,
+    };
+
+    checkBlockInvariants(blocks, pW, pH, ctx);
+    check(ov.maxArea <= 0.5, 'layout.p8-dark-callout-zero-overlap', `dark callout overlap ${ov.maxArea} pt²`, { ...ctx, ov });
+
+    let calloutId = null;
+    await runPart(violations, () => {
+      const calloutOwners = new Set(calloutTags.map((tag) => blocks.findIndex((b) => b.text.includes(tag))));
+      check(
+        calloutOwners.size === 1 && ![...calloutOwners].includes(-1),
+        'layout.p8-wide-dark-callout-clustered',
+        `wide (${calloutW}pt) ${numCalloutLines}-line stacked dark OCR callout shattered into ${calloutOwners.size} blocks`,
+        { ...ctx, owners: [...calloutOwners], kinds: blocks.map((b) => `${b.kind}:${b.text.slice(0, 22)}`) }
+      );
+      const calloutBlk = blocks[[...calloutOwners][0]];
+      calloutId = calloutBlk.id;
+      check(
+        calloutBlk.kind === 'prose' && calloutBlk.lines.length === numCalloutLines,
+        'layout.p8-wide-dark-callout-prose',
+        `wide stacked dark OCR callout expected kind="prose" (${numCalloutLines} lines), got kind="${calloutBlk.kind}" (${calloutBlk.lines.length} lines)`,
+        { ...ctx, kind: calloutBlk.kind, lines: calloutBlk.lines.length }
+      );
+    });
+
+    await runPart(violations, () => {
+      const badgeBlk = blocks.find((b) => b.text.includes(badgeText));
+      check(
+        badgeBlk && (calloutId === null || badgeBlk.id !== calloutId) && badgeBlk.kind === 'label',
+        'layout.p8-narrow-dark-badge-stays-label',
+        `narrow dark badge "${badgeText}" did not stay kind="label" (got ${badgeBlk?.kind})`,
+        { ...ctx, badgeBlk }
+      );
+    });
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -3328,6 +4107,148 @@ async function runBackgroundSeed(seed, rng, violations) {
     const cRes = sampleBlockColors(colorBuf, w, h, box, { preferSides: false, lineBoxesPx: [lb] });
     const fgChroma = Math.max(...cRes.fg) - Math.min(...cRes.fg);
     check(fgChroma >= 45 && contrastRatio(cRes.bg, cRes.fg) >= 4.5, 'bg.thin-ink-preserves-chromatic-hue', `chromatic ink ${JSON.stringify(coloredInk)} lost hue -> fg=${JSON.stringify(cRes.fg)}`, { seed, coloredInk, gotFg: cRes.fg });
+  });
+
+  // --- Part G: Phase 8 Tall White-Ink Display Headlines on Mid-Tone Non-White Colored Covers (bg:p8-tall-cover) ---
+  await runPart(violations, async () => {
+    const r = createRng('bg:p8-tall-cover', seed);
+    const clampByte = (v) => Math.max(0, Math.min(255, Math.round(v)));
+    const rgbLumLocal = (c) => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    const colDist = (a, b) => Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
+
+    const boxH = r.int(65, 100);
+    const boxW = r.int(164, 212);
+    const padX = 24;
+    const padY = 20;
+    const w = boxW + padX * 2;
+    const h = boxH + padY * 2;
+    const box = { x: padX, y: padY, w: boxW, h: boxH };
+    const lb = { x: box.x + 10, y: box.y + 10, w: box.w - 20, h: box.h - 20 };
+
+    // Mid-tone colored cover palette strictly in lum 97..134 (teal, slate, burgundy, emerald)
+    const midToneCover = r.pick([
+      [r.int(34, 58), r.int(126, 152), r.int(134, 160)], // mid-teal (lum ~100..125)
+      [r.int(84, 112), r.int(102, 128), r.int(122, 148)], // mid-slate (lum ~99..126)
+      [r.int(162, 190), r.int(68, 94), r.int(96, 122)],   // mid-burgundy (lum ~99..126)
+      [r.int(44, 68), r.int(126, 152), r.int(86, 112)],   // mid-emerald (lum ~97..122)
+    ]);
+    // Deep-tone colored cover palette in lum 58..90 so full lum 55..135 band is covered
+    const deepToneCover = r.pick([
+      [r.int(18, 36), r.int(76, 102), r.int(88, 114)],    // deep-teal (lum ~60..84)
+      [r.int(114, 142), r.int(32, 52), r.int(58, 80)],    // deep-burgundy (lum ~60..82)
+      [r.int(48, 70), r.int(58, 82), r.int(78, 104)],     // deep-slate (lum ~58..81)
+    ]);
+
+    const paintWhiteDisplayStrokes = (buf) => {
+      for (let y = lb.y + 4; y < lb.y + lb.h - 4; y++) {
+        for (let x = lb.x + 4; x < lb.x + lb.w - 4; x++) {
+          if (x % 5 === 0 || (Math.abs(y - (lb.y + Math.floor(lb.h / 2))) <= 2 && x % 3 === 0)) {
+            const o = (y * w + x) * 4;
+            buf[o] = 250; buf[o + 1] = 250; buf[o + 2] = 248;
+          }
+        }
+      }
+    };
+
+    // Case 1: Tall mid-tone cover band whose top/bottom perimeter borders contrasting cover art/paper,
+    // while left/right sides & interior are mid-tone colored cover (lum 97..134) + white headline ink.
+    const bandBuf = new Uint8ClampedArray(w * h * 4);
+    const topStrip = [r.int(232, 246), r.int(226, 240), r.int(214, 230)];
+    const botStrip = [r.int(196, 218), r.int(142, 168), r.int(92, 118)];
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        const tex = r.int(-8, 8);
+        let c;
+        if (y < box.y + 1) c = topStrip;
+        else if (y >= box.y + box.h - 1) c = botStrip;
+        else c = midToneCover;
+        bandBuf[o] = clampByte(c[0] + tex);
+        bandBuf[o + 1] = clampByte(c[1] + tex);
+        bandBuf[o + 2] = clampByte(c[2] + tex);
+        bandBuf[o + 3] = 255;
+      }
+    }
+    paintWhiteDisplayStrokes(bandBuf);
+
+    await runPart(violations, () => {
+      const bandRes = sampleBlockColors(bandBuf, w, h, box, { preferSides: false, lineBoxesPx: [lb] });
+      const bandCr = contrastRatio(bandRes.bg, bandRes.fg);
+      const bandLum = +rgbLumLocal(bandRes.bg).toFixed(1);
+      const bandCtx = {
+        stage: 'p8-tall-cover:band', seed, boxH, boxW, midToneCover,
+        coverLum: +rgbLumLocal(midToneCover).toFixed(1), got: bandRes, bandLum, cr: +bandCr.toFixed(2),
+      };
+      check(bandRes.confident === true, 'bg.p8-tall-cover-band-confident', `tall (${boxH}px) mid-tone cover headline fell back to confident=false (bg=${JSON.stringify(bandRes.bg)})`, bandCtx);
+      check(colDist(bandRes.bg, [252, 251, 248]) > 40 && bandLum < 155, 'bg.p8-tall-cover-band-not-white-fallback', `tall mid-tone cover punched near-white fallback bg=${JSON.stringify(bandRes.bg)}`, bandCtx);
+      check(bandCr >= 4.5 && relLuminance(bandRes.fg) > relLuminance(bandRes.bg), 'bg.p8-tall-cover-band-wcag-white-ink', `tall mid-tone cover failed WCAG >= 4.5 or light-ink polarity (cr=${bandCr.toFixed(2)})`, bandCtx);
+    });
+
+    // Case 2: Tall mid-tone & deep-tone textured ragged cover straddling all 4 perimeter sides (no clean sides)
+    const raggedCover = r.bool(0.7) ? midToneCover : deepToneCover;
+    const ragBuf = makeSolidBuf(w, h, [r.int(240, 252), r.int(238, 250), r.int(234, 246)]);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const topWave = box.y - 2 + Math.round(6 * Math.sin(x * 0.19 + seed));
+        const botWave = box.y + box.h + 2 + Math.round(6 * Math.cos(x * 0.15 + seed));
+        const leftWave = box.x - 2 + Math.round(6 * Math.sin(y * 0.23 + seed));
+        const rightWave = box.x + box.w + 2 + Math.round(6 * Math.cos(y * 0.21 + seed));
+        if (y >= topWave && y <= botWave && x >= leftWave && x <= rightWave) {
+          const tex = r.int(-12, 12);
+          const o = (y * w + x) * 4;
+          ragBuf[o] = clampByte(raggedCover[0] + tex);
+          ragBuf[o + 1] = clampByte(raggedCover[1] + tex);
+          ragBuf[o + 2] = clampByte(raggedCover[2] + tex);
+        }
+      }
+    }
+    paintWhiteDisplayStrokes(ragBuf);
+
+    await runPart(violations, () => {
+      const ragRes = sampleBlockColors(ragBuf, w, h, box, { preferSides: false, lineBoxesPx: [lb] });
+      const ragCr = contrastRatio(ragRes.bg, ragRes.fg);
+      const ragLum = +rgbLumLocal(ragRes.bg).toFixed(1);
+      const ragCtx = {
+        stage: 'p8-tall-cover:ragged', seed, boxH, boxW, raggedCover,
+        coverLum: +rgbLumLocal(raggedCover).toFixed(1), got: ragRes, ragLum, cr: +ragCr.toFixed(2),
+      };
+      check(ragRes.confident === true, 'bg.p8-tall-cover-interior-confident', `tall (${boxH}px) textured cover headline (lum=${ragCtx.coverLum}) fell back to confident=false`, ragCtx);
+      check(colDist(ragRes.bg, [252, 251, 248]) > 40 && ragLum < 155, 'bg.p8-tall-cover-interior-not-white-fallback', `tall textured cover punched near-white fallback bg=${JSON.stringify(ragRes.bg)}`, ragCtx);
+      check(ragCr >= 4.5 && relLuminance(ragRes.fg) > relLuminance(ragRes.bg), 'bg.p8-tall-cover-interior-wcag-white-ink', `tall textured cover failed WCAG >= 4.5 or light-ink polarity (cr=${ragCr.toFixed(2)})`, ragCtx);
+    });
+
+    // Anti-regression guards at tall height (65..100px): checkerboard & bright photo-gradient stay confident: false
+    await runPart(violations, () => {
+      const cb = new Uint8ClampedArray(w * h * 4);
+      const tile = r.pick([2, 3, 4]);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const darkCell = ((Math.floor(x / tile) + Math.floor(y / tile)) & 1) === 0;
+          const v = darkCell ? 16 : 240;
+          const o = (y * w + x) * 4;
+          cb[o] = v; cb[o + 1] = v; cb[o + 2] = v; cb[o + 3] = 255;
+        }
+      }
+      const cbRes = sampleBlockColors(cb, w, h, box, { preferSides: false, lineBoxesPx: [lb] });
+      check(cbRes.confident === false, 'bg.p8-tall-checkerboard-unconfident', `tall (${boxH}px) chaotic checkerboard falsely marked confident=true (bg=${JSON.stringify(cbRes.bg)})`, { seed, boxH, tile, cbRes });
+
+      const pg = new Uint8ClampedArray(w * h * 4);
+      const cA = [25 + r.int(-5, 5), 55 + r.int(-5, 5), 175 + r.int(-5, 5)];
+      const cB = [240 + r.int(-5, 5), 195 + r.int(-5, 5), 45 + r.int(-5, 5)];
+      const horizGrad = r.bool(0.5);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const t = horizGrad ? x / (w - 1) : y / (h - 1);
+          const o = (y * w + x) * 4;
+          pg[o] = clampByte(cA[0] + (cB[0] - cA[0]) * t);
+          pg[o + 1] = clampByte(cA[1] + (cB[1] - cA[1]) * t);
+          pg[o + 2] = clampByte(cA[2] + (cB[2] - cA[2]) * t);
+          pg[o + 3] = 255;
+        }
+      }
+      const pgRes = sampleBlockColors(pg, w, h, box, { preferSides: false, lineBoxesPx: [lb] });
+      check(pgRes.confident === false, 'bg.p8-tall-photogradient-unconfident', `tall (${boxH}px) bright photo-gradient falsely marked confident=true (bg=${JSON.stringify(pgRes.bg)})`, { seed, boxH, horizGrad, pgRes });
+    });
   });
 }
 
@@ -4415,6 +5336,133 @@ async function runPromptSeed(seed, rng, violations) {
       `default extractGlossaryCandidates(pagesArr) returned invalid length ${defaultOut?.length}`,
       { ...mCtx, defaultLen: defaultOut?.length }
     );
+  });
+
+  // --- Part G: Phase 8 OCR-Noise & Quiz-Fragment Auto-Glossary Filter (prompt:p8-glossary-clean) ---
+  await runPart(violations, async () => {
+    const extractGlossaryCandidates = promptMod?.extractGlossaryCandidates;
+    check(
+      typeof extractGlossaryCandidates === 'function',
+      'prompt.p8-glossary-clean-exported',
+      'prompt.js must export extractGlossaryCandidates',
+      { seed }
+    );
+
+    const r = createRng('prompt:p8-glossary-clean', seed);
+    const AT_NOISE_POOL = ['@mphora', '@dition', 'edit@ion', 'scan@pdf', '@lpha', 'm@thode'];
+    const MIXED_TYPO_POOL = [
+      '8O EXERCICES', '8O MOVEMENTS', 'PR0GRAMME', 'S3RIES LENTES',
+      'N1VEAU FORT', 'M0UVEMENT CLE', '3XERCICE RAPIDE', 'F0RCE PURE',
+    ];
+    const QUIZ_FRAG_POOL = [
+      'a) très dur ?', 'b) moyen ?', 'c) facile ?', 'd) assez simple',
+      'e) impossible ?', 'A) trop lent ?', 'C) bien maitrise',
+    ];
+    const CLEAN_VALID_POOL = [
+      'VARIANTE 1', 'NIVEAU 2', 'POSITION BASSE', 'POSITION HAUTE',
+      'PHASE 3', 'CHAPITRE 2', 'SERIE 4', 'ETAPE 1',
+    ];
+
+    const pickedAt = r.shuffle(AT_NOISE_POOL).slice(0, 3);
+    const pickedMixed = r.shuffle(MIXED_TYPO_POOL).slice(0, 3);
+    const pickedQuiz = r.shuffle(QUIZ_FRAG_POOL).slice(0, 3);
+    const pickedValid = r.shuffle(CLEAN_VALID_POOL).slice(0, 4);
+    // Guarantee canonical Phase 8A sentinels are always exercised across seeds
+    if (!pickedAt.includes('@mphora')) pickedAt[0] = '@mphora';
+    if (!pickedMixed.includes('8O EXERCICES')) pickedMixed[0] = '8O EXERCICES';
+    if (!pickedQuiz.includes('a) très dur ?')) pickedQuiz[0] = 'a) très dur ?';
+    if (!pickedValid.includes('VARIANTE 1')) pickedValid[0] = 'VARIANTE 1';
+    if (!pickedValid.includes('NIVEAU 2')) pickedValid[1] = 'NIVEAU 2';
+
+    const numPages = r.int(3, 5);
+    const pages = Array.from({ length: numPages }, (_, idx) => ({ page: idx + 1, blocks: [] }));
+    let blkId = 0;
+    const addBlk = (pIdx, text, kind, size = 11) => {
+      pages[pIdx].blocks.push({ id: blkId++, text, kind, size, bold: kind === 'label' });
+    };
+
+    // Inject OCR noise terms repeatedly (both label and prose) so they exceed frequency thresholds
+    // and can ONLY be excluded by genuine OCR-noise / quiz-fragment filtering.
+    for (const term of pickedAt) {
+      const cnt = r.int(2, 4);
+      for (let k = 0; k < cnt; k++) addBlk(k % numPages, term, k === 0 ? 'label' : 'prose', 12);
+    }
+    for (const term of pickedMixed) {
+      const cnt = r.int(2, 4);
+      for (let k = 0; k < cnt; k++) addBlk((k + 1) % numPages, term, k % 2 === 0 ? 'label' : 'prose', 12);
+    }
+    for (const term of pickedQuiz) {
+      const cnt = r.int(2, 4);
+      for (let k = 0; k < cnt; k++) addBlk((k + 2) % numPages, term, 'prose', 11);
+    }
+
+    // Inject clean recurring valid numbered/domain terms (must be preserved!)
+    for (const term of pickedValid) {
+      const cnt = r.int(2, 4);
+      for (let k = 0; k < cnt; k++) addBlk((k + r.int(0, numPages - 1)) % numPages, term, k === 0 ? 'label' : 'prose', 12);
+    }
+
+    const shuffledPages = pages.map((pg) => ({ page: pg.page, blocks: r.shuffle(pg.blocks) }));
+    const snap = structuredClone(shuffledPages);
+
+    const atKeys = new Set(pickedAt.map((s) => normText(s)));
+    const mixedKeys = new Set(pickedMixed.map((s) => normText(s)));
+    const quizKeys = new Set(pickedQuiz.map((s) => normText(s)));
+    const validKeys = new Set(pickedValid.map((s) => normText(s)));
+
+    const configs = [
+      { name: 'default', opts: undefined },
+      { name: 'minLabel1', opts: { maxCandidates: 25, minCount: 2, minLabelCount: 1 } },
+      { name: 'minLabel2', opts: { maxCandidates: 25, minCount: 2, minLabelCount: 2 } },
+    ];
+    const outputs = configs.map((cfg) => {
+      const out = cfg.opts ? extractGlossaryCandidates(shuffledPages, cfg.opts) : extractGlossaryCandidates(shuffledPages);
+      const out2 = cfg.opts ? extractGlossaryCandidates(shuffledPages, cfg.opts) : extractGlossaryCandidates(shuffledPages);
+      check(deepEqual(out, out2), 'prompt.p8-glossary-deterministic', `non-deterministic output for ${cfg.name}`, { seed, cfg: cfg.name });
+      return { name: cfg.name, out };
+    });
+    check(deepEqual(shuffledPages, snap), 'prompt.p8-glossary-no-mutate', 'extractGlossaryCandidates mutated input pages', { seed });
+
+    await runPart(violations, () => {
+      for (const { name, out } of outputs) {
+        for (const c of out) {
+          const nk = normText(c.term);
+          check(!c.term.includes('@') && !atKeys.has(nk), 'prompt.p8-glossary-excludes-at-noise', `${name} leaked "@" OCR noise term "${c.term}"`, { seed, cfg: name, term: c.term });
+        }
+      }
+    });
+
+    await runPart(violations, () => {
+      for (const { name, out } of outputs) {
+        for (const c of out) {
+          const nk = normText(c.term);
+          check(!mixedKeys.has(nk), 'prompt.p8-glossary-excludes-mixed-digit-letter', `${name} leaked mixed digit-letter OCR typo "${c.term}"`, { seed, cfg: name, term: c.term });
+        }
+      }
+    });
+
+    await runPart(violations, () => {
+      for (const { name, out } of outputs) {
+        for (const c of out) {
+          const nk = normText(c.term);
+          check(!/^[a-e]\)\s/i.test(c.term) && !quizKeys.has(nk), 'prompt.p8-glossary-excludes-quiz-fragment', `${name} leaked quiz fragment "${c.term}"`, { seed, cfg: name, term: c.term });
+        }
+      }
+    });
+
+    await runPart(violations, () => {
+      for (const { name, out } of outputs) {
+        const emittedKeys = new Set(out.map((c) => normText(c.term)));
+        for (const vk of validKeys) {
+          check(
+            emittedKeys.has(vk),
+            'prompt.p8-glossary-keeps-valid-numbered-terms',
+            `${name} dropped valid recurring term "${vk}" while filtering OCR noise`,
+            { seed, cfg: name, vk, got: out.map((c) => c.term) }
+          );
+        }
+      }
+    });
   });
 }
 
@@ -6721,6 +7769,189 @@ async function runExportSeed(seed, rng, violations) {
       }
     }
   });
+
+  // --- Part G: Phase 8 Exported Label Substitution Slack & Narrow-Label Right-Edge Safety (export:p8-label-fit) ---
+  await runPart(violations, async () => {
+    const r = createRng('export:p8-label-fit:wide', seed);
+    const helvBold = await getRefHelvBold();
+    const pageW = 595, pageH = 842;
+    const baseDoc = await PDFDocument.create();
+    const baseFont = await baseDoc.embedFont(StandardFonts.TimesRoman);
+    const basePage = baseDoc.addPage([pageW, pageH]);
+    basePage.drawText(`LabelFitWideBase ${seed}`, { x: 36, y: pageH - 22, size: 9, font: baseFont, color: rgb(0.1, 0.1, 0.1) });
+    const baseBytes = await baseDoc.save();
+
+    // Generate deterministic 60..110 char ASCII wide label text
+    const WIDE_WORDS = [
+      'keep', 'your', 'shoulders', 'relaxed', 'maintain', 'steady', 'spine', 'alignment',
+      'during', 'every', 'controlled', 'repetition', 'breathe', 'smoothly', 'through',
+      'neutral', 'posture', 'balance', 'strength', 'movement', 'routine', 'sequence',
+    ];
+    const targetLen = r.int(60, 110);
+    const words = [`Banner${seed}`];
+    let curLen = words[0].length;
+    while (curLen < targetLen) {
+      const w = r.pick(WIDE_WORDS);
+      if (curLen + 1 + w.length > 110) {
+        if (curLen >= 60) break;
+        const pad = 'keep'.slice(0, Math.max(1, 60 - curLen - 1));
+        words.push(pad);
+        curLen += 1 + pad.length;
+        break;
+      }
+      words.push(w);
+      curLen += 1 + w.length;
+    }
+    const wideRaw = words.join(' ');
+    const sanitized = winAnsi(wideRaw).replace(/\s+/g, ' ').trim();
+
+    // Calibrate box width so exact StandardFonts fit lands tightly at 97-99.2% of (w - 4)
+    const wAt10 = helvBold.widthOfTextAtSize(sanitized, 10);
+    const capW = r.float(340, 490);
+    const fitSz = +(Math.min(11.0, Math.max(6.8, ((capW - 4) * 0.98 * 10) / wAt10))).toFixed(2);
+    const boxW = +(helvBold.widthOfTextAtSize(sanitized, fitSz) / r.float(0.97, 0.992) + 4).toFixed(1);
+    const boxH = Math.max(18, Math.ceil((fitSz + 1.6) / 0.84));
+    const boxX = +r.float(32, Math.max(36, pageW - boxW - 32)).toFixed(1);
+    const boxY = +r.float(120, 480).toFixed(1);
+    const lblFontPref = r.pick(['auto', 'serif', 'sans']);
+
+    const wideBlock = {
+      id: 0,
+      kind: 'label',
+      box: { x: boxX, y: boxY, w: boxW, h: boxH },
+      size: +((fitSz + 1.6) / 1.05).toFixed(2),
+      family: 'sans',
+      bold: true,
+      italic: false,
+      tr: wideRaw,
+      bg: { bg: [24, 28, 32], fg: [252, 252, 250], confident: true, inverted: true },
+    };
+
+    for (const mode of ['overlay', 'spread']) {
+      const outBytes = await exportPdf(baseBytes, new Map([[1, [wideBlock]]]), { mode, fontPref: lblFontPref });
+      const reloaded = await PDFDocument.load(outBytes);
+      check(reloaded.getPageCount() === 1, 'export.p8-wide-label-reload', `${mode} wide-label PDF reload failed`, { seed, mode });
+
+      const ops = await extractPdfTextDrawOps(outBytes, 0);
+      const match = ops.find((op) => op.text === sanitized);
+      check(Boolean(match), 'export.p8-wide-label-drawn', `${mode} wide label text missing from exported PDF content stream`, { seed, mode, len: sanitized.length, opCount: ops.length });
+      check(isFiniteNum(match.size) && match.size > 0, 'export.p8-wide-label-valid-size', `${mode} invalid wide label font size ${match.size}`, { seed, mode, match });
+
+      const effW = helvBold.widthOfTextAtSize(sanitized, match.size) * match.effScaleX;
+      const maxAllowedW = (boxW - 4) * 0.94;
+      const ox = mode === 'spread' ? pageW : 0;
+      const rightEdge = match.x + effW;
+      const boxRight = ox + boxX + boxW;
+      const ctx = {
+        stage: 'p8-label-fit:wide', seed, mode, chars: sanitized.length, boxX, boxW,
+        drawnSize: match.size, effScaleX: +match.effScaleX.toFixed(3),
+        effW: +effW.toFixed(2), maxAllowedW: +maxAllowedW.toFixed(2),
+        drawX: +match.x.toFixed(2), rightEdge: +rightEdge.toFixed(2), boxRight: +boxRight.toFixed(2),
+      };
+      check(
+        effW <= maxAllowedW + 0.05,
+        'export.p8-wide-label-substitution-slack',
+        `${mode} wide Helvetica-Bold label width ${effW.toFixed(2)}pt exceeds 6% substitution-safe limit ${maxAllowedW.toFixed(2)}pt (boxW=${boxW})`,
+        ctx
+      );
+      check(
+        match.x >= ox + boxX - 0.05 && rightEdge <= boxRight + 0.05,
+        'export.p8-wide-label-no-overflow',
+        `${mode} wide label [${match.x.toFixed(2)}, ${rightEdge.toFixed(2)}] overflows box [${(ox + boxX).toFixed(2)}, ${boxRight.toFixed(2)}]`,
+        ctx
+      );
+    }
+  });
+
+  await runPart(violations, async () => {
+    const r = createRng('export:p8-label-fit:narrow', seed);
+    const helvBold = await getRefHelvBold();
+    const pageW = 595, pageH = 842;
+    const baseDoc = await PDFDocument.create();
+    const baseFont = await baseDoc.embedFont(StandardFonts.TimesRoman);
+    const basePage = baseDoc.addPage([pageW, pageH]);
+    basePage.drawText(`LabelFitNarrowBase ${seed}`, { x: 36, y: pageH - 22, size: 9, font: baseFont, color: rgb(0.1, 0.1, 0.1) });
+    const baseBytes = await baseDoc.save();
+
+    const NARROW_LABELS = [
+      'SDUPLISSE GUIDE', 'POSTURE CONTROL', 'STRETCH ROUTINE', 'WARMUP SEQUENCE',
+      'BREATHING PHASE', 'BACK ALIGNMENT', 'ACTIVE RECOVERY', 'MOBILITY DRILL',
+      'CORE STABILITY', 'SIMPLE VARIANT', 'STATIC HOLD SET', 'UPPER BODY SET',
+      'LOWER BODY SET', 'DAILY PROGRESS', 'ENDURANCE LEVEL',
+    ];
+    const narrowRaw = r.pick(NARROW_LABELS);
+    const sanitized = winAnsi(narrowRaw).replace(/\s+/g, ' ').trim();
+    const wAt5 = helvBold.widthOfTextAtSize(sanitized, 5.0);
+    // Keep narrow boxW strictly in 40..55pt and below wAt5 so legacy 5pt floor overflows box.x + box.w
+    const loW = Math.max(40, +(wAt5 * 0.78).toFixed(1));
+    const hiW = Math.min(55, +(wAt5 - 1.5).toFixed(1));
+    const boxW = hiW >= loW ? +r.float(loW, hiW).toFixed(1) : 45.0;
+    const boxH = +r.float(14, 22).toFixed(1);
+    const boxX = +r.float(40, pageW - boxW - 40).toFixed(1);
+    const boxY = +r.float(120, 620).toFixed(1);
+    const lblFontPref = r.pick(['auto', 'serif', 'sans']);
+
+    const narrowBlock = {
+      id: 0,
+      kind: 'label',
+      box: { x: boxX, y: boxY, w: boxW, h: boxH },
+      size: +r.float(9, 12).toFixed(1),
+      family: 'sans',
+      bold: true,
+      italic: false,
+      tr: narrowRaw,
+      bg: { bg: [132, 136, 138], fg: [255, 255, 255], confident: true, inverted: true },
+    };
+
+    const narrowResults = [];
+    for (const mode of ['overlay', 'spread']) {
+      const outBytes = await exportPdf(baseBytes, new Map([[1, [narrowBlock]]]), { mode, fontPref: lblFontPref });
+      const reloaded = await PDFDocument.load(outBytes);
+      check(reloaded.getPageCount() === 1, 'export.p8-narrow-label-reload', `${mode} narrow-label PDF reload failed`, { seed, mode });
+
+      const ops = await extractPdfTextDrawOps(outBytes, 0);
+      const match = ops.find((op) => op.text === sanitized);
+      check(Boolean(match), 'export.p8-narrow-label-drawn', `${mode} narrow label "${sanitized}" missing from exported PDF content stream`, { seed, mode, opCount: ops.length });
+      check(isFiniteNum(match.size) && match.size > 0, 'export.p8-narrow-label-valid-size', `${mode} invalid narrow label font size ${match.size}`, { seed, mode, match });
+
+      const effW = helvBold.widthOfTextAtSize(sanitized, match.size) * match.effScaleX;
+      const maxAllowedW = (boxW - 4) * 0.94;
+      const ox = mode === 'spread' ? pageW : 0;
+      const rightEdge = match.x + effW;
+      const boxRight = ox + boxX + boxW;
+      narrowResults.push({
+        mode, ox, match, effW, maxAllowedW, rightEdge, boxRight,
+        ctx: {
+          stage: 'p8-label-fit:narrow', seed, mode, text: sanitized, boxX, boxW, wAt5: +wAt5.toFixed(2),
+          drawnSize: match.size, effScaleX: +match.effScaleX.toFixed(3),
+          effW: +effW.toFixed(2), maxAllowedW: +maxAllowedW.toFixed(2),
+          drawX: +match.x.toFixed(2), rightEdge: +rightEdge.toFixed(2), boxRight: +boxRight.toFixed(2),
+        },
+      });
+    }
+
+    await runPart(violations, () => {
+      for (const nr of narrowResults) {
+        check(
+          nr.effW <= nr.maxAllowedW + 0.05,
+          'export.p8-narrow-label-substitution-slack',
+          `${nr.mode} narrow label "${sanitized}" width ${nr.effW.toFixed(2)}pt exceeds 6% substitution-safe limit ${nr.maxAllowedW.toFixed(2)}pt (boxW=${boxW})`,
+          nr.ctx
+        );
+      }
+    });
+
+    await runPart(violations, () => {
+      for (const nr of narrowResults) {
+        check(
+          nr.match.x >= nr.ox + boxX - 0.05 && nr.rightEdge <= nr.boxRight + 0.05,
+          'export.p8-narrow-label-no-overflow',
+          `${nr.mode} narrow label "${sanitized}" [${nr.match.x.toFixed(2)}, ${nr.rightEdge.toFixed(2)}] overflows box [${(nr.ox + boxX).toFixed(2)}, ${nr.boxRight.toFixed(2)}]`,
+          nr.ctx
+        );
+      }
+    });
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -7444,6 +8675,147 @@ async function inspectPdfPage(pdfBytes, pageIndex = 0) {
     imageXObjectCount: imageNames.size,
     imageDoOps,
   };
+}
+
+let cachedRefHelvBoldPromise = null;
+function getRefHelvBold() {
+  if (!cachedRefHelvBoldPromise) {
+    cachedRefHelvBoldPromise = (async () => {
+      const doc = await PDFDocument.create();
+      return await doc.embedFont(StandardFonts.HelveticaBold);
+    })();
+  }
+  return cachedRefHelvBoldPromise;
+}
+
+const WINANSI_80_9F = {
+  0x80: '\u20AC', 0x82: '\u201A', 0x83: '\u0192', 0x84: '\u201E', 0x85: '\u2026',
+  0x86: '\u2020', 0x87: '\u2021', 0x88: '\u02C6', 0x89: '\u2030', 0x8A: '\u0160',
+  0x8B: '\u2039', 0x8C: '\u0152', 0x8E: '\u017D', 0x91: '\u2018', 0x92: '\u2019',
+  0x93: '\u201C', 0x94: '\u201D', 0x95: '\u2022', 0x96: '\u2013', 0x97: '\u2014',
+  0x98: '\u02DC', 0x99: '\u2122', 0x9A: '\u0161', 0x9B: '\u203A', 0x9C: '\u0153',
+  0x9E: '\u017E', 0x9F: '\u0178',
+};
+
+function decodeWinAnsiByte(b) {
+  if (b >= 0x80 && b <= 0x9F) return WINANSI_80_9F[b] || '';
+  return String.fromCharCode(b);
+}
+
+function decodePdfHexWinAnsi(hex) {
+  let out = '';
+  const clean = hex.replace(/\s+/g, '');
+  for (let i = 0; i + 2 <= clean.length; i += 2) {
+    out += decodeWinAnsiByte(parseInt(clean.slice(i, i + 2), 16));
+  }
+  return out;
+}
+
+function decodePdfLiteralWinAnsi(lit) {
+  let out = '';
+  for (let i = 0; i < lit.length; i++) {
+    const ch = lit[i];
+    if (ch === '\\' && i + 1 < lit.length) {
+      const nxt = lit[++i];
+      if (nxt === 'n') out += '\n';
+      else if (nxt === 'r') out += '\r';
+      else if (nxt === 't') out += '\t';
+      else if (nxt === 'b') out += '\b';
+      else if (nxt === 'f') out += '\f';
+      else if (nxt >= '0' && nxt <= '7') {
+        let oct = nxt;
+        while (oct.length < 3 && i + 1 < lit.length && lit[i + 1] >= '0' && lit[i + 1] <= '7') {
+          oct += lit[++i];
+        }
+        out += decodeWinAnsiByte(parseInt(oct, 8) & 0xFF);
+      } else {
+        out += nxt;
+      }
+    } else {
+      out += decodeWinAnsiByte(ch.charCodeAt(0) & 0xFF);
+    }
+  }
+  return out;
+}
+
+async function extractPdfTextDrawOps(pdfBytes, pageIndex = 0) {
+  const doc = await PDFDocument.load(pdfBytes);
+  const page = doc.getPage(pageIndex);
+  const contents = page.node.Contents();
+  const chunks = [];
+  if (contents) {
+    const refs = contents instanceof PDFArray ? contents.asArray() : [contents];
+    for (const ref of refs) {
+      const stream = doc.context.lookup(ref);
+      if (stream instanceof PDFRawStream) {
+        const hasFilter = !!stream.dict.lookup(PDFName.of('Filter'));
+        const data = hasFilter ? inflateSync(stream.contents) : stream.contents;
+        chunks.push(Buffer.from(data).toString('latin1'));
+      }
+    }
+  }
+  const raw = chunks.join('\n');
+
+  const ops = [];
+  const stateStack = [];
+  let ctm = [1, 0, 0, 1, 0, 0];
+  let inText = false;
+  let fontRes = null;
+  let fontSize = 0;
+  let tz = 100;
+  let tm = [1, 0, 0, 1, 0, 0];
+
+  const opRe = /(?:^|\s)(q|Q|BT|ET)(?=\s|$)|([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+(cm|Tm)\b|\/([^\s/\[\]()<>]+)\s+([-+]?\d*\.?\d+)\s+Tf\b|([-+]?\d*\.?\d+)\s+Tz\b|([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+(Td|TD)\b|<([0-9A-Fa-f\s]*)>\s*Tj\b|\(((?:\\.|[^\\)])*)\)\s*Tj\b|\[([^\]]*)\]\s*TJ\b/g;
+
+  for (const m of raw.matchAll(opRe)) {
+    if (m[1]) {
+      const tok = m[1];
+      if (tok === 'q') stateStack.push({ ctm: ctm.slice(), tz });
+      else if (tok === 'Q') {
+        const prev = stateStack.pop();
+        ctm = prev ? prev.ctm : [1, 0, 0, 1, 0, 0];
+        tz = prev ? prev.tz : 100;
+      } else if (tok === 'BT') { inText = true; tm = [1, 0, 0, 1, 0, 0]; }
+      else if (tok === 'ET') { inText = false; }
+    } else if (m[8] === 'cm') {
+      const mat = [Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]), Number(m[7])];
+      ctm = refMulCtm(ctm, mat);
+    } else if (m[8] === 'Tm') {
+      tm = [Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]), Number(m[7])];
+    } else if (m[9]) {
+      fontRes = m[9];
+      fontSize = Number(m[10]);
+    } else if (m[11] !== undefined) {
+      tz = Number(m[11]);
+    } else if (m[14] === 'Td' || m[14] === 'TD') {
+      const dx = Number(m[12]), dy = Number(m[13]);
+      tm = refMulCtm(tm, [1, 0, 0, 1, dx, dy]);
+    } else if (inText) {
+      let text = '';
+      if (m[15] !== undefined) {
+        text = decodePdfHexWinAnsi(m[15]);
+      } else if (m[16] !== undefined) {
+        text = decodePdfLiteralWinAnsi(m[16]);
+      } else if (m[17] !== undefined) {
+        for (const p of m[17].matchAll(/<([0-9A-Fa-f\s]*)>|\(((?:\\.|[^\\)])*)\)/g)) {
+          if (p[1] !== undefined) text += decodePdfHexWinAnsi(p[1]);
+          else if (p[2] !== undefined) text += decodePdfLiteralWinAnsi(p[2]);
+        }
+      }
+      const combined = refMulCtm(ctm, tm);
+      const effScaleX = Math.hypot(combined[0], combined[1]) * (tz / 100);
+      ops.push({
+        fontRes,
+        size: fontSize,
+        tz,
+        x: combined[4],
+        y: combined[5],
+        effScaleX,
+        text,
+      });
+    }
+  }
+  return ops;
 }
 
 // ---------------------------------------------------------------------------
