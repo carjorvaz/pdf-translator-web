@@ -562,3 +562,182 @@ test('stress-pass regressions: 1-line paragraph split, double-spaced pitch cap, 
   assert.equal(isNonLatinLang('en'), false);
   assert.equal(isNonLatinLang('fr'), false);
 });
+
+test('justified narrow-column OCR merges 1-letter words across wide gaps while dropping standalone ornaments and preserving tables/choices', () => {
+  const canvasW = 900, canvasH = 1274, pageW = 595, pageH = 842;
+  const toCx = (pt) => pt * (canvasW / pageW);
+  const toCy = (pt) => pt * (canvasH / pageH);
+
+  // Synthetic narrow-justified OCR column (w = 170 pt, x = 87..257 pt) with 1.21x–1.30x refH word gaps:
+  // Line 1: "Tenez-vous" (87..190) + gap 19.5pt (1.30x refH=15) + "à" (209.5..223.5) + gap 17.5pt (1.21x refH=14.5) + "la" (241..257)
+  // Line 2: "barre." (87..132) above 2 full-width 170pt column lines, plus standalone ornament "C" (34pt) & page number "440".
+  const raw = [
+    { text: 'C', score: 0.99, x0: toCx(87), y0: toCy(70), x1: toCx(113), y1: toCy(104) },
+    { text: 'Tenez-vous', score: 0.99, x0: toCx(87), y0: toCy(140), x1: toCx(190), y1: toCy(155) },
+    { text: 'à', score: 0.98, x0: toCx(209.5), y0: toCy(140.25), x1: toCx(223.5), y1: toCy(154.75) },
+    { text: 'la', score: 0.98, x0: toCx(241), y0: toCy(140.25), x1: toCx(257), y1: toCy(154.75) },
+    { text: 'barre.', score: 0.99, x0: toCx(87), y0: toCy(158), x1: toCx(132), y1: toCy(173) },
+    { text: 'Gardez toujours les coudes', score: 0.98, x0: toCx(87), y0: toCy(176), x1: toCx(257), y1: toCy(191) },
+    { text: 'alignés sous vos épaules.', score: 0.98, x0: toCx(87), y0: toCy(194), x1: toCx(257), y1: toCy(209) },
+    { text: '440', score: 0.99, x0: toCx(87), y0: toCy(790), x1: toCx(114), y1: toCy(804) },
+  ];
+
+  const blocks = groupOcrItems(raw, canvasW, canvasH, pageW, pageH);
+  const firstBlk = blocks.find((b) => /Tenez-vous/.test(b.text));
+  assert.ok(firstBlk, 'justified line starting with "Tenez-vous" must exist');
+  assert.equal(firstBlk.text, 'Tenez-vous à la barre.', `1-letter word "à" must merge onto the same line with "la" and "barre.", got "${firstBlk.text}"`);
+  assert.equal(firstBlk.lines.length, 2, `expected 2 lines ("Tenez-vous à la" + "barre."), got ${firstBlk.lines.length}`);
+  assert.ok(
+    firstBlk.lines[0].w >= 165,
+    `line 1 must span full justified column width (~170pt) including "à" and "la", got w=${firstBlk.lines[0].w}`
+  );
+  assert.ok(
+    !blocks.some((b) => b.text.trim() === 'la' || b.text.trim().length <= 2),
+    `trailing short word "la" must not split into an orphan block, got: ${JSON.stringify(blocks.map((b) => b.text))}`
+  );
+  assert.ok(!blocks.some((b) => /^\s*C\s*$/.test(b.text)), 'standalone large single-letter ornament "C" must stay dropped');
+  assert.ok(!blocks.some((b) => b.text.includes('440')), 'standalone numeric page number "440" must stay dropped');
+
+  // Guardrail 1: multi-choice a)/b)/c) row at 1.92x gap remains strictly separated from each other and question prompt
+  const mcRaw = [
+    { text: '1. Quel est votre objectif principal pour cette première phase ?', score: 0.97, x0: 80, y0: 420, x1: 810, y1: 446 },
+    { text: 'a) Renforcer la posture', score: 0.97, x0: 80, y0: 454, x1: 290, y1: 480 },
+    { text: 'b) Améliorer le souffle', score: 0.97, x0: 340, y0: 454, x1: 550, y1: 480 },
+    { text: 'c) Gagner en souplesse', score: 0.97, x0: 600, y0: 454, x1: 810, y1: 480 },
+  ];
+  const mcBlocks = groupOcrItems(mcRaw, canvasW, canvasH, pageW, pageH);
+  const qBlk = mcBlocks.find((b) => /Quel est votre objectif/.test(b.text));
+  const aBlk = mcBlocks.find((b) => /Renforcer la posture/.test(b.text));
+  const bBlk = mcBlocks.find((b) => /Améliorer le souffle/.test(b.text));
+  const cBlk = mcBlocks.find((b) => /Gagner en souplesse/.test(b.text));
+  assert.ok(qBlk && aBlk && bBlk && cBlk, 'all multi-choice prompt and options must be present');
+  assert.equal(new Set([qBlk.id, aBlk.id, bBlk.id, cBlk.id]).size, 4, 'multi-choice a)/b)/c) at 1.92x must stay strictly separated');
+
+  // Guardrail 2: 3-column OCR data table remains strictly separated per cell in row-major order
+  const tblRows = [
+    ['Aliment', 'Protéines', 'Glucides'],
+    ['Lentilles vertes', 'Neuf grammes', 'Vingt-deux grammes'],
+    ['Flocons avoine', 'Treize grammes', 'Soixante grammes'],
+    ['Amandes douces', 'Vingt grammes', 'Dix grammes'],
+  ];
+  const colXs = [[80, 290], [340, 560], [610, 830]];
+  const tblRaw = [];
+  for (let r = 0; r < tblRows.length; r++) {
+    const y0 = 260 + r * 48;
+    for (let c = 0; c < 3; c++) {
+      tblRaw.push({ text: tblRows[r][c], score: 0.97, x0: colXs[c][0], y0, x1: colXs[c][1], y1: y0 + 22 });
+    }
+  }
+  const tblBlocks = groupOcrItems(tblRaw, canvasW, canvasH, pageW, pageH);
+  const expectedCells = tblRows.flat();
+  assert.equal(tblBlocks.filter((b) => expectedCells.filter((cell) => b.text.includes(cell)).length > 1).length, 0, '3-column OCR table cells must not merge');
+  const cellIdxs = expectedCells.map((cell) => tblBlocks.findIndex((b) => b.text === cell));
+  assert.ok(cellIdxs.every((i) => i >= 0), `all 12 OCR table cells must remain separate, got indices ${JSON.stringify(cellIdxs)}`);
+  for (let i = 1; i < cellIdxs.length; i++) {
+    assert.ok(cellIdxs[i] > cellIdxs[i - 1], `3-column OCR table must preserve row-major order, got ${JSON.stringify(cellIdxs)}`);
+  }
+});
+
+test('bidirectional splitBg detects top-text banner with 1-px AA bottom overhang, preserves bottom-text seam, and exports cleanly', async () => {
+  const makeSolid = (w, h, [r, g, b]) => {
+    const buf = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      buf[i * 4] = r; buf[i * 4 + 1] = g; buf[i * 4 + 2] = b; buf[i * 4 + 3] = 255;
+    }
+    return buf;
+  };
+
+  // 1. Top-text gray banner (y=0..27, ~78%) with white uppercase label ink + 1-px AA row (y=28) + white paper overhang (y=29..35)
+  const tw = 180, th = 36;
+  const topImg = makeSolid(tw, th, [252, 252, 252]);
+  for (let y = 0; y <= 27; y++) {
+    for (let x = 0; x < tw; x++) {
+      const i = (y * tw + x) * 4;
+      topImg[i] = 158; topImg[i + 1] = 158; topImg[i + 2] = 158;
+    }
+  }
+  for (let x = 0; x < tw; x++) {
+    const i = (28 * tw + x) * 4;
+    topImg[i] = 196; topImg[i + 1] = 196; topImg[i + 2] = 196;
+  }
+  // Paint white uppercase label strokes inside top banner band (x=36..144, y=4..24)
+  for (let y = 4; y <= 24; y++) {
+    for (let x = 36; x < 144; x++) {
+      if (x % 4 === 0 || ((y === 4 || y === 14 || y === 24) && x % 2 === 0)) {
+        const i = (y * tw + x) * 4;
+        topImg[i] = 250; topImg[i + 1] = 250; topImg[i + 2] = 250;
+      }
+    }
+  }
+  const topRes = sampleBlockColors(topImg, tw, th, { x: 30, y: 0, w: 120, h: 36 }, {
+    preferSides: true,
+    lineBoxesPx: [{ x: 32, y: 2, w: 116, h: 32 }],
+  });
+  assert.ok(topRes.splitBg, 'must detect splitBg on top-text banner with bottom overhang');
+  assert.equal(topRes.splitBg.textRegion, 'top', `expected textRegion="top", got ${JSON.stringify(topRes.splitBg)}`);
+  assert.ok(
+    topRes.splitBg.seamRatio >= 0.72 && topRes.splitBg.seamRatio <= 0.86,
+    `expected seamRatio in [0.72, 0.86], got ${topRes.splitBg.seamRatio}`
+  );
+  assert.ok(
+    topRes.splitBg.bottom.every((v) => v >= 235),
+    `bottom overhang color must stay near white (>=235), got ${JSON.stringify(topRes.splitBg.bottom)}`
+  );
+  assert.ok(
+    contrastRatio(topRes.splitBg.top, topRes.fg) >= 3.4,
+    `top banner contrast must be >= 3.4, got ${contrastRatio(topRes.splitBg.top, topRes.fg).toFixed(2)}`
+  );
+  assert.ok(topRes.fg[0] > 220, `white label ink on gray banner must stay light, got ${JSON.stringify(topRes.fg)}`);
+
+  // 2. Existing bottom-text split banner (ratio ~ 0.33) still yields textRegion === 'bottom'
+  const bw = 160, bh = 70;
+  const botImg = makeSolid(bw, bh, [255, 255, 255]);
+  for (let y = 0; y < 28; y++) {
+    for (let x = 0; x < bw; x++) {
+      const i = (y * bw + x) * 4;
+      botImg[i] = 156; botImg[i + 1] = 159; botImg[i + 2] = 161;
+    }
+  }
+  const botRes = sampleBlockColors(botImg, bw, bh, { x: 40, y: 18, w: 80, h: 30 }, {
+    preferSides: true,
+    lineBoxesPx: [{ x: 42, y: 20, w: 76, h: 26 }],
+  });
+  assert.ok(botRes.splitBg, 'bottom-text split banner must still detect splitBg');
+  assert.equal(botRes.splitBg.textRegion, 'bottom', `expected textRegion="bottom", got ${JSON.stringify(botRes.splitBg)}`);
+  assert.ok(botRes.splitBg.seamRatio > 0.25 && botRes.splitBg.seamRatio < 0.45, `expected bottom-text seamRatio ~0.33, got ${botRes.splitBg.seamRatio}`);
+
+  // 3. exportPdf cleanly exports a block with splitBg { top, bottom, seamRatio: 0.8, textRegion: 'top' }
+  const src = await PDFDocument.create();
+  const font = await src.embedFont(StandardFonts.Helvetica);
+  const p = src.addPage([595, 842]);
+  p.drawText('EXERCICES', { x: 240, y: 804, size: 14, font, color: rgb(1, 1, 1) });
+  const origBytes = await src.save();
+
+  const pageMap = new Map([[1, [{
+    id: 0,
+    kind: 'label',
+    box: { x: 220, y: 24, w: 155, h: 24 },
+    size: 13,
+    align: 'center',
+    family: 'sans',
+    bold: true,
+    tr: 'EXERCISES',
+    bg: {
+      bg: [128, 128, 128],
+      fg: [255, 255, 255],
+      confident: true,
+      inverted: true,
+      splitBg: { top: [128, 128, 128], bottom: [252, 252, 252], seamRatio: 0.8, textRegion: 'top' },
+    },
+  }]]]);
+
+  for (const mode of ['overlay', 'spread']) {
+    const outBytes = await exportPdf(origBytes, pageMap, { mode, title: 'Top-Text Split Banner Test' });
+    assert.ok(outBytes instanceof Uint8Array && outBytes.byteLength > 100, `${mode} export must emit valid PDF bytes`);
+    const reloaded = await PDFDocument.load(outBytes);
+    assert.equal(reloaded.getPageCount(), 1, `${mode} exported PDF must reload with 1 page`);
+    const sz = reloaded.getPage(0).getSize();
+    assert.equal(sz.width, mode === 'spread' ? 1190 : 595, `${mode} must preserve page width`);
+    assert.equal(sz.height, 842, `${mode} must preserve page height`);
+  }
+});

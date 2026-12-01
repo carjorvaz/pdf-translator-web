@@ -333,7 +333,8 @@ function evalCluster(samples) {
   return p90 <= MAX_P90 ? med : null;
 }
 
-// Detect a horizontal background seam straddled by a header/label (e.g. gray top banner meeting white paper).
+// Detect a horizontal background seam straddled by a header/label (e.g. gray top banner meeting white paper,
+// either when text sits in the bottom region with top overhang or in the top banner with bottom overhang).
 function detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) {
   const h = bottom - top;
   if (h < 10 || h > 90 || imgW <= 0 || imgH <= 0) return null;
@@ -356,29 +357,111 @@ function detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) {
     }
     if (rowSamples.length >= 6) rowColors.push({ y, rgb: medianRgb(rowSamples) });
   }
-  if (rowColors.length < 8) return null;
-  const topBand = rowColors.slice(0, 3).map((r) => r.rgb);
-  const botBand = rowColors.slice(-3).map((r) => r.rgb);
-  const topCol = medianRgb(topBand);
-  const botCol = medianRgb(botBand);
-  if (colorDist(topCol, botCol) < 42) return null;
+  const n = rowColors.length;
+  if (n < 8) return null;
+  const topCol0 = medianRgb(rowColors.slice(0, 3).map((r) => r.rgb));
+  const botCol0 = medianRgb(rowColors.slice(-3).map((r) => r.rgb));
+  const delta0 = colorDist(topCol0, botCol0);
+  if (delta0 < 42) return null;
 
-  // Find the first row transitioning from topCol to botCol.
-  let seamIdx = -1;
-  for (let i = 1; i < rowColors.length - 1; i++) {
-    if (colorDist(rowColors[i].rgb, botCol) < colorDist(rowColors[i].rgb, topCol)) {
-      seamIdx = i;
-      break;
+  // Locate uniform top [0..topEnd) and bottom [botStart..n) plateaus, permitting at most
+  // a 1-2 px anti-aliased transition band between them while strictly rejecting smooth gradients.
+  const tol0 = Math.min(26, Math.max(14, Math.round(delta0 * 0.22)));
+  let topEnd = 0;
+  while (topEnd < n) {
+    const rgb = rowColors[topEnd].rgb;
+    const dTop = colorDist(rgb, topCol0);
+    const dBot = colorDist(rgb, botCol0);
+    if (dTop <= tol0 && dTop <= dBot) topEnd++;
+    else break;
+  }
+  let botStart = n;
+  while (botStart > topEnd) {
+    const rgb = rowColors[botStart - 1].rgb;
+    const dTop = colorDist(rgb, topCol0);
+    const dBot = colorDist(rgb, botCol0);
+    if (dBot <= tol0 && dBot < dTop) botStart--;
+    else break;
+  }
+  const transRows = botStart - topEnd;
+  if (topEnd < 2 || (n - botStart) < 2 || transRows < 0 || transRows > 2) return null;
+
+  const seamPos = (topEnd + botStart) * 0.5;
+  const ratio = seamPos / n;
+  if (ratio < 0.08 || ratio > 0.92) return null;
+
+  // Refine plateau colors from all clean rows on each side and re-verify internal cleanliness.
+  const topCol = medianRgb(rowColors.slice(0, topEnd).map((r) => r.rgb));
+  const botCol = medianRgb(rowColors.slice(botStart).map((r) => r.rgb));
+  const delta = colorDist(topCol, botCol);
+  if (delta < 42) return null;
+  const tol = Math.min(26, Math.max(14, Math.round(delta * 0.22)));
+  const topOk = rowColors.slice(0, topEnd).every((r) => colorDist(r.rgb, topCol) <= tol);
+  const botOk = rowColors.slice(botStart).every((r) => colorDist(r.rgb, botCol) <= tol);
+  if (!topOk || !botOk) return null;
+
+  // Verify any 1-2 px transition rows are intermediate blends between topCol and botCol (not a foreign border).
+  for (let i = topEnd; i < botStart; i++) {
+    const rgb = rowColors[i].rgb;
+    for (let c = 0; c < 3; c++) {
+      const lo = Math.min(topCol[c], botCol[c]) - 24;
+      const hi = Math.max(topCol[c], botCol[c]) + 24;
+      if (rgb[c] < lo || rgb[c] > hi) return null;
     }
   }
-  if (seamIdx <= 0) return null;
-  const ratio = seamIdx / rowColors.length;
-  if (ratio < 0.08 || ratio > 0.65) return null;
-  // Verify top and bottom halves are each internally clean.
-  const topOk = rowColors.slice(0, seamIdx).every((r) => colorDist(r.rgb, topCol) <= 38);
-  const botOk = rowColors.slice(seamIdx).every((r) => colorDist(r.rgb, botCol) <= 38);
-  if (!topOk || !botOk) return null;
-  return { top: topCol, bottom: botCol, seamRatio: +ratio.toFixed(3) };
+
+  // Require a crisp step jump across the seam relative to internal plateau drift (rejects linear gradients).
+  const seamJump = colorDist(rowColors[topEnd - 1].rgb, rowColors[botStart].rgb);
+  const topDrift = colorDist(rowColors[0].rgb, rowColors[topEnd - 1].rgb);
+  const botDrift = colorDist(rowColors[botStart].rgb, rowColors[n - 1].rgb);
+  if (seamJump < Math.max(30, delta * 0.60) || (topDrift + botDrift) > seamJump * 0.85) {
+    return null;
+  }
+
+  // Classify which region holds the lettering via interior ink contrast against each plateau color,
+  // skipping 1-2 seam-adjacent rows to ignore anti-aliased seam bleed, falling back to seam ratio.
+  const ix0 = Math.max(0, Math.min(imgW, left + (right - left >= 6 ? 1 : 0)));
+  const ix1 = Math.max(ix0, Math.min(imgW, right - (right - left >= 6 ? 1 : 0)));
+  const measureRegionInk = (ry0, ry1, bgRgb) => {
+    if (ix1 <= ix0 || ry1 <= ry0) return { frac: 0, count: 0 };
+    const area = (ix1 - ix0) * (ry1 - ry0);
+    const step = Math.max(1, Math.floor(Math.sqrt(area / 1200)));
+    let total = 0;
+    let ink = 0;
+    for (let y = ry0, row = 0; y < ry1; y += step, row++) {
+      const xOff = step > 1 ? (row % step) : 0;
+      for (let x = ix0 + xOff; x < ix1; x += step) {
+        const o = (y * imgW + x) * 4;
+        total++;
+        if (colorDist([rgba[o], rgba[o + 1], rgba[o + 2]], bgRgb) >= 36) ink++;
+      }
+    }
+    return { frac: total > 0 ? ink / total : 0, count: ink };
+  };
+
+  const topY0 = rowColors[0].y;
+  const topY1 = rowColors[topEnd - 1].y + 1;
+  const topMargin = topY1 - topY0 >= 8 ? 2 : (topY1 - topY0 >= 3 ? 1 : 0);
+  const botY0 = rowColors[botStart].y;
+  const botY1 = rowColors[n - 1].y + 1;
+  const botMargin = botY1 - botY0 >= 8 ? 2 : (botY1 - botY0 >= 3 ? 1 : 0);
+
+  const topInk = measureRegionInk(topY0, topY1 - topMargin, topCol);
+  const botInk = measureRegionInk(botY0 + botMargin, botY1, botCol);
+  const hasTopInk = topInk.frac >= 0.015 && topInk.count >= 6;
+  const hasBotInk = botInk.frac >= 0.015 && botInk.count >= 6;
+  let textRegion;
+  if (hasTopInk && !hasBotInk) textRegion = 'top';
+  else if (hasBotInk && !hasTopInk) textRegion = 'bottom';
+  else if (hasTopInk && hasBotInk) {
+    if (topInk.frac > botInk.frac * 1.4 && topInk.count >= botInk.count) textRegion = 'top';
+    else if (botInk.frac > topInk.frac * 1.4 && botInk.count >= topInk.count) textRegion = 'bottom';
+    else textRegion = ratio > 0.55 ? 'top' : 'bottom';
+  } else {
+    textRegion = ratio > 0.55 ? 'top' : 'bottom';
+  }
+
+  return { top: topCol, bottom: botCol, seamRatio: +ratio.toFixed(3), textRegion };
 }
 
 // Sample foreground ink color, polarity, and stroke coverage (inkRatio) inside tight line boxes.
@@ -789,7 +872,9 @@ export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false
   const sideColor = (preferSides || (!ringColor && (bottom - top) <= 46)) ? evalCluster(sideSamples) : null;
   const allowSplit = preferSides || (!ringColor && lineBoxesPx?.length === 1 && (bottom - top) <= 56);
   const splitBg = allowSplit ? detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) : null;
-  const matched = splitBg ? splitBg.bottom : (preferSides ? (sideColor || ringColor) : (ringColor || sideColor));
+  const matched = splitBg
+    ? (splitBg.textRegion === 'top' ? splitBg.top : splitBg.bottom)
+    : (preferSides ? (sideColor || ringColor) : (ringColor || sideColor));
   const shadowPlane = !matched ? evalShadowPlane(ringSamples, left, top, right, bottom) : null;
   const darkBrushBg = (!matched && !shadowPlane && lineBoxesPx?.length)
     ? recoverTexturedDarkInteriorBg(rgba, imgW, imgH, lineBoxesPx)
@@ -803,7 +888,20 @@ export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false
   let inverted = false;
   let inkRatio = 0;
   if (confident && lineBoxesPx?.length) {
-    let sampled = sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, {
+    let activeLineBoxes = lineBoxesPx;
+    if (splitBg) {
+      const seamY = top + (bottom - top) * splitBg.seamRatio;
+      const activeY0 = splitBg.textRegion === 'top' ? top : seamY;
+      const activeY1 = splitBg.textRegion === 'top' ? seamY : bottom;
+      const clipped = [];
+      for (const lb of lineBoxesPx) {
+        const ly0 = Math.max(lb.y, activeY0);
+        const ly1 = Math.min(lb.y + lb.h, activeY1);
+        if (ly1 - ly0 >= 3) clipped.push({ ...lb, y: ly0, h: ly1 - ly0 });
+      }
+      if (clipped.length) activeLineBoxes = clipped;
+    }
+    let sampled = sampleInkAndWeight(rgba, imgW, imgH, bg, activeLineBoxes, {
       isLabel: preferSides,
       bgPlane: shadowPlane,
     });
@@ -823,6 +921,10 @@ export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false
     bold = sampled.bold;
     inverted = sampled.inverted;
     inkRatio = sampled.inkRatio;
+    if (splitBg) {
+      if (splitBg.textRegion === 'top') splitBg.top = bg;
+      else splitBg.bottom = bg;
+    }
   }
 
   const lum = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2];
