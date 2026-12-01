@@ -3,9 +3,11 @@
 import { langInfo } from './prompt.js';
 
 const PADDLE_CDN = 'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm';
+export const OCR_MODEL_CACHE_NAME = 'paddleocr-cache-v1';
 
 let enginePromise = null;
 let engineLang = null;
+let activeStatusCb = null;
 
 function makeAbortError() {
   const err = new Error('Aborted');
@@ -152,12 +154,128 @@ export function createOcrQueue() {
 
 const defaultOcrQueue = createOcrQueue();
 
+// Pure, Node-importable check: PP-OCRv6 maps all 51 supported languages to the exact same
+// PP-OCRv6_small_{det,rec} models, so switching languages never needs to reload the engine.
+export function shouldReuseOcrEngine(prevLang, nextLang, ocrVersion = 'PP-OCRv6') {
+  return Boolean(prevLang && nextLang && (prevLang === nextLang || ocrVersion === 'PP-OCRv6'));
+}
+
+async function resolveOcrCache(openCache = null) {
+  try {
+    if (typeof openCache === 'function') {
+      return (await openCache(OCR_MODEL_CACHE_NAME)) || null;
+    }
+    if (typeof globalThis !== 'undefined' && globalThis.caches && typeof globalThis.caches.open === 'function') {
+      return await globalThis.caches.open(OCR_MODEL_CACHE_NAME);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export async function hasCachedOcrModels(openCache = null) {
+  try {
+    const cache = await resolveOcrCache(openCache);
+    if (!cache || typeof cache.keys !== 'function') return false;
+    const keys = await cache.keys();
+    if (!keys || typeof keys[Symbol.iterator] !== 'function') return false;
+    let hasDet = false;
+    let hasRec = false;
+    for (const entry of keys) {
+      const url = typeof entry === 'string' ? entry : String(entry?.url || '');
+      if (!url || !url.includes('PP-OCRv6')) continue;
+      if (/_det_/i.test(url)) hasDet = true;
+      if (/_rec_/i.test(url)) hasRec = true;
+      if (hasDet && hasRec) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function createCachedOcrFetch({
+  fetchImpl = globalThis.fetch,
+  openCache = null,
+  onCacheHit = null,
+  onCacheMiss = null,
+} = {}) {
+  const runFetch = (req, opts) => {
+    if (typeof fetchImpl !== 'function') {
+      throw new Error('fetch is not available');
+    }
+    if (fetchImpl === globalThis.fetch) {
+      return opts === undefined ? globalThis.fetch(req) : globalThis.fetch(req, opts);
+    }
+    return opts === undefined ? fetchImpl(req) : fetchImpl(req, opts);
+  };
+
+  return async function cachedFetch(input, init) {
+    const rawMethod = init?.method ?? (input && typeof input === 'object' && 'method' in input ? input.method : null);
+    const isGet = !rawMethod || String(rawMethod).toUpperCase() === 'GET';
+    if (!isGet) {
+      return runFetch(input, init);
+    }
+
+    const url = typeof input === 'string'
+      ? input
+      : (input instanceof URL ? input.href : String(input?.url || ''));
+    if (!url) {
+      return runFetch(input, init);
+    }
+
+    const cache = await resolveOcrCache(openCache);
+    if (cache && typeof cache.match === 'function') {
+      let hit = null;
+      try {
+        hit = await cache.match(url);
+      } catch {
+        hit = null;
+      }
+      if (hit) {
+        if (onCacheHit) onCacheHit(url);
+        return hit;
+      }
+    }
+
+    if (onCacheMiss) onCacheMiss(url);
+    const res = await runFetch(input, init);
+    if (cache && typeof cache.put === 'function' && res && res.ok && res.status === 200 && res.type !== 'opaque') {
+      const buf = await res.arrayBuffer();
+      const headers = new Headers();
+      if (res.headers && typeof res.headers.get === 'function') {
+        for (const name of ['content-type', 'content-length', 'etag', 'last-modified']) {
+          const val = res.headers.get(name);
+          if (val !== null) headers.set(name, val);
+        }
+      }
+      if (!headers.has('content-length')) {
+        headers.set('content-length', String(buf.byteLength));
+      }
+      const statusText = res.statusText || 'OK';
+      try {
+        await cache.put(url, new Response(buf, { status: 200, statusText, headers }));
+      } catch {
+        // Ignore QuotaExceededError or transient CacheStorage failures.
+      }
+      return new Response(buf, { status: 200, statusText, headers });
+    }
+    return res;
+  };
+}
+
 async function getEngine(sourceLang, onStatus) {
   const lang = langInfo(sourceLang === 'auto' ? 'fr' : sourceLang).ocr || 'fr';
-  if (!enginePromise || engineLang !== lang) {
+  if (onStatus) activeStatusCb = onStatus;
+  if (!enginePromise || !shouldReuseOcrEngine(engineLang, lang, 'PP-OCRv6')) {
     const prevPromise = enginePromise;
     engineLang = lang;
-    enginePromise = (async () => {
+    const notify = (msg) => {
+      const cb = activeStatusCb || onStatus;
+      if (cb) cb(msg);
+    };
+    const nextPromise = (async () => {
       if (prevPromise) {
         try {
           const prev = await prevPromise.catch(() => null);
@@ -165,20 +283,32 @@ async function getEngine(sourceLang, onStatus) {
           else if (typeof prev?.dispose === 'function') await prev.dispose();
         } catch {}
       }
-      if (onStatus) onStatus('OCR: downloading PP-OCRv6 (~30 MB, cached)…');
+      const cached = await hasCachedOcrModels();
+      notify(cached ? 'OCR: loading cached PP-OCRv6…' : 'OCR: downloading PP-OCRv6 (~30 MB, cached)…');
       const mod = await import(PADDLE_CDN);
+      const cachedFetch = createCachedOcrFetch({
+        onCacheMiss: (url) => {
+          if (/PP-OCRv6/i.test(url)) {
+            notify('OCR: downloading PP-OCRv6 (~30 MB, cached)…');
+          }
+        },
+      });
       return mod.PaddleOCR.create({
         lang,
         ocrVersion: 'PP-OCRv6',
         ortOptions: { backend: 'auto' },
+        fetch: cachedFetch,
       });
     })().catch((err) => {
-      if (engineLang === lang) {
+      if (enginePromise === nextPromise) {
         enginePromise = null;
         engineLang = null;
       }
       throw err;
+    }).finally(() => {
+      if (enginePromise === nextPromise) activeStatusCb = null;
     });
+    enginePromise = nextPromise;
   }
   return enginePromise;
 }

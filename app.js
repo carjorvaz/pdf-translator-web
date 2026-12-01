@@ -70,6 +70,7 @@ let currentBlockLabel = '';
 let currentBlockPct = null;
 const modelShards = new Map();
 let maxModelPct = 0;
+let localLoadFromNetwork = false;
 let activityTimer = null;
 let activityStart = 0;
 let ocrReleases = 0;
@@ -673,7 +674,17 @@ async function hasCachedLocalWeights() {
     if (!names.includes('transformers-cache')) return false;
     const cache = await caches.open('transformers-cache');
     const keys = await cache.keys();
-    return keys.some((r) => r.url.includes('translategemma') && r.url.includes('onnx_data'));
+    let hasShard0 = false;
+    let hasShard1 = false;
+    for (const r of keys) {
+      const url = String(r?.url || '').toLowerCase();
+      if (!url.includes('translategemma')) continue;
+      const pathOnly = url.split(/[?#]/, 1)[0];
+      if (pathOnly.endsWith('/model_q4.onnx_data')) hasShard0 = true;
+      else if (pathOnly.endsWith('/model_q4.onnx_data_1')) hasShard1 = true;
+      if (hasShard0 && hasShard1) return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -684,6 +695,7 @@ async function ensureLocalModelReady() {
   if (!navigator.gpu) {
     throw new Error('WebGPU is unavailable in this browser — switch to an API provider in Settings (0 GB disk).');
   }
+  try { navigator.storage?.persist?.().catch?.(() => {}); } catch {}
   if (await hasCachedLocalWeights()) {
     localModelConfirmed = true;
     return;
@@ -1943,7 +1955,13 @@ function bindEvents() {
     batchCancel = true;
     abortActiveTranslate();
     dispatch({ type: 'CANCEL_ACTIVE' });
-    cancelActive('Cancelled');
+    const keepWorker = isLocalWorkerReady();
+    if (!keepWorker) {
+      modelShards.clear();
+      maxModelPct = 0;
+      localLoadFromNetwork = false;
+    }
+    cancelActive('Cancelled', { keepWorker });
     stopActivity();
     updateChrome();
     setStatus('Cancelled');
@@ -2017,6 +2035,7 @@ function bindEvents() {
       localModelConfirmed = false;
       modelShards.clear();
       maxModelPct = 0;
+      localLoadFromNetwork = false;
     }
     syncSettingsUI();
     invalidateTranslations(true, { clearEdits: true });
@@ -2155,7 +2174,13 @@ function bindEvents() {
     if (reader.batchRunning) {
       batchCancel = true;
       abortActiveTranslate();
-      cancelActive('Cancelled');
+      const keepWorker = isLocalWorkerReady();
+      if (!keepWorker) {
+        modelShards.clear();
+        maxModelPct = 0;
+        localLoadFromNetwork = false;
+      }
+      cancelActive('Cancelled', { keepWorker });
       setStatus('Cancelling batch…');
     }
   };
@@ -2257,11 +2282,40 @@ function bindEvents() {
   window.addEventListener('resize', () => applyZoomSizing());
 
   onPhase((ev) => {
-    if (!reader.translating && !reader.batchRunning) return;
-    if (ev.phase === 'ready') {
+    if (ev.phase === 'init') {
       modelShards.clear();
       maxModelPct = 0;
+      localLoadFromNetwork = false;
+    }
+    if (!reader.translating && !reader.batchRunning) return;
+    if (ev.phase === 'ready') {
+      const wasNetworkLoad = localLoadFromNetwork;
+      modelShards.clear();
+      maxModelPct = 0;
+      localLoadFromNetwork = false;
       startActivity(currentBlockLabel || 'Model ready on WebGPU — translating…', currentBlockPct);
+      if (wasNetworkLoad) {
+        hasCachedLocalWeights().then((cached) => {
+          if (!cached && cfg.provider === 'local') {
+            showNotice(
+              'Browser storage quota prevented caching the ~3 GB local model, so it will re-download after a page reload. Free up disk space or use an API provider in Settings.',
+              {
+                actions: [
+                  {
+                    label: 'Open API Settings',
+                    onClick: () => {
+                      cfg.provider = 'api';
+                      syncSettingsUI();
+                      openDrawer('apiKey');
+                    },
+                  },
+                  { label: 'Dismiss' },
+                ],
+              }
+            );
+          }
+        }).catch(() => {});
+      }
     } else if (ev.phase === 'generate') {
       if (currentBlockLabel) startActivity(currentBlockLabel, currentBlockPct);
     } else if (ev.text) {
@@ -2278,14 +2332,26 @@ function bindEvents() {
       startActivity('Model ready on WebGPU — translating…');
       return;
     }
+    if (p && p.fromCache === false && p.total > 1048576) {
+      localLoadFromNetwork = true;
+    }
     const agg = aggregateShardProgress(modelShards, p, maxModelPct);
     if (agg) {
       maxModelPct = agg.pct;
       const mb = (n) => Math.round(n / 1048576);
       if (agg.pct >= 100 && agg.total > 50 * 1048576) {
-        startActivity(`Downloaded ${mb(agg.total)} MB — caching weights & compiling WebGPU shaders…`);
+        startActivity(
+          localLoadFromNetwork
+            ? `Downloaded ${mb(agg.total)} MB — caching weights & compiling WebGPU shaders…`
+            : `Loaded ${mb(agg.total)} MB from cache — compiling WebGPU shaders…`
+        );
       } else if (agg.total > 1048576) {
-        startActivity(`Downloading model ${agg.pct}% (${mb(agg.loaded)} / ${mb(agg.total)} MB)`, agg.pct);
+        startActivity(
+          localLoadFromNetwork
+            ? `Downloading model ${agg.pct}% (${mb(agg.loaded)} / ${mb(agg.total)} MB)`
+            : `Loading cached model ${agg.pct}% (${mb(agg.loaded)} / ${mb(agg.total)} MB)`,
+          agg.pct
+        );
       }
     }
   });

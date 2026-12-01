@@ -9541,6 +9541,254 @@ async function runOcrSeed(seed, rng, violations) {
     }
     check(deepEqual(out1, expected), 'ocr.params-exact-filtering', `sanitized params mismatch: got ${JSON.stringify(out1)}, expected ${JSON.stringify(expected)}`, ctx);
   });
+
+  // --- Part C: Persistent PP-OCRv6 CacheStorage Fetch Wrapper & Engine Reuse ---
+  await runPart(violations, async () => {
+    const OCR_MODEL_CACHE_NAME = ocrMod?.OCR_MODEL_CACHE_NAME;
+    const shouldReuseOcrEngine = ocrMod?.shouldReuseOcrEngine;
+    const hasCachedOcrModels = ocrMod?.hasCachedOcrModels;
+    const createCachedOcrFetch = ocrMod?.createCachedOcrFetch;
+
+    check(
+      OCR_MODEL_CACHE_NAME === 'paddleocr-cache-v1' &&
+      typeof shouldReuseOcrEngine === 'function' &&
+      typeof hasCachedOcrModels === 'function' &&
+      typeof createCachedOcrFetch === 'function',
+      'ocr.cache-exports-present',
+      'ocr.js missing one or more required CacheStorage exports (OCR_MODEL_CACHE_NAME, shouldReuseOcrEngine, hasCachedOcrModels, createCachedOcrFetch)',
+      { seed, OCR_MODEL_CACHE_NAME }
+    );
+
+    const r = createRng('ocr:cache-fetch', seed);
+
+    // C1: Randomized shouldReuseOcrEngine invariants
+    const LANG_POOL = ['fr', 'en', 'de', 'es', 'it', 'pt', 'ja', 'zh-CN', 'ko', 'ru', 'ar'];
+    for (let i = 0; i < 12; i++) {
+      const prev = r.bool(0.18) ? r.pick([null, '', undefined]) : r.pick(LANG_POOL);
+      const next = r.bool(0.18) ? r.pick([null, '', undefined]) : r.pick(LANG_POOL);
+      const ver = r.pick(['PP-OCRv6', 'PP-OCRv5', 'PP-OCRv4']);
+      const got = shouldReuseOcrEngine(prev, next, ver);
+      const exp = Boolean(prev && next && (prev === next || ver === 'PP-OCRv6'));
+      check(
+        got === exp,
+        'ocr.engine-reuse-exact',
+        `shouldReuseOcrEngine(${JSON.stringify(prev)}, ${JSON.stringify(next)}, ${JSON.stringify(ver)}) returned ${got}, expected ${exp}`,
+        { seed, prev, next, ver, got, exp }
+      );
+    }
+
+    // C2: Randomized hasCachedOcrModels invariants
+    {
+      const hasDet = r.bool(0.6);
+      const hasRec = r.bool(0.6);
+      const urls = [];
+      if (hasDet) urls.push(`https://paddle-model-ecology.bj.bcebos.com/paddlex/PP-OCRv6_small_det_${seed}.tar`);
+      if (hasRec) urls.push(`https://paddle-model-ecology.bj.bcebos.com/paddlex/PP-OCRv6_small_rec_${seed}.tar`);
+      if (r.bool(0.5)) urls.push(`https://cdn.jsdelivr.net/npm/decoy_${seed}.wasm`);
+      if (r.bool(0.5)) urls.push(`https://paddle-model-ecology.bj.bcebos.com/paddlex/PP-OCRv5_mobile_det_${seed}.tar`);
+      const shuffled = r.shuffle(urls);
+      let seenCacheName = null;
+      const got = await hasCachedOcrModels(async (name) => {
+        seenCacheName = name;
+        return { async keys() { return shuffled.map((u) => new Request(u)); } };
+      });
+      check(
+        seenCacheName === OCR_MODEL_CACHE_NAME && got === (hasDet && hasRec),
+        'ocr.hasCachedOcrModels-exact',
+        `hasCachedOcrModels returned ${got} (cacheName=${seenCacheName}), expected ${hasDet && hasRec}`,
+        { seed, hasDet, hasRec, urls: shuffled, got }
+      );
+      const onThrow = await hasCachedOcrModels(async () => { throw new Error(`cache-err-${seed}`); });
+      check(onThrow === false, 'ocr.hasCachedOcrModels-throw-safe', 'hasCachedOcrModels must return false when openCache throws', { seed });
+    }
+
+    // C3: Randomized createCachedOcrFetch simulation across URLs, bytes, statuses, methods, and QuotaExceededError
+    const urlCount = r.int(5, 7);
+    const endpoints = [];
+    for (let k = 0; k < urlCount; k++) {
+      // Guarantee at least: k=0,1 -> 200 ok; k=2 -> 200 with QuotaExceededError; k=3 -> 404; k=4 -> 503
+      let status;
+      let forceQuota = false;
+      if (k === 0 || k === 1) {
+        status = 200;
+      } else if (k === 2) {
+        status = 200;
+        forceQuota = true;
+      } else if (k === 3) {
+        status = 404;
+      } else if (k === 4) {
+        status = 503;
+      } else {
+        status = r.pick([200, 200, 404, 503]);
+        forceQuota = status === 200 && r.bool(0.35);
+      }
+      const tag = k === 0 ? 'det' : k === 1 ? 'rec' : `shard${k}`;
+      const url = `https://paddle-model-ecology.bj.bcebos.com/paddlex/PP-OCRv6_small_${tag}_s${seed}_${k}.tar`;
+      const payload = makeRandomBytes(r, r.int(24, 1536));
+      const contentType = status === 200 ? r.pick(['application/x-tar', 'application/octet-stream']) : 'text/plain';
+      const etag = `"etag-s${seed}-${k}"`;
+      endpoints.push({ url, status, payload, contentType, etag, forceQuota });
+    }
+    const endpointByUrl = new Map(endpoints.map((e) => [e.url, e]));
+
+    const mockStore = new Map();
+    const normKey = (req) => (typeof req === 'string' ? req : (req instanceof URL ? req.href : req?.url || ''));
+    let injectQuotaNow = false;
+    const mockCache = {
+      async match(req) {
+        const entry = mockStore.get(normKey(req));
+        if (!entry) return null;
+        return new Response(entry.bytes.slice(), {
+          status: entry.status,
+          statusText: entry.statusText,
+          headers: new Headers(entry.headers),
+        });
+      },
+      async put(req, res) {
+        const key = normKey(req);
+        if (injectQuotaNow) {
+          const err = new Error(`QuotaExceeded for ${key}`);
+          err.name = 'QuotaExceededError';
+          throw err;
+        }
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        mockStore.set(key, {
+          bytes,
+          status: res.status,
+          statusText: res.statusText || 'OK',
+          headers: [...res.headers.entries()],
+        });
+      },
+      async keys() {
+        return [...mockStore.keys()].map((u) => new Request(u));
+      },
+    };
+
+    let fetchCalls = 0;
+    const fetchCountByUrl = new Map();
+    const hitLog = [];
+    const missLog = [];
+
+    const fetchImpl = async (input, init = {}) => {
+      fetchCalls++;
+      const url = normKey(input);
+      fetchCountByUrl.set(url, (fetchCountByUrl.get(url) || 0) + 1);
+      const ep = endpointByUrl.get(url);
+      check(Boolean(ep), 'ocr.cache-valid-url', `fetchImpl received unknown URL ${url}`, { seed, url, method: init?.method });
+      return new Response(ep.payload.slice(), {
+        status: ep.status,
+        statusText: ep.status === 200 ? 'OK' : (ep.status === 404 ? 'Not Found' : 'Service Unavailable'),
+        headers: {
+          'content-type': ep.contentType,
+          'content-length': String(ep.payload.byteLength),
+          etag: ep.etag,
+        },
+      });
+    };
+
+    const cachedFetch = createCachedOcrFetch({
+      fetchImpl,
+      openCache: async (name) => {
+        check(name === OCR_MODEL_CACHE_NAME, 'ocr.cache-open-name', `openCache called with "${name}", expected "${OCR_MODEL_CACHE_NAME}"`, { seed, name });
+        return mockCache;
+      },
+      onCacheHit: (u) => hitLog.push(u),
+      onCacheMiss: (u) => missLog.push(u),
+    });
+
+    const oracleCached = new Set();
+
+    // Scripted opening wave guarantees every critical edge case, followed by randomized workload
+    const ops = [
+      { ep: endpoints[0], method: 'GET', asUrlObj: false },
+      { ep: endpoints[0], method: 'GET', asUrlObj: true },  // repeat GET 200 -> cache hit, 0 dup fetch
+      { ep: endpoints[0], method: 'POST', asUrlObj: false }, // POST on cached URL -> bypass cache
+      { ep: endpoints[1], method: 'POST', asUrlObj: false }, // POST on uncached 200 -> must NOT cache
+      { ep: endpoints[1], method: 'GET', asUrlObj: false },  // first GET after POST -> miss & populate
+      { ep: endpoints[1], method: 'GET', asUrlObj: false },  // second GET -> hit
+      { ep: endpoints[2], method: 'GET', asUrlObj: false },  // GET 200 with QuotaExceededError -> must not crash
+      { ep: endpoints[3], method: 'GET', asUrlObj: false },  // GET 404 -> never cached
+      { ep: endpoints[3], method: 'GET', asUrlObj: false },  // repeat GET 404 -> must re-fetch
+      { ep: endpoints[4], method: 'GET', asUrlObj: false },  // GET 503 -> never cached
+      { ep: endpoints[4], method: 'GET', asUrlObj: false },  // repeat GET 503 -> must re-fetch
+    ];
+    const extraOps = r.int(12, 20);
+    for (let i = 0; i < extraOps; i++) {
+      ops.push({
+        ep: r.pick(endpoints),
+        method: r.bool(0.75) ? 'GET' : 'POST',
+        asUrlObj: r.bool(0.25),
+      });
+    }
+
+    for (let step = 0; step < ops.length; step++) {
+      const { ep, method, asUrlObj } = ops[step];
+      const input = asUrlObj ? new URL(ep.url) : ep.url;
+      const init = method === 'GET' ? (r.bool(0.5) ? undefined : { method: 'GET' }) : { method: 'POST', body: 'x' };
+      const fetchBefore = fetchCalls;
+      const hitsBefore = hitLog.length;
+      const missesBefore = missLog.length;
+      const storeKeysBefore = new Set(mockStore.keys());
+      const willQuotaFail = method === 'GET' && !oracleCached.has(ep.url) && ep.status === 200 && (ep.forceQuota || r.bool(0.2));
+      injectQuotaNow = willQuotaFail;
+
+      const res = await cachedFetch(input, init);
+      injectQuotaNow = false;
+
+      const gotBytes = new Uint8Array(await res.arrayBuffer());
+      const ctx = { seed, step, url: ep.url, method, status: ep.status, willQuotaFail };
+
+      check(res.status === ep.status, 'ocr.cache-status-exact', `status mismatch: got ${res.status}, expected ${ep.status}`, ctx);
+      check(
+        gotBytes.length === ep.payload.length && gotBytes.every((b, idx) => b === ep.payload[idx]),
+        'ocr.cache-byte-exact',
+        `payload bytes diverged (got ${gotBytes.length}B vs expected ${ep.payload.length}B)`,
+        ctx
+      );
+      if (ep.status === 200) {
+        check(
+          res.headers.get('content-type') === ep.contentType && res.headers.get('etag') === ep.etag,
+          'ocr.cache-headers-preserved',
+          `headers mismatch: ct=${res.headers.get('content-type')} etag=${res.headers.get('etag')}`,
+          ctx
+        );
+      }
+
+      if (method !== 'GET') {
+        check(fetchCalls === fetchBefore + 1, 'ocr.cache-post-bypass', `POST did not invoke fetchImpl (before=${fetchBefore}, after=${fetchCalls})`, ctx);
+        check(hitLog.length === hitsBefore && missLog.length === missesBefore, 'ocr.cache-post-no-callbacks', 'POST unexpectedly triggered cache hit/miss callbacks', ctx);
+        check(mockStore.size === storeKeysBefore.size && [...mockStore.keys()].every((k) => storeKeysBefore.has(k)), 'ocr.cache-post-never-stores', 'POST mutated CacheStorage entries', ctx);
+      } else if (oracleCached.has(ep.url)) {
+        check(fetchCalls === fetchBefore, 'ocr.cache-no-dup-fetch', `repeat GET 200 invoked fetchImpl instead of Cache hit (before=${fetchBefore}, after=${fetchCalls})`, ctx);
+        check(hitLog.length === hitsBefore + 1 && hitLog.at(-1) === ep.url && missLog.length === missesBefore, 'ocr.cache-hit-callback', 'cache hit did not invoke onCacheHit cleanly', ctx);
+      } else {
+        check(fetchCalls === fetchBefore + 1, 'ocr.cache-miss-fetches', `cold GET miss did not invoke fetchImpl once`, ctx);
+        check(missLog.length === missesBefore + 1 && missLog.at(-1) === ep.url && hitLog.length === hitsBefore, 'ocr.cache-miss-callback', 'cache miss did not invoke onCacheMiss cleanly', ctx);
+        if (ep.status === 200 && !willQuotaFail) {
+          oracleCached.add(ep.url);
+          check(mockStore.has(ep.url), 'ocr.cache-stores-200', `GET 200 was not persisted into Cache`, ctx);
+        } else if (ep.status !== 200) {
+          check(!mockStore.has(ep.url), 'ocr.cache-never-cache-non200', `non-200 status ${ep.status} was erroneously cached`, ctx);
+        } else {
+          check(!mockStore.has(ep.url), 'ocr.cache-quota-resilient', `QuotaExceededError put should leave key uncached while returning valid Response`, ctx);
+        }
+      }
+    }
+
+    // Verify openCache throwing or returning null falls back cleanly with byte-exact roundtrip
+    for (const brokenOpen of [async () => null, async () => { throw new Error(`open-fail-${seed}`); }]) {
+      const fb = createCachedOcrFetch({ fetchImpl, openCache: brokenOpen });
+      const ep = endpoints[0];
+      const res = await fb(ep.url);
+      const gotBytes = new Uint8Array(await res.arrayBuffer());
+      check(
+        res.status === 200 && gotBytes.length === ep.payload.length && gotBytes.every((b, idx) => b === ep.payload[idx]),
+        'ocr.cache-open-fallback',
+        'createCachedOcrFetch did not fall back cleanly when openCache failed/returned null',
+        { seed, url: ep.url }
+      );
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
