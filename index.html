@@ -79,7 +79,7 @@
 <aside id="drawer" aria-label="Settings, Glossary and Batch" hidden>
   <div class="drawer-head">
     <strong>Settings &amp; Tools</strong>
-    <button id="btnCloseDrawer" class="small" title="Close (Esc)">✕</button>
+    <button id="btnCloseDrawer" class="small close-btn" title="Close (Esc)" aria-label="Close settings">✕</button>
   </div>
   <div class="drawer-body">
     <section class="card">
@@ -89,7 +89,7 @@
           <span>Source</span>
           <select id="srcLang" aria-label="Source language"></select>
         </label>
-        <span class="lang-arrow">→</span>
+        <span class="lang-arrow" aria-hidden="true">→</span>
         <label class="field">
           <span>Target</span>
           <select id="dstLang" aria-label="Target language"></select>
@@ -100,8 +100,8 @@
     <section class="card">
       <h3>Translation Provider</h3>
       <select id="providerSel" aria-label="Translation provider">
-        <option value="local">Local Browser WebGPU (TranslateGemma 4B · Free)</option>
-        <option value="api">OpenAI-Compatible API (BYOK / Local Server)</option>
+        <option value="local">Local WebGPU (TranslateGemma 4B · Free)</option>
+        <option value="api">OpenAI-Compatible API (BYOK / Local)</option>
       </select>
       <div id="localNote" class="hint">
         Runs 100% locally in WebGPU (~3.0 GB one-time download, cached in browser; needs ≥ 6 GB free disk).
@@ -141,16 +141,19 @@
         <label class="btn small">Load .txt<input type="file" id="glossaryFile" accept=".txt,text/plain"></label>
         <button id="btnSuggestGlossary" type="button" class="small" disabled>Suggest terms</button>
         <button id="btnClearGlossary" type="button" class="small">Clear</button>
-        <span class="hint">Saved per document in IndexedDB.</span>
       </div>
+      <div class="hint">Saved per document in IndexedDB.</div>
       <div id="glossarySuggestions" class="glossary-suggestions" hidden></div>
     </section>
 
     <section class="card">
-      <h3>Reader, Batch &amp; Export</h3>
-      <label class="chk"><input type="checkbox" id="chkAuto"> Auto-translate on page turn</label>
-      <label class="chk"><input type="checkbox" id="chkForceOcr"> Force OCR (ignore embedded PDF text)</label>
-      <label class="chk"><input type="checkbox" id="chkPreserveTech" checked> Preserve math equations &amp; code blocks</label>
+      <h3>Reader &amp; Export</h3>
+      <div class="chk-list">
+        <label class="chk"><input type="checkbox" id="chkAuto"><span>Auto-translate on page turn</span></label>
+        <label class="chk"><input type="checkbox" id="chkForceOcr"><span>Force OCR (ignore embedded PDF text)</span></label>
+        <label class="chk"><input type="checkbox" id="chkPreserveTech" checked><span>Preserve math equations &amp; code blocks</span></label>
+      </div>
+      <div class="card-divider"></div>
       <label class="field">
         <span>Overlay font</span>
         <select id="fontPref" aria-label="Overlay font">
@@ -161,7 +164,7 @@
       </label>
       <label class="field">
         <span>Export layout</span>
-        <select id="exportMode">
+        <select id="exportMode" aria-label="Export layout">
           <option value="overlay">In-place PDF (lossless original scans)</option>
           <option value="spread">Side-by-side Spread PDF (lossless)</option>
         </select>
@@ -172,18 +175,22 @@
         <button id="btnClearExportFont" type="button" class="small" hidden>Clear font</button>
         <span id="exportFontName" class="hint"></span>
       </div>
+    </section>
+
+    <section class="card">
+      <h3>Batch Translate</h3>
       <div class="batch-box">
-        <div class="row">
-          <span class="muted">Batch pages</span>
+        <div class="row batch-range">
+          <span class="muted">Pages</span>
           <input id="batchFrom" type="number" min="1" value="1" aria-label="Batch start page">
-          <span class="muted">→</span>
+          <span class="muted" aria-hidden="true">→</span>
           <input id="batchTo" type="number" min="1" value="1" aria-label="Batch end page">
         </div>
         <div class="row">
           <button id="btnBatch" class="primary small" disabled>Run batch</button>
           <button id="btnCancel" class="small" disabled>Cancel batch</button>
+          <span id="batchInfo" class="hint batch-info"></span>
         </div>
-        <div id="batchInfo" class="hint"></div>
       </div>
     </section>
   </div>
@@ -193,7 +200,7 @@
   <aside id="outlinePane" hidden>
     <div class="outline-head">
       <strong>Outline</strong>
-      <button id="btnCloseOutline" class="small">✕</button>
+      <button id="btnCloseOutline" class="small close-btn" title="Close outline" aria-label="Close outline">✕</button>
     </div>
     <ul id="outlineList"></ul>
   </aside>
@@ -201,7 +208,14 @@
   <main id="viewer">
     <section id="empty">
       <div id="dropZone" class="drop-zone" role="button" tabindex="0">
-        <div class="drop-icon" aria-hidden="true">📄</div>
+        <div class="drop-icon" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <polyline points="14 2 14 8 20 8"/>
+            <line x1="8" y1="13" x2="16" y2="13"/>
+            <line x1="8" y1="17" x2="13" y2="17"/>
+          </svg>
+        </div>
         <h1>Read &amp; translate any PDF in your browser</h1>
         <p class="lead">Everything runs locally on your device. Your files are never uploaded to any server.</p>
         <div class="drop-cta">
@@ -212,23 +226,29 @@
 
       <div class="mode-cards">
         <button id="pickLocal" type="button" class="mode-card active">
-          <strong>Local Browser (WebGPU)</strong>
+          <span class="mode-head">
+            <strong>Local Browser (WebGPU)</strong>
+            <span class="mode-dot" aria-hidden="true"></span>
+          </span>
           <span>Free &amp; 100% private. Uses TranslateGemma 4B (~3.0 GB one-time cache).</span>
         </button>
         <button id="pickApi" type="button" class="mode-card">
-          <strong>API Key / Local Server (Fast)</strong>
+          <span class="mode-head">
+            <strong>API Key / Local Server (Fast)</strong>
+            <span class="mode-dot" aria-hidden="true"></span>
+          </span>
           <span>DeepSeek, OpenAI, OpenRouter, or Ollama. 0 GB disk, translates in seconds.</span>
         </button>
       </div>
 
       <p class="welcome-foot">
-        Works on born-digital PDFs &amp; raw image scans (auto PP-OCRv6) · Hold <kbd>Space</kbd> to peek at original · Press <kbd>?</kbd> for shortcuts
+        Born-digital PDFs &amp; raw scans (auto PP-OCRv6) · Hold <kbd>Space</kbd> to peek · Press <kbd>?</kbd> for shortcuts
       </p>
     </section>
 
     <div id="viewerMeta" hidden>
+      <button id="btnShowHidden" type="button" class="small hidden-restore-btn" hidden>Show hidden</button>
       <span id="status" class="status-pill" aria-live="polite">Loading app…</span>
-      <button id="btnShowHidden" type="button" class="small" hidden>Show hidden</button>
     </div>
 
     <div id="stageWrap" hidden>
@@ -248,17 +268,19 @@
 <div id="popover" hidden>
   <div class="pop-head">
     <span class="pop-label">Original</span>
-    <button id="btnClosePop" class="small">✕</button>
+    <button id="btnClosePop" class="small close-btn" title="Close (Esc)" aria-label="Close popover">✕</button>
   </div>
   <div id="popSrc" class="pop-text"></div>
-  <div class="pop-label">Translation</div>
-  <div id="popTr" class="pop-text pop-tr"></div>
-  <label class="pop-label" for="popEditTr">Edit translation</label>
-  <textarea id="popEditTr" class="pop-edit-ta" rows="3" aria-label="Edit translation"></textarea>
+  <div id="popTr" class="sr-only"></div>
+  <div class="pop-label-row">
+    <label class="pop-label" for="popEditTr">Translation</label>
+    <span class="pop-shortcut-hint">⌘/Ctrl+Enter to save</span>
+  </div>
+  <textarea id="popEditTr" class="pop-edit-ta" rows="4" aria-label="Edit translation"></textarea>
   <div class="pop-actions">
-    <button id="btnPopHide" type="button" class="small danger">Hide</button>
+    <button id="btnPopHide" type="button" class="small danger pop-hide-btn">Hide</button>
     <button id="btnCopyPop" type="button" class="small">Copy</button>
-    <button id="btnRetranslate" type="button" class="small">Re-translate block</button>
+    <button id="btnRetranslate" type="button" class="small">Re-translate</button>
     <button id="btnPopSaveEdit" type="button" class="small primary">Save edit</button>
   </div>
 </div>
@@ -266,7 +288,7 @@
 <div id="helpModal" hidden role="dialog" aria-label="Keyboard shortcuts">
   <div class="pop-head">
     <strong>Keyboard Shortcuts</strong>
-    <button id="btnCloseHelp" class="small">✕</button>
+    <button id="btnCloseHelp" class="small close-btn" title="Close (Esc)" aria-label="Close shortcuts">✕</button>
   </div>
   <dl class="shortcuts">
     <div><dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Previous / next page</dd></div>
@@ -275,6 +297,7 @@
     <div><dt><kbd>S</kbd></dt><dd>Toggle side-by-side view</dd></div>
     <div><dt><kbd>G</kbd> or <kbd>/</kbd></dt><dd>Jump to page number</dd></div>
     <div><dt><kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd></dt><dd>Zoom in / out / fit width</dd></div>
+    <div><dt><kbd>Click</kbd></dt><dd>Inspect, edit, or hide block</dd></div>
     <div><dt><kbd>Esc</kbd></dt><dd>Close drawer, popover, or dialog</dd></div>
   </dl>
 </div>

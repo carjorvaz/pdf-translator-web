@@ -196,6 +196,7 @@ function startActivity(text, pct = null) {
   $('activityText').textContent = text;
   $('activityBar').hidden = false;
   $('progressTrack').hidden = false;
+  document.body.classList.add('has-activity');
   const fill = $('progressFill');
   if (typeof pct === 'number') {
     fill.classList.remove('indeterminate');
@@ -211,12 +212,12 @@ function startActivity(text, pct = null) {
       $('activityTime').textContent = `${Math.round((Date.now() - activityStart) / 1000)}s`;
     }, 1000);
   }
-  setStatus(text);
 }
 
 function stopActivity() {
   $('activityBar').hidden = true;
   $('progressTrack').hidden = true;
+  document.body.classList.remove('has-activity');
   $('progressFill').classList.remove('indeterminate');
   $('progressFill').style.width = '0%';
   if (activityTimer) { clearInterval(activityTimer); activityTimer = null; }
@@ -237,6 +238,7 @@ function cancelPrefetch() {
 function hideNotice() {
   $('noticeBar').hidden = true;
   $('noticeActions').innerHTML = '';
+  document.body.classList.remove('has-notice');
 }
 
 function showNotice(text, { isError = false, actions = [] } = {}) {
@@ -254,6 +256,7 @@ function showNotice(text, { isError = false, actions = [] } = {}) {
     box.appendChild(btn);
   }
   bar.hidden = false;
+  document.body.classList.add('has-notice');
 }
 
 function openDrawer(focusId = null) {
@@ -403,7 +406,7 @@ async function translationKey(text) {
 function computeDisplayWidth() {
   const viewer = $('viewer');
   const availW = Math.max(320, (viewer.clientWidth || window.innerWidth) - 48);
-  const availH = Math.max(420, window.innerHeight - 130);
+  const availH = Math.max(420, window.innerHeight - 76);
   if (zoomMode === 'fit-page') {
     const byH = pageW * (availH / pageH);
     const maxW = sideBySide ? (availW - 20) / 2 : availW;
@@ -638,8 +641,11 @@ function showPopover(block, ev) {
   $('btnCopyPop').textContent = 'Copy';
   const pop = $('popover');
   pop.hidden = false;
-  const x = Math.min(window.innerWidth - 390, Math.max(12, (ev?.clientX || 0) + 10));
-  const y = Math.min(window.innerHeight - 360, Math.max(58, (ev?.clientY || 0) + 10));
+  const pw = pop.offsetWidth || 380;
+  const ph = pop.offsetHeight || 260;
+  const chromeTopH = Math.round($('chromeTop')?.getBoundingClientRect().height || 48);
+  const x = Math.min(window.innerWidth - pw - 12, Math.max(12, (ev?.clientX || 0) + 10));
+  const y = Math.min(window.innerHeight - ph - 12, Math.max(chromeTopH + 8, (ev?.clientY || 0) + 10));
   pop.style.left = `${x}px`;
   pop.style.top = `${y}px`;
 }
@@ -1213,14 +1219,20 @@ async function buildOutline() {
   list.innerHTML = '';
   const items = await doc.getOutline().catch(() => null);
   $('btnOutline').hidden = !items?.length;
-  if (!items?.length) { $('outlinePane').hidden = true; return; }
+  if (!items?.length) {
+    $('outlinePane').hidden = true;
+    $('btnOutline').classList.remove('active');
+    return;
+  }
 
   const addItems = (arr, depth = 0) => {
     for (const it of arr) {
       const li = document.createElement('li');
       const btn = document.createElement('button');
-      btn.textContent = it.title || '(section)';
-      btn.style.paddingLeft = `${6 + depth * 12}px`;
+      const title = it.title || '(section)';
+      btn.textContent = title;
+      btn.title = title;
+      btn.style.paddingLeft = `${8 + depth * 12}px`;
       btn.onclick = async () => {
         try {
           let dest = it.dest;
@@ -1878,8 +1890,25 @@ function bindEvents() {
   $('btnZoomIn').onclick = () => stepZoom(1);
   $('btnZoomOut').onclick = () => stepZoom(-1);
 
-  $('btnOutline').onclick = () => { $('outlinePane').hidden = !$('outlinePane').hidden; };
-  $('btnCloseOutline').onclick = () => { $('outlinePane').hidden = true; };
+  const chromeTopEl = $('chromeTop');
+  if (chromeTopEl && typeof ResizeObserver === 'function') {
+    const syncChromeH = () => {
+      const h = Math.round(chromeTopEl.getBoundingClientRect().height);
+      if (h > 0) document.documentElement.style.setProperty('--chrome-top-h', `${h}px`);
+    };
+    syncChromeH();
+    new ResizeObserver(syncChromeH).observe(chromeTopEl);
+  }
+
+  $('btnOutline').onclick = () => {
+    const nextHidden = !$('outlinePane').hidden;
+    $('outlinePane').hidden = nextHidden;
+    $('btnOutline').classList.toggle('active', !nextHidden);
+  };
+  $('btnCloseOutline').onclick = () => {
+    $('outlinePane').hidden = true;
+    $('btnOutline').classList.remove('active');
+  };
   $('btnSettings').onclick = () => ($('drawer').hidden ? openDrawer() : closeDrawer());
   $('btnCloseDrawer').onclick = closeDrawer;
   $('drawerBackdrop').onclick = closeDrawer;
@@ -1904,10 +1933,33 @@ function bindEvents() {
     showPage(reader.currentPage, { allowAuto: false });
   };
 
-  const setPeek = (on) => $('overlay').classList.toggle('peeking', on);
+  const setPeek = (on) => {
+    $('overlay').classList.toggle('peeking', on);
+    $('btnPeek')?.classList.toggle('active', on);
+  };
   $('btnPeek').addEventListener('pointerdown', () => setPeek(true));
   $('btnPeek').addEventListener('pointerup', () => setPeek(false));
   $('btnPeek').addEventListener('pointerleave', () => setPeek(false));
+
+  if ($('popEditTr')) {
+    $('popEditTr').addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        $('btnPopSaveEdit')?.click();
+      }
+    });
+  }
+
+  document.addEventListener('click', (e) => {
+    const target = e.target;
+    if (!target || typeof target.closest !== 'function') return;
+    if (!$('popover').hidden && !target.closest('#popover') && !target.closest('.blk')) {
+      hidePopover();
+    }
+    if (!$('helpModal').hidden && !target.closest('#helpModal') && !target.closest('#btnHelp')) {
+      $('helpModal').hidden = true;
+    }
+  });
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
