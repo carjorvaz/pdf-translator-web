@@ -7,11 +7,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inflateSync } from 'node:zlib';
 import {
   PDFDocument, StandardFonts, rgb, degrees,
   PDFName, PDFArray, PDFDict, PDFRawStream,
+  TextRenderingMode, pushGraphicsState, popGraphicsState, setTextRenderingMode,
 } from '../vendor/pdf-lib.esm.min.js';
 import { contrastRatio } from '../background.js';
 
@@ -332,6 +333,504 @@ async function makeBatchSixBlockPdf() {
   return doc.save();
 }
 
+// Offline minimal valid TrueType (.ttf) builder (BMP cmap fmt 4, loca fmt 1, optional composite glyph).
+function buildSyntheticTtf(codePoints, { hasComposite = true, psName = 'SyntheticE2ETTF' } = {}) {
+  const uniqueCps = [...new Set(codePoints.filter((cp) => cp > 0 && cp <= 0xFFFF))].sort((a, b) => a - b);
+  const numGlyphs = 1 + uniqueCps.length;
+  const unitsPerEm = 1000;
+  const ascent = 800;
+  const descent = -200;
+
+  const makeSimpleGlyph = (xMin, yMin, xMax, yMax) => {
+    const buf = new Uint8Array(36);
+    const dv = new DataView(buf.buffer);
+    dv.setInt16(0, 1, false);
+    dv.setInt16(2, xMin, false);
+    dv.setInt16(4, yMin, false);
+    dv.setInt16(6, xMax, false);
+    dv.setInt16(8, yMax, false);
+    dv.setUint16(10, 3, false);
+    dv.setUint16(12, 0, false);
+    buf[14] = 1; buf[15] = 1; buf[16] = 1; buf[17] = 1;
+    dv.setInt16(18, xMin, false);
+    dv.setInt16(20, xMax - xMin, false);
+    dv.setInt16(22, 0, false);
+    dv.setInt16(24, -(xMax - xMin), false);
+    dv.setInt16(26, yMin, false);
+    dv.setInt16(28, 0, false);
+    dv.setInt16(30, yMax - yMin, false);
+    dv.setInt16(32, 0, false);
+    return buf;
+  };
+
+  const makeCompositeGlyph = (componentGid) => {
+    const buf = new Uint8Array(20);
+    const dv = new DataView(buf.buffer);
+    dv.setInt16(0, -1, false);
+    dv.setInt16(2, 50, false);
+    dv.setInt16(4, 0, false);
+    dv.setInt16(6, 550, false);
+    dv.setInt16(8, 700, false);
+    dv.setUint16(10, 0x0003, false);
+    dv.setUint16(12, componentGid, false);
+    dv.setInt16(14, 0, false);
+    dv.setInt16(16, 0, false);
+    return buf;
+  };
+
+  const compositeCpIdx = hasComposite ? uniqueCps.indexOf(0x00C9) : -1;
+  const baseEIdx = uniqueCps.indexOf(0x0045);
+  const compTargetGid = baseEIdx >= 0 ? baseEIdx + 1 : 1;
+
+  const glyphs = [makeSimpleGlyph(50, 0, 550, 700)];
+  const widths = [600];
+  for (let i = 0; i < uniqueCps.length; i++) {
+    const cp = uniqueCps[i];
+    const isWide = cp >= 0x2E80;
+    const isSpace = cp === 0x20;
+    const adv = isSpace ? 300 : (isWide ? 1000 : 600);
+    widths.push(adv);
+    if (isSpace) {
+      glyphs.push(new Uint8Array(0));
+    } else if (hasComposite && ((compositeCpIdx >= 0 && i === compositeCpIdx) || (compositeCpIdx < 0 && i === uniqueCps.length - 1 && uniqueCps.length >= 2))) {
+      glyphs.push(makeCompositeGlyph(compTargetGid));
+    } else {
+      glyphs.push(makeSimpleGlyph(50, 0, adv - 50, 700));
+    }
+  }
+
+  let glyfTotal = 0;
+  for (const g of glyphs) glyfTotal += (g.length + 3) & ~3;
+  const glyf = new Uint8Array(Math.max(4, glyfTotal));
+  const loca = new Uint8Array((numGlyphs + 1) * 4);
+  const locaDv = new DataView(loca.buffer);
+  let off = 0;
+  for (let i = 0; i < numGlyphs; i++) {
+    locaDv.setUint32(i * 4, off, false);
+    glyf.set(glyphs[i], off);
+    off += (glyphs[i].length + 3) & ~3;
+  }
+  locaDv.setUint32(numGlyphs * 4, off, false);
+
+  const hmtx = new Uint8Array(numGlyphs * 4);
+  const hmtxDv = new DataView(hmtx.buffer);
+  for (let i = 0; i < numGlyphs; i++) {
+    hmtxDv.setUint16(i * 4, widths[i], false);
+    hmtxDv.setInt16(i * 4 + 2, 50, false);
+  }
+
+  const ranges = [];
+  for (let i = 0; i < uniqueCps.length; i++) {
+    const cp = uniqueCps[i];
+    const gid = i + 1;
+    const last = ranges.at(-1);
+    if (last && cp === last.end + 1 && (gid - cp) === (last.startGid - last.start)) {
+      last.end = cp;
+    } else {
+      ranges.push({ start: cp, end: cp, startGid: gid });
+    }
+  }
+  ranges.push({ start: 0xFFFF, end: 0xFFFF, startGid: 1 });
+  const segCount = ranges.length;
+  const segCountX2 = segCount * 2;
+  const searchRange = 2 * Math.pow(2, Math.floor(Math.log2(segCount)));
+  const entrySelector = Math.floor(Math.log2(segCount));
+  const rangeShift = segCountX2 - searchRange;
+  const fmt4Len = 16 + segCount * 8;
+  const cmap = new Uint8Array(12 + fmt4Len);
+  const cmapDv = new DataView(cmap.buffer);
+  cmapDv.setUint16(0, 0, false);
+  cmapDv.setUint16(2, 1, false);
+  cmapDv.setUint16(4, 3, false);
+  cmapDv.setUint16(6, 1, false);
+  cmapDv.setUint32(8, 12, false);
+  let pos = 12;
+  cmapDv.setUint16(pos, 4, false); pos += 2;
+  cmapDv.setUint16(pos, fmt4Len, false); pos += 2;
+  cmapDv.setUint16(pos, 0, false); pos += 2;
+  cmapDv.setUint16(pos, segCountX2, false); pos += 2;
+  cmapDv.setUint16(pos, searchRange, false); pos += 2;
+  cmapDv.setUint16(pos, entrySelector, false); pos += 2;
+  cmapDv.setUint16(pos, rangeShift, false); pos += 2;
+  for (const r of ranges) { cmapDv.setUint16(pos, r.end, false); pos += 2; }
+  cmapDv.setUint16(pos, 0, false); pos += 2;
+  for (const r of ranges) { cmapDv.setUint16(pos, r.start, false); pos += 2; }
+  for (const r of ranges) {
+    const delta = r.start === 0xFFFF ? 1 : ((r.startGid - r.start) & 0xFFFF);
+    cmapDv.setUint16(pos, delta, false); pos += 2;
+  }
+  for (let i = 0; i < segCount; i++) { cmapDv.setUint16(pos, 0, false); pos += 2; }
+
+  const head = new Uint8Array(54);
+  const headDv = new DataView(head.buffer);
+  headDv.setUint32(0, 0x00010000, false);
+  headDv.setUint32(4, 0x00010000, false);
+  headDv.setUint32(12, 0x5F0F3CF5, false);
+  headDv.setUint16(16, 0x000B, false);
+  headDv.setUint16(18, unitsPerEm, false);
+  headDv.setInt16(36, 0, false);
+  headDv.setInt16(38, descent, false);
+  headDv.setInt16(40, 1000, false);
+  headDv.setInt16(42, ascent, false);
+  headDv.setUint16(46, 8, false);
+  headDv.setInt16(48, 2, false);
+  headDv.setInt16(50, 1, false);
+
+  const hhea = new Uint8Array(36);
+  const hheaDv = new DataView(hhea.buffer);
+  hheaDv.setUint32(0, 0x00010000, false);
+  hheaDv.setInt16(4, ascent, false);
+  hheaDv.setInt16(6, descent, false);
+  hheaDv.setUint16(10, 1000, false);
+  hheaDv.setInt16(32, 0, false);
+  hheaDv.setUint16(34, numGlyphs, false);
+
+  const maxp = new Uint8Array(32);
+  const maxpDv = new DataView(maxp.buffer);
+  maxpDv.setUint32(0, 0x00010000, false);
+  maxpDv.setUint16(4, numGlyphs, false);
+  maxpDv.setUint16(6, 8, false);
+  maxpDv.setUint16(8, 2, false);
+  maxpDv.setUint16(10, 8, false);
+  maxpDv.setUint16(12, 2, false);
+  maxpDv.setUint16(14, 1, false);
+  maxpDv.setUint16(26, 2, false);
+  maxpDv.setUint16(28, 1, false);
+
+  const os2 = new Uint8Array(78);
+  const os2Dv = new DataView(os2.buffer);
+  os2Dv.setUint16(0, 0, false);
+  os2Dv.setInt16(2, 600, false);
+  os2Dv.setUint16(4, 400, false);
+  os2Dv.setUint16(6, 5, false);
+  os2Dv.setInt16(68, ascent, false);
+  os2Dv.setInt16(70, descent, false);
+  os2Dv.setUint16(74, ascent, false);
+  os2Dv.setUint16(76, -descent, false);
+
+  const post = new Uint8Array(32);
+  new DataView(post.buffer).setUint32(0, 0x00030000, false);
+
+  const ascii = Uint8Array.from(psName, (c) => c.charCodeAt(0));
+  const utf16 = new Uint8Array(psName.length * 2);
+  for (let i = 0; i < psName.length; i++) utf16[i * 2 + 1] = psName.charCodeAt(i);
+  const nameStorageOff = 6 + 2 * 12;
+  const nameTbl = new Uint8Array(nameStorageOff + ascii.length + utf16.length);
+  const nameDv = new DataView(nameTbl.buffer);
+  nameDv.setUint16(0, 0, false);
+  nameDv.setUint16(2, 2, false);
+  nameDv.setUint16(4, nameStorageOff, false);
+  nameDv.setUint16(6, 1, false); nameDv.setUint16(8, 0, false); nameDv.setUint16(10, 0, false);
+  nameDv.setUint16(12, 6, false); nameDv.setUint16(14, ascii.length, false); nameDv.setUint16(16, 0, false);
+  nameDv.setUint16(18, 3, false); nameDv.setUint16(20, 1, false); nameDv.setUint16(22, 0x0409, false);
+  nameDv.setUint16(24, 6, false); nameDv.setUint16(26, utf16.length, false); nameDv.setUint16(28, ascii.length, false);
+  nameTbl.set(ascii, nameStorageOff);
+  nameTbl.set(utf16, nameStorageOff + ascii.length);
+
+  const tables = [
+    ['OS/2', os2], ['cmap', cmap], ['glyf', glyf], ['head', head],
+    ['hhea', hhea], ['hmtx', hmtx], ['loca', loca], ['maxp', maxp],
+    ['name', nameTbl], ['post', post],
+  ].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+
+  const checksum = (arr) => {
+    let sum = 0;
+    for (let i = 0; i < arr.length; i += 4) {
+      const v = ((arr[i] || 0) << 24) | ((arr[i + 1] || 0) << 16) | ((arr[i + 2] || 0) << 8) | (arr[i + 3] || 0);
+      sum = (sum + (v >>> 0)) >>> 0;
+    }
+    return sum;
+  };
+
+  const numTables = tables.length;
+  let totalSize = 12 + numTables * 16;
+  const offsets = [];
+  for (const [, data] of tables) {
+    offsets.push(totalSize);
+    totalSize += (data.length + 3) & ~3;
+  }
+  const out = new Uint8Array(totalSize);
+  const dv = new DataView(out.buffer);
+  const sr = 16 * Math.pow(2, Math.floor(Math.log2(numTables)));
+  const es = Math.floor(Math.log2(numTables));
+  dv.setUint32(0, 0x00010000, false);
+  dv.setUint16(4, numTables, false);
+  dv.setUint16(6, sr, false);
+  dv.setUint16(8, es, false);
+  dv.setUint16(10, numTables * 16 - sr, false);
+
+  let headOffset = 0;
+  for (let i = 0; i < numTables; i++) {
+    const [tag, data] = tables[i];
+    if (tag === 'head') headOffset = offsets[i];
+    const rec = 12 + i * 16;
+    for (let c = 0; c < 4; c++) out[rec + c] = tag.charCodeAt(c);
+    dv.setUint32(rec + 4, checksum(data), false);
+    dv.setUint32(rec + 8, offsets[i], false);
+    dv.setUint32(rec + 12, data.length, false);
+    out.set(data, offsets[i]);
+  }
+  dv.setUint32(headOffset + 8, (0xB1B0AFBA - checksum(out)) >>> 0, false);
+  return { bytes: out, cpToGid: new Map(uniqueCps.map((cp, i) => [cp, i + 1])), widths };
+}
+
+function makeFixtureFontkit(ttfInfo) {
+  return {
+    create() {
+      const { cpToGid, widths } = ttfInfo;
+      return {
+        unitsPerEm: 1000,
+        postscriptName: 'SyntheticCjkFixture',
+        ascent: 800,
+        descent: -200,
+        capHeight: 700,
+        xHeight: 500,
+        bbox: { minX: 0, minY: -200, maxX: 1000, maxY: 800 },
+        italicAngle: 0,
+        cff: false,
+        'OS/2': { sFamilyClass: 0 },
+        post: { isFixedPitch: 0 },
+        head: { macStyle: { italic: false } },
+        characterSet: [...cpToGid.keys()],
+        hasGlyphForCodePoint: (cp) => cpToGid.has(cp),
+        glyphForCodePoint: (cp) => {
+          const id = cpToGid.get(cp) || 0;
+          return { id, advanceWidth: widths[id] || 600, codePoints: [cp] };
+        },
+        layout: (str) => ({
+          glyphs: [...str].map((ch) => {
+            const cp = ch.codePointAt(0);
+            const id = cpToGid.get(cp) || 0;
+            return { id, advanceWidth: widths[id] || 600, codePoints: [cp] };
+          }),
+        }),
+      };
+    },
+  };
+}
+
+// --- Phase 6B Synthetic Fixtures (zero copyrighted material) ---
+
+// 15a: Anonymized Real-Book Regressions (narrow justified col, generous leading, stacked headlines,
+// multi-choice a)/b)/c) row, textured dark-purple brushstroke banner, edge scanner-URL footer).
+async function makeRealBookRegressionPdf() {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const p = doc.addPage([595, 842]);
+  const ink = rgb(0.1, 0.1, 0.12);
+
+  // 1) Tightly stacked 24pt display headlines whose raw boxes overlap vertically by ~9.4pt (> 8pt)
+  p.drawText('GUIDE PRATIQUE', { x: 54, y: 780, size: 24, font: bold, color: ink });
+  p.drawText('ENTRAINEMENT', { x: 54, y: 763, size: 24, font: bold, color: ink });
+
+  // 2) Gray figure box beside a narrow 145pt justified prose column (11-17pt inter-word gaps)
+  p.drawRectangle({ x: 54, y: 638, width: 300, height: 82, color: rgb(0.86, 0.86, 0.88) });
+  const narrowLines = [
+    { y: 700, words: [[390, 'Gardez'], [440, 'le'], [466, 'dos'], [498, 'bien']] },
+    { y: 685, words: [[390, 'droit'], [431, 'contre'], [478, 'le'], [504, 'mur,']] },
+    { y: 670, words: [[390, 'cuisses'], [442, 'parallèles'], [501, 'au']] },
+    { y: 655, words: [[390, 'sol'], [419, 'durant'], [464, 'toute'], [502, 'la'], [518, 'série.']] },
+  ];
+  for (const row of narrowLines) {
+    for (const [wx, word] of row.words) {
+      p.drawText(word, { x: wx, y: row.y, size: 10, font, color: ink });
+    }
+  }
+
+  // 3) Generous-leading 8.5pt paragraph (16pt baseline pitch -> gap/refH ~ 0.79 > 0.68)
+  const looseLines = [
+    'Cette méthode progressive permet de renforcer chaque groupe musculaire',
+    'sans matériel coûteux tout en respectant les articulations et le souffle.',
+    'Une pratique régulière améliore durablement la posture, la souplesse',
+    'et la récupération nerveuse après chaque séance hebdomadaire complète.',
+  ];
+  looseLines.forEach((line, i) => {
+    p.drawText(line, { x: 54, y: 560 - i * 16, size: 8.5, font, color: ink });
+  });
+
+  // 4) Full-width question prompt immediately above 3-column inline a)/b)/c) choice row
+  p.drawText('Question 2 : penchez le buste en avant, jambes tendues, vos doigts touchent :', {
+    x: 54, y: 440, size: 10, font, color: ink,
+  });
+  p.drawText('a) le tibia ?', { x: 72, y: 424, size: 10, font, color: ink });
+  p.drawText('b) la cheville ?', { x: 235, y: 424, size: 10, font, color: ink });
+  p.drawText('c) le sol ?', { x: 405, y: 424, size: 10, font, color: ink });
+
+  // 5) Textured dark-purple brushstroke banner: ragged white/mauve edge across all 4 perimeter strips
+  // (defeating naive ring/side evalCluster just like scanned painted banners) with clean dark-purple interior & white text.
+  p.drawRectangle({ x: 70, y: 274, width: 404, height: 22, color: rgb(0.22, 0.125, 0.196) });
+  for (let x = 72; x < 470; x += 12) {
+    // Subtle dark-purple pigment grain inside the brushstroke (stays well within INLIER_DIST)
+    p.drawRectangle({ x, y: 276, width: 6, height: 18, color: rgb(0.26, 0.155, 0.235) });
+    // Ragged white-paper & mauve edge notches along top and bottom perimeter strips
+    p.drawRectangle({ x, y: 293, width: 6, height: 8, color: rgb(0.98, 0.97, 0.99) });
+    p.drawRectangle({ x: x + 6, y: 293, width: 6, height: 8, color: rgb(0.46, 0.28, 0.42) });
+    p.drawRectangle({ x: x + 2, y: 268, width: 6, height: 8, color: rgb(0.98, 0.97, 0.99) });
+    p.drawRectangle({ x: x + 8, y: 268, width: 4, height: 8, color: rgb(0.46, 0.28, 0.42) });
+  }
+  // Ragged white-paper & mauve brush tips along left and right side strips
+  for (let y = 272; y < 296; y += 6) {
+    p.drawRectangle({ x: 58, y, width: 14, height: 3, color: rgb(0.98, 0.97, 0.99) });
+    p.drawRectangle({ x: 58, y: y + 3, width: 14, height: 3, color: rgb(0.46, 0.28, 0.42) });
+    p.drawRectangle({ x: 472, y, width: 14, height: 3, color: rgb(0.98, 0.97, 0.99) });
+    p.drawRectangle({ x: 472, y: y + 3, width: 14, height: 3, color: rgb(0.46, 0.28, 0.42) });
+  }
+  p.drawText('Remarque essentielle : travaillez toujours dans le calme et sans douleur.', {
+    x: 74, y: 281, size: 11.5, font: bold, color: rgb(0.98, 0.98, 0.98),
+  });
+
+  // 6) Tiny bottom-edge scanner URL footer (bottom 2% margin, must be dropped)
+  p.drawText('www.scanpapyrus.com - Scan document to PDF', {
+    x: 175, y: 14, size: 7.5, font, color: rgb(0.35, 0.35, 0.35),
+  });
+
+  return doc.save();
+}
+
+// 15b: Full-page scan JPEG with baked-in 3 Tr invisible Courier OCR layer (>= 50 alpha chars)
+async function makeInvisibleOcrScanPdf(jpgBytes) {
+  const doc = await PDFDocument.create();
+  const courier = await doc.embedFont(StandardFonts.Courier);
+  const jpg = await doc.embedJpg(jpgBytes);
+  const p = doc.addPage([595, 842]);
+  p.drawImage(jpg, { x: 0, y: 0, width: 595, height: 842 });
+  p.pushOperators(pushGraphicsState(), setTextRenderingMode(TextRenderingMode.Invisible));
+  p.drawText('P0ur pr0teger le d0s gardez le ventre bien gaine', { x: 64, y: 500, size: 11, font: courier, color: rgb(0.1, 0.1, 0.1) });
+  p.drawText('et legerement rentre durant toutes les repetiti0ns.', { x: 64, y: 482, size: 11, font: courier, color: rgb(0.1, 0.1, 0.1) });
+  p.pushOperators(popGraphicsState());
+  return doc.save();
+}
+
+// 16: Synthetic 2-column arXiv technical paper (prose + inline math + display math + Courier code block)
+async function makeArxivTechnicalPdf() {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const mono = await doc.embedFont(StandardFonts.Courier);
+  const p = doc.addPage([612, 792]);
+  const ink = rgb(0.1, 0.1, 0.12);
+
+  p.drawText('Architecture de calcul parallèle et attention efficace', { x: 54, y: 742, size: 14, font: bold, color: ink });
+
+  // Left column prose above equation (incl. inline math sentence that MUST still translate)
+  p.drawText("Les réseaux d'attention transforment les séquences", { x: 54, y: 700, size: 10.5, font, color: ink });
+  p.drawText("d'entrée en représentations contextuelles denses.", { x: 54, y: 685, size: 10.5, font, color: ink });
+  p.drawText('Nous fixons x = 0.01 pour entraîner le modèle cent fois.', { x: 54, y: 670, size: 10.5, font, color: ink });
+
+  // Left column display math equation (y_pdf 598..628 -> MUST be preserved, 0 DOM overlay, 0 cover rect)
+  p.drawText('L(x_i) = softmax(Q K^T / sqrt(d_k))', { x: 54, y: 620, size: 10.5, font, color: ink });
+  p.drawText('P(y|x) = exp(w_i^T x) / Z(x)', { x: 54, y: 604, size: 10.5, font, color: ink });
+
+  // Left column prose below equation
+  p.drawText("Chaque couche normalise les gradients afin d'assurer", { x: 54, y: 545, size: 10.5, font, color: ink });
+  p.drawText('une convergence rapide sur de longs documents.', { x: 54, y: 530, size: 10.5, font, color: ink });
+
+  // Right column prose above code block
+  p.drawText("L'implémentation suivante calcule les scores normalisés", { x: 325, y: 700, size: 10.5, font, color: ink });
+  p.drawText('directement dans le navigateur sans serveur externe.', { x: 325, y: 685, size: 10.5, font, color: ink });
+
+  // Right column monospace code block (y_pdf 588..628 -> MUST be preserved, 0 DOM overlay, 0 cover rect)
+  p.drawText('def forward(x, mask):', { x: 325, y: 620, size: 9.5, font: mono, color: ink });
+  p.drawText('    scores = matmul(x, w_proj)', { x: 325, y: 606, size: 9.5, font: mono, color: ink });
+  p.drawText('    return softmax(scores)', { x: 325, y: 592, size: 9.5, font: mono, color: ink });
+
+  // Right column prose below code block
+  p.drawText('Cette fonction évite toute copie inutile de tenseurs', { x: 325, y: 545, size: 10.5, font, color: ink });
+  p.drawText('et conserve une empreinte mémoire strictement bornée.', { x: 325, y: 530, size: 10.5, font, color: ink });
+
+  return doc.save();
+}
+
+// 17a: Vertical Japanese CJK page (2 right-to-left vertical-rl paragraphs encoded via -90 deg runs)
+const VERTICAL_CJK_COLS = [
+  '日本語縦書第一列本文',
+  '日本語縦書第二列継続',
+  '左側段落の縦書見本文',
+];
+
+async function makeVerticalCjkPdf() {
+  const cps = [...VERTICAL_CJK_COLS.join('')].map((ch) => ch.codePointAt(0));
+  const ttfInfo = buildSyntheticTtf(cps, { hasComposite: false, psName: 'SyntheticVertCJK' });
+  const doc = await PDFDocument.create();
+  doc.registerFontkit(makeFixtureFontkit(ttfInfo));
+  const cjkFont = await doc.embedFont(ttfInfo.bytes);
+  const p = doc.addPage([612, 792]);
+  const ink = rgb(0.1, 0.1, 0.12);
+
+  // Rightmost vertical paragraph (2 adjacent columns x=486, x=460 -> gap 12pt <= 1.35*14)
+  p.drawText(VERTICAL_CJK_COLS[0], { x: 486, y: 700, size: 14, font: cjkFont, rotate: degrees(-90), color: ink });
+  p.drawText(VERTICAL_CJK_COLS[1], { x: 460, y: 700, size: 14, font: cjkFont, rotate: degrees(-90), color: ink });
+  // Separate left vertical paragraph (x=330, far left of rightmost paragraph)
+  p.drawText(VERTICAL_CJK_COLS[2], { x: 330, y: 700, size: 14, font: cjkFont, rotate: degrees(-90), color: ink });
+
+  return doc.save();
+}
+
+// 17b: Landscape two-up spread (1190x842) with outer left/right marginalia & 90-deg Latin watermark
+async function makeTwoUpSpreadPdf() {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const p = doc.addPage([1190, 842]);
+  const ink = rgb(0.1, 0.1, 0.12);
+
+  // 90-degree rotated Latin watermark (MUST be dropped)
+  p.drawText('DRAFT WATERMARK', { x: 20, y: 360, size: 14, font: bold, rotate: degrees(90), color: rgb(0.45, 0.45, 0.45) });
+
+  // Left half (x=45..545): outer left marginalia + wide main body column
+  p.drawText('Note marginale gauche', { x: 45, y: 690, size: 9, font, color: ink });
+  p.drawText('explique la page paire.', { x: 45, y: 677, size: 9, font, color: ink });
+
+  const leftBody = [
+    'Page gauche : le corps principal présente la structure complète',
+    'du chapitre ainsi que ses principes fondamentaux de mise en page',
+    'pour les ouvrages imprimés en double page ouverte.',
+    'La marge extérieure accueille les annotations brèves sans rompre',
+    'la continuité narrative du paragraphe principal.',
+  ];
+  leftBody.forEach((line, i) => {
+    p.drawText(line, { x: 195, y: 700 - i * 16, size: 11, font, color: ink });
+  });
+
+  // Right half (x=650..1145): wide main body column + outer right marginalia
+  const rightBody = [
+    'Page droite : la seconde moitié de la double page poursuit',
+    "l'exposé technique après la gouttière centrale de reliure",
+    'tout en préservant une hiérarchie visuelle parfaitement calme.',
+    'Les notes latérales extérieures restent distinctes du texte',
+    'principal et suivent naturellement la lecture de la page droite.',
+  ];
+  rightBody.forEach((line, i) => {
+    p.drawText(line, { x: 650, y: 700 - i * 16, size: 11, font, color: ink });
+  });
+
+  p.drawText('Note marginale droite', { x: 1035, y: 690, size: 9, font, color: ink });
+  p.drawText('résume la page impaire.', { x: 1035, y: 677, size: 9, font, color: ink });
+
+  return doc.save();
+}
+
+// 18: 4-block Latin source PDF for Selectable Vector Non-Latin Export (JP + RU + GR+composite + AR plate)
+const VECTOR_NONLATIN_EXPECTED = {
+  ja: '日本語の要約と基本原則',
+  ru: 'Введение в архитектуру',
+  el: 'Ελληνικά κείμενα É',
+  ar: 'مرحبا بالعالم في النظام',
+};
+
+async function makeVectorNonLatinSourcePdf() {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const p = doc.addPage([612, 792]);
+  const ink = rgb(0.1, 0.1, 0.12);
+  p.drawText('Bloc japonais : principes fondamentaux du moteur de mise en page.', { x: 72, y: 700, size: 12, font, color: ink });
+  p.drawText('Bloc cyrillique : architecture modulaire et traitement local rapide.', { x: 72, y: 610, size: 12, font, color: ink });
+  p.drawText('Bloc grec : vérification hors ligne et précision typographique.', { x: 72, y: 520, size: 12, font, color: ink });
+  p.drawText('Bloc arabe : gestion complète des écritures complexes à droite.', { x: 72, y: 430, size: 12, font, color: ink });
+  return doc.save();
+}
+
 const BATCH_MARKER_RE = /<<<(\d+)>>>\s*([\s\S]*?)(?=(?:\r?\n)*<<<\d+>>>|$)/g;
 
 function makeBatchAwareMock(translateSingle, { onBatch = null, onSingle = null } = {}) {
@@ -437,6 +936,58 @@ async function inspectPdfPageOps(pdfBytes, pageIndex = 0) {
   return { fillCount, textOps, doOps: doNames.length, doNames, imageXObjectCount, imageDoOps };
 }
 
+async function extractPdfFilledRects(pdfBytes, pageIndex = 0) {
+  const doc = await PDFDocument.load(pdfBytes);
+  const page = doc.getPage(pageIndex);
+  const contents = page.node.Contents();
+  if (!contents) return [];
+  const refs = contents instanceof PDFArray ? contents.asArray() : [contents];
+  const rects = [];
+  for (const ref of refs) {
+    const stream = doc.context.lookup(ref);
+    if (!(stream instanceof PDFRawStream)) continue;
+    const hasFilter = !!stream.dict.lookup(PDFName.of('Filter'));
+    const data = hasFilter ? inflateSync(stream.contents) : stream.contents;
+    const raw = Buffer.from(data).toString('latin1');
+    // Match pdf-lib drawRectangle: 1 0 0 1 x y cm ... 0 0 m 0 h l w h l w 0 l h f
+    const cmRectRe = /1\s+0\s+0\s+1\s+(-?[\d.]+)\s+(-?[\d.]+)\s+cm[\s\S]{0,160}?0\s+0\s+m\s+0\s+(-?[\d.]+)\s+l\s+(-?[\d.]+)\s+(-?[\d.]+)\s+l\s+(-?[\d.]+)\s+0\s+l\s+h\s+f\*?/g;
+    for (const m of raw.matchAll(cmRectRe)) {
+      const x = Number(m[1]), y = Number(m[2]), h = Number(m[3]), w = Number(m[4]);
+      if (Number.isFinite(x) && Number.isFinite(y) && w > 0 && h > 0) rects.push({ x, y, w, h });
+    }
+    const bareRe = /(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+re\s+f\*?/g;
+    for (const m of raw.matchAll(bareRe)) {
+      const x = Number(m[1]), y = Number(m[2]), w = Number(m[3]), h = Number(m[4]);
+      if (Number.isFinite(x) && Number.isFinite(y) && w > 0 && h > 0) rects.push({ x, y, w, h });
+    }
+  }
+  return rects;
+}
+
+let cachedPdfjsLib = null;
+async function extractPdfTextWithPdfJs(pdfBytes, pageNumber = 1) {
+  if (!cachedPdfjsLib) {
+    cachedPdfjsLib = await import(pathToFileURL(path.join(ROOT, 'vendor/pdf.js')).href);
+    cachedPdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(path.join(ROOT, 'vendor/pdf.worker.js')).href;
+  }
+  const task = cachedPdfjsLib.getDocument({
+    data: new Uint8Array(pdfBytes),
+    useSystemFonts: false,
+    disableFontFace: true,
+    verbosity: 0,
+  });
+  const doc = await task.promise;
+  try {
+    const page = await doc.getPage(pageNumber);
+    const tc = await page.getTextContent();
+    const items = (tc.items || []).map((it) => String(it.str || ''));
+    page.cleanup();
+    return { text: items.join(' '), rawJoined: items.join(''), itemCount: items.length };
+  } finally {
+    await task.destroy();
+  }
+}
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -445,7 +996,7 @@ const MIME = {
   '.pdf': 'application/pdf',
 };
 
-test('headless browser E2E invariants under production _headers CSP', { timeout: 240000 }, async (t) => {
+test('headless browser E2E invariants under production _headers CSP', { timeout: 360000 }, async (t) => {
   const browserBin = findBrowser();
   const csp = readProductionCsp();
   const letterBytes = await makeLetterDigitalPdf();
@@ -460,8 +1011,14 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     '/fixtures/archetypes.pdf': await makeArchetypesPdf(),
     '/fixtures/rtl-source.pdf': await makeRtlSourcePdf(),
     '/fixtures/batch6.pdf': await makeBatchSixBlockPdf(),
+    '/fixtures/realbook-reg.pdf': await makeRealBookRegressionPdf(),
+    '/fixtures/arxiv-tech.pdf': await makeArxivTechnicalPdf(),
+    '/fixtures/vertical-cjk.pdf': await makeVerticalCjkPdf(),
+    '/fixtures/two-up-spread.pdf': await makeTwoUpSpreadPdf(),
+    '/fixtures/vector-nonlatin.pdf': await makeVectorNonLatinSourcePdf(),
     '/fixtures/scan.pdf': null,
     '/fixtures/scan-with-stamp.pdf': null,
+    '/fixtures/scan-invisible-ocr.pdf': null,
   };
   const apiCalls = [];
   let failNextApi = false;
@@ -647,6 +1204,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     const scanJpegBuf = Buffer.from(scanJpegB64, 'base64');
     fixtures['/fixtures/scan.pdf'] = await makeScanPdfFromJpeg(scanJpegBuf);
     fixtures['/fixtures/scan-with-stamp.pdf'] = await makeScanWithStampPdf(scanJpegBuf);
+    fixtures['/fixtures/scan-invisible-ocr.pdf'] = await makeInvisibleOcrScanPdf(scanJpegBuf);
 
     const installExportSpy = `(() => {
       window.__lastExportB64 = null;
@@ -692,6 +1250,8 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
           text: el.textContent || '',
           dir: el.dir || '',
           direction: cs.direction || '',
+          writingMode: cs.writingMode || '',
+          dataWritingMode: el.dataset.writingMode || '',
           textAlign: cs.textAlign || '',
           visible: r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden',
           left: r.left,
@@ -1576,6 +2136,414 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         batchFailures.push(`Part B expected >= 6 per-block fallback requests after malformed batch response, observed ${partBFallbackSingleRequests}`);
       }
       assert.deepEqual(batchFailures, [], `batched API translation E2E failures:\n- ${batchFailures.join('\n- ')}`);
+    });
+
+    // --- 15. Anonymized Real-Book Regressions (Narrow Justified Col, Generous Leading, Multi-Choice, Dark Brushstroke, 3 Tr Scan) ---
+    await t.test('15. anonymized real-book regressions (0 overlap, narrow col, generous leading, brushstroke bg, scanner URL, 3 Tr -> OCR)', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      const translateRealBook = (seg) => {
+        const s = String(seg || '').trim();
+        if (s === 'GUIDE PRATIQUE') return 'PRACTICAL GUIDE';
+        if (s === 'ENTRAINEMENT') return 'TRAINING';
+        if (s.includes('Gardez') && s.includes('série')) {
+          return 'Keep your back straight against the wall, thighs parallel to the floor for the full set.';
+        }
+        if (s.includes('méthode progressive') && s.includes('récupération nerveuse')) {
+          return 'This progressive method strengthens every muscle group without costly equipment while protecting joints and breathing. Regular practice improves posture, flexibility, and nervous recovery after each full weekly session.';
+        }
+        if (s.includes('Question 2')) return 'Question 2: bend forward with straight legs; your fingertips reach:';
+        if (s.includes('le tibia')) return 'a) the shin?';
+        if (s.includes('la cheville')) return 'b) the ankle?';
+        if (s.includes('le sol')) return 'c) the floor?';
+        if (s.includes('Remarque essentielle')) return 'Key note: always train calmly and without pain.';
+        return `[EN] ${s}`;
+      };
+      mockTranslate = makeBatchAwareMock(translateRealBook);
+
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await clearIdb();
+
+      // Part A: Anonymized real-book layout + background regression sheet
+      await navigateAndWait(
+        `${base}/?pdf=/fixtures/realbook-reg.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+        `document.getElementById('docTitle')?.textContent === 'realbook-reg.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+      );
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
+      await evalJs(`window.dispatchEvent(new Event('resize'))`);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      const domA = await collectOverlayBlocks();
+      const failures = [];
+
+      // (1) Scanner URL footer must be dropped
+      const leakedFooter = domA.filter((b) => /scanpapyrus/i.test(b.src) || /scanpapyrus/i.test(b.text));
+      if (leakedFooter.length > 0) {
+        failures.push(`bottom-edge scanner URL footer leaked into overlay: ${JSON.stringify(leakedFooter.map((b) => b.src))}`);
+      }
+
+      // (2) Narrow 145pt justified column stays ONE coherent paragraph (not shredded word salad)
+      const narrowBlk = domA.find((b) => b.src.includes('Gardez') && b.src.includes('série'));
+      if (!narrowBlk) {
+        const fragments = domA.filter((b) => /Gardez|droit|cuisses|durant|série/.test(b.src)).map((b) => b.src);
+        failures.push(`narrow justified column shredded into ${fragments.length} fragment(s): ${JSON.stringify(fragments)}`);
+      }
+
+      // (3) Generous-leading 8.5pt paragraph stays ONE coherent block (not shattered into 4 single lines)
+      const looseBlk = domA.find((b) => b.src.includes('méthode progressive') && b.src.includes('récupération nerveuse'));
+      if (!looseBlk) {
+        const fragments = domA.filter((b) => /méthode progressive|articulations|souplesse|récupération nerveuse/.test(b.src)).map((b) => b.src);
+        failures.push(`generous-leading paragraph shattered into ${fragments.length} block(s): ${JSON.stringify(fragments)}`);
+      }
+
+      // (4) Multi-choice prompt & a)/b)/c) row remain distinct blocks (prompt must NOT swallow a))
+      const promptBlk = domA.find((b) => b.src.includes('Question 2'));
+      const choiceA = domA.find((b) => b.src.includes('le tibia'));
+      const choiceB = domA.find((b) => b.src.includes('la cheville'));
+      const choiceC = domA.find((b) => b.src.includes('le sol'));
+      if (!promptBlk || !choiceA || !choiceB || !choiceC) {
+        failures.push(`missing multi-choice elements: prompt=${Boolean(promptBlk)} a=${Boolean(choiceA)} b=${Boolean(choiceB)} c=${Boolean(choiceC)}`);
+      } else {
+        if (promptBlk.id === choiceA.id || promptBlk.src.includes('le tibia')) {
+          failures.push(`multi-choice prompt swallowed choice a) into one block: ${JSON.stringify(promptBlk.src)}`);
+        }
+        const distinctChoiceIds = new Set([promptBlk.id, choiceA.id, choiceB.id, choiceC.id]);
+        if (distinctChoiceIds.size < 4) {
+          failures.push(`multi-choice prompt + a)/b)/c) collapsed into ${distinctChoiceIds.size} block(s) instead of 4`);
+        }
+      }
+
+      // (5) Textured dark-purple brushstroke banner recovers dark background (NO bright-white punch-out!)
+      const brushBlk = domA.find((b) => b.src.includes('Remarque essentielle'));
+      if (!brushBlk) {
+        failures.push('missing dark-purple brushstroke banner block');
+      } else {
+        const bgParsed = parseCssRgb(brushBlk.backgroundColor);
+        const fgParsed = parseCssRgb(brushBlk.color);
+        let bgRgb = bgParsed && bgParsed.alpha >= 0.95 ? bgParsed.rgb : null;
+        if (!bgRgb && brushBlk.backgroundImage) {
+          const matches = [...brushBlk.backgroundImage.matchAll(/rgb\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\)/gi)];
+          if (matches.length) {
+            const last = matches.at(-1);
+            bgRgb = [Number(last[1]), Number(last[2]), Number(last[3])];
+          }
+        }
+        if (!bgRgb || !fgParsed) {
+          failures.push(`brushstroke banner missing opaque bg/fg: bg=${brushBlk.backgroundColor} bgImg=${brushBlk.backgroundImage} fg=${brushBlk.color}`);
+        } else {
+          const bgLum = 0.299 * bgRgb[0] + 0.587 * bgRgb[1] + 0.114 * bgRgb[2];
+          const fgLum = 0.299 * fgParsed.rgb[0] + 0.587 * fgParsed.rgb[1] + 0.114 * fgParsed.rgb[2];
+          const cr = contrastRatio(bgRgb, fgParsed.rgb);
+          if (bgLum >= 120) {
+            failures.push(`dark brushstroke banner punched bright fallback bg rgb(${bgRgb.join(',')}) (lum=${bgLum.toFixed(1)} >= 120)`);
+          }
+          if (fgLum <= 180) {
+            failures.push(`dark brushstroke banner must use light ink, got rgb(${fgParsed.rgb.join(',')}) (lum=${fgLum.toFixed(1)})`);
+          }
+          if (cr < 4.5) {
+            failures.push(`dark brushstroke banner contrast ${cr.toFixed(2)} < 4.5:1`);
+          }
+        }
+      }
+
+      // (6) Strict DOM visual invariants across all Part A blocks (incl. stacked 24pt display headlines)
+      const visA = checkDomVisualInvariants(domA);
+      if (visA.overlaps.length > 0) failures.push(`Part A pairwise overlaps: ${JSON.stringify(visA.overlaps)}`);
+      if (visA.overflows.length > 0) failures.push(`Part A text overflows: ${JSON.stringify(visA.overflows)}`);
+      const realLowCrA = visA.lowContrast.filter((c) => !(c.reason === 'non-opaque-color' && /linear-gradient/i.test(c.bgImg || '')));
+      if (realLowCrA.length > 0) failures.push(`Part A WCAG < 4.5:1 failures: ${JSON.stringify(realLowCrA)}`);
+
+      // Part B: Full-page scan with baked-in 3 Tr invisible Courier OCR layer -> must route to (OCR)
+      mockTranslate = makeBatchAwareMock((seg) => {
+        const s = String(seg || '').trim();
+        if (/position\s+basse/i.test(s)) return 'BOTTOM POSITION';
+        return `[EN] ${s}`;
+      });
+      await navigateAndWait(
+        `${base}/?pdf=/fixtures/scan-invisible-ocr.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+        `document.getElementById('docTitle')?.textContent === 'scan-invisible-ocr.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+      );
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(`(document.getElementById('status')?.textContent.includes('(PDF)') || document.getElementById('status')?.textContent.includes('(OCR)') || document.getElementById('noticeBar')?.hidden === false) && !document.getElementById('btnTranslate').disabled`, 90000);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      const statusB = await evalJs(`document.getElementById('status')?.textContent || ''`);
+      const domB = await collectOverlayBlocks();
+      if (!statusB.includes('(OCR)')) {
+        failures.push(`full-page scan with 3 Tr invisible Courier OCR layer must route to (OCR), got status="${statusB}", blocks=${JSON.stringify(domB.map((b) => b.src))}`);
+      } else {
+        if (!domB.some((b) => /prot[eé]ger/i.test(b.src))) {
+          failures.push(`Part B PP-OCRv6 did not extract crisp scanned French prose: ${JSON.stringify(domB.map((b) => b.src))}`);
+        }
+        if (domB.some((b) => /P0ur\s+pr0teger/i.test(b.src))) {
+          failures.push(`Part B leaked degraded 3 Tr invisible text into overlay: ${JSON.stringify(domB.map((b) => b.src))}`);
+        }
+        const visB = checkDomVisualInvariants(domB);
+        if (visB.overlaps.length > 0) failures.push(`Part B pairwise overlaps: ${JSON.stringify(visB.overlaps)}`);
+        if (visB.overflows.length > 0) failures.push(`Part B text overflows: ${JSON.stringify(visB.overflows)}`);
+        if (visB.lowContrast.length > 0) failures.push(`Part B WCAG < 4.5:1 failures: ${JSON.stringify(visB.lowContrast)}`);
+      }
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `real-book regression E2E failures:\n- ${failures.join('\n- ')}`);
+    });
+
+    // --- 16. arXiv Technical Paper Mode (Math & Code Preservation in DOM, API & Export) ---
+    await t.test('16. arXiv technical paper mode preserves math equations & code blocks (0 DOM overlay, 0 API tokens, 0 export covers)', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      mockTranslate = makeBatchAwareMock((seg) => `[EN] ${seg}`);
+
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await clearIdb();
+      await navigateAndWait(
+        `${base}/?pdf=/fixtures/arxiv-tech.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+        `document.getElementById('docTitle')?.textContent === 'arxiv-tech.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+      );
+      await evalJs(installExportSpy);
+
+      const failures = [];
+      const preserveChk = await evalJs(`(() => {
+        const el = document.getElementById('chkPreserveTech');
+        return el ? { exists: true, checked: !!el.checked, type: el.type } : { exists: false };
+      })()`);
+      if (!preserveChk.exists || !preserveChk.checked) {
+        failures.push(`#chkPreserveTech must exist and be checked by default, got ${JSON.stringify(preserveChk)}`);
+      }
+
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      const domBlocks = await collectOverlayBlocks();
+
+      // Prose blocks (including inline math sentence!) must translate cleanly
+      const mustTranslate = [
+        'Architecture de calcul',
+        'réseaux',
+        'x = 0.01',
+        'gradients',
+        'scores normalisés',
+        'empreinte mémoire',
+      ];
+      for (const needle of mustTranslate) {
+        if (!domBlocks.some((b) => b.src.includes(needle) && b.text.includes('[EN]'))) {
+          failures.push(`expected translated prose block containing "${needle}", observed: ${JSON.stringify(domBlocks.map((b) => b.src))}`);
+        }
+      }
+
+      // Math equation and monospace code block must have ZERO DOM overlays
+      const coveredMath = domBlocks.filter((b) => /L\(x_i\)|P\(y\|x\)|sqrt\(d_k\)/.test(b.src));
+      const coveredCode = domBlocks.filter((b) => /def forward|matmul\(x,\s*w_proj\)|return softmax/.test(b.src));
+      if (coveredMath.length > 0) {
+        failures.push(`display math equation was overlaid in DOM instead of preserved: ${JSON.stringify(coveredMath.map((b) => b.src))}`);
+      }
+      if (coveredCode.length > 0) {
+        failures.push(`monospace code block was overlaid in DOM instead of preserved: ${JSON.stringify(coveredCode.map((b) => b.src))}`);
+      }
+
+      // Zero API tokens spent on math or code blocks
+      const allPromptText = apiCalls.map((c) => (c.messages || []).map((m) => m.content || '').join('\n')).join('\n');
+      if (/L\(x_i\)|P\(y\|x\)/.test(allPromptText)) {
+        failures.push('display math equation text was sent to translation API (must spend 0 tokens)');
+      }
+      if (/def forward|matmul\(x,\s*w_proj\)/.test(allPromptText)) {
+        failures.push('monospace code block text was sent to translation API (must spend 0 tokens)');
+      }
+
+      const vis = checkDomVisualInvariants(domBlocks);
+      if (vis.overlaps.length > 0) failures.push(`pairwise DOM overlaps: ${JSON.stringify(vis.overlaps)}`);
+      if (vis.overflows.length > 0) failures.push(`DOM text overflows: ${JSON.stringify(vis.overflows)}`);
+      if (vis.lowContrast.length > 0) failures.push(`WCAG < 4.5:1 failures: ${JSON.stringify(vis.lowContrast)}`);
+
+      // Export PDF and verify 0 cover rects intersect math equation or code block regions
+      await evalJs(`document.getElementById('btnExport').click()`);
+      await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`);
+      const expBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
+      const expDoc = await PDFDocument.load(expBytes);
+      assert.equal(expDoc.getPageCount(), 1);
+      const coverRects = await extractPdfFilledRects(expBytes, 0);
+      const intersects = (a, b) =>
+        Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) > 1 &&
+        Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 1;
+      const mathRegion = { x: 54, y: 600, w: 220, h: 30 };
+      const codeRegion = { x: 325, y: 588, w: 220, h: 42 };
+      const mathHits = coverRects.filter((r) => intersects(r, mathRegion));
+      const codeHits = coverRects.filter((r) => intersects(r, codeRegion));
+      if (coverRects.length < 4) {
+        failures.push(`expected >= 4 exported prose cover rects, got ${coverRects.length}`);
+      }
+      if (mathHits.length > 0) {
+        failures.push(`exported PDF painted cover rect(s) over preserved math equation: ${JSON.stringify(mathHits)}`);
+      }
+      if (codeHits.length > 0) {
+        failures.push(`exported PDF painted cover rect(s) over preserved code block: ${JSON.stringify(codeHits)}`);
+      }
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `arXiv technical mode E2E failures:\n- ${failures.join('\n- ')}`);
+    });
+
+    // --- 17. Vertical CJK (vertical-rl), Outer Marginalia & Landscape Two-Up Spread ---
+    await t.test('17. vertical CJK (writing-mode: vertical-rl), outer marginalia & landscape two-up spread reading order', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      const failures = [];
+
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await clearIdb();
+
+      // Part A: Vertical Japanese CJK -> Chinese (vertical-rl DOM rendering + RTL column reading order)
+      mockTranslate = makeBatchAwareMock((seg) => {
+        const s = String(seg || '').trim();
+        if (s.includes('第一列')) return '日语竖排第一列正文第二列继续';
+        if (s.includes('左側段落')) return '左侧段落的竖排示例正文';
+        return s;
+      });
+      await navigateAndWait(
+        `${base}/?pdf=/fixtures/vertical-cjk.pdf&source=ja&target=zh&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+        `document.getElementById('docTitle')?.textContent === 'vertical-cjk.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+      );
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(`(document.getElementById('status')?.textContent.includes('(PDF)') || document.getElementById('status')?.textContent.includes('(OCR)') || document.getElementById('status')?.textContent.includes('No text')) && !document.getElementById('btnTranslate').disabled`, 90000);
+      await evalJs(`window.dispatchEvent(new Event('resize'))`);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      const statusVert = await evalJs(`document.getElementById('status')?.textContent || ''`);
+      const domVert = await collectOverlayBlocks();
+      if (!statusVert.includes('(PDF)')) {
+        failures.push(`vertical-cjk.pdf must extract digitally as (PDF), got status="${statusVert}"`);
+      }
+      const vertBlocks = domVert.filter((b) => b.cls.includes('vertical-rl') && b.writingMode === 'vertical-rl');
+      if (vertBlocks.length < 2) {
+        failures.push(`expected >= 2 visible .blk.vertical-rl blocks with computed writingMode === "vertical-rl", got ${vertBlocks.length} (all blocks: ${JSON.stringify(domVert.map((b) => ({ cls: b.cls, wm: b.writingMode, src: b.src })))})`);
+      } else {
+        const rightIdx = domVert.findIndex((b) => b.src.includes('第一列'));
+        const leftIdx = domVert.findIndex((b) => b.src.includes('左側段落'));
+        if (!(rightIdx >= 0 && leftIdx >= 0 && rightIdx < leftIdx)) {
+          failures.push(`vertical-rl reading order must place rightmost paragraph before leftmost paragraph (rightIdx=${rightIdx}, leftIdx=${leftIdx})`);
+        }
+        const visVert = checkDomVisualInvariants(domVert);
+        if (visVert.overlaps.length > 0) failures.push(`vertical CJK pairwise overlaps: ${JSON.stringify(visVert.overlaps)}`);
+        if (visVert.overflows.length > 0) failures.push(`vertical CJK overflows: ${JSON.stringify(visVert.overflows)}`);
+        if (visVert.lowContrast.length > 0) failures.push(`vertical CJK WCAG failures: ${JSON.stringify(visVert.lowContrast)}`);
+      }
+
+      // Part B: Landscape two-up spread with outer left/right marginalia & 90-deg Latin watermark
+      mockTranslate = makeBatchAwareMock((seg) => {
+        const s = String(seg || '').trim();
+        if (s.includes('Page gauche')) return 'Left page: the main body presents the full chapter layout and formatting principles for open two-page printed spreads while outer margins hold concise notes without breaking flow.';
+        if (s.includes('Note marginale gauche')) return 'Left margin note explains the verso page.';
+        if (s.includes('Page droite')) return 'Right page: the second half of the spread continues the technical exposition across the center binding gutter while keeping visual hierarchy calm and outer notes distinct.';
+        if (s.includes('Note marginale droite')) return 'Right margin note summarizes the recto page.';
+        return `[EN] ${s}`;
+      });
+      await navigateAndWait(
+        `${base}/?pdf=/fixtures/two-up-spread.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+        `document.getElementById('docTitle')?.textContent === 'two-up-spread.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+      );
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
+      await evalJs(`window.dispatchEvent(new Event('resize'))`);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      const domSpread = await collectOverlayBlocks();
+      if (domSpread.some((b) => /DRAFT WATERMARK/i.test(b.src))) {
+        failures.push('90-degree rotated Latin DRAFT WATERMARK must be dropped on two-up spread');
+      }
+      const iLeftBody = domSpread.findIndex((b) => b.src.includes('Page gauche'));
+      const iLeftMarg = domSpread.findIndex((b) => b.src.includes('Note marginale gauche'));
+      const iRightBody = domSpread.findIndex((b) => b.src.includes('Page droite'));
+      const iRightMarg = domSpread.findIndex((b) => b.src.includes('Note marginale droite'));
+      if (!(iLeftBody >= 0 && iLeftMarg >= 0 && iRightBody >= 0 && iRightMarg >= 0)) {
+        failures.push(`missing two-up spread blocks: LBody=${iLeftBody} LMarg=${iLeftMarg} RBody=${iRightBody} RMarg=${iRightMarg}`);
+      } else if (!(iLeftBody < iLeftMarg && iLeftMarg < iRightBody && iRightBody < iRightMarg)) {
+        failures.push(`expected spread order LBody < LMarg < RBody < RMarg, got LBody=${iLeftBody} LMarg=${iLeftMarg} RBody=${iRightBody} RMarg=${iRightMarg}`);
+      }
+      const visSpread = checkDomVisualInvariants(domSpread);
+      if (visSpread.overlaps.length > 0) failures.push(`two-up spread pairwise overlaps: ${JSON.stringify(visSpread.overlaps)}`);
+      if (visSpread.overflows.length > 0) failures.push(`two-up spread overflows: ${JSON.stringify(visSpread.overflows)}`);
+      if (visSpread.lowContrast.length > 0) failures.push(`two-up spread WCAG failures: ${JSON.stringify(visSpread.lowContrast)}`);
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `vertical CJK / spread E2E failures:\n- ${failures.join('\n- ')}`);
+    });
+
+    // --- 18. Client-Side Selectable Vector Non-Latin PDF Export (Subsetted TrueType + Arabic PNG Plate Fallback) ---
+    await t.test('18. client-side selectable vector non-Latin PDF export via #exportFontFile (.ttf subset + pdf.js Unicode recovery + Arabic PNG plate)', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      mockTranslate = makeBatchAwareMock((seg) => {
+        const s = String(seg || '').trim();
+        if (s.includes('Bloc japonais')) return VECTOR_NONLATIN_EXPECTED.ja;
+        if (s.includes('Bloc cyrillique')) return VECTOR_NONLATIN_EXPECTED.ru;
+        if (s.includes('Bloc grec')) return VECTOR_NONLATIN_EXPECTED.el;
+        if (s.includes('Bloc arabe')) return VECTOR_NONLATIN_EXPECTED.ar;
+        return VECTOR_NONLATIN_EXPECTED.ja;
+      });
+
+      // Build offline synthetic TrueType covering ASCII + JP + RU + EL + composite 'É' (NOT Arabic!)
+      const fontCps = [];
+      for (let cp = 0x20; cp <= 0x7E; cp++) fontCps.push(cp);
+      fontCps.push(0x00C9); // composite glyph 'É' referencing 'E'
+      for (const s of [VECTOR_NONLATIN_EXPECTED.ja, VECTOR_NONLATIN_EXPECTED.ru, VECTOR_NONLATIN_EXPECTED.el]) {
+        for (const ch of s) fontCps.push(ch.codePointAt(0));
+      }
+      const synthTtf = buildSyntheticTtf(fontCps, { hasComposite: true, psName: 'SyntheticUnicodeVec' });
+      const ttfPath = path.join(userDataDir, 'synthetic-unicode.ttf');
+      fs.writeFileSync(ttfPath, synthTtf.bytes);
+
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await clearIdb();
+      await navigateAndWait(
+        `${base}/?pdf=/fixtures/vector-nonlatin.pdf&source=fr&target=ja&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+        `document.getElementById('docTitle')?.textContent === 'vector-nonlatin.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+      );
+      await evalJs(installExportSpy);
+
+      // Open Settings drawer and upload local synthetic .ttf via #exportFontFile
+      await evalJs(`document.getElementById('btnSettings').click()`);
+      await waitFor(`document.getElementById('drawer')?.hidden === false`);
+      const docNode = await cdp('DOM.getDocument');
+      const fontInput = await cdp('DOM.querySelector', { nodeId: docNode.root.nodeId, selector: '#exportFontFile' });
+      assert.ok(fontInput.nodeId > 0, '#exportFontFile file input must exist in Settings Export card for selectable vector non-Latin export');
+      await cdp('DOM.setFileInputFiles', { nodeId: fontInput.nodeId, files: [ttfPath] });
+      await waitFor(`(document.getElementById('exportScriptNote')?.textContent || '').toLowerCase().includes('using selectable vector font')`, 10000);
+      await evalJs(`document.getElementById('btnCloseDrawer').click()`);
+
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled && !document.getElementById('btnExport').disabled`);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      const domBlocks = await collectOverlayBlocks();
+      const vis = checkDomVisualInvariants(domBlocks);
+      assert.deepEqual(vis.overlaps, [], `[vector-export] DOM overlaps: ${JSON.stringify(vis.overlaps)}`);
+      assert.deepEqual(vis.overflows, [], `[vector-export] DOM overflows: ${JSON.stringify(vis.overflows)}`);
+      assert.deepEqual(vis.lowContrast, [], `[vector-export] WCAG failures: ${JSON.stringify(vis.lowContrast)}`);
+
+      // Export PDF and verify selectable Unicode recovery + Arabic PNG plate fallback
+      await evalJs(`document.getElementById('btnExport').click()`);
+      await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`);
+      const expBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
+      const expDoc = await PDFDocument.load(expBytes);
+      assert.equal(expDoc.getPageCount(), 1);
+      assert.deepEqual(expDoc.getPage(0).getSize(), { width: 612, height: 792 });
+
+      const ops = await inspectPdfPageOps(expBytes, 0);
+      assert.ok(ops.imageXObjectCount >= 1 && ops.imageXObjectCount < 4, `expected Arabic block as PNG plate (1 <= imageXObjectCount < 4) while JP/RU/EL export as vector text, got ${JSON.stringify(ops)}`);
+      assert.ok(ops.textOps >= 3, `expected >= 3 vector text draw ops for JP/RU/EL blocks, got ${JSON.stringify(ops)}`);
+
+      const extracted = await extractPdfTextWithPdfJs(expBytes, 1);
+      const compact = extracted.rawJoined.replace(/\s+/g, '');
+      assert.ok(compact.includes(VECTOR_NONLATIN_EXPECTED.ja.replace(/\s+/g, '')), `pdf.js getTextContent() must recover selectable Japanese "${VECTOR_NONLATIN_EXPECTED.ja}", got "${extracted.text}"`);
+      assert.ok(compact.includes(VECTOR_NONLATIN_EXPECTED.ru.replace(/\s+/g, '')), `pdf.js getTextContent() must recover selectable Russian "${VECTOR_NONLATIN_EXPECTED.ru}", got "${extracted.text}"`);
+      assert.ok(compact.includes(VECTOR_NONLATIN_EXPECTED.el.replace(/\s+/g, '')), `pdf.js getTextContent() must recover selectable Greek + composite 'É' "${VECTOR_NONLATIN_EXPECTED.el}", got "${extracted.text}"`);
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
   } finally {
     if (ws) ws.close();

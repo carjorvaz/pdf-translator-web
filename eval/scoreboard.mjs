@@ -10,18 +10,20 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
+import { inflateSync } from 'node:zlib';
 
-import { PDFDocument, StandardFonts, rgb, degrees } from '../vendor/pdf-lib.esm.min.js';
+import { PDFDocument, StandardFonts, rgb, degrees, PDFName, PDFDict, PDFRawStream } from '../vendor/pdf-lib.esm.min.js';
 import * as layoutMod from '../layout.js';
 const {
   extractDigitalBlocks, groupOcrItems, measureTypography, harmonizeTiers,
   harmonizeBlockWeights, computeSafeSlack, coordinateTierSizes, dehyphenate, isNoiseText,
 } = layoutMod;
-import {
+import * as backgroundMod from '../background.js';
+const {
   sampleBlockColors, sampleInkAndWeight, contrastRatio,
-} from '../background.js';
+} = backgroundMod;
 import * as promptMod from '../prompt.js';
 const {
   LOCAL_MODEL, isNonLatinLang, langInfo, parseGlossary, lookupGlossaryExact,
@@ -34,6 +36,7 @@ const {
 } = translatorMod;
 import * as exportMod from '../export.js';
 const { exportPdf, winAnsi } = exportMod;
+const truetypeMod = await import('../truetype.js').catch(() => null);
 
 import {
   VirtualClock, topLeftViewport, rotated90Viewport,
@@ -43,6 +46,8 @@ import {
   MINIMAL_1X1_JPEG, makeSolidPng, buildVariedGeometryPdf, buildDenseMultiPagePdf, extractPdfPageOps,
   DEFAULT_PDF_OPS, buildOpList, makeFullPageImageOpLists,
   makeTable3x4Fixture, makeDenseFootnoteFixture, makeDropCapFixture, makeSkewedOcrScanFixture,
+  buildSyntheticTtf, makeInvisibleOcrOpLists, makeRealBookLayoutFixtures,
+  makeArxivTechnicalFixtures, makeVerticalCjkAndSpreadFixtures, makeRealBookColorFixtures,
 } from './corpus.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -110,8 +115,8 @@ function boxOverlapArea(a, b) {
 async function evalLayout() {
   const cases = [];
 
-  // 1.1 Symmetric 2-column with uneven column heights, top/bottom spans, rotated artifacts (15 pts)
-  cases.push(await runCase('layout.digital-multicolumn-symmetric', 'Symmetric 2-column digital layout + rotated filters', 15, (() => {
+  // 1.1 Symmetric 2-column with uneven column heights, top/bottom spans, rotated artifacts (10 pts)
+  cases.push(await runCase('layout.digital-multicolumn-symmetric', 'Symmetric 2-column digital layout + rotated filters', 10, (() => {
     const vp = topLeftViewport(612, 792);
     const tc = {
       items: [
@@ -144,16 +149,16 @@ async function evalLayout() {
     const res = extractDigitalBlocks(tc, vp);
     const texts = res.blocks.map((b) => b.text);
     return [
-      ['detects digital text layer', 3, () => res.isDigital === true],
-      ['drops 90-deg sidebar and 45-deg diagonal watermark', 3, () => {
+      ['detects digital text layer', 2, () => res.isDigital === true],
+      ['drops 90-deg sidebar and 45-deg diagonal watermark', 2, () => {
         const leaked = texts.filter((t) => /SIDEBAR|CONFIDENTIAL/i.test(t));
         return { pass: leaked.length === 0, detail: leaked.length ? `leaked: ${leaked.join('; ')}` : '' };
       }],
-      ['never merges left and right column lines into one block', 3, () => {
+      ['never merges left and right column lines into one block', 2, () => {
         const merged = res.blocks.filter((b) => /Left column/.test(b.text) && /Right/.test(b.text));
         return { pass: merged.length === 0, detail: merged.length ? `merged columns in ${merged.length} block(s)` : '' };
       }],
-      ['preserves top -> left col -> right col -> bottom footnote reading order', 3, () => {
+      ['preserves top -> left col -> right col -> bottom footnote reading order', 2, () => {
         const iTop = texts.findIndex((t) => /Experimental Analysis/.test(t));
         const iL1 = texts.findIndex((t) => /Left column paragraph one/.test(t));
         const iL2 = texts.findIndex((t) => /Left column paragraph two/.test(t));
@@ -163,7 +168,7 @@ async function evalLayout() {
         const ok = iTop >= 0 && iTop < iL1 && iL1 < iL2 && iL2 < iR1 && iR1 < iR2 && iR2 < iBot;
         return { pass: ok, detail: ok ? '' : `indices top=${iTop} L1=${iL1} L2=${iL2} R1=${iR1} R2=${iR2} bot=${iBot}` };
       }],
-      ['honors real it.width and stays inside page bounds', 3, () => {
+      ['honors real it.width and stays inside page bounds', 2, () => {
         const ok = res.blocks.length >= 5 && res.blocks.every((b) =>
           b.box.x >= 0 && b.box.y >= 0 && b.box.x + b.box.w <= 612.5 && b.box.y + b.box.h <= 792.5 && b.box.w >= 120
         );
@@ -172,9 +177,9 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.2 Asymmetric columns, mid-page spanning heading, and narrow-gutter 2-col (16 pts)
-  cases.push(await runCase('layout.digital-asymmetric-and-midspan', 'Asymmetric columns, mid-page section break & narrow gutter', 16, [
-    ['asymmetric 65/35 layout keeps wide main column before narrow sidebar', 6, () => {
+  // 1.2 Asymmetric columns, mid-page spanning heading, and narrow-gutter 2-col (12 pts)
+  cases.push(await runCase('layout.digital-asymmetric-and-midspan', 'Asymmetric columns, mid-page section break & narrow gutter', 12, [
+    ['asymmetric 65/35 layout keeps wide main column before narrow sidebar', 4, () => {
       const vp = topLeftViewport(612, 792);
       // Wide main column x=48..388 (crosses pageW/2=306!), narrow right sidebar x=424..564
       const tc = {
@@ -201,7 +206,7 @@ async function evalLayout() {
       const ok = noMerge && iM1 >= 0 && iM1 < iM2 && iM2 < iS1 && iS1 < iS2;
       return { pass: ok, detail: ok ? '' : `order M1=${iM1} M2=${iM2} S1=${iS1} S2=${iS2} noMerge=${noMerge}` };
     }],
-    ['mid-page spanning heading stays between upper and lower 2-column sections', 6, () => {
+    ['mid-page spanning heading stays between upper and lower 2-column sections', 4, () => {
       const vp = topLeftViewport(612, 792);
       const tc = {
         items: [
@@ -250,9 +255,9 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.3 Scan detection, upside-down 180-deg stamp filtering, and rotated-page upright extraction (16 pts)
-  cases.push(await runCase('layout.digital-rotated-and-scan-detection', 'Scan detection, 180-deg artifact filtering & rotated viewport', 16, [
-    ['URL footer + page number + symbol junk triggers scan OCR fallback (isDigital=false)', 6, () => {
+  // 1.3 Scan detection, upside-down 180-deg stamp filtering, and rotated-page upright extraction (12 pts)
+  cases.push(await runCase('layout.digital-rotated-and-scan-detection', 'Scan detection, 180-deg artifact filtering & rotated viewport', 12, [
+    ['URL footer + page number + symbol junk triggers scan OCR fallback (isDigital=false)', 4, () => {
       const vp = topLeftViewport(595, 842);
       const res = extractDigitalBlocks({
         items: [
@@ -264,7 +269,7 @@ async function evalLayout() {
       }, vp);
       return { pass: res.isDigital === false && res.blocks.length === 0, detail: `isDigital=${res.isDigital} blocks=${res.blocks.length}` };
     }],
-    ['filters 180-deg upside-down stamp alongside 90-deg and 45-deg artifacts', 6, () => {
+    ['filters 180-deg upside-down stamp alongside 90-deg and 45-deg artifacts', 4, () => {
       const vp = topLeftViewport(612, 792);
       const res = extractDigitalBlocks({
         items: [
@@ -292,38 +297,38 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.4 Dehyphenation across accents, elisions/punctuation, compounds, Unicode hyphens, proper nouns (18 pts)
-  cases.push(await runCase('layout.dehyphenation-tricky', 'Dehyphenation across accents, punctuation, Unicode hyphens & proper nouns', 18, [
-    ['standard accented French line breaks', 3, () => {
+  // 1.4 Dehyphenation across accents, elisions/punctuation, compounds, Unicode hyphens, proper nouns (12 pts)
+  cases.push(await runCase('layout.dehyphenation-tricky', 'Dehyphenation across accents, punctuation, Unicode hyphens & proper nouns', 12, [
+    ['standard accented French line breaks', 2, () => {
       const got = dehyphenate(['développe-', 'ment durable', 'prépara-', 'tion physique']);
       const exp = 'développement durable préparation physique';
       return { pass: got === exp, detail: got === exp ? '' : `got "${got}"` };
     }],
-    ['French elisions and leading quotes/parentheses before hyphenated word', 3, () => {
+    ['French elisions and leading quotes/parentheses before hyphenated word', 2, () => {
       const a = dehyphenate(['l’entraîne-', 'ment quotidien']);
       const b = dehyphenate(['(informa-', 'tion) complète']);
       const c = dehyphenate(['«expli-', 'cation»']);
       const ok = a === 'l’entraînement quotidien' && b === '(information) complète' && c === '«explication»';
       return { pass: ok, detail: ok ? '' : `got [${a} | ${b} | ${c}]` };
     }],
-    ['hyphenated compound word broken on trailing segment (auto-évalua- + tion)', 3, () => {
+    ['hyphenated compound word broken on trailing segment (auto-évalua- + tion)', 2, () => {
       const got = dehyphenate(['auto-évalua-', 'tion finale']);
       const exp = 'auto-évaluation finale';
       return { pass: got === exp, detail: got === exp ? '' : `got "${got}"` };
     }],
-    ['soft hyphen (U+00AD) and Unicode hyphen (U+2010)', 3, () => {
+    ['soft hyphen (U+00AD) and Unicode hyphen (U+2010)', 2, () => {
       const a = dehyphenate(['compren\u00AD', 'dre vite']);
       const b = dehyphenate(['extra\u2010', 'ordinaire']);
       const ok = a === 'comprendre vite' && b === 'extraordinaire';
       return { pass: ok, detail: ok ? '' : `got [${a} | ${b}]` };
     }],
-    ['proper noun / capitalized continuation preserves hyphen', 3, () => {
+    ['proper noun / capitalized continuation preserves hyphen', 2, () => {
       const a = dehyphenate(['Saint-', 'Germain']);
       const b = dehyphenate(['New-', 'York']);
       const ok = a.includes('-') && !a.includes('SaintGermain') && b.includes('-') && !b.includes('NewYork');
       return { pass: ok, detail: ok ? '' : `got [${a} | ${b}]` };
     }],
-    ['numeric ranges, spaced dashes, and single-letter prefixes keep hyphens', 3, () => {
+    ['numeric ranges, spaced dashes, and single-letter prefixes keep hyphens', 2, () => {
       const a = dehyphenate(['50 -', '60 kg']);
       const b = dehyphenate(['2020-', '2025']);
       const c = dehyphenate(['A-', 'frame']);
@@ -332,9 +337,9 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.5 Noise filtering precision & recall (14 pts)
-  cases.push(await runCase('layout.noise-filtering', 'Pre-LLM noise & URL/page-number discrimination', 14, [
-    ['flags low OCR confidence, ASCII soup, pure digits, page fractions, URLs, and single letters', 7, () => {
+  // 1.5 Noise filtering precision & recall (10 pts)
+  cases.push(await runCase('layout.noise-filtering', 'Pre-LLM noise & URL/page-number discrimination', 10, [
+    ['flags low OCR confidence, ASCII soup, pure digits, page fractions, URLs, and single letters', 5, () => {
       const mustReject = [
         ['Bonjour le monde', 0.55],
         ['=[8 |(', 0.99],
@@ -348,7 +353,7 @@ async function evalLayout() {
       const bad = mustReject.filter(([t, s]) => isNoiseText(t, s) !== true);
       return { pass: bad.length === 0, detail: bad.length ? `missed noise: ${bad.map(([t]) => t).join(', ')}` : '' };
     }],
-    ['preserves real prose, figure refs, unit labels, Roman chapters, and CJK headings', 7, () => {
+    ['preserves real prose, figure refs, unit labels, Roman chapters, and CJK headings', 5, () => {
       const mustKeep = [
         ['Bonjour le monde', 0.95],
         ['Figure 3', 0.96],
@@ -361,8 +366,8 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.6 OCR prose vs dark-bar labels, vertical poly drop, TOC prose preservation (15 pts)
-  cases.push(await runCase('layout.ocr-prose-vs-labels', 'OCR prose clustering, dark-bar isolation & TOC handling', 15, (() => {
+  // 1.6 OCR prose vs dark-bar labels, vertical poly drop, TOC prose preservation (10 pts)
+  cases.push(await runCase('layout.ocr-prose-vs-labels', 'OCR prose clustering, dark-bar isolation & TOC handling', 10, (() => {
     const raw = [
       // Vertical poly running head -> drop
       { text: 'CHAPITRE 4', score: 0.98, poly: [[15, 420], [15, 160], [36, 160], [36, 420]], x0: 15, y0: 160, x1: 36, y1: 420 },
@@ -395,32 +400,32 @@ async function evalLayout() {
     const p2 = prose.find((b) => /Deuxième paragraphe/.test(b.text));
     const toc = prose.find((b) => /B\.A\. BA/.test(b.text));
     return [
-      ['drops vertical poly, tall bbox, low-score ghost, and symbol noise', 3, () => {
+      ['drops vertical poly, tall bbox, low-score ghost, and symbol noise', 2, () => {
         const leaked = blocks.some((b) => /CHAPITRE 4|MARGIN|ghost|--\|==--/.test(b.text));
         return { pass: !leaked, detail: leaked ? 'vertical/noise item leaked' : '' };
       }],
-      ['isolates both dark-bar labels and ALL-CAPS EXERCICES as standalone labels', 3, () => {
+      ['isolates both dark-bar labels and ALL-CAPS EXERCICES as standalone labels', 2, () => {
         const ok = labels.length === 3 &&
           labels.some((b) => b.text === 'POSITION BASSE') &&
           labels.some((b) => b.text === 'POSITION HAUTE') &&
           labels.some((b) => b.text === 'EXERCICES');
         return { pass: ok, detail: ok ? '' : `labels=${labels.map((l) => l.text).join(', ')}` };
       }],
-      ['keeps dotted TOC row as prose rather than standalone label', 3, () => Boolean(toc && toc.kind === 'prose')],
-      ['splits indented paragraphs cleanly and keeps short lowercase closing line attached', 3, () => {
+      ['keeps dotted TOC row as prose rather than standalone label', 2, () => Boolean(toc && toc.kind === 'prose')],
+      ['splits indented paragraphs cleanly and keeps short lowercase closing line attached', 2, () => {
         const ok = Boolean(p1 && p2 && p1.lines.length === 4 && /finit plus vite\.$/.test(p1.text) && p2.lines.length === 2);
         return { pass: ok, detail: ok ? '' : `p1Lines=${p1?.lines?.length} p2Lines=${p2?.lines?.length}` };
       }],
-      ['infers justify alignment and positive first-line indent on paragraph 1', 3, () => {
+      ['infers justify alignment and positive first-line indent on paragraph 1', 2, () => {
         const ok = Boolean(p1 && p1.align === 'justify' && p1.indent > 15);
         return { pass: ok, detail: ok ? '' : `align=${p1?.align} indent=${p1?.indent}` };
       }],
     ];
   })()));
 
-  // 1.7 Non-overlapping overlay geometry & computeSafeSlack collision safety (18 pts)
-  cases.push(await runCase('layout.non-overlapping-geometry', 'Non-overlapping block boxes & safe vertical slack', 18, [
-    ['tightly spaced sibling labels & paragraphs do not overlap after padding', 6, () => {
+  // 1.7 Non-overlapping overlay geometry & computeSafeSlack collision safety (14 pts)
+  cases.push(await runCase('layout.non-overlapping-geometry', 'Non-overlapping block boxes & safe vertical slack', 14, [
+    ['tightly spaced sibling labels & paragraphs do not overlap after padding', 5, () => {
       // Two dark-bar labels only 4pt apart horizontally + two paragraphs separated tightly vertically
       const raw = [
         { text: 'LEFT BAR', score: 0.99, x0: 100, y0: 200, x1: 240, y1: 224 },
@@ -440,7 +445,7 @@ async function evalLayout() {
         detail: maxArea > 0.5 ? `blocks overlap by ${maxArea.toFixed(1)} pt^2` : '',
       };
     }],
-    ['computeSafeSlack grants bounded slack with >=2pt clearance above next block', 4, () => {
+    ['computeSafeSlack grants bounded slack with >=2pt clearance above next block', 3, () => {
       const blocks = [
         { id: 1, kind: 'prose', size: 11, lineHeight: 1.3, box: { x: 50, y: 100, w: 220, h: 60 }, bg: { confident: true } },
         { id: 2, kind: 'prose', size: 11, lineHeight: 1.3, box: { x: 50, y: 176, w: 220, h: 60 }, bg: { confident: true } },
@@ -452,7 +457,7 @@ async function evalLayout() {
       const ok = s1 > 8 && (100 + 60 + s1) <= 176 - 2;
       return { pass: ok, detail: ok ? '' : `slack(1)=${s1}` };
     }],
-    ['computeSafeSlack returns 0 (never expands through) when next block touches/overlaps by 2pt', 4, () => {
+    ['computeSafeSlack returns 0 (never expands through) when next block touches/overlaps by 2pt', 3, () => {
       // Block 2 starts 2pt above block 1 bottom (e.g. from box padding overlap)
       const blocks = [
         { id: 1, kind: 'prose', size: 11, lineHeight: 1.3, box: { x: 50, y: 100, w: 400, h: 60 }, bg: { confident: true } },
@@ -462,7 +467,7 @@ async function evalLayout() {
       const s1 = slack.get(1);
       return { pass: s1 === 0, detail: s1 === 0 ? '' : `granted slack=${s1}pt straight through overlapping sibling block` };
     }],
-    ['computeSafeSlack returns 0 for labels, unconfident bg, and bottom-margin blocks', 4, () => {
+    ['computeSafeSlack returns 0 for labels, unconfident bg, and bottom-margin blocks', 3, () => {
       const blocks = [
         { id: 1, kind: 'label', size: 12, lineHeight: 1.2, box: { x: 50, y: 100, w: 120, h: 20 }, bg: { confident: true } },
         { id: 2, kind: 'prose', size: 11, lineHeight: 1.3, box: { x: 50, y: 200, w: 300, h: 60 }, bg: { confident: false } },
@@ -474,25 +479,25 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.8 Typography calibration & PDF font style hints (16 pts)
-  cases.push(await runCase('layout.typography-calibration', 'Optical font calibration, pitch capping & font hints', 16, [
-    ['calibrates multi-line OCR pitch & optical fontSize accurately', 4, () => {
+  // 1.8 Typography calibration & PDF font style hints (12 pts)
+  cases.push(await runCase('layout.typography-calibration', 'Optical font calibration, pitch capping & font hints', 12, [
+    ['calibrates multi-line OCR pitch & optical fontSize accurately', 3, () => {
       const t = measureTypography([{ y0: 100, y1: 118, h: 18 }, { y0: 121, y1: 139, h: 18 }, { y0: 142, y1: 160, h: 18 }], 'ocr');
       const ok = t.hasPitch && t.pitch === 21 && t.fontSize >= 17 && t.fontSize <= 19.2 && t.lineHeight >= 1.12 && t.lineHeight <= 1.38;
       return { pass: ok, detail: ok ? '' : JSON.stringify(t) };
     }],
-    ['caps double-spaced OCR pitch so fontSize never inflates above line height', 4, () => {
+    ['caps double-spaced OCR pitch so fontSize never inflates above line height', 3, () => {
       const t = measureTypography([{ y0: 100, y1: 114, h: 14 }, { y0: 134, y1: 148, h: 14 }], 'ocr');
       const ok = t.fontSize <= 14.5 && t.fontSize >= 10;
       return { pass: ok, detail: ok ? '' : JSON.stringify(t) };
     }],
-    ['preserves native PDF fontSize and conservative single-line OCR scale', 4, () => {
+    ['preserves native PDF fontSize and conservative single-line OCR scale', 3, () => {
       const pdfT = measureTypography([{ y0: 10, y1: 22, h: 12 }, { y0: 25, y1: 37, h: 12 }], 'pdf');
       const oneOcr = measureTypography([{ y0: 10, y1: 25, h: 15 }], 'ocr');
       const ok = pdfT.fontSize === 12 && !oneOcr.hasPitch && oneOcr.fontSize >= 12 && oneOcr.fontSize <= 13.5;
       return { pass: ok, detail: ok ? '' : `pdf=${pdfT.fontSize} oneOcr=${oneOcr.fontSize}` };
     }],
-    ['recovers serif/sans/mono family and bold/italic hints from PDF font names', 4, () => {
+    ['recovers serif/sans/mono family and bold/italic hints from PDF font names', 3, () => {
       const vp = topLeftViewport(612, 792);
       const dig = extractDigitalBlocks({
         styles: { f1: { fontFamily: 'sans-serif' }, f2: { fontFamily: 'monospace' }, f3: { fontFamily: 'serif' } },
@@ -512,9 +517,9 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.9 Tier harmonization, anti-chaining drift, and relative boldness (18 pts)
-  cases.push(await runCase('layout.tier-harmonization', 'Typographic tier harmonization & weight consistency', 18, [
-    ['unifies jittered OCR siblings (including 1-line body) while separating headings', 7, () => {
+  // 1.9 Tier harmonization, anti-chaining drift, and relative boldness (16 pts)
+  cases.push(await runCase('layout.tier-harmonization', 'Typographic tier harmonization & weight consistency', 16, [
+    ['unifies jittered OCR siblings (including 1-line body) while separating headings', 6, () => {
       const blocks = harmonizeTiers([
         { id: 0, kind: 'prose', source: 'ocr', lines: [{}, {}, {}], size: 10.8, lineHeight: 1.40, pitch: 15.1, hasPitch: true },
         { id: 1, kind: 'prose', source: 'ocr', lines: [{}, {}, {}, {}], size: 9.8, lineHeight: 1.46, pitch: 14.3, hasPitch: true },
@@ -527,7 +532,7 @@ async function evalLayout() {
       const sepHead = blocks[4].tier !== blocks[0].tier && blocks[4].size > 19;
       return { pass: sameTier && sameSize && sepHead, detail: `tiers=${blocks.map((b) => b.tier).join(',')}` };
     }],
-    ['prevents transitive chaining drift across 8pt footnote -> 10pt body -> 12.5pt lead -> 15.5pt subhead', 7, () => {
+    ['prevents transitive chaining drift across 8pt footnote -> 10pt body -> 12.5pt lead -> 15.5pt subhead', 6, () => {
       const orig = [
         { id: 0, kind: 'prose', source: 'ocr', lines: [{}], size: 8.0, lineHeight: 1.25, pitch: 10.0, hasPitch: true },
         { id: 1, kind: 'prose', source: 'ocr', lines: [{}, {}, {}, {}, {}, {}], size: 10.0, lineHeight: 1.28, pitch: 12.8, hasPitch: true },
@@ -563,9 +568,9 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.10 Tier size coordination across multi-tier pages (14 pts)
-  cases.push(await runCase('layout.tier-size-coordination', 'Coordinated per-tier fitting & outlier isolation', 14, [
-    ['unifies modest sibling shrinks while isolating extreme cramped outliers', 5, () => {
+  // 1.10 Tier size coordination across multi-tier pages (11 pts)
+  cases.push(await runCase('layout.tier-size-coordination', 'Coordinated per-tier fitting & outlier isolation', 11, [
+    ['unifies modest sibling shrinks while isolating extreme cramped outliers', 4, () => {
       const blocks = [
         { id: 1, kind: 'prose', tier: 0, size: 11.4 },
         { id: 2, kind: 'prose', tier: 0, size: 11.4 },
@@ -576,7 +581,7 @@ async function evalLayout() {
       const ok = coord.get(1) === 10.1 && coord.get(2) === 10.1 && coord.get(3) === 10.1 && coord.get(4) === 7.2;
       return { pass: ok, detail: ok ? '' : `got [${[1, 2, 3, 4].map((i) => coord.get(i)).join(', ')}]` };
     }],
-    ['isolates separate tiers and leaves labels untouched', 5, () => {
+    ['isolates separate tiers and leaves labels untouched', 4, () => {
       const blocks = [
         { id: 1, kind: 'prose', tier: 0, size: 11.0 },
         { id: 2, kind: 'prose', tier: 0, size: 11.0 },
@@ -588,7 +593,7 @@ async function evalLayout() {
       const ok = coord.get(1) === 9.6 && coord.get(2) === 9.6 && coord.get(3) === 17.2 && coord.get(4) === 17.2 && coord.get(5) === 11.0;
       return { pass: ok, detail: ok ? '' : 'cross-tier contamination or label modified' };
     }],
-    ['honors custom minRatio floor and single-block tiers', 4, () => {
+    ['honors custom minRatio floor and single-block tiers', 3, () => {
       const blocks = [
         { id: 1, kind: 'prose', tier: 0, size: 10.0 },
         { id: 2, kind: 'prose', tier: 0, size: 10.0 },
@@ -601,9 +606,9 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.11 Frontier: Sparse born-digital pages vs scan-only margin stamps & full-page image override (22 pts)
-  cases.push(await runCase('layout.sparse-digital-vs-scan-heuristic', 'Sparse born-digital title pages vs scan stamps & image override', 22, [
-    ['recognizes short born-digital cover/chapter/dedication pages (4-39 alpha chars) as digital', 8, () => {
+  // 1.11 Frontier: Sparse born-digital pages vs scan-only margin stamps & full-page image override (21 pts)
+  cases.push(await runCase('layout.sparse-digital-vs-scan-heuristic', 'Sparse born-digital title pages vs scan stamps & image override', 21, [
+    ['recognizes short born-digital cover/chapter/dedication pages (4-39 alpha chars) as digital', 7, () => {
       const pages = [
         {
           name: 'chapter-cover',
@@ -698,15 +703,15 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.12 Frontier: PDF operator-list full-page image detection & CTM stack fidelity (26 pts)
+  // 1.12 Frontier: PDF operator-list full-page image detection & CTM stack fidelity (24 pts)
   const detectFullPageImage = layoutMod.detectFullPageImage;
   const missingDetectMsg = 'detectFullPageImage not exported from layout.js';
-  cases.push(await runCase('layout.detect-full-page-image', 'PDF CTM stack full-page scan image detection & extractDigitalBlocks integration', 26, (() => {
+  cases.push(await runCase('layout.detect-full-page-image', 'PDF CTM stack full-page scan image detection & extractDigitalBlocks integration', 24, (() => {
     const pageW = 612;
     const pageH = 792;
     const fx = makeFullPageImageOpLists(pageW, pageH, DEFAULT_PDF_OPS);
     return [
-      ['detects full-page scaled, nested-CTM, 90°/270° rotated, inline/mask/repeat & custom-OPS scans (>=65%)', 7, () => {
+      ['detects full-page scaled, nested-CTM, 90°/270° rotated, inline/mask/repeat & custom-OPS scans (>=65%)', 6, () => {
         if (typeof detectFullPageImage !== 'function') return { pass: false, detail: missingDetectMsg };
         const mustBeTrue = [
           ['fullScaled', fx.fullScaled],
@@ -736,7 +741,7 @@ async function evalLayout() {
         }
         return { pass: failed.length === 0, detail: failed.length ? `failed: ${failed.join(', ')}` : '' };
       }],
-      ['rejects 20% logos, 4x22% multi-image pages, restored-CTM traps, 64% threshold & text-only pages', 7, () => {
+      ['rejects 20% logos, 4x22% multi-image pages, restored-CTM traps, 64% threshold & text-only pages', 6, () => {
         if (typeof detectFullPageImage !== 'function') return { pass: false, detail: missingDetectMsg };
         const mustBeFalse = [
           ['smallLogo20Pct', fx.smallLogo20Pct],
@@ -817,9 +822,9 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.13 Frontier (Phase 5): Real-world ugly PDF archetypes (tables, footnotes, drop-caps, skewed OCR) (32 pts)
-  cases.push(await runCase('layout.realworld-archetypes', 'Real-world ugly PDF archetypes (3x4 tables, footnotes, drop-caps & 3.5-deg skewed OCR)', 32, [
-    ['3x4 digital table with narrow 14-18pt gaps keeps all 12 cells separate in strict row-major order', 8, () => {
+  // 1.13 Frontier (Phase 5): Real-world ugly PDF archetypes (tables, footnotes, drop-caps, skewed OCR) (28 pts)
+  cases.push(await runCase('layout.realworld-archetypes', 'Real-world ugly PDF archetypes (3x4 tables, footnotes, drop-caps & 3.5-deg skewed OCR)', 28, [
+    ['3x4 digital table with narrow 14-18pt gaps keeps all 12 cells separate in strict row-major order', 7, () => {
       const fx = makeTable3x4Fixture();
       const res = extractDigitalBlocks(fx.textContent, fx.viewport);
       if (!res.isDigital) return { pass: false, detail: 'table page misclassified as scan' };
@@ -856,7 +861,7 @@ async function evalLayout() {
         detail: maxOverlap <= 0.5 ? '' : `table cell boxes overlap by ${maxOverlap.toFixed(1)} pt^2`,
       };
     }],
-    ['dense 8.0pt & 8.5pt footnotes tightly below 11pt body column stay separate with smaller size', 8, () => {
+    ['dense 8.0pt & 8.5pt footnotes tightly below 11pt body column stay separate with smaller size', 7, () => {
       const fx = makeDenseFootnoteFixture();
       const failures = [];
       for (const [label, sub] of [['8.0pt', fx.tight8pt], ['8.5pt', fx.tight85pt]]) {
@@ -883,7 +888,7 @@ async function evalLayout() {
       }
       return { pass: failures.length === 0, detail: failures.join('; ') };
     }],
-    ['2-line and 3-line ornamental drop-caps merge cleanly into opening word with zero orphan 1-char block', 8, () => {
+    ['2-line and 3-line ornamental drop-caps merge cleanly into opening word with zero orphan 1-char block', 7, () => {
       const fx = makeDropCapFixture();
       const failures = [];
       for (const [label, sub] of [['2-line', fx.twoLine], ['3-line', fx.threeLine]]) {
@@ -910,7 +915,7 @@ async function evalLayout() {
       }
       return { pass: failures.length === 0, detail: failures.join('; ') };
     }],
-    ['3.5-degree skewed OCR scans (+3.5 deg chunked 2-para & -3.5 deg full-line) cluster intact without shattering', 8, () => {
+    ['3.5-degree skewed OCR scans (+3.5 deg chunked 2-para & -3.5 deg full-line) cluster intact without shattering', 7, () => {
       const fx = makeSkewedOcrScanFixture(3.5);
       const failures = [];
 
@@ -942,19 +947,324 @@ async function evalLayout() {
     }],
   ]));
 
+  // 1.14 Phase 6 Real-Book Regressions (24 pts): 3 Tr invisible OCR, narrow justified cols, multi-choice/headline overlap, generous leading, OCR 3-col table, edge scanner-URL footer
+  const detectInvisibleOcrLayer = layoutMod.detectInvisibleOcrLayer;
+  cases.push(await runCase('layout.realbook-regressions', 'Real-book regressions (3 Tr OCR layer, narrow cols, overlap-free choices/headlines, leading, OCR tables, scanner URL)', 24, (() => {
+    const invOps = makeInvisibleOcrOpLists(DEFAULT_PDF_OPS);
+    const rb = makeRealBookLayoutFixtures();
+    const maxPairOverlap = (blocks) => {
+      let worst = 0;
+      for (let i = 0; i < blocks.length; i++) {
+        for (let j = i + 1; j < blocks.length; j++) {
+          worst = Math.max(worst, boxOverlapArea(blocks[i].box, blocks[j].box));
+        }
+      }
+      return worst;
+    };
+    return [
+      ['detectInvisibleOcrLayer tracks 3 Tr across save/restore & routes full-page 3 Tr scans to OCR', 5, () => {
+        if (typeof detectInvisibleOcrLayer !== 'function') {
+          return { pass: false, detail: 'detectInvisibleOcrLayer not exported from layout.js' };
+        }
+        const bad = [];
+        if (detectInvisibleOcrLayer(invOps.pureInvisible3Tr, DEFAULT_PDF_OPS) !== true) bad.push('pure3Tr!=true');
+        if (detectInvisibleOcrLayer(invOps.nestedSaveRestoreInvisible, DEFAULT_PDF_OPS) !== true) bad.push('nestedInv!=true');
+        if (detectInvisibleOcrLayer(invOps.mixedMostlyInvisible, DEFAULT_PDF_OPS) !== true) bad.push('mixed90!=true');
+        if (detectInvisibleOcrLayer(invOps.nestedSaveRestoreVisible, DEFAULT_PDF_OPS) !== false) bad.push('nestedVis!=false');
+        if (detectInvisibleOcrLayer(invOps.mixedMostlyVisible, DEFAULT_PDF_OPS) !== false) bad.push('mixed20!=false');
+        if (detectInvisibleOcrLayer(invOps.noTextOps, DEFAULT_PDF_OPS) !== false) bad.push('noText!=false');
+        if (detectInvisibleOcrLayer(null) !== false || detectInvisibleOcrLayer({}) !== false) bad.push('null/empty!=false');
+
+        // Full-page scan with invisible 3 Tr layer must route to OCR (isDigital: false) even with >=40 alpha chars
+        const denseOcrTc = {
+          styles: { f0: { fontFamily: 'monospace', fontName: 'GlyphLessFont' } },
+          items: [
+            { str: 'Gardez toujours le dos droit pendant toute la séance complète.', width: 320, fontName: 'f0', transform: [11, 0, 0, 11, 60, 720] },
+            { str: 'Respirez régulièrement sans bloquer la cage thoracique.', width: 310, fontName: 'f0', transform: [11, 0, 0, 11, 60, 704] },
+          ],
+        };
+        const vp = topLeftViewport(595, 842);
+        const routed = extractDigitalBlocks(denseOcrTc, vp, { hasFullPageImage: true, hasInvisibleOcrLayer: true });
+        if (routed.isDigital !== false || routed.blocks.length !== 0) {
+          bad.push(`3Tr+fullPageImg returned isDigital=${routed.isDigital},blocks=${routed.blocks.length}`);
+        }
+        const visible = extractDigitalBlocks(denseOcrTc, vp, { hasFullPageImage: true, hasInvisibleOcrLayer: false });
+        if (visible.isDigital !== true || visible.blocks.length === 0) {
+          bad.push(`visible+fullPageImg misrouted`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['narrow 140pt justified column stays intact without false horizontal splitting or pairwise overlap', 4, () => {
+        const res = extractDigitalBlocks(rb.narrowJustified.textContent, rb.narrowJustified.viewport);
+        const ov = maxPairOverlap(res.blocks);
+        const ok = res.isDigital && res.blocks.length === 1 && ov <= 0.5 &&
+          /Gardez toujours le dos droit/.test(res.blocks[0].text) &&
+          /sans cambrer la nuque\./.test(res.blocks[0].text);
+        return {
+          pass: ok,
+          detail: ok ? '' : `blocks=${res.blocks.length} maxOverlap=${ov.toFixed(1)} text="${res.blocks[0]?.text?.slice(0, 60)}"`,
+        };
+      }],
+      ['multi-choice a)/b)/c) row, tightly stacked display headlines & gutter noise resolve to strict 0 overlap', 5, () => {
+        const fx = rb.multiChoiceAndHeadlines;
+        const blocks = groupOcrItems(fx.items, fx.canvasW, fx.canvasH, fx.pageW, fx.pageH);
+        const ov = maxPairOverlap(blocks);
+        const leakedNoise = blocks.some((b) => /^[|\\]+$/.test(b.text.trim()));
+        const qBlk = blocks.find((b) => /Quel est votre objectif/.test(b.text));
+        const aBlk = blocks.find((b) => /Renforcer la posture/.test(b.text));
+        const bBlk = blocks.find((b) => /Améliorer le souffle/.test(b.text));
+        const cBlk = blocks.find((b) => /Gagner en souplesse/.test(b.text));
+        const h1 = blocks.find((b) => /METHODE COMPLETE/.test(b.text));
+        const h2 = blocks.find((b) => /GUIDE PRATIQUE/.test(b.text));
+        const separated = Boolean(qBlk && aBlk && bBlk && cBlk && h1 && h2) &&
+          qBlk !== aBlk && aBlk !== bBlk && bBlk !== cBlk && h1 !== h2;
+        const ok = !leakedNoise && separated && ov <= 0.5;
+        return {
+          pass: ok,
+          detail: ok ? '' : `blocks=${blocks.length} sep=${separated} noise=${leakedNoise} maxOverlap=${ov.toFixed(1)}`,
+        };
+      }],
+      ['generous-leading paragraphs (gap/refH ~0.91) cluster intact into 2 paragraphs instead of shattering into 1-line blocks', 3, () => {
+        const res = extractDigitalBlocks(rb.generousLeading.textContent, rb.generousLeading.viewport);
+        const ok = res.isDigital && res.blocks.length === 2 &&
+          res.blocks[0].lines.length === 4 && res.blocks[1].lines.length === 3;
+        return {
+          pass: ok,
+          detail: ok ? '' : `expected 2 paragraphs (4+3 lines), got ${res.blocks.length} blocks (${res.blocks.map((b) => b.lines.length).join(',')})`,
+        };
+      }],
+      ['OCR 3-column x 4-row data table stays separated in row-major cells (never collapsed into 3 run-on blobs)', 4, () => {
+        const fx = rb.ocrThreeColTable;
+        const blocks = groupOcrItems(fx.items, fx.canvasW, fx.canvasH, fx.pageW, fx.pageH);
+        const merged = blocks.filter((b) => fx.expectedCells.filter((c) => b.text.includes(c)).length > 1);
+        const indices = fx.expectedCells.map((c) => blocks.findIndex((b) => b.text === c));
+        const missing = fx.expectedCells.filter((_, i) => indices[i] < 0);
+        let rowMajor = missing.length === 0;
+        for (let i = 1; rowMajor && i < indices.length; i++) {
+          if (indices[i] <= indices[i - 1]) rowMajor = false;
+        }
+        const ov = maxPairOverlap(blocks);
+        const ok = merged.length === 0 && rowMajor && ov <= 0.5;
+        return {
+          pass: ok,
+          detail: ok ? '' : `blocks=${blocks.length} merged=${merged.length} missing=${missing.length} rowMajor=${rowMajor} ov=${ov.toFixed(1)}`,
+        };
+      }],
+      ['edge scanner-URL footer ("www.scanpapyrus.com - Scan document to PDF") is stripped without dropping body prose', 3, () => {
+        const rBody = extractDigitalBlocks(rb.edgeScannerUrlWithBody.textContent, rb.edgeScannerUrlWithBody.viewport);
+        const rOnly = extractDigitalBlocks(rb.edgeScannerUrlOnly.textContent, rb.edgeScannerUrlOnly.viewport);
+        const leaked = rBody.blocks.some((b) => /scanpapyrus/i.test(b.text));
+        const keptBody = rBody.isDigital && rBody.blocks.some((b) => /programme équilibré/.test(b.text));
+        const onlyScan = rOnly.isDigital === false && rOnly.blocks.length === 0;
+        const ok = !leaked && keptBody && onlyScan;
+        return {
+          pass: ok,
+          detail: ok ? '' : `leaked=${leaked} keptBody=${keptBody} onlyScan=${onlyScan}`,
+        };
+      }],
+    ];
+  })()));
+
+  // 1.15 Phase 6 Frontier 1: arXiv / Technical Paper Mode (Math & Code Preservation) (16 pts)
+  const parseFontHints = layoutMod.parseFontHints;
+  const classifyTechnicalLine = layoutMod.classifyTechnicalLine;
+  const classifyTechnicalBlock = layoutMod.classifyTechnicalBlock;
+  cases.push(await runCase('layout.arxiv-math-and-code', 'arXiv technical paper mode (math & code detection + prose anti-false-positive guards)', 16, (() => {
+    const arx = makeArxivTechnicalFixtures();
+    return [
+      ['parseFontHints classifies LaTeX math/mono fonts while ignoring isSymbolicFont on ordinary prose', 4, () => {
+        if (typeof parseFontHints !== 'function') {
+          return { pass: false, detail: 'parseFontHints not exported from layout.js' };
+        }
+        const bad = [];
+        const hMi = parseFontHints('g_d0_f1', { fontName: 'ABCDEF+CMMI10', fontFamily: 'serif', italic: true });
+        if (!hMi.isMathFont) bad.push('CMMI10 not isMathFont');
+        const hSy = parseFontHints('CMSY10', { fontFamily: 'serif' });
+        if (!hSy.isMathFont) bad.push('CMSY10 not isMathFont');
+        const hStix = parseFontHints('g_f9', { fontName: 'STIXTwoMath-Regular', fontFamily: 'serif' });
+        if (!hStix.isMathFont) bad.push('STIXTwoMath not isMathFont');
+        const hTt = parseFontHints('g_f3', { fontName: 'ABCDEF+CMTT10', fontFamily: 'monospace', isMonospace: true });
+        if (hTt.family !== 'mono' || hTt.isMathFont) bad.push(`CMTT10 wrong: ${JSON.stringify(hTt)}`);
+        const hSymProse = parseFontHints('g_f4', { fontName: 'ABCDEF+TimesNewRoman', fontFamily: 'serif', isSymbolicFont: true });
+        if (hSymProse.isMathFont) bad.push('isSymbolicFont prose falsely marked isMathFont');
+        const hCmr = parseFontHints('ABCDEF+CMR10', { fontFamily: 'serif' });
+        if (hCmr.isMathFont || hCmr.family !== 'serif') bad.push(`CMR10 wrong: ${JSON.stringify(hCmr)}`);
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['display equations & monospace code listings are flagged preserve=true, kept separate from prose & act as slack obstacles', 6, () => {
+        if (typeof classifyTechnicalLine !== 'function' || typeof classifyTechnicalBlock !== 'function') {
+          return { pass: false, detail: 'classifyTechnicalLine/classifyTechnicalBlock not exported from layout.js' };
+        }
+        const res = extractDigitalBlocks(arx.paperPage.textContent, arx.paperPage.viewport, { preserveTechnical: true });
+        const mathBlk = res.blocks.find((b) => /softmax|log P\(y_t|L\(θ\)/.test(b.text));
+        const codeBlk = res.blocks.find((b) => /def forward/.test(b.text));
+        const introBlk = res.blocks.find((b) => /regularized negative log-likelihood/.test(b.text));
+        const bad = [];
+        if (!mathBlk || mathBlk.preserve !== true || mathBlk.preserveReason !== 'math') {
+          bad.push(`mathBlk invalid (${mathBlk ? `preserve=${mathBlk.preserve},reason=${mathBlk.preserveReason}` : 'missing'})`);
+        } else if (/regularized|regularization weight/.test(mathBlk.text)) {
+          bad.push('display math merged with surrounding prose');
+        }
+        if (!codeBlk || codeBlk.preserve !== true || codeBlk.preserveReason !== 'code') {
+          bad.push(`codeBlk invalid (${codeBlk ? `preserve=${codeBlk.preserve},reason=${codeBlk.preserveReason}` : 'missing'})`);
+        } else {
+          if (!codeBlk.text.includes('\n')) bad.push('code block lost newline formatting');
+          if (!/# compute scaled/.test(codeBlk.text)) bad.push('comment line detached from code block');
+          if (/Listing 1/.test(codeBlk.text)) bad.push('code block merged with prose intro');
+        }
+        if (introBlk && mathBlk) {
+          const withBg = res.blocks.map((b) => ({ ...b, bg: { confident: true } }));
+          const slack = computeSafeSlack(withBg, arx.paperPage.viewport.height);
+          const sIntro = slack.get(introBlk.id) || 0;
+          if (introBlk.box.y + introBlk.box.h + sIntro > mathBlk.box.y + 0.5) {
+            bad.push(`intro slack (${sIntro}) expands onto preserved equation`);
+          }
+          if ((slack.get(mathBlk.id) || 0) !== 0 || (codeBlk && (slack.get(codeBlk.id) || 0) !== 0)) {
+            bad.push('preserved block granted non-zero slack');
+          }
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['anti-false-positive guards: Greek prose, Courier French prose & inline-math prose remain translatable (preserve!=true)', 6, () => {
+        if (typeof classifyTechnicalLine !== 'function' || typeof classifyTechnicalBlock !== 'function') {
+          return { pass: false, detail: 'classifyTechnicalLine/classifyTechnicalBlock not exported from layout.js' };
+        }
+        const res = extractDigitalBlocks(arx.paperPage.textContent, arx.paperPage.viewport, { preserveTechnical: true });
+        const inlineBlk = res.blocks.find((b) => /controls the L2 regularization/.test(b.text));
+        const greekBlk = res.blocks.find((b) => /Καλημέρα κόσμε/.test(b.text));
+        const courierBlk = res.blocks.find((b) => /Maintenez le dos droit/.test(b.text));
+        const bad = [];
+        if (!inlineBlk || inlineBlk.preserve) bad.push(`inline-math prose wrong (found=${!!inlineBlk},preserve=${inlineBlk?.preserve})`);
+        if (!greekBlk || greekBlk.preserve) bad.push(`Greek prose falsely preserved (found=${!!greekBlk},preserve=${greekBlk?.preserve})`);
+        if (!courierBlk || courierBlk.preserve) bad.push(`Courier prose falsely preserved (found=${!!courierBlk},preserve=${courierBlk?.preserve})`);
+        if (classifyTechnicalLine({ text: 'Ελληνικά: Καλημέρα κόσμε, θεωρία αριθμών.', mathCharRatio: 0, monoCharRatio: 0 }) !== null) {
+          bad.push('classifyTechnicalLine falsely flagged Greek sentence');
+        }
+        if (classifyTechnicalLine({ text: 'Bonjour exercice mouvement équilibre.', mathCharRatio: 0, monoCharRatio: 1 }) !== null) {
+          bad.push('classifyTechnicalLine falsely flagged Courier prose');
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+    ];
+  })()));
+
+  // 1.16 Phase 6 Frontier 2: Vertical CJK, Side-Margin Marginalia & Two-Up Spreads (18 pts)
+  const isCjkVerticalText = layoutMod.isCjkVerticalText;
+  const resolveOverlayWritingMode = layoutMod.resolveOverlayWritingMode;
+  cases.push(await runCase('layout.vertical-cjk-marginalia-spreads', 'Vertical CJK (4 encodings), upright marginalia vs watermarks & two-up spreads', 18, (() => {
+    const cjk = makeVerticalCjkAndSpreadFixtures();
+    return [
+      ['all 4 vertical CJK encodings extract writingMode=vertical-rl in right-to-left order while dropping rotated Latin watermarks', 7, () => {
+        if (typeof isCjkVerticalText !== 'function') {
+          return { pass: false, detail: 'isCjkVerticalText not exported from layout.js' };
+        }
+        const bad = [];
+        if (!isCjkVerticalText('吾輩は猫である') || isCjkVerticalText('CONFIDENTIAL') || isCjkVerticalText('SIDEBAR')) {
+          bad.push('isCjkVerticalText classification wrong');
+        }
+        // 1. WMode=1
+        const r1 = extractDigitalBlocks(cjk.wmode1.textContent, cjk.wmode1.viewport);
+        const wmLeak = r1.blocks.some((b) => /CONFIDENTIAL|arXiv/i.test(b.text));
+        const v1 = r1.blocks.filter((b) => b.writingMode === 'vertical-rl');
+        const t1 = v1.map((b) => b.text).join('|');
+        const iA = t1.indexOf('吾輩は猫である'), iB = t1.indexOf('どこで生れたか'), iC = t1.indexOf('何でも薄暗い');
+        if (!r1.isDigital || wmLeak || v1.length < 2 || !(iA >= 0 && iA < iB && iB < iC)) {
+          bad.push(`wmode1(n=${v1.length},leak=${wmLeak},idx=${iA}/${iB}/${iC})`);
+        }
+        // 2. 90-deg rotated CJK + Latin SIDEBAR drop
+        const r2 = extractDigitalBlocks(cjk.rotated90Cjk.textContent, cjk.rotated90Cjk.viewport);
+        const v2 = r2.blocks.filter((b) => b.writingMode === 'vertical-rl');
+        if (!r2.isDigital || r2.blocks.some((b) => /SIDEBAR/i.test(b.text)) || !v2.some((b) => /東京の図書館/.test(b.text))) {
+          bad.push(`rot90(n=${v2.length})`);
+        }
+        // 3. Stacked single-glyph CJK columns + horizontal CJK negative control
+        const r3 = extractDigitalBlocks(cjk.stackedSingleGlyphCjk.textContent, cjk.stackedSingleGlyphCjk.viewport);
+        const v3 = r3.blocks.filter((b) => b.writingMode === 'vertical-rl');
+        const t3 = v3.map((b) => b.text).join('|');
+        if (!v3.length || !(t3.includes('春の風が吹く') && t3.includes('花の香りがする') && t3.indexOf('春の風が吹く') < t3.indexOf('花の香りがする'))) {
+          bad.push(`stacked(n=${v3.length},t=${t3.slice(0, 30)})`);
+        }
+        const rHoriz = extractDigitalBlocks(cjk.horizSingleGlyphCjk.textContent, cjk.horizSingleGlyphCjk.viewport);
+        if (rHoriz.blocks.some((b) => b.writingMode === 'vertical-rl')) {
+          bad.push('horizontal CJK falsely marked vertical-rl');
+        }
+        // 4. OCR vertical CJK + Latin VERTICAL drop
+        const r4 = groupOcrItems(cjk.ocrVerticalCjk.items, cjk.ocrVerticalCjk.canvasW, cjk.ocrVerticalCjk.canvasH, cjk.ocrVerticalCjk.pageW, cjk.ocrVerticalCjk.pageH);
+        const v4 = r4.filter((b) => b.writingMode === 'vertical-rl');
+        if (r4.some((b) => /VERTICAL/.test(b.text)) || !v4.some((b) => /秋の夜長/.test(b.text))) {
+          bad.push(`ocrVert(n=${v4.length})`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['genuine upright side-margin marginalia (incl. 1-line note) gets role=marginalia and orders after main body', 5, () => {
+        const bad = [];
+        const rR = extractDigitalBlocks(cjk.rightMarginalia.textContent, cjk.rightMarginalia.viewport);
+        const iBody1 = rR.blocks.findIndex((b) => /Main body paragraph/.test(b.text));
+        const iBody2 = rR.blocks.findIndex((b) => /Main second paragraph/.test(b.text));
+        const iNote = rR.blocks.findIndex((b) => /Appendix B/.test(b.text));
+        if (!(iBody1 >= 0 && iBody1 < iBody2 && iBody2 < iNote)) {
+          bad.push(`rightOrder(b1=${iBody1},b2=${iBody2},note=${iNote})`);
+        } else if (rR.blocks[iNote].role !== 'marginalia') {
+          bad.push(`right role=${rR.blocks[iNote].role}`);
+        } else if (rR.blocks[iNote].tier === rR.blocks[iBody1].tier) {
+          bad.push('right marginalia shared body tier');
+        }
+
+        const rL = extractDigitalBlocks(cjk.leftMarginalia.textContent, cjk.leftMarginalia.viewport);
+        const iMainL = rL.blocks.findIndex((b) => /primary narrative/.test(b.text));
+        const iGlossL = rL.blocks.findIndex((b) => /Gloss 1/.test(b.text));
+        if (!(iMainL >= 0 && iGlossL > iMainL)) {
+          bad.push(`leftOrder(main=${iMainL},gloss=${iGlossL})`);
+        } else if (rL.blocks[iGlossL].role !== 'marginalia') {
+          bad.push(`left role=${rL.blocks[iGlossL].role}`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['landscape two-up spreads assign spreadHalf in LTR/vertical-rl order & resolveOverlayWritingMode chooses axis cleanly', 6, () => {
+        if (typeof resolveOverlayWritingMode !== 'function') {
+          return { pass: false, detail: 'resolveOverlayWritingMode not exported from layout.js' };
+        }
+        const bad = [];
+        const rLtr = extractDigitalBlocks(cjk.twoUpSpreadLtr.textContent, cjk.twoUpSpreadLtr.viewport);
+        const iLeft = rLtr.blocks.findIndex((b) => /Left page opening/.test(b.text));
+        const iRight = rLtr.blocks.findIndex((b) => /Right page recto/.test(b.text));
+        if (!(iLeft >= 0 && iRight > iLeft && rLtr.blocks[iLeft].spreadHalf === 'left' && rLtr.blocks[iRight].spreadHalf === 'right')) {
+          bad.push(`ltrSpread(L=${iLeft}/${rLtr.blocks[iLeft]?.spreadHalf},R=${iRight}/${rLtr.blocks[iRight]?.spreadHalf})`);
+        }
+
+        const rV = extractDigitalBlocks(cjk.twoUpSpreadVerticalRtl.textContent, cjk.twoUpSpreadVerticalRtl.viewport);
+        const iVR = rV.blocks.findIndex((b) => /右ページ/.test(b.text));
+        const iVL = rV.blocks.findIndex((b) => /左ページ/.test(b.text));
+        if (!(iVR >= 0 && iVL > iVR && rV.blocks[iVR].spreadHalf === 'right' && rV.blocks[iVL].spreadHalf === 'left')) {
+          bad.push(`vSpread(R=${iVR}/${rV.blocks[iVR]?.spreadHalf},L=${iVL}/${rV.blocks[iVL]?.spreadHalf})`);
+        }
+
+        const wideVert = { writingMode: 'vertical-rl', size: 12, box: { x: 100, y: 80, w: 180, h: 400 } };
+        const narrowVert = { writingMode: 'vertical-rl', size: 12, box: { x: 40, y: 80, w: 22, h: 240 } };
+        const horizBlk = { size: 12, box: { x: 40, y: 80, w: 300, h: 60 } };
+        if (resolveOverlayWritingMode(wideVert, 'ja') !== 'vertical-rl') bad.push('wideVert->ja!=vertical-rl');
+        if (resolveOverlayWritingMode(wideVert, 'zh-CN') !== 'vertical-rl') bad.push('wideVert->zh!=vertical-rl');
+        if (resolveOverlayWritingMode(wideVert, 'en') !== 'horizontal-tb') bad.push('wideVert->en!=horizontal-tb');
+        if (resolveOverlayWritingMode(narrowVert, 'en') !== 'vertical-rl') bad.push('narrowVert->en!=vertical-rl');
+        if (resolveOverlayWritingMode(horizBlk, 'ja') !== 'horizontal-tb') bad.push('horiz->ja!=horizontal-tb');
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+    ];
+  })()));
+
   return cases;
 }
 
 // ============================================================================
-// Category 2: Color & Contrast Safety (120 pts)
+// Category 2: Color & Contrast Safety (130 pts)
 // ============================================================================
 
 async function evalColor() {
   const cases = [];
 
-  // 2.1 Solid light/cream/dark banners & thin dark bar (16 pts)
-  cases.push(await runCase('color.solid-paper-and-dark-banners', 'Light, cream, dark & thin-bar color recovery', 16, [
-    ['recovers white & warm cream paper with dark ink and WCAG >= 4.5', 6, () => {
+  // 2.1 Solid light/cream/dark banners & thin dark bar (13 pts)
+  cases.push(await runCase('color.solid-paper-and-dark-banners', 'Light, cream, dark & thin-bar color recovery', 13, [
+    ['recovers white & warm cream paper with dark ink and WCAG >= 4.5', 5, () => {
       const surfaces = [
         { bg: [255, 255, 255], ink: [28, 28, 30] },
         { bg: [244, 236, 218], ink: [42, 34, 26] },
@@ -969,7 +1279,7 @@ async function evalColor() {
       }
       return true;
     }],
-    ['recovers dark charcoal & deep navy banners with light ink and WCAG >= 4.5', 6, () => {
+    ['recovers dark charcoal & deep navy banners with light ink and WCAG >= 4.5', 5, () => {
       const surfaces = [
         { bg: [22, 24, 28], ink: [248, 248, 246] },
         { bg: [20, 42, 78], ink: [242, 245, 250] },
@@ -984,7 +1294,7 @@ async function evalColor() {
       }
       return true;
     }],
-    ['recovers thin horizontal dark bar surrounded above/below by white paper', 4, () => {
+    ['recovers thin horizontal dark bar surrounded above/below by white paper', 3, () => {
       const img = makeSolidRgba(100, 60, [255, 255, 255]);
       paintRect(img, 100, 60, { x: 0, y: 20, w: 100, h: 20 }, [35, 36, 40]);
       const r = sampleBlockColors(img, 100, 60, { x: 24, y: 19, w: 52, h: 22 }, { preferSides: true });
@@ -993,9 +1303,9 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.2 Noisy scan paper, gentle gradient & chaotic photo fallback (16 pts)
-  cases.push(await runCase('color.noisy-and-gradient-surfaces', 'Noisy scan grain, gentle gradients & photo fallback', 16, [
-    ['recovers cream paper accurately under realistic +-12 grain + 2% dust specks', 6, () => {
+  // 2.2 Noisy scan paper, gentle gradient & chaotic photo fallback (13 pts)
+  cases.push(await runCase('color.noisy-and-gradient-surfaces', 'Noisy scan grain, gentle gradients & photo fallback', 13, [
+    ['recovers cream paper accurately under realistic +-12 grain + 2% dust specks', 5, () => {
       const img = makeSolidRgba(100, 60, [240, 235, 224]);
       paintScanNoise(img, 100, 60, [240, 235, 224], 12, 0.02, 1337);
       paintStripes(img, 100, 60, { x: 18, y: 18, w: 64, h: 24 }, [32, 30, 28], 5, 1);
@@ -1003,14 +1313,14 @@ async function evalColor() {
       const ok = r.confident && !r.dark && channelMaxDiff(r.bg, [240, 235, 224]) <= 12 && contrastRatio(r.bg, r.fg) >= 4.5;
       return { pass: ok, detail: ok ? '' : `bg=${r.bg} confident=${r.confident} cr=${contrastRatio(r.bg, r.fg).toFixed(2)}` };
     }],
-    ['handles subtle vertical panel shading gradient confidently', 5, () => {
+    ['handles subtle vertical panel shading gradient confidently', 4, () => {
       const img = makeSolidRgba(100, 60, [230, 234, 242]);
       paintVerticalGradient(img, 100, 60, [238, 242, 248], [220, 226, 238]);
       const r = sampleBlockColors(img, 100, 60, { x: 16, y: 14, w: 68, h: 32 });
       const ok = r.confident && channelMaxDiff(r.bg, [229, 234, 243]) <= 14 && contrastRatio(r.bg, r.fg) >= 4.5;
       return { pass: ok, detail: ok ? '' : `bg=${r.bg} confident=${r.confident}` };
     }],
-    ['falls back cleanly to light card on high-variance photo checkerboard & steep gradient', 5, () => {
+    ['falls back cleanly to light card on high-variance photo checkerboard & steep gradient', 4, () => {
       const chk = makeSolidRgba(60, 60, [0, 0, 0]);
       paintCheckerboard(chk, 60, 60, [20, 120, 220], [235, 65, 30], 2);
       const r1 = sampleBlockColors(chk, 60, 60, { x: 12, y: 12, w: 36, h: 36 });
@@ -1025,9 +1335,9 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.3 Bordered callout frames & tightly-cropped shaded/dark badges (16 pts)
-  cases.push(await runCase('color.bordered-and-framed-callouts', 'Framed callout borders & tight highlight/dark badges', 16, [
-    ['white callout box framed by 3px black border recovers light interior (never black border)', 6, () => {
+  // 2.3 Bordered callout frames & tightly-cropped shaded/dark badges (13 pts)
+  cases.push(await runCase('color.bordered-and-framed-callouts', 'Framed callout borders & tight highlight/dark badges', 13, [
+    ['white callout box framed by 3px black border recovers light interior (never black border)', 5, () => {
       // White page + 3px black frame directly hugging boxPx perimeter + white interior + dark text
       const img = makeSolidRgba(140, 70, [255, 255, 255]);
       paintBorder(img, 140, 70, { x: 17, y: 17, w: 106, h: 36 }, 3, [20, 20, 22]);
@@ -1038,7 +1348,7 @@ async function evalColor() {
       const ok = !r.dark && r.bg[0] >= 220 && r.fg[0] <= 60 && contrastRatio(r.bg, r.fg) >= 4.5;
       return { pass: ok, detail: ok ? '' : `border poisoned sampler: bg=${JSON.stringify(r.bg)} fg=${JSON.stringify(r.fg)} dark=${r.dark}` };
     }],
-    ['tightly-cropped dark navy badge with white text on white paper recovers dark bg & white ink', 6, () => {
+    ['tightly-cropped dark navy badge with white text on white paper recovers dark bg & white ink', 5, () => {
       // White outer paper; dark navy pill [28,48,88] fills the tight box; 25% white text inside
       const img = makeSolidRgba(140, 60, [255, 255, 255]);
       paintRect(img, 140, 60, { x: 16, y: 20, w: 108, h: 20 }, [28, 48, 88]);
@@ -1049,7 +1359,7 @@ async function evalColor() {
       const ok = r.dark && r.bg[0] < 80 && r.bg[2] > 60 && r.fg[0] > 220 && contrastRatio(r.bg, r.fg) >= 4.5;
       return { pass: ok, detail: ok ? '' : `inverted dark badge misread as bg=${JSON.stringify(r.bg)} fg=${JSON.stringify(r.fg)} inkRatio=${r.inkRatio}` };
     }],
-    ['tightly-cropped gray highlight strip with dark ink on white paper recovers gray interior', 4, () => {
+    ['tightly-cropped gray highlight strip with dark ink on white paper recovers gray interior', 3, () => {
       const img = makeSolidRgba(140, 60, [255, 255, 255]);
       paintRect(img, 140, 60, { x: 14, y: 22, w: 112, h: 16 }, [170, 170, 170]);
       paintStripes(img, 140, 60, { x: 14, y: 24, w: 112, h: 12 }, [30, 30, 30], 5, 1);
@@ -1061,16 +1371,16 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.4 Ink hue preservation, stroke weight, and faint-ink contrast boost (14 pts)
-  cases.push(await runCase('color.ink-hue-and-stroke-weight', 'Foreground ink hue, boldness & faint-ink contrast repair', 14, [
-    ['preserves slate-navy bold heading hue and detects bold=true', 4, () => {
+  // 2.4 Ink hue preservation, stroke weight, and faint-ink contrast boost (12 pts)
+  cases.push(await runCase('color.ink-hue-and-stroke-weight', 'Foreground ink hue, boldness & faint-ink contrast repair', 12, [
+    ['preserves slate-navy bold heading hue and detects bold=true', 3, () => {
       const img = makeSolidRgba(100, 60, [248, 247, 244]);
       paintStripes(img, 100, 60, { x: 14, y: 20, w: 72, h: 18 }, [32, 54, 92], 5, 2);
       const r = sampleBlockColors(img, 100, 60, { x: 10, y: 16, w: 80, h: 26 }, { lineBoxesPx: [{ x: 12, y: 18, w: 76, h: 22 }] });
       const ok = r.bold && r.fg[2] > r.fg[0] + 25 && contrastRatio(r.bg, r.fg) >= 4.5;
       return { pass: ok, detail: ok ? '' : `fg=${r.fg} bold=${r.bold}` };
     }],
-    ['preserves dark crimson heading hue with WCAG >= 4.5', 4, () => {
+    ['preserves dark crimson heading hue with WCAG >= 4.5', 3, () => {
       const img = makeSolidRgba(100, 60, [252, 250, 246]);
       paintStripes(img, 100, 60, { x: 14, y: 20, w: 72, h: 18 }, [148, 24, 28], 5, 2);
       const r = sampleInkAndWeight(img, 100, 60, [252, 250, 246], [{ x: 12, y: 18, w: 76, h: 22 }]);
@@ -1092,9 +1402,9 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.5 Inverted polarity, split banner seam & edge-of-image safety (16 pts)
-  cases.push(await runCase('color.inverted-polarity-and-split-banner', 'Inverted mid-gray polarity, split banner & image-edge bounds', 16, [
-    ['preserves white-on-mid-gray inverted label polarity with >= 3.4 contrast', 6, () => {
+  // 2.5 Inverted polarity, split banner seam & edge-of-image safety (13 pts)
+  cases.push(await runCase('color.inverted-polarity-and-split-banner', 'Inverted mid-gray polarity, split banner & image-edge bounds', 13, [
+    ['preserves white-on-mid-gray inverted label polarity with >= 3.4 contrast', 5, () => {
       const img = makeSolidRgba(120, 60, [152, 155, 157]);
       paintStripes(img, 120, 60, { x: 16, y: 20, w: 88, h: 20 }, [248, 249, 248], 4, 1);
       const r = sampleBlockColors(img, 120, 60, { x: 12, y: 16, w: 96, h: 28 }, {
@@ -1105,7 +1415,7 @@ async function evalColor() {
       const ok = r.inverted && r.fg[0] > 240 && r.bg[0] < 150 && cr >= 3.4;
       return { pass: ok, detail: ok ? '' : `inv=${r.inverted} bg=${r.bg} fg=${r.fg} cr=${cr.toFixed(2)}` };
     }],
-    ['detects split top-banner / bottom-paper seam ratio and colors accurately', 6, () => {
+    ['detects split top-banner / bottom-paper seam ratio and colors accurately', 5, () => {
       const img = makeSolidRgba(160, 70, [255, 255, 255]);
       paintRect(img, 160, 70, { x: 0, y: 0, w: 160, h: 28 }, [156, 159, 161]);
       const r = sampleBlockColors(img, 160, 70, { x: 40, y: 18, w: 80, h: 30 }, {
@@ -1118,7 +1428,7 @@ async function evalColor() {
         channelMaxDiff(r.splitBg.bottom, [255, 255, 255]) <= 8;
       return { pass: ok, detail: ok ? '' : `splitBg=${JSON.stringify(r.splitBg)}` };
     }],
-    ['handles box touching all image edges (0 ring pixels) without NaN or low contrast', 4, () => {
+    ['handles box touching all image edges (0 ring pixels) without NaN or low contrast', 3, () => {
       const img = makeSolidRgba(40, 20, [235, 232, 226]);
       const r = sampleBlockColors(img, 40, 20, { x: 0, y: 0, w: 40, h: 20 });
       const validRgb = (c) => Array.isArray(c) && c.length === 3 && c.every((v) => Number.isFinite(v) && v >= 0 && v <= 255);
@@ -1127,8 +1437,8 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.6 Universal WCAG >= 4.5:1 prose sweep across full luminance spectrum including mid-tones (18 pts)
-  cases.push(await runCase('color.wcag-universal-contrast-sweep', 'Universal WCAG >= 4.5:1 compliance across mid-tones & colors', 18, (() => {
+  // 2.6 Universal WCAG >= 4.5:1 prose sweep across full luminance spectrum including mid-tones (16 pts)
+  cases.push(await runCase('color.wcag-universal-contrast-sweep', 'Universal WCAG >= 4.5:1 compliance across mid-tones & colors', 16, (() => {
     const swatches = [
       { name: 'pure-white', bg: [250, 248, 244], ink: [30, 30, 32] },
       { name: 'near-black', bg: [15, 15, 18], ink: [242, 242, 240] },
@@ -1144,7 +1454,7 @@ async function evalColor() {
       { name: 'muted-violet', bg: [130, 105, 160], ink: [248, 246, 250] },
     ];
     return [
-      ['sampleBlockColors prose output satisfies WCAG >= 4.5:1 across all 12 surfaces', 11, () => {
+      ['sampleBlockColors prose output satisfies WCAG >= 4.5:1 across all 12 surfaces', 10, () => {
         const failed = [];
         for (const s of swatches) {
           const img = makeSolidRgba(80, 50, s.bg);
@@ -1163,7 +1473,7 @@ async function evalColor() {
           detail: failed.length ? `${failed.length}/${swatches.length} below 4.5:1 (${failed.join(', ')})` : '',
         };
       }],
-      ['sampleBlockColors without lineBoxes (pickInk path) satisfies WCAG >= 4.5:1 on mid-tones', 7, () => {
+      ['sampleBlockColors without lineBoxes (pickInk path) satisfies WCAG >= 4.5:1 on mid-tones', 6, () => {
         const midBgs = [
           [118, 118, 118],
           [124, 124, 124],
@@ -1188,8 +1498,8 @@ async function evalColor() {
     ];
   })()));
 
-  // 2.7 Frontier (Phase 5): Shadowed book-gutter gradients & verso bleed-through scans (24 pts)
-  cases.push(await runCase('color.shadowed-scan-gradients', 'Book-gutter linear shadows, bleed-through speckle & local bg fidelity', 24, [
+  // 2.7 Frontier (Phase 5): Shadowed book-gutter gradients & verso bleed-through scans (22 pts)
+  cases.push(await runCase('color.shadowed-scan-gradients', 'Book-gutter linear shadows, bleed-through speckle & local bg fidelity', 22, [
     ['horizontal book-gutter shadow (155->245) recovers accurate local block bg (MAE <= 18) & WCAG >= 4.5', 8, () => {
       const imgW = 360, imgH = 180;
       const clean = makeSolidRgba(imgW, imgH, [200, 196, 189]);
@@ -1212,7 +1522,7 @@ async function evalColor() {
         detail: ok ? '' : `conf=${r.confident} bg=${JSON.stringify(r.bg)} trueBg=${JSON.stringify(trueBg)} mae=${mae.toFixed(1)} cr=${cr.toFixed(2)}`,
       };
     }],
-    ['vertical uneven lighting (158->246) + bleed-through speckle recovers local bg & repairs faint ink to WCAG >= 4.5', 8, () => {
+    ['vertical uneven lighting (158->246) + bleed-through speckle recovers local bg & repairs faint ink to WCAG >= 4.5', 7, () => {
       const imgW = 240, imgH = 260;
       const clean = makeSolidRgba(imgW, imgH, [202, 198, 190]);
       paintVerticalGradient(clean, imgW, imgH, [158, 154, 146], [246, 242, 234]);
@@ -1237,7 +1547,7 @@ async function evalColor() {
         detail: ok ? '' : `conf=${r.confident} bg=${JSON.stringify(r.bg)} trueBg=${JSON.stringify(trueBg)} mae=${mae.toFixed(1)} cr=${cr.toFixed(2)}`,
       };
     }],
-    ['staggered spine-to-margin blocks across shadowed scan (145->245) + bleed-through track monotonic local bg & WCAG >= 4.5', 8, () => {
+    ['staggered spine-to-margin blocks across shadowed scan (145->245) + bleed-through track monotonic local bg & WCAG >= 4.5', 7, () => {
       const imgW = 320, imgH = 240;
       const clean = makeSolidRgba(imgW, imgH, [195, 191, 184]);
       paintHorizontalGradient(clean, imgW, imgH, [145, 141, 134], [245, 241, 234]);
@@ -1272,18 +1582,120 @@ async function evalColor() {
     }],
   ]));
 
+  // 2.8 Phase 6: HN Stage 0 OCR Preprocessing, Textured Dark Brushstrokes & Thin-Stroke Dark Ink (28 pts)
+  const preprocessForOcr = backgroundMod.preprocessForOcr;
+  cases.push(await runCase('color.ocr-preprocess-and-brushstroke', 'Adaptive OCR preprocessing, textured dark brushstroke recovery & thin-stroke ink saturation', 28, (() => {
+    const fx = makeRealBookColorFixtures();
+    const lumaRange = (rgba) => {
+      const lums = [];
+      for (let i = 0; i < rgba.length; i += 4) {
+        lums.push(0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]);
+      }
+      lums.sort((a, b) => a - b);
+      const p5 = lums[Math.floor(lums.length * 0.05)];
+      const p95 = lums[Math.floor(lums.length * 0.95)];
+      return p95 - p5;
+    };
+    const leftRightBgSpread = (rgba, w, h) => {
+      const bandMedian = (x0, x1) => {
+        const vals = [];
+        for (let y = 0; y < h; y++) {
+          for (let x = x0; x < x1; x++) {
+            const o = (y * w + x) * 4;
+            vals.push(0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2]);
+          }
+        }
+        vals.sort((a, b) => a - b);
+        return vals[Math.floor(vals.length * 0.85)];
+      };
+      return Math.abs(bandMedian(0, Math.floor(w * 0.25)) - bandMedian(Math.floor(w * 0.75), w));
+    };
+    return [
+      ['preprocessForOcr boosts faded/shadowed scans non-mutatingly while passing crisp scans through untouched', 10, () => {
+        if (typeof preprocessForOcr !== 'function') {
+          return { pass: false, detail: 'preprocessForOcr not exported from background.js' };
+        }
+        const bad = [];
+        // 1. Faded scan: boosts dynamic range, never mutates input
+        const fadedSnap = fx.faded.rgba.slice();
+        const rFaded = preprocessForOcr(fx.faded.rgba, fx.faded.w, fx.faded.h);
+        const mutated = fx.faded.rgba.some((v, i) => v !== fadedSnap[i]);
+        const rangeBefore = lumaRange(fadedSnap);
+        const rangeAfter = rFaded?.data?.length ? lumaRange(rFaded.data) : 0;
+        if (mutated) bad.push('mutated input rgba');
+        if (!rFaded?.applied || !(rFaded.data instanceof Uint8ClampedArray) || rFaded.data.length !== fadedSnap.length) {
+          bad.push(`faded bad return (applied=${rFaded?.applied},len=${rFaded?.data?.length})`);
+        } else if (rangeAfter <= rangeBefore + 25) {
+          bad.push(`faded range barely improved (${rangeBefore.toFixed(1)} -> ${rangeAfter.toFixed(1)})`);
+        }
+        // 2. Shadowed scan: flattens uneven left-to-right gutter illumination
+        const spreadBefore = leftRightBgSpread(fx.shadowed.rgba, fx.shadowed.w, fx.shadowed.h);
+        const rShad = preprocessForOcr(fx.shadowed.rgba, fx.shadowed.w, fx.shadowed.h);
+        const spreadAfter = rShad?.data?.length ? leftRightBgSpread(rShad.data, fx.shadowed.w, fx.shadowed.h) : 999;
+        if (!rShad?.applied || spreadAfter >= spreadBefore * 0.65) {
+          bad.push(`shadowed spread not flattened (${spreadBefore.toFixed(1)} -> ${spreadAfter.toFixed(1)})`);
+        }
+        // 3. Crisp scan: untouched pass-through (applied === false)
+        const rCrisp = preprocessForOcr(fx.crisp.rgba, fx.crisp.w, fx.crisp.h);
+        if (rCrisp?.applied !== false || !rCrisp?.data || rCrisp.data.length !== fx.crisp.rgba.length) {
+          bad.push(`crisp scan modified (applied=${rCrisp?.applied})`);
+        }
+        // 4. Empty/invalid input safety
+        const rEmpty = preprocessForOcr(new Uint8ClampedArray(0), 0, 0);
+        if (rEmpty?.applied !== false) bad.push('empty input did not return applied=false');
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['textured dark brushstroke covers & banners recover dark interior bg (no bright-white punch-out) while preserving photo fallback', 10, () => {
+        const bad = [];
+        const rTeal = sampleBlockColors(fx.darkTeal.rgba, fx.darkTeal.w, fx.darkTeal.h, fx.darkTeal.box, { lineBoxesPx: fx.darkTeal.lineBoxesPx });
+        if (!rTeal.dark || !rTeal.confident || rTeal.bg[0] >= 120 || contrastRatio(rTeal.bg, rTeal.fg) < 4.5) {
+          bad.push(`darkTeal(dark=${rTeal.dark},conf=${rTeal.confident},bg=${JSON.stringify(rTeal.bg)},cr=${contrastRatio(rTeal.bg, rTeal.fg).toFixed(2)})`);
+        }
+        const rMag = sampleBlockColors(fx.darkMagenta.rgba, fx.darkMagenta.w, fx.darkMagenta.h, fx.darkMagenta.box, { lineBoxesPx: fx.darkMagenta.lineBoxesPx });
+        if (!rMag.dark || !rMag.confident || rMag.bg[0] >= 175 || contrastRatio(rMag.bg, rMag.fg) < 4.5) {
+          bad.push(`darkMagenta(dark=${rMag.dark},conf=${rMag.confident},bg=${JSON.stringify(rMag.bg)},cr=${contrastRatio(rMag.bg, rMag.fg).toFixed(2)})`);
+        }
+        // Guardrail: chaotic checkerboard & bright photo gradient MUST still return confident=false
+        const photo = makeSolidRgba(80, 80, [0, 0, 0]);
+        paintCheckerboard(photo, 80, 80, [20, 120, 220], [235, 65, 30], 2);
+        const rChk = sampleBlockColors(photo, 80, 80, { x: 16, y: 16, w: 48, h: 48 });
+        const steep = makeSolidRgba(80, 80, [0, 0, 0]);
+        paintVerticalGradient(steep, 80, 80, [25, 55, 175], [240, 195, 45]);
+        const rSteep = sampleBlockColors(steep, 80, 80, { x: 12, y: 12, w: 56, h: 56 });
+        if (rChk.confident !== false || rSteep.confident !== false) {
+          bad.push(`photo guardrail broken (checker.conf=${rChk.confident},steep.conf=${rSteep.confident})`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['thin-stroke dark-on-light neutral ink saturates to crisp dark ink (luma <= 70, WCAG >= 7:1) without altering colored headings', 8, () => {
+        const bad = [];
+        const rThin = sampleBlockColors(fx.thinNeutral.rgba, fx.thinNeutral.w, fx.thinNeutral.h, fx.thinNeutral.box, { lineBoxesPx: fx.thinNeutral.lineBoxesPx });
+        const fgLuma = 0.299 * rThin.fg[0] + 0.587 * rThin.fg[1] + 0.114 * rThin.fg[2];
+        const crThin = contrastRatio(rThin.bg, rThin.fg);
+        if (fgLuma > 70 || crThin < 7.0) {
+          bad.push(`thinNeutral washed out: fg=${JSON.stringify(rThin.fg)} luma=${fgLuma.toFixed(1)} cr=${crThin.toFixed(2)}`);
+        }
+        const rBlue = sampleBlockColors(fx.coloredInk.rgba, fx.coloredInk.w, fx.coloredInk.h, fx.coloredInk.box, { lineBoxesPx: fx.coloredInk.lineBoxesPx });
+        if (!(rBlue.fg[2] > rBlue.fg[0] + 45) || contrastRatio(rBlue.bg, rBlue.fg) < 4.5) {
+          bad.push(`coloredInk lost hue: fg=${JSON.stringify(rBlue.fg)}`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+    ];
+  })()));
+
   return cases;
 }
 
 // ============================================================================
-// Category 3: Prompt, Glossary & Output Sanitizer (125 pts)
+// Category 3: Prompt, Glossary & Output Sanitizer (105 pts)
 // ============================================================================
 
 async function evalPrompt() {
   const cases = [];
 
-  // 3.1 Glossary NFD, whole-word boundaries & OCR typo tolerance (16 pts)
-  cases.push(await runCase('prompt.glossary-nfd-boundaries-and-typos', 'NFD glossary matching, boundaries & OCR typo tolerance', 16, (() => {
+  // 3.1 Glossary NFD, whole-word boundaries & OCR typo tolerance (14 pts)
+  cases.push(await runCase('prompt.glossary-nfd-boundaries-and-typos', 'NFD glossary matching, boundaries & OCR typo tolerance', 14, (() => {
     const entries = parseGlossary([
       '# fitness glossary',
       '',
@@ -1300,7 +1712,7 @@ async function evalPrompt() {
         const eqEntry = entries.find((e) => e.dst === 'E=mc²');
         return { pass: entries.length === 7 && Boolean(eqEntry), detail: `entries=${entries.length}` };
       }],
-      ['matches NFD combining marks, uppercase/title case & 1-edit OCR typos on >=7-char labels', 6, () => {
+      ['matches NFD combining marks, uppercase/title case & 1-edit OCR typos on >=7-char labels', 5, () => {
         const c1 = lookupGlossaryExact('se\u0301ries', entries) === 'sets';
         const c2 = lookupGlossaryExact('POSITION BASSE', entries) === 'BOTTOM POSITION';
         const c3 = lookupGlossaryExact('Position basse', entries) === 'Bottom position';
@@ -1310,7 +1722,7 @@ async function evalPrompt() {
         const ok = c1 && c2 && c3 && c4 && c5 && c6;
         return { pass: ok, detail: ok ? '' : `flags=[${[c1, c2, c3, c4, c5, c6].join(',')}]` };
       }],
-      ['enforces whole-word boundaries while matching French elisions & hyphenated terms', 6, () => {
+      ['enforces whole-word boundaries while matching French elisions & hyphenated terms', 5, () => {
         const note = glossaryNoteFor(
           "L'entraînement comprend 3 series de 12 répétitions pour les avant-bras sans adipose ni ellipsis.",
           entries
@@ -1326,9 +1738,9 @@ async function evalPrompt() {
     ];
   })()));
 
-  // 3.2 CJK & non-Latin language classification + spaceless CJK glossary matching (16 pts)
-  cases.push(await runCase('prompt.glossary-cjk-and-nonlatin', 'CJK & non-Latin language handling and glossary matching', 16, [
-    ['accurately classifies all 8 non-Latin and 8 Latin language codes', 5, () => {
+  // 3.2 CJK & non-Latin language classification + spaceless CJK glossary matching (13 pts)
+  cases.push(await runCase('prompt.glossary-cjk-and-nonlatin', 'CJK & non-Latin language handling and glossary matching', 13, [
+    ['accurately classifies all 8 non-Latin and 8 Latin language codes', 4, () => {
       const nonLatin = ['ru', 'uk', 'el', 'ar', 'he', 'ja', 'zh-CN', 'ko'];
       const latin = ['fr', 'en', 'es', 'de', 'it', 'pt', 'nl', 'pl'];
       const ok = nonLatin.every((c) => isNonLatinLang(c) === true) &&
@@ -1354,7 +1766,7 @@ async function evalPrompt() {
         detail: (jaOk && zhOk && caseOk) ? '' : `jaNote=${JSON.stringify(jaNote)} zhNote=${JSON.stringify(zhNote)} exactCjk=${JSON.stringify(exactCjk)}`,
       };
     }],
-    ['matches Cyrillic & Greek glossary entries with adjacent punctuation', 5, () => {
+    ['matches Cyrillic & Greek glossary entries with adjacent punctuation', 3, () => {
       const entries = parseGlossary('повторения = reps\nυπολογιστής = computer');
       const ru = glossaryNoteFor('Выполните 12 повторения, затем отдых.', entries);
       const el = glossaryNoteFor('Ο υπολογιστής λειτουργεί.', entries);
@@ -1363,8 +1775,8 @@ async function evalPrompt() {
     }],
   ]));
 
-  // 3.3 Adversarial LLM wrapper sanitization (20 pts)
-  cases.push(await runCase('prompt.sanitizer-adversarial-wrappers', 'Adversarial LLM output wrapper sanitization', 20, [
+  // 3.3 Adversarial LLM wrapper sanitization (15 pts)
+  cases.push(await runCase('prompt.sanitizer-adversarial-wrappers', 'Adversarial LLM output wrapper sanitization', 15, [
     ['strips closed <think> tags, outer quotes & Translation: prefix while keeping apostrophes', 2, () => {
       const a = cleanOutput('<think>analyzing french</think> "Don\'t bend your knees."');
       const b = cleanOutput('Translated text: Keep your spine neutral.');
@@ -1392,34 +1804,34 @@ async function evalPrompt() {
       const ok = a === 'Bottom position' && b === '';
       return { pass: ok, detail: ok ? '' : `got [${JSON.stringify(a)} | ${JSON.stringify(b)}]` };
     }],
-    ['strips markdown bold/italic even on headings longer than 60 characters', 2, () => {
+    ['strips markdown bold/italic even on headings longer than 60 characters', 1, () => {
       const raw = '**Chapter 3: Progressive Overload and Long-Term Recovery Principles for Strength Training**';
       const exp = 'Chapter 3: Progressive Overload and Long-Term Recovery Principles for Strength Training';
       const got = cleanOutput(raw);
       return { pass: got === exp, detail: got === exp ? '' : `got "${got.slice(0, 50)}..."` };
     }],
-    ['salvages meta-prefixed translation cleanly', 2, () => {
+    ['salvages meta-prefixed translation cleanly', 1, () => {
       const got = cleanOutput('This appears to be a typo. Assuming the intended French, the translation is: Keep your back straight.');
       return { pass: got === 'Keep your back straight.', detail: got };
     }],
-    ['strips trailing translator Note: commentary', 2, () => {
+    ['strips trailing translator Note: commentary', 1, () => {
       const got = cleanOutput('Keep your back straight.\n\nNote: "gainé" refers to core bracing in French fitness terminology.');
       return { pass: got === 'Keep your back straight.', detail: got === 'Keep your back straight.' ? '' : `got "${got.slice(0, 60)}"` };
     }],
-    ['strips alternative reasoning tags (<thought> / <reasoning>)', 2, () => {
+    ['strips alternative reasoning tags (<thought> / <reasoning>)', 1, () => {
       const a = cleanOutput('<thought>checking glossary...</thought> Three sets of twelve reps.');
       const b = cleanOutput('<reasoning>step 1</reasoning>\nThree sets of twelve reps.');
       const ok = a === 'Three sets of twelve reps.' && b === 'Three sets of twelve reps.';
       return { pass: ok, detail: ok ? '' : `got [${a} | ${b}]` };
     }],
-    ['handles empty, whitespace-only, and null/undefined inputs safely', 2, () => {
+    ['handles empty, whitespace-only, and null/undefined inputs safely', 1, () => {
       return cleanOutput('') === '' && cleanOutput('   \n\t  ') === '' && cleanOutput(null) === '' && cleanOutput(undefined) === '';
     }],
   ]));
 
-  // 3.4 Refusals vs valid-prose false positives (17 pts)
-  cases.push(await runCase('prompt.sanitizer-refusals-and-false-positives', 'Refusal suppression vs valid-translation preservation', 17, [
-    ['suppresses NONE, N/A, standard apologies & nonsensical refusals', 4, () => {
+  // 3.4 Refusals vs valid-prose false positives (15 pts)
+  cases.push(await runCase('prompt.sanitizer-refusals-and-false-positives', 'Refusal suppression vs valid-translation preservation', 15, [
+    ['suppresses NONE, N/A, standard apologies & nonsensical refusals', 3, () => {
       const inputs = [
         'NONE',
         'N/A',
@@ -1443,7 +1855,7 @@ async function evalPrompt() {
         detail: blocked.length === inputs.length ? '' : `leaked ${inputs.length - blocked.length}/3 refusal variants`,
       };
     }],
-    ['preserves valid translations starting with "None of...", "This appears to be...", "It seems..."', 3, () => {
+    ['preserves valid translations starting with "None of...", "This appears to be...", "It seems..."', 2, () => {
       const valid = [
         'None of the athletes skipped warm-up.',
         'This appears to be the most effective routine.',
@@ -1466,8 +1878,8 @@ async function evalPrompt() {
     }],
   ]));
 
-  // 3.5 Prompt builders & token budgeting including CJK (12 pts)
-  cases.push(await runCase('prompt.builders-and-max-tokens', 'System/TranslateGemma prompt builders & token budgeting', 12, [
+  // 3.5 Prompt builders & token budgeting including CJK (10 pts)
+  cases.push(await runCase('prompt.builders-and-max-tokens', 'System/TranslateGemma prompt builders & token budgeting', 10, [
     ['buildSystemPrompt handles auto source, explicit source & conditional glossary', 3, () => {
       const sAuto = buildSystemPrompt({ sourceLang: 'auto', targetLang: 'en', glossaryNote: null });
       const sExplicit = buildSystemPrompt({ sourceLang: 'fr', targetLang: 'de', glossaryNote: 'séries=Sätze' });
@@ -1489,7 +1901,7 @@ async function evalPrompt() {
         !short[0].content[0].text.includes('Terminology:');
       return { pass: ok, detail: ok ? '' : 'TranslateGemma message formatting mismatch' };
     }],
-    ['estimateMaxTokens scales monotonically for Latin and respects [48, 768] bounds', 3, () => {
+    ['estimateMaxTokens scales monotonically for Latin and respects [48, 768] bounds', 2, () => {
       const lens = [0, 9, 50, 250, 1200, 5000];
       const vals = lens.map((n) => estimateMaxTokens('a'.repeat(n)));
       let mono = true;
@@ -1497,15 +1909,15 @@ async function evalPrompt() {
       const ok = mono && vals[0] === 48 && estimateMaxTokens('EXERCICES') <= 60 && vals[4] >= 550 && vals[5] === 768;
       return { pass: ok, detail: ok ? '' : `vals=${JSON.stringify(vals)}` };
     }],
-    ['estimateMaxTokens allocates adequate English token budget (>=320) for 420-char CJK prose', 3, () => {
+    ['estimateMaxTokens allocates adequate English token budget (>=320) for 420-char CJK prose', 2, () => {
       const cjk = '人工知能技術の発展により'.repeat(35); // 420 CJK chars -> ~320-450 English tokens
       const budget = estimateMaxTokens(cjk);
       return { pass: budget >= 320 && budget <= 768, detail: budget >= 320 ? '' : `only allocated ${budget} tokens for ${cjk.length} CJK chars` };
     }],
   ]));
 
-  // 3.6 Parallel shard progress aggregation (12 pts)
-  cases.push(await runCase('prompt.shard-progress-aggregation', 'Monotonic model-shard download progress aggregation', 12, [
+  // 3.6 Parallel shard progress aggregation (10 pts)
+  cases.push(await runCase('prompt.shard-progress-aggregation', 'Monotonic model-shard download progress aggregation', 10, [
     ['ignores invalid/unknown/zero-total events safely', 3, () => {
       const shards = new Map();
       return aggregateShardProgress(shards, null, 0) === null &&
@@ -1518,7 +1930,7 @@ async function evalPrompt() {
       const w = aggregateShardProgress(shards, { status: 'progress', file: 'model_q4.onnx_data', loaded: 100, total: 2000 }, t.pct);
       return { pass: t.pct === 100 && w.pct < 20, detail: `tok=${t?.pct} shard=${w?.pct}` };
     }],
-    ['aggregates interleaved multi-shard progress monotonically to 100% and clamps overflow', 3, () => {
+    ['aggregates interleaved multi-shard progress monotonically to 100% and clamps overflow', 2, () => {
       const shards = new Map();
       const evs = [
         { status: 'progress', file: 's0', loaded: 500, total: 2000 },
@@ -1538,20 +1950,20 @@ async function evalPrompt() {
       }
       return { pass: prev === 100, detail: `final=${prev}` };
     }],
-    ['clamps negative/corrupted loaded bytes so pct never drops below 0', 3, () => {
+    ['clamps negative/corrupted loaded bytes so pct never drops below 0', 2, () => {
       const shards = new Map();
       const res = aggregateShardProgress(shards, { status: 'progress', file: 's0', loaded: -250, total: 1000 }, 0);
       return { pass: Boolean(res && res.pct >= 0 && res.loaded >= 0), detail: res ? `pct=${res.pct} loaded=${res.loaded}` : 'null' };
     }],
   ]));
 
-  // 3.7 Frontier (Phase 5): RTL detection & context-aware batch translation protocol (32 pts)
+  // 3.7 Frontier (Phase 5): RTL detection & context-aware batch translation protocol (28 pts)
   const isRtlLang = promptMod.isRtlLang;
   const isRtlText = promptMod.isRtlText;
   const packTranslationBatches = promptMod.packTranslationBatches;
   const buildBatchPrompt = promptMod.buildBatchPrompt;
   const parseBatchOutput = promptMod.parseBatchOutput;
-  cases.push(await runCase('prompt.rtl-and-batch-protocol', 'RTL detection & context-aware batched translation protocol', 32, [
+  cases.push(await runCase('prompt.rtl-and-batch-protocol', 'RTL detection & context-aware batched translation protocol', 28, [
     ['isRtlLang classifies RTL & locale-suffixed codes case-insensitively and rejects non-RTL', 6, () => {
       if (typeof isRtlLang !== 'function') return { pass: false, detail: 'isRtlLang not exported from prompt.js' };
       const mustTrue = ['ar', 'he', 'fa', 'ur', 'yi', 'ps', 'sd', 'ar-SA', 'ar_EG', 'he_IL', 'HE-IL', 'FA', 'Fa-IR', 'ur_PK'];
@@ -1594,7 +2006,7 @@ async function evalPrompt() {
         detail: ok ? '' : `missedRtl=${badTrue.length} falsePos=${badFalse.length}`,
       };
     }],
-    ['packTranslationBatches enforces maxBlocks/maxChars bounds, oversized isolation & clamping', 6, () => {
+    ['packTranslationBatches enforces maxBlocks/maxChars bounds, oversized isolation & clamping', 5, () => {
       if (typeof packTranslationBatches !== 'function') {
         return { pass: false, detail: 'packTranslationBatches not exported from prompt.js' };
       }
@@ -1638,7 +2050,7 @@ async function evalPrompt() {
         flatClamp.every((b, i) => b === mixed[i]);
       return { pass: clampOk, detail: clampOk ? '' : `clamp pack sizes=${JSON.stringify(bClamp.map((b) => b.length))}` };
     }],
-    ['buildBatchPrompt formats <<<1>>>..<<<N>>> markers, language/glossary rules & untranslated pageContext', 6, () => {
+    ['buildBatchPrompt formats <<<1>>>..<<<N>>> markers, language/glossary rules & untranslated pageContext', 5, () => {
       if (typeof buildBatchPrompt !== 'function') {
         return { pass: false, detail: 'buildBatchPrompt not exported from prompt.js' };
       }
@@ -1677,7 +2089,7 @@ async function evalPrompt() {
         detail: (p1Ok && pAutoOk) ? '' : `p1Ok=${p1Ok} pAutoOk=${pAutoOk} markers=[${i1},${i2},${i3}] ctx=${hasCtx}`,
       };
     }],
-    ['parseBatchOutput strips wrappers, flags missing/refusal slots as null & rejects malformed markers with zero shift', 8, () => {
+    ['parseBatchOutput strips wrappers, flags missing/refusal slots as null & rejects malformed markers with zero shift', 6, () => {
       if (typeof parseBatchOutput !== 'function') {
         return { pass: false, detail: 'parseBatchOutput not exported from prompt.js' };
       }
@@ -1740,7 +2152,7 @@ async function evalPrompt() {
 }
 
 // ============================================================================
-// Category 4: Concurrency, Timeouts & OCR Queue (160 pts)
+// Category 4: Concurrency, Timeouts & OCR Queue (150 pts)
 // ============================================================================
 
 async function evalConcurrency() {
@@ -1750,9 +2162,9 @@ async function evalConcurrency() {
   process.on('unhandledRejection', onUnhandled);
 
   try {
-    // 4.1 Concurrency bound & exact-once execution across varied limits (12 pts)
-    cases.push(await runCase('concurrency.pool-bound-and-exact-once', 'Bounded concurrency & exact-once dispatch', 12, [
-      ['enforces peak active concurrency across limits 1, 2, 5, 12 and achieves full utilization', 6, async () => {
+    // 4.1 Concurrency bound & exact-once execution across varied limits (10 pts)
+    cases.push(await runCase('concurrency.pool-bound-and-exact-once', 'Bounded concurrency & exact-once dispatch', 10, [
+      ['enforces peak active concurrency across limits 1, 2, 5, 12 and achieves full utilization', 5, async () => {
         const latencies = [17, 3, 29, 1, 11, 7, 23, 5, 13, 2, 19, 4, 8, 15, 6, 21, 9, 12, 3, 14, 18, 2, 10, 5];
         for (const limit of [1, 2, 5, 12]) {
           const clock = new VirtualClock();
@@ -1771,7 +2183,7 @@ async function evalConcurrency() {
         }
         return true;
       }],
-      ['handles empty array, concurrency <= 0, NaN, and concurrency > items.length cleanly', 6, async () => {
+      ['handles empty array, concurrency <= 0, NaN, and concurrency > items.length cleanly', 5, async () => {
         let emptyCalls = 0;
         await runConcurrentPool([], 5, async () => { emptyCalls++; });
 
@@ -1800,8 +2212,8 @@ async function evalConcurrency() {
     ]));
 
     // 4.2 Mixed-latency ordering preservation (12 pts)
-    cases.push(await runCase('concurrency.mixed-latency-ordering', 'Mixed-latency index & dispatch ordering preservation', 12, [
-      ['preserves exact (item, idx) mapping under heavily inverted latencies', 7, async () => {
+    cases.push(await runCase('concurrency.mixed-latency-ordering', 'Mixed-latency index & dispatch ordering preservation', 10, [
+      ['preserves exact (item, idx) mapping under heavily inverted latencies', 6, async () => {
         const clock = new VirtualClock();
         const items = Array.from({ length: 30 }, (_, i) => ({ id: i, ticks: i % 2 === 0 ? (60 - i) : (i % 5) + 1 }));
         const results = new Array(items.length);
@@ -1815,7 +2227,7 @@ async function evalConcurrency() {
         const actuallyOutOfOrder = completions.some((v, i) => v !== i);
         return { pass: orderMatches && actuallyOutOfOrder, detail: orderMatches ? '' : 'result index mismatch' };
       }],
-      ['dispatches queue items in strictly ascending index order', 5, async () => {
+      ['dispatches queue items in strictly ascending index order', 4, async () => {
         const clock = new VirtualClock();
         const dispatched = [];
         const items = Array.from({ length: 16 }, (_, i) => i);
@@ -1829,8 +2241,8 @@ async function evalConcurrency() {
     ]));
 
     // 4.3 Error isolation, concurrent failure settling & synchronous throw handling (12 pts)
-    cases.push(await runCase('concurrency.error-isolation-and-propagation', 'Error propagation, isolation & zero unhandled rejections', 12, [
-      ['stops queueing remaining items and propagates first async error cleanly', 4, async () => {
+    cases.push(await runCase('concurrency.error-isolation-and-propagation', 'Error propagation, isolation & zero unhandled rejections', 9, [
+      ['stops queueing remaining items and propagates first async error cleanly', 3, async () => {
         const clock = new VirtualClock();
         const items = Array.from({ length: 20 }, (_, i) => i);
         let started = 0;
@@ -1847,7 +2259,7 @@ async function evalConcurrency() {
         const ok = caught?.message === 'boom-item-2' && started <= 6;
         return { pass: ok, detail: ok ? '' : `caught=${caught?.message} started=${started}` };
       }],
-      ['settles multiple simultaneous worker rejections with zero unhandled rejections', 4, async () => {
+      ['settles multiple simultaneous worker rejections with zero unhandled rejections', 3, async () => {
         const beforeUnhandled = unhandled.length;
         const clock = new VirtualClock();
         let activeAfterThrow = 0;
@@ -1872,7 +2284,7 @@ async function evalConcurrency() {
         const ok = caught?.message === 'err-1' && activeAfterThrow === 0 && unhandled.length === beforeUnhandled;
         return { pass: ok, detail: ok ? '' : `caught=${caught?.message} activeAfter=${activeAfterThrow} unhandled=${unhandled.length - beforeUnhandled}` };
       }],
-      ['catches synchronous throw inside workerFn without leaking unhandled rejections', 4, async () => {
+      ['catches synchronous throw inside workerFn without leaking unhandled rejections', 3, async () => {
         const beforeUnhandled = unhandled.length;
         const clock = new VirtualClock();
         let started = 0;
@@ -1892,15 +2304,15 @@ async function evalConcurrency() {
     ]));
 
     // 4.4 AbortSignal cancellation (pool + API fetch) (12 pts)
-    cases.push(await runCase('concurrency.abort-signal-cancellation', 'AbortSignal pre-abort, mid-flight pool & API fetch cancellation', 12, [
-      ['pre-aborted AbortSignal dispatches 0 items', 4, async () => {
+    cases.push(await runCase('concurrency.abort-signal-cancellation', 'AbortSignal pre-abort, mid-flight pool & API fetch cancellation', 9, [
+      ['pre-aborted AbortSignal dispatches 0 items', 3, async () => {
         const ac = new AbortController();
         ac.abort();
         let ran = 0;
         await runConcurrentPool([1, 2, 3, 4, 5], 3, async () => { ran++; }, () => ac.signal.aborted);
         return { pass: ran === 0, detail: ran ? `ran ${ran} items after pre-abort` : '' };
       }],
-      ['mid-flight AbortSignal halts pool dispatch promptly and settles cleanly', 4, async () => {
+      ['mid-flight AbortSignal halts pool dispatch promptly and settles cleanly', 3, async () => {
         const clock = new VirtualClock();
         const ac = new AbortController();
         let started = 0;
@@ -1918,7 +2330,7 @@ async function evalConcurrency() {
         const ok = ac.signal.aborted && started <= 7;
         return { pass: ok, detail: ok ? '' : `started=${started} completed=${completed}` };
       }],
-      ['translateText API respects pre-aborted signal, mid-flight signal & cancelActive()', 4, async () => {
+      ['translateText API respects pre-aborted signal, mid-flight signal & cancelActive()', 3, async () => {
         const origFetch = globalThis.fetch;
         let calls = 0;
         try {
@@ -1972,8 +2384,8 @@ async function evalConcurrency() {
     ]));
 
     // 4.5 API fault resilience, transient 429/503 retries & malformed body handling (16 pts)
-    cases.push(await runCase('concurrency.api-fault-resilience-and-retries', 'API glossary bypass, fail-fast auth & transient 429/503 retries', 16, [
-      ['exact glossary hit bypasses API fetch completely (0 network calls)', 4, async () => {
+    cases.push(await runCase('concurrency.api-fault-resilience-and-retries', 'API glossary bypass, fail-fast auth & transient 429/503 retries', 13, [
+      ['exact glossary hit bypasses API fetch completely (0 network calls)', 3, async () => {
         const origFetch = globalThis.fetch;
         let calls = 0;
         try {
@@ -1988,7 +2400,7 @@ async function evalConcurrency() {
           globalThis.fetch = origFetch;
         }
       }],
-      ['fails fast on non-retryable HTTP 401 without wasteful retries', 4, async () => {
+      ['fails fast on non-retryable HTTP 401 without wasteful retries', 3, async () => {
         const origFetch = globalThis.fetch;
         let calls = 0;
         try {
@@ -2008,7 +2420,7 @@ async function evalConcurrency() {
           globalThis.fetch = origFetch;
         }
       }],
-      ['recovers from transient HTTP 429 rate-limit (Retry-After: 0) via retry', 4, async () => {
+      ['recovers from transient HTTP 429 rate-limit (Retry-After: 0) via retry', 3, async () => {
         const origFetch = globalThis.fetch;
         let calls = 0;
         try {
@@ -2079,15 +2491,15 @@ async function evalConcurrency() {
     ]));
 
     // 4.6 Provider cache ID normalization & preset payload invariants (14 pts)
-    cases.push(await runCase('concurrency.pool-and-cache-invariants', 'Provider cache IDs, key guards & thinking-mode payloads', 14, [
-      ['providerCacheId normalizes trailing slashes and separates models/endpoints', 5, () => {
+    cases.push(await runCase('concurrency.pool-and-cache-invariants', 'Provider cache IDs, key guards & thinking-mode payloads', 11, [
+      ['providerCacheId normalizes trailing slashes and separates models/endpoints', 4, () => {
         const a = providerCacheId({ provider: 'local' });
         const b = providerCacheId({ provider: 'api', endpoint: 'https://api.openai.com/v1///', model: 'gpt-4o-mini' });
         const c = providerCacheId({ provider: 'api', endpoint: 'https://api.openai.com/v1', model: 'gpt-4o-mini' });
         const d = providerCacheId({ provider: 'api', endpoint: 'https://api.openai.com/v1', model: 'gpt-4o' });
         return { pass: a === LOCAL_MODEL.id && b === c && c !== d, detail: `[${a} | ${b} | ${d}]` };
       }],
-      ['enforces missing-key guard before fetch and local auto-lang guard before Worker', 5, async () => {
+      ['enforces missing-key guard before fetch and local auto-lang guard before Worker', 4, async () => {
         const origFetch = globalThis.fetch;
         let calls = 0;
         try {
@@ -2110,7 +2522,7 @@ async function evalConcurrency() {
           globalThis.fetch = origFetch;
         }
       }],
-      ['sends DeepSeek thinking=disabled and Ollama chat_template_kwargs without API key', 4, async () => {
+      ['sends DeepSeek thinking=disabled and Ollama chat_template_kwargs without API key', 3, async () => {
         const origFetch = globalThis.fetch;
         const bodies = [];
         try {
@@ -2137,8 +2549,8 @@ async function evalConcurrency() {
     ]));
 
     // 4.7 Frontier: Fail-fast pool sibling abort & per-request API timeout (25 pts)
-    cases.push(await runCase('concurrency.failfast-pool-and-api-timeout', 'Fail-fast sibling poolSignal abort & API timeoutMs enforcement', 25, [
-      ['runConcurrentPool passes per-run poolSignal as 3rd arg and aborts in-flight siblings immediately on firstErr', 9, async () => {
+    cases.push(await runCase('concurrency.failfast-pool-and-api-timeout', 'Fail-fast sibling poolSignal abort & API timeoutMs enforcement', 22, [
+      ['runConcurrentPool passes per-run poolSignal as 3rd arg and aborts in-flight siblings immediately on firstErr', 8, async () => {
         const beforeUnhandled = unhandled.length;
         const clock = new VirtualClock();
         let started = 0;
@@ -2183,7 +2595,7 @@ async function evalConcurrency() {
           detail: ok ? '' : `missingSignal=${missingSignal} caught=${caught?.message} siblingAborts=${siblingAborts} clockNow=${clock.now} started=${started}`,
         };
       }],
-      ['runConcurrentPool accepts external AbortSignal as 4th arg and propagates abort into poolSignal', 7, async () => {
+      ['runConcurrentPool accepts external AbortSignal as 4th arg and propagates abort into poolSignal', 6, async () => {
         const beforeUnhandled = unhandled.length;
         // 1. Pre-aborted AbortSignal -> 0 items dispatched
         const preAc = new AbortController();
@@ -2238,7 +2650,7 @@ async function evalConcurrency() {
           detail: ok ? '' : `missingSignal=${missingSignal} siblingAborts=${siblingAborts} clockNow=${clock.now} started=${started}`,
         };
       }],
-      ['API request enforces timeoutMs (aborts stalled fetch with TimeoutError) and 0/Infinity disables timeout', 9, async () => {
+      ['API request enforces timeoutMs (aborts stalled fetch with TimeoutError) and 0/Infinity disables timeout', 8, async () => {
         const origFetch = globalThis.fetch;
         const baseCfg = {
           provider: 'api', preset: 'openai', endpoint: 'https://api.openai.com/v1', model: 'gpt-4o-mini',
@@ -2317,8 +2729,8 @@ async function evalConcurrency() {
     // 4.8 Frontier: Cancellable prioritized serial OCR queue (25 pts)
     const ocrMod = await import('../ocr.js').catch(() => null);
     const createOcrQueue = ocrMod?.createOcrQueue;
-    cases.push(await runCase('concurrency.ocr-priority-queue', 'Cancellable prioritized serial OCR queue (createOcrQueue)', 25, [
-      ['enforces strict serial execution (activeCount <= 1) and tracks pendingCount accurately', 7, async () => {
+    cases.push(await runCase('concurrency.ocr-priority-queue', 'Cancellable prioritized serial OCR queue (createOcrQueue)', 22, [
+      ['enforces strict serial execution (activeCount <= 1) and tracks pendingCount accurately', 6, async () => {
         if (typeof createOcrQueue !== 'function') {
           return { pass: false, detail: 'createOcrQueue not exported from ocr.js' };
         }
@@ -2346,7 +2758,7 @@ async function evalConcurrency() {
           results.every((r, i) => r === `r${i}`);
         return { pass: ok, detail: ok ? '' : `maxActive=${maxActive} reported=${maxReportedActive} sawPending=${sawPending} end=(${q.activeCount()},${q.pendingCount()})` };
       }],
-      ['high-priority tasks preempt queued low-priority tasks with FIFO order within each priority', 7, async () => {
+      ['high-priority tasks preempt queued low-priority tasks with FIFO order within each priority', 6, async () => {
         if (typeof createOcrQueue !== 'function') {
           return { pass: false, detail: 'createOcrQueue not exported from ocr.js' };
         }
@@ -2374,7 +2786,7 @@ async function evalConcurrency() {
         const got = order.join(',');
         return { pass: got === exp, detail: got === exp ? '' : `expected ${exp}, got ${got}` };
       }],
-      ['AbortSignal rejects pre-aborted & queued tasks immediately with AbortError without running fn', 6, async () => {
+      ['AbortSignal rejects pre-aborted & queued tasks immediately with AbortError without running fn', 5, async () => {
         if (typeof createOcrQueue !== 'function') {
           return { pass: false, detail: 'createOcrQueue not exported from ocr.js' };
         }
@@ -2477,8 +2889,8 @@ async function evalConcurrency() {
       provider: 'api', preset: 'openai', endpoint: 'https://api.openai.com/v1', model: 'gpt-4o-mini',
       apiKey: 'sk-test', sourceLang: 'fr', targetLang: 'en',
     };
-    cases.push(await runCase('concurrency.translate-batch-resilience', 'Context-aware batched API translation, glossary fast-path & fallback resilience', 32, [
-      ['translateBatch packs multi-block pages into fewer HTTP calls, forwards pageContext & fires onBlockDone', 8, async () => {
+    cases.push(await runCase('concurrency.translate-batch-resilience', 'Context-aware batched API translation, glossary fast-path & fallback resilience', 28, [
+      ['translateBatch packs multi-block pages into fewer HTTP calls, forwards pageContext & fires onBlockDone', 7, async () => {
         if (typeof translateBatch !== 'function') return { pass: false, detail: missingBatchMsg };
         const origFetch = globalThis.fetch;
         let fetchCalls = 0;
@@ -2533,7 +2945,7 @@ async function evalConcurrency() {
           globalThis.fetch = origFetch;
         }
       }],
-      ['translateBatch applies 0-ms exact glossary fast-path and batches only remaining blocks with zero shift', 8, async () => {
+      ['translateBatch applies 0-ms exact glossary fast-path and batches only remaining blocks with zero shift', 7, async () => {
         if (typeof translateBatch !== 'function') return { pass: false, detail: missingBatchMsg };
         const origFetch = globalThis.fetch;
         const glossary = parseGlossary([
@@ -2600,7 +3012,7 @@ async function evalConcurrency() {
           globalThis.fetch = origFetch;
         }
       }],
-      ['translateBatch falls back automatically to per-block calls only for missing/refusal/malformed slots', 8, async () => {
+      ['translateBatch falls back automatically to per-block calls only for missing/refusal/malformed slots', 7, async () => {
         if (typeof translateBatch !== 'function') return { pass: false, detail: missingBatchMsg };
         const origFetch = globalThis.fetch;
         try {
@@ -2668,7 +3080,7 @@ async function evalConcurrency() {
           globalThis.fetch = origFetch;
         }
       }],
-      ['translateBatch enforces pre-abort, mid-flight AbortSignal cancellation & timeoutMs with zero unhandled rejections', 8, async () => {
+      ['translateBatch enforces pre-abort, mid-flight AbortSignal cancellation & timeoutMs with zero unhandled rejections', 7, async () => {
         if (typeof translateBatch !== 'function') return { pass: false, detail: missingBatchMsg };
         const origFetch = globalThis.fetch;
         const beforeUnhandled = unhandled.length;
@@ -2744,6 +3156,118 @@ async function evalConcurrency() {
         }
       }],
     ]));
+
+    // 4.10 Phase 6: Native PaddleOCR parameter sanitization & translateBatch preserve:true skip (16 pts)
+    const sanitizeOcrPredictParams = ocrMod?.sanitizeOcrPredictParams;
+    cases.push(await runCase('concurrency.ocr-params-and-preserve-skip', 'Native PaddleOCR param sanitization & preserve:true zero-token batch skip', 16, [
+      ['sanitizeOcrPredictParams whitelists valid finite PaddleOCR keys and strips unknown/NaN/out-of-range values', 8, () => {
+        if (typeof sanitizeOcrPredictParams !== 'function') {
+          return { pass: false, detail: 'sanitizeOcrPredictParams not exported from ocr.js' };
+        }
+        const bad = [];
+        const clean = sanitizeOcrPredictParams({
+          textDetLimitSideLen: 1280,
+          textDetBoxThresh: 0.45,
+          textDetThresh: 0.25,
+          textDetUnclipRatio: 1.8,
+          textRecScoreThresh: 0.5,
+          unknownHack: 999,
+          __proto__: { polluted: true },
+        });
+        if (clean.textDetLimitSideLen !== 1280 || clean.textDetBoxThresh !== 0.45 ||
+          clean.textDetThresh !== 0.25 || clean.textDetUnclipRatio !== 1.8 ||
+          clean.textRecScoreThresh !== 0.5 || 'unknownHack' in clean) {
+          bad.push(`valid filter wrong: ${JSON.stringify(clean)}`);
+        }
+        const hostile = sanitizeOcrPredictParams({
+          textDetLimitSideLen: 100,       // < 320
+          textDetBoxThresh: 0,            // <= 0
+          textDetThresh: 1.5,             // > 1
+          textDetUnclipRatio: NaN,        // NaN
+          textRecScoreThresh: -0.1,       // < 0
+        });
+        if (Object.keys(hostile).length !== 0) {
+          bad.push(`hostile values leaked: ${JSON.stringify(hostile)}`);
+        }
+        const edge = sanitizeOcrPredictParams({
+          textDetLimitSideLen: 4096,
+          textDetBoxThresh: 1,
+          textDetThresh: 1,
+          textDetUnclipRatio: 4,
+          textRecScoreThresh: 0,
+        });
+        if (Object.keys(edge).length !== 5) {
+          bad.push(`boundary valid values dropped: ${JSON.stringify(edge)}`);
+        }
+        const overMax = sanitizeOcrPredictParams({ textDetLimitSideLen: 8192, textDetUnclipRatio: 4.5, textRecScoreThresh: Infinity });
+        if (Object.keys(overMax).length !== 0) {
+          bad.push(`over-max values leaked: ${JSON.stringify(overMax)}`);
+        }
+        for (const emptyIn of [null, undefined, 'bad', 42, []]) {
+          const r = sanitizeOcrPredictParams(emptyIn);
+          if (!r || typeof r !== 'object' || Object.keys(r).length !== 0) {
+            bad.push(`non-object ${String(emptyIn)} returned ${JSON.stringify(r)}`);
+          }
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['translateBatch skips preserve:true blocks with 0 fetches & 0 glossary calls while keeping zero index shift', 8, async () => {
+        if (typeof translateBatch !== 'function') {
+          return { pass: false, detail: 'translateBatch not exported from translator.js' };
+        }
+        const origFetch = globalThis.fetch;
+        let fetchCalls = 0;
+        let leakedPreserved = false;
+        globalThis.fetch = async (_url, init) => {
+          fetchCalls++;
+          const body = JSON.parse(init.body);
+          const userMsg = body.messages.find((m) => m.role === 'user')?.content || '';
+          if (/L\(θ\)|def forward/.test(userMsg)) leakedPreserved = true;
+          const matches = [...userMsg.matchAll(/<<<(\d+)>>>\n([^\n]+)/g)];
+          const content = matches.length
+            ? matches.map((m) => `<<<${m[1]}>>>\nTR:${m[2]}`).join('\n')
+            : `TR:${userMsg}`;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => null },
+            text: async () => JSON.stringify({ choices: [{ message: { content } }] }),
+          };
+        };
+        try {
+          const glossary = parseGlossary('def forward = WRONG_GLOSSARY_HIT\nposition basse = bottom position');
+          const items = [
+            { id: 0, text: 'Premier paragraphe technique.' },
+            { id: 1, text: 'L(θ) = - ∑ log P(y_t | x; θ)', preserve: true, preserveReason: 'math' },
+            { id: 2, text: 'position basse' },
+            { id: 3, text: 'def forward', preserve: true, preserveReason: 'code' },
+            { id: 4, text: 'Deuxième paragraphe final.' },
+          ];
+          const res = await translateBatch(items, apiBatchCfg, glossary, { concurrency: 2 });
+          // All-preserved page must issue 0 fetch calls
+          const beforeZero = fetchCalls;
+          const resOnlyPres = await translateBatch([items[1], items[3]], apiBatchCfg, glossary);
+          const zeroCalls = fetchCalls - beforeZero;
+
+          const ok = !leakedPreserved &&
+            res.length === 5 &&
+            res[0] === 'TR:Premier paragraphe technique.' &&
+            res[1] === '' &&
+            res[2] === 'bottom position' &&
+            res[3] === '' &&
+            res[4] === 'TR:Deuxième paragraphe final.' &&
+            zeroCalls === 0 &&
+            resOnlyPres.length === 2 && resOnlyPres[0] === '' && resOnlyPres[1] === '';
+          return {
+            pass: ok,
+            detail: ok ? '' : `leaked=${leakedPreserved} zeroCalls=${zeroCalls} res=${JSON.stringify(res)}`,
+          };
+        } finally {
+          cancelActive('cleanup', { keepWorker: true });
+          globalThis.fetch = origFetch;
+        }
+      }],
+    ]));
   } finally {
     process.off('unhandledRejection', onUnhandled);
   }
@@ -2752,7 +3276,7 @@ async function evalConcurrency() {
 }
 
 // ============================================================================
-// Category 5: Lossless PDF Export Quality & Efficiency (155 pts)
+// Category 5: Lossless PDF Export Quality & Efficiency (180 pts)
 // ============================================================================
 
 async function evalExport(diagnostics) {
@@ -2760,16 +3284,16 @@ async function evalExport(diagnostics) {
   const varied = await buildVariedGeometryPdf();
 
   // 5.1 Varied page geometries in-place (overlay) mode (17 pts)
-  cases.push(await runCase('export.varied-page-geometries-inplace', 'In-place export across US Letter, A4, landscape & CropBox', 17, (() => {
+  cases.push(await runCase('export.varied-page-geometries-inplace', 'In-place export across US Letter, A4, landscape & CropBox', 15, (() => {
     let outBytes = null;
     let outDoc = null;
     return [
-      ['exports 4-geometry PDF in-place and reloads cleanly via pdf-lib', 6, async () => {
+      ['exports 4-geometry PDF in-place and reloads cleanly via pdf-lib', 5, async () => {
         outBytes = await exportPdf(varied.bytes, varied.pageMap, { mode: 'overlay', title: 'Varied Geometry' });
         outDoc = await PDFDocument.load(outBytes);
         return { pass: outDoc.getPageCount() === 4, detail: `pages=${outDoc.getPageCount()}` };
       }],
-      ['preserves exact native width & height on US Letter, A4, landscape & compact trim', 7, () => {
+      ['preserves exact native width & height on US Letter, A4, landscape & compact trim', 6, () => {
         if (!outDoc) return false;
         for (let i = 0; i < varied.expectedSizes.length; i++) {
           const got = outDoc.getPage(i).getSize();
@@ -2787,17 +3311,17 @@ async function evalExport(diagnostics) {
     ];
   })()));
 
-  // 5.2 Side-by-side spread mode fidelity (17 pts)
-  cases.push(await runCase('export.spread-mode-fidelity', 'Side-by-side spread export geometry & efficiency', 17, (() => {
+  // 5.2 Side-by-side spread mode fidelity (15 pts)
+  cases.push(await runCase('export.spread-mode-fidelity', 'Side-by-side spread export geometry & efficiency', 15, (() => {
     let spreadBytes = null;
     let spreadDoc = null;
     return [
-      ['exports 4-geometry PDF in spread mode and reloads cleanly', 5, async () => {
+      ['exports 4-geometry PDF in spread mode and reloads cleanly', 4, async () => {
         spreadBytes = await exportPdf(varied.bytes, varied.pageMap, { mode: 'spread', title: 'Spread Geometry' });
         spreadDoc = await PDFDocument.load(spreadBytes);
         return { pass: spreadDoc.getPageCount() === 4, detail: `pages=${spreadDoc.getPageCount()}` };
       }],
-      ['doubles native page width accurately for Letter, A4, landscape & compact trim pages', 5, () => {
+      ['doubles native page width accurately for Letter, A4, landscape & compact trim pages', 4, () => {
         if (!spreadDoc) return false;
         const expVisible = [
           { w: 612 * 2, h: 792 },
@@ -2834,8 +3358,8 @@ async function evalExport(diagnostics) {
   })()));
 
   // 5.3 Dense 1p + 30p efficiency & byte-overhead ratio (17 pts)
-  cases.push(await runCase('export.dense-30-page-efficiency', 'Dense 1-page & 30-page lossless overhead efficiency', 17, [
-    ['1-page overlay overhead stays under 15 KB', 5, async () => {
+  cases.push(await runCase('export.dense-30-page-efficiency', 'Dense 1-page & 30-page lossless overhead efficiency', 15, [
+    ['1-page overlay overhead stays under 15 KB', 4, async () => {
       const p1 = await buildDenseMultiPagePdf(1);
       const out = await exportPdf(p1.bytes, p1.pageMap, { mode: 'overlay', title: '1p' });
       const overhead = out.byteLength - p1.bytes.byteLength;
@@ -2846,7 +3370,7 @@ async function evalExport(diagnostics) {
       const ok = doc.getPageCount() === 1 && overhead < 15000;
       return { pass: ok, detail: ok ? '' : `1p overhead=${overhead}B` };
     }],
-    ['30-page dense in-place export (240 overlays) reloads and stays under 120 KB overhead', 7, async () => {
+    ['30-page dense in-place export (240 overlays) reloads and stays under 120 KB overhead', 6, async () => {
       const p30 = await buildDenseMultiPagePdf(30);
       const t0 = performance.now();
       const out = await exportPdf(p30.bytes, p30.pageMap, { mode: 'overlay', title: '30p Dense' });
@@ -2874,8 +3398,8 @@ async function evalExport(diagnostics) {
   ]));
 
   // 5.4 WinAnsi / Unicode fidelity & StandardFonts crash-safety (22 pts)
-  cases.push(await runCase('export.winansi-unicode-fidelity', 'WinAnsi sanitization, ligatures, Polish & control-char safety', 22, [
-    ['preserves Western accents, smart quotes, em/en-dashes, guillemets & euro and encodes cleanly', 6, async () => {
+  cases.push(await runCase('export.winansi-unicode-fidelity', 'WinAnsi sanitization, ligatures, Polish & control-char safety', 18, [
+    ['preserves Western accents, smart quotes, em/en-dashes, guillemets & euro and encodes cleanly', 4, async () => {
       const sample = '«Café» — “l’été” … 10€ – naïve œuvre · VARIANT≡三 č';
       const clean = winAnsi(sample);
       const doc = await PDFDocument.create();
@@ -2884,7 +3408,7 @@ async function evalExport(diagnostics) {
       const ok = clean === '«Café» — “l’été” … 10€ – naïve œuvre · VARIANTE3 c';
       return { pass: ok, detail: ok ? '' : `got "${clean}"` };
     }],
-    ['sanitizes \\t, \\n, \\r safely so StandardFonts and label exportPdf never crash', 6, async () => {
+    ['sanitizes \\t, \\n, \\r safely so StandardFonts and label exportPdf never crash', 4, async () => {
       const doc = await PDFDocument.create();
       const font = await doc.embedFont(StandardFonts.Helvetica);
       const p = doc.addPage([400, 300]);
@@ -2923,10 +3447,10 @@ async function evalExport(diagnostics) {
   ]));
 
   // 5.5 Non-Latin fallback safety & non-destructive blank-plate guard (18 pts)
-  cases.push(await runCase('export.non-latin-fallback-safety', 'Non-Latin export crash safety & non-destructive blank-plate guard', 18, (() => {
+  cases.push(await runCase('export.non-latin-fallback-safety', 'Non-Latin export crash safety & non-destructive blank-plate guard', 16, (() => {
     let basePdf = null;
     return [
-      ['never crashes in overlay or spread mode on Japanese, Chinese, Russian, Arabic & emoji text', 6, async () => {
+      ['never crashes in overlay or spread mode on Japanese, Chinese, Russian, Arabic & emoji text', 4, async () => {
         const d = await PDFDocument.create();
         const font = await d.embedFont(StandardFonts.Helvetica);
         const p1 = d.addPage([500, 500]);
@@ -2979,8 +3503,8 @@ async function evalExport(diagnostics) {
   })()));
 
   // 5.6 PDF layout fit, horizontal long-word overflow guard & tier parity (15 pts)
-  cases.push(await runCase('export.layout-fit-and-overflow-guards', 'PDF fit-to-box horizontal overflow guard & tier parity', 15, [
-    ['shrinks font size (or wraps) so a long unbreakable word fits horizontally inside box width', 5, async () => {
+  cases.push(await runCase('export.layout-fit-and-overflow-guards', 'PDF fit-to-box horizontal overflow guard & tier parity', 12, [
+    ['shrinks font size (or wraps) so a long unbreakable word fits horizontally inside box width', 4, async () => {
       const d = await PDFDocument.create();
       d.addPage([400, 400]);
       const orig = await d.save();
@@ -3002,7 +3526,7 @@ async function evalExport(diagnostics) {
         detail: fits ? '' : `word rendered at ${emittedSize}pt (${renderedW.toFixed(1)}pt wide > ${boxW - 4}pt inner box)`,
       };
     }],
-    ['coordinates same-tier prose sizes in PDF output while isolating cramped outliers', 5, async () => {
+    ['coordinates same-tier prose sizes in PDF output while isolating cramped outliers', 4, async () => {
       const d = await PDFDocument.create();
       d.addPage([595, 842]);
       const orig = await d.save();
@@ -3022,7 +3546,7 @@ async function evalExport(diagnostics) {
       const ok = firstSize < 12 && firstSize >= 9.6 && lastSize <= 9.0 && uniq.length === 2;
       return { pass: ok, detail: ok ? '' : `emitted Tf sizes=${JSON.stringify(uniq)}` };
     }],
-    ['handles empty pageMap, plain-object pageMap, empty tr strings & fontPref overrides', 5, async () => {
+    ['handles empty pageMap, plain-object pageMap, empty tr strings & fontPref overrides', 4, async () => {
       const d = await PDFDocument.create();
       d.addPage([400, 400]);
       const orig = await d.save();
@@ -3035,8 +3559,8 @@ async function evalExport(diagnostics) {
   ]));
 
   // 5.7 Corrupt PDF error propagation & JPEG fallback (13 pts)
-  cases.push(await runCase('export.corrupt-pdf-fallback', 'Corrupt PDF error propagation & JPEG raster fallback', 13, [
-    ['re-throws error on corrupt PDF bytes when no fallback renderer is provided', 5, async () => {
+  cases.push(await runCase('export.corrupt-pdf-fallback', 'Corrupt PDF error propagation & JPEG raster fallback', 11, [
+    ['re-throws error on corrupt PDF bytes when no fallback renderer is provided', 4, async () => {
       let threw = false;
       try {
         await exportPdf(new Uint8Array([1, 2, 3, 4, 5]), new Map());
@@ -3045,7 +3569,7 @@ async function evalExport(diagnostics) {
       }
       return threw;
     }],
-    ['builds valid multi-page fallback PDF via renderFallbackPage when PDFDocument.load fails', 8, async () => {
+    ['builds valid multi-page fallback PDF via renderFallbackPage when PDFDocument.load fails', 7, async () => {
       const out = await exportPdf(new Uint8Array([0, 1, 2, 3]), new Map([
         [1, [{ id: 1, kind: 'prose', box: { x: 20, y: 20, w: 200, h: 40 }, size: 12, tr: 'Fallback page one', bg: { bg: [255, 255, 255], fg: [20, 20, 20] } }]],
         [2, [{ id: 1, kind: 'label', box: { x: 20, y: 20, w: 120, h: 24 }, size: 11, tr: 'PAGE TWO', bg: { bg: [24, 24, 24], fg: [250, 250, 250] } }]],
@@ -3068,8 +3592,8 @@ async function evalExport(diagnostics) {
 
   // 5.8 Frontier: Non-Latin Unicode plate detection & PNG XObject export (36 pts)
   const needsUnicodePlate = exportMod.needsUnicodePlate;
-  cases.push(await runCase('export.unicode-plate-rendering', 'Non-Latin Unicode plate detection & PNG XObject export', 36, [
-    ['needsUnicodePlate distinguishes WinAnsi Latin from CJK, Arabic, Cyrillic, Greek, Hebrew, Devanagari & mixed text', 9, () => {
+  cases.push(await runCase('export.unicode-plate-rendering', 'Non-Latin Unicode plate detection & PNG XObject export', 34, [
+    ['needsUnicodePlate distinguishes WinAnsi Latin from CJK, Arabic, Cyrillic, Greek, Hebrew, Devanagari & mixed text', 8, () => {
       if (typeof needsUnicodePlate !== 'function') {
         return { pass: false, detail: 'needsUnicodePlate not exported from export.js' };
       }
@@ -3099,7 +3623,7 @@ async function evalExport(diagnostics) {
         detail: ok ? '' : `falsePos=${JSON.stringify(falsePos)} falseNeg=${JSON.stringify(falseNeg)}`,
       };
     }],
-    ['exportPdf embeds & draws PNG plates via renderUnicodeBlock in overlay mode (Image XObject + Do op)', 11, async () => {
+    ['exportPdf embeds & draws PNG plates via renderUnicodeBlock in overlay mode (Image XObject + Do op)', 10, async () => {
       if (typeof needsUnicodePlate !== 'function') {
         return { pass: false, detail: 'needsUnicodePlate not exported from export.js' };
       }
@@ -3226,11 +3750,238 @@ async function evalExport(diagnostics) {
     }],
   ]));
 
+  // 5.9 Phase 6 Frontier 3 + Preserve + Vertical-RL Export (44 pts)
+  cases.push(await runCase('export.truetype-vector-and-frontiers', 'Pure-JS TrueType subsetting, selectable Unicode PDF roundtrip, preserve & vertical-rl export', 44, (() => {
+    const jpLine = '日本語テスト：東京の図書館';
+    const ruLine = 'Привет мир, проверка кириллицы';
+    const elLine = 'Καλημέρα κόσμε, θεωρία';
+    const compLine = 'Énergie É';
+    const arLine = 'مرحبا بالعالم في الترجمة';
+    const allChars = `${jpLine}${ruLine}${elLine}${compLine} ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,:;!?-()`;
+    const baseCps = [...new Set([...allChars].map((c) => c.codePointAt(0)))];
+    const synthTtf = buildSyntheticTtf(baseCps, { hasComposite: true, postscriptName: 'SynthMulti' });
+
+    // >115 unique glyphs for ISO 32000-1 <=100 beginbfchar chunking test
+    const chunkCps = Array.from({ length: 120 }, (_, i) => 0x4E00 + i);
+    const chunkText = String.fromCodePoint(...chunkCps);
+    const chunkTtf = buildSyntheticTtf([...chunkCps, 0x0045, 0x00C9], { hasComposite: true, postscriptName: 'ChunkFont' });
+
+    const extractToUnicodeStreams = async (pdfBytes) => {
+      const d = await PDFDocument.load(pdfBytes);
+      const streams = [];
+      for (const [, obj] of d.context.enumerateIndirectObjects()) {
+        if (obj instanceof PDFRawStream) {
+          const hasFilter = !!obj.dict.lookup(PDFName.of('Filter'));
+          try {
+            const raw = hasFilter ? inflateSync(obj.contents) : obj.contents;
+            const txt = Buffer.from(raw).toString('latin1');
+            if (txt.includes('begincmap') && txt.includes('beginbfchar')) streams.push(txt);
+          } catch {}
+        }
+      }
+      return streams;
+    };
+
+    const loadPdfJsText = async (pdfBytes) => {
+      const pdfjsLib = await import('../vendor/pdf.js');
+      pdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(resolve(REPO_ROOT, 'vendor/pdf.worker.js')).href;
+      const task = pdfjsLib.getDocument({
+        data: new Uint8Array(pdfBytes).slice(),
+        verbosity: 0,
+        disableFontFace: true,
+        useSystemFonts: false,
+      });
+      try {
+        const pdf = await task.promise;
+        const p1 = await pdf.getPage(1);
+        const tc = await p1.getTextContent();
+        return tc.items.map((it) => it.str).join('\n');
+      } finally {
+        await task.destroy().catch(() => {});
+      }
+    };
+
+    return [
+      ['truetype.js validates/rejects font formats, parses tables safely on non-zero Buffer byteOffset & classifies shaping', 10, () => {
+        if (!truetypeMod) return { pass: false, detail: 'truetype.js module not present yet' };
+        const {
+          isSupportedTrueType, parseTrueType, createMiniFontkit,
+          needsComplexShaping, canUseVectorUnicodeFont, embedSubsetTrueType,
+        } = truetypeMod;
+        if (typeof isSupportedTrueType !== 'function' || typeof parseTrueType !== 'function' ||
+          typeof createMiniFontkit !== 'function' || typeof needsComplexShaping !== 'function' ||
+          typeof canUseVectorUnicodeFont !== 'function' || typeof embedSubsetTrueType !== 'function') {
+          return { pass: false, detail: 'missing required exports from truetype.js' };
+        }
+        const bad = [];
+        if (isSupportedTrueType(synthTtf) !== true) bad.push('rejected valid synthetic TTF');
+        // Reject CFF 'OTTO', 'wOFF', 'wOF2', empty, random garbage
+        const mkMagic = (s) => Uint8Array.from([...s].map((c) => c.charCodeAt(0)).concat(new Array(24).fill(0)));
+        for (const tag of ['OTTO', 'wOFF', 'wOF2', 'RAND']) {
+          if (isSupportedTrueType(mkMagic(tag)) !== false) bad.push(`accepted ${tag}`);
+        }
+        if (isSupportedTrueType(new Uint8Array(4)) !== false || isSupportedTrueType(null) !== false) {
+          bad.push('accepted short/null buffer');
+        }
+        // Node Buffer non-zero byteOffset subarray trap!
+        const padded = Buffer.alloc(synthTtf.byteLength + 64, 0xAA);
+        Buffer.from(synthTtf).copy(padded, 32);
+        const subBuf = padded.subarray(32, 32 + synthTtf.byteLength);
+        const parsed = parseTrueType(subBuf);
+        if (!parsed || parsed.unitsPerEm !== 1000 || !parsed.hasCodePoint(0x00C9) || !parsed.hasCodePoint(0x65E5)) {
+          bad.push('parseTrueType failed on non-zero byteOffset Buffer');
+        }
+        if (!needsComplexShaping(arLine) || !needsComplexShaping('नमस्ते दुनिया') || !needsComplexShaping('שלום עולם')) {
+          bad.push('needsComplexShaping missed Arabic/Devanagari/Hebrew');
+        }
+        if (needsComplexShaping(jpLine) || needsComplexShaping(ruLine) || needsComplexShaping(elLine)) {
+          bad.push('needsComplexShaping false-positived on JP/RU/EL');
+        }
+        if (!canUseVectorUnicodeFont(parsed, jpLine) || !canUseVectorUnicodeFont(parsed, ruLine)) {
+          bad.push('canUseVectorUnicodeFont rejected supported JP/RU');
+        }
+        if (canUseVectorUnicodeFont(parsed, arLine) || canUseVectorUnicodeFont(parsed, '未登録文字')) {
+          bad.push('canUseVectorUnicodeFont accepted Arabic or missing-glyph string');
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['embedSubsetTrueType subsets composite glyphs cleanly & chunks ToUnicode beginbfchar to <=100 entries per section', 10, async () => {
+        if (!truetypeMod?.embedSubsetTrueType) return { pass: false, detail: 'truetype.js embedSubsetTrueType missing' };
+        const bad = [];
+        // 1. Composite-only subset ('É' without explicitly drawing 'E'): must preserve composite components + valid loca/maxp
+        const d1 = await PDFDocument.create();
+        const padded = Buffer.alloc(synthTtf.byteLength + 48, 0x55);
+        Buffer.from(synthTtf).copy(padded, 16);
+        const f1 = await truetypeMod.embedSubsetTrueType(d1, padded.subarray(16, 16 + synthTtf.byteLength));
+        const p1 = d1.addPage([400, 200]);
+        p1.drawText('É', { x: 40, y: 100, size: 16, font: f1, color: rgb(0, 0, 0) });
+        const b1 = await d1.save();
+        const r1 = await PDFDocument.load(b1);
+        const extracted1 = await loadPdfJsText(b1);
+        if (r1.getPageCount() !== 1 || !extracted1.includes('É')) {
+          bad.push(`composite É roundtrip failed: extracted=${JSON.stringify(extracted1)}`);
+        }
+
+        // 2. >110 unique glyphs: verify EVERY beginbfchar section has count <= 100 (ISO 32000-1 §9.10.3)
+        const d2 = await PDFDocument.create();
+        const f2 = await truetypeMod.embedSubsetTrueType(d2, chunkTtf);
+        const p2 = d2.addPage([595, 842]);
+        p2.drawText(chunkText, { x: 30, y: 760, size: 10, font: f2, color: rgb(0, 0, 0) });
+        const b2 = await d2.save();
+        const cmaps = await extractToUnicodeStreams(b2);
+        if (!cmaps.length) {
+          bad.push('no ToUnicode CMap stream found');
+        } else {
+          const bfCounts = [...cmaps[0].matchAll(/(\d+)\s+beginbfchar/g)].map((m) => Number(m[1]));
+          const totalMapped = bfCounts.reduce((s, n) => s + n, 0);
+          if (bfCounts.length < 2 || bfCounts.some((n) => n > 100) || totalMapped < 120) {
+            bad.push(`beginbfchar chunking invalid: counts=${JSON.stringify(bfCounts)} total=${totalMapped}`);
+          }
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['exportPdf({ customFontBytes }) embeds selectable vector CJK, Cyrillic & Greek verified via pdf-lib + pdf.js getTextContent()', 10, async () => {
+        if (!truetypeMod?.embedSubsetTrueType) return { pass: false, detail: 'truetype.js not present yet' };
+        const d = await PDFDocument.create();
+        const f = await d.embedFont(StandardFonts.Helvetica);
+        const p = d.addPage([595, 842]);
+        p.drawText('Original source', { x: 40, y: 790, size: 11, font: f });
+        const origBytes = await d.save();
+
+        let plateCalls = 0;
+        const pm = new Map([[1, [
+          { id: 1, kind: 'prose', box: { x: 40, y: 70, w: 320, h: 42 }, size: 12, tr: jpLine, bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true } },
+          { id: 2, kind: 'prose', box: { x: 40, y: 130, w: 320, h: 42 }, size: 12, tr: ruLine, bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true } },
+          { id: 3, kind: 'prose', box: { x: 40, y: 190, w: 320, h: 42 }, size: 12, tr: elLine, bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true } },
+        ]]]);
+        const out = await exportPdf(origBytes, pm, {
+          mode: 'overlay',
+          customFontBytes: synthTtf,
+          renderUnicodeBlock: () => { plateCalls++; return makeSolidPng(8, 4, [245, 245, 245, 255]); },
+        });
+        const loaded = await PDFDocument.load(out);
+        const ops = await extractPdfPageOps(out, 0);
+        const text = await loadPdfJsText(out);
+        const norm = text.replace(/\s+/g, '');
+        const bad = [];
+        if (loaded.getPageCount() !== 1) bad.push('reload pageCount!=1');
+        if (plateCalls !== 0 || ops.imageDoOps !== 0) bad.push(`unexpected PNG plates: calls=${plateCalls} imgDo=${ops.imageDoOps}`);
+        for (const [lbl, sample] of [['JP', jpLine], ['RU', ruLine], ['EL', elLine]]) {
+          if (!norm.includes(sample.replace(/\s+/g, ''))) bad.push(`${lbl} missing from pdf.js getTextContent()`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['Arabic/complex scripts & missing-glyph blocks fall back to renderUnicodeBlock PNG plates even when customFontBytes is provided', 7, async () => {
+        if (!truetypeMod?.embedSubsetTrueType) return { pass: false, detail: 'truetype.js not present yet' };
+        const d = await PDFDocument.create();
+        const f = await d.embedFont(StandardFonts.Helvetica);
+        const p = d.addPage([595, 842]);
+        p.drawText('Mixed script page', { x: 40, y: 790, size: 11, font: f });
+        const origBytes = await d.save();
+
+        const plateIds = [];
+        const pm = new Map([[1, [
+          { id: 1, kind: 'prose', box: { x: 40, y: 70, w: 320, h: 42 }, size: 12, tr: jpLine, bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true } },
+          { id: 2, kind: 'prose', box: { x: 40, y: 130, w: 320, h: 42 }, size: 12, tr: arLine, bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true } },
+          { id: 3, kind: 'prose', box: { x: 40, y: 190, w: 320, h: 42 }, size: 12, tr: '未登録漢字ブロック', bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true } },
+        ]]]);
+        const out = await exportPdf(origBytes, pm, {
+          mode: 'overlay',
+          customFontBytes: synthTtf,
+          renderUnicodeBlock: (b) => { plateIds.push(b.id); return makeSolidPng(10, 6, [245, 245, 245, 255]); },
+        });
+        const ops = await extractPdfPageOps(out, 0);
+        const text = await loadPdfJsText(out);
+        const sortedPlates = [...plateIds].sort((a, b) => a - b).join(',');
+        const ok = sortedPlates === '2,3' && ops.imageDoOps === 2 && text.replace(/\s+/g, '').includes(jpLine.replace(/\s+/g, ''));
+        return {
+          pass: ok,
+          detail: ok ? '' : `plateIds=[${sortedPlates}] imgDo=${ops.imageDoOps}`,
+        };
+      }],
+      ['preserve:true blocks paint 0 cover rects/overlays and vertical-rl blocks pass writingMode=vertical-rl to renderUnicodeBlock', 7, async () => {
+        const d = await PDFDocument.create();
+        const f = await d.embedFont(StandardFonts.Helvetica);
+        const p = d.addPage([595, 842]);
+        p.drawText('Formula and vertical page', { x: 40, y: 790, size: 11, font: f });
+        const origBytes = await d.save();
+
+        // A. Page with ONLY preserved blocks (even if tr is populated!) must draw 0 fills, 0 extra textOps, 0 images
+        const pmPres = new Map([[1, [
+          { id: 1, kind: 'prose', preserve: true, preserveReason: 'math', box: { x: 40, y: 100, w: 300, h: 36 }, size: 11, tr: 'SHOULD NOT RENDER', bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true } },
+          { id: 2, kind: 'prose', preserve: true, preserveReason: 'code', box: { x: 40, y: 160, w: 300, h: 48 }, size: 10, tr: 'def foo(): pass', bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true } },
+        ]]]);
+        const outPres = await exportPdf(origBytes, pmPres, { mode: 'overlay' });
+        const opsPres = await extractPdfPageOps(outPres, 0);
+
+        // B. Vertical-rl CJK block passes spec.writingMode === 'vertical-rl' to renderUnicodeBlock
+        const seenSpecs = [];
+        const pmVert = new Map([[1, [
+          { id: 10, kind: 'prose', writingMode: 'vertical-rl', box: { x: 440, y: 80, w: 60, h: 320 }, size: 12, tr: jpLine, bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true } },
+        ]]]);
+        const outVert = await exportPdf(origBytes, pmVert, {
+          mode: 'overlay',
+          targetLang: 'ja',
+          customFontBytes: synthTtf,
+          renderUnicodeBlock: (_b, spec) => { seenSpecs.push(spec); return makeSolidPng(12, 24, [250, 249, 246, 255]); },
+        });
+        const opsVert = await extractPdfPageOps(outVert, 0);
+
+        const okPres = opsPres.fillCount === 0 && opsPres.imageDoOps === 0 && opsPres.textOps === 1;
+        const okVert = seenSpecs.length === 1 && seenSpecs[0]?.writingMode === 'vertical-rl' && opsVert.imageDoOps === 1;
+        return {
+          pass: okPres && okVert,
+          detail: (okPres && okVert) ? '' : `pres=(fills=${opsPres.fillCount},text=${opsPres.textOps}) vert=(specs=${seenSpecs.length},wm=${seenSpecs[0]?.writingMode},imgDo=${opsVert.imageDoOps})`,
+        };
+      }],
+    ];
+  })()));
+
   return cases;
 }
 
 // ============================================================================
-// Category 6: Content-Addressed Identity, State Machine & Page Cache (115 pts)
+// Category 6: Content-Addressed Identity, State Machine & Page Cache (95 pts)
 // ============================================================================
 
 async function evalState() {
@@ -3252,8 +4003,8 @@ async function evalState() {
   const freezeStep = (st, ev) => transition(Object.freeze({ ...st }), ev);
 
   // 6.1 Content-addressed docId hashing (27 pts)
-  cases.push(await runCase('state.content-addressed-doc-id', 'Content-addressed SHA-256 docId over length + head/mid/tail slices', 27, [
-    ['computeDocId returns sync deterministic 64-char hex SHA-256 across Uint8Array, ArrayBuffer, subviews & empty input', 9, () => {
+  cases.push(await runCase('state.content-addressed-doc-id', 'Content-addressed SHA-256 docId over length + head/mid/tail slices', 22, [
+    ['computeDocId returns sync deterministic 64-char hex SHA-256 across Uint8Array, ArrayBuffer, subviews & empty input', 7, () => {
       if (typeof computeDocId !== 'function') return { pass: false, detail: missingStateMsg };
       const buf = new Uint8Array(4096);
       for (let i = 0; i < buf.length; i++) buf[i] = (i * 31 + 7) & 0xff;
@@ -3280,7 +4031,7 @@ async function evalState() {
         detail: ok ? '' : `id1=${String(id1).slice(0, 20)} match=${id1 === id2 && id2 === id3} emptyMatch=${empty1 === empty2}`,
       };
     }],
-    ['computeDocId incorporates byteLength so equal-content different-size buffers never collide', 8, () => {
+    ['computeDocId incorporates byteLength so equal-content different-size buffers never collide', 7, () => {
       if (typeof computeDocId !== 'function') return { pass: false, detail: missingStateMsg };
       const a = computeDocId(new Uint8Array(65536));
       const b = computeDocId(new Uint8Array(65537));
@@ -3288,7 +4039,7 @@ async function evalState() {
       const ok = HEX64_RE.test(a) && HEX64_RE.test(b) && HEX64_RE.test(c) && a !== b && b !== c && a !== c;
       return { pass: ok, detail: ok ? '' : `collision across lengths: a=${a.slice(0, 12)} b=${b.slice(0, 12)} c=${c.slice(0, 12)}` };
     }],
-    ['computeDocId detects single-byte edits across head, centered middle & tail 16KB slices of large buffers', 10, () => {
+    ['computeDocId detects single-byte edits across head, centered middle & tail 16KB slices of large buffers', 8, () => {
       if (typeof computeDocId !== 'function') return { pass: false, detail: missingStateMsg };
       const len = 131072; // 128 KB (> 3 * 16 KB)
       const baseBytes = new Uint8Array(len);
@@ -3318,8 +4069,8 @@ async function evalState() {
   ]));
 
   // 6.2 Core reader state lifecycle, clamping & mutual-exclusion guards (28 pts)
-  cases.push(await runCase('state.reader-transitions-and-guards', 'Pure reader state transitions, clamping & batch/export exclusion guards', 28, [
-    ['createReaderState returns exact initial shape and pure guards match initial & loaded states', 7, () => {
+  cases.push(await runCase('state.reader-transitions-and-guards', 'Pure reader state transitions, clamping & batch/export exclusion guards', 24, [
+    ['createReaderState returns exact initial shape and pure guards match initial & loaded states', 6, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function' ||
         typeof canLoadDoc !== 'function' || typeof canStartExport !== 'function' ||
         typeof canStartBatch !== 'function' || typeof isNavCurrent !== 'function') {
@@ -3344,7 +4095,7 @@ async function evalState() {
 
       return { pass: keysMatch && g0 && loadedOk, detail: (keysMatch && g0 && loadedOk) ? '' : `keys=${keysMatch} g0=${g0} loaded=${loadedOk}` };
     }],
-    ['NAVIGATE clamps page bounds, bumps navSeq, clears active translate/prefetch & never mutates input', 7, () => {
+    ['NAVIGATE clamps page bounds, bumps navSeq, clears active translate/prefetch & never mutates input', 6, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -3367,7 +4118,7 @@ async function evalState() {
         detail: ok ? '' : `sHigh=(p=${sHigh.currentPage},seq=${sHigh.navSeq},tr=${sHigh.translating},pf=${sHigh.prefetchingPage}) sLow=(p=${sLow.currentPage})`,
       };
     }],
-    ['batchRunning and exporting enforce strict mutual exclusion and block LOAD_DOC', 7, () => {
+    ['batchRunning and exporting enforce strict mutual exclusion and block LOAD_DOC', 6, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function' ||
         typeof canLoadDoc !== 'function' || typeof canStartExport !== 'function' || typeof canStartBatch !== 'function') {
         return { pass: false, detail: missingStateMsg };
@@ -3399,7 +4150,7 @@ async function evalState() {
         afterFinishExport.exporting === false && canStartBatch(afterFinishExport) && canStartExport(afterFinishExport);
       return { pass: ok, detail: ok ? '' : 'batch/export mutual exclusion or LOAD_DOC block failed' };
     }],
-    ['CANCEL_ACTIVE and INVALIDATE_TRANSLATIONS bump navSeq, clear translate/prefetch & bump pageVersion', 7, () => {
+    ['CANCEL_ACTIVE and INVALIDATE_TRANSLATIONS bump navSeq, clear translate/prefetch & bump pageVersion', 6, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -3427,8 +4178,8 @@ async function evalState() {
   ]));
 
   // 6.3 Stale navSeq & race-condition resistance (26 pts)
-  cases.push(await runCase('state.stale-nav-and-race-resistance', 'Stale navSeq rejection & adversarial interleaved event invariants', 26, [
-    ['stale navSeq START_TRANSLATE and FINISH_TRANSLATE events are strictly ignored', 9, () => {
+  cases.push(await runCase('state.stale-nav-and-race-resistance', 'Stale navSeq rejection & adversarial interleaved event invariants', 21, [
+    ['stale navSeq START_TRANSLATE and FINISH_TRANSLATE events are strictly ignored', 7, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -3451,7 +4202,7 @@ async function evalState() {
         detail: ok ? '' : `staleStart=${afterStaleStart.translating} validStart=${afterValidStart.translating} staleFin=${afterStaleFinish.translating} validFin=${afterValidFinish.translating}`,
       };
     }],
-    ['stale navSeq START_PREFETCH is ignored and FINISH_PREFETCH clears prefetch state cleanly', 9, () => {
+    ['stale navSeq START_PREFETCH is ignored and FINISH_PREFETCH clears prefetch state cleanly', 7, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -3474,7 +4225,7 @@ async function evalState() {
         detail: ok ? '' : `staleStart=${afterStalePrefetch.prefetchingPage} validStart=${afterValidPrefetch.prefetchingPage} staleFin=${afterStaleFinish.prefetchingPage} validFin=${afterValidFinish.prefetchingPage}`,
       };
     }],
-    ['unknown events and adversarial 24-step interleaved trace preserve all safety invariants', 8, () => {
+    ['unknown events and adversarial 24-step interleaved trace preserve all safety invariants', 7, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -3532,8 +4283,8 @@ async function evalState() {
   ]));
 
   // 6.4 Frontier: Bounded LRU page cache with active-page pinning & eviction telemetry (34 pts)
-  cases.push(await runCase('state.bounded-lru-page-cache', 'Bounded LRU page cache (500-page stream, touch-on-get, pin/unpin & stats)', 34, [
-    ['500-page batch & reading simulation enforces size() <= 24 at every step with exact evictions & stats()', 10, () => {
+  cases.push(await runCase('state.bounded-lru-page-cache', 'Bounded LRU page cache (500-page stream, touch-on-get, pin/unpin & stats)', 28, [
+    ['500-page batch & reading simulation enforces size() <= 24 at every step with exact evictions & stats()', 8, () => {
       if (typeof createPageCache !== 'function') return { pass: false, detail: missingCacheMsg };
       const evicted = [];
       const cache = createPageCache(24, { onEvict: (k, v) => evicted.push([k, v]) });
@@ -3590,7 +4341,7 @@ async function evalState() {
         detail: ok ? '' : `post-revisit has477=${cache.has(477)} has478=${cache.has(478)} lastEvict=${evicted[476]?.[0]} stats=${JSON.stringify(st2)}`,
       };
     }],
-    ['LRU touch-on-get and update-in-place preserve exact recency order without spurious evictions', 9, () => {
+    ['LRU touch-on-get and update-in-place preserve exact recency order without spurious evictions', 7, () => {
       if (typeof createPageCache !== 'function') return { pass: false, detail: missingCacheMsg };
       const evicted = [];
       const cache = createPageCache(4, { onEvict: (k, v) => evicted.push([k, v]) });
@@ -3622,7 +4373,7 @@ async function evalState() {
         detail: ok ? '' : `evAfterUpdate=${evAfterUpdate} evKeys=[${evKeys}] g3=${g3} stats=${JSON.stringify(st)}`,
       };
     }],
-    ['pin/unpin protects active reader page across 50-page batch and falls back cleanly when all keys are pinned', 8, () => {
+    ['pin/unpin protects active reader page across 50-page batch and falls back cleanly when all keys are pinned', 7, () => {
       if (typeof createPageCache !== 'function') return { pass: false, detail: missingCacheMsg };
       // A. Active page 1 pinned across 50-page batch in cap-5 cache
       const evicted = [];
@@ -3670,7 +4421,7 @@ async function evalState() {
         detail: allOk ? '' : `all-pinned fallback failed: size=${cAll.size()} keys=${JSON.stringify(Array.from(cAll.keys()))} evAll=${JSON.stringify(evAll)}`,
       };
     }],
-    ['clamps maxEntries >= 1, defaults to 24, and supports delete/clear/keys cleanly without spurious evictions', 7, () => {
+    ['clamps maxEntries >= 1, defaults to 24, and supports delete/clear/keys cleanly without spurious evictions', 6, () => {
       if (typeof createPageCache !== 'function') return { pass: false, detail: missingCacheMsg };
       const def = createPageCache();
       if (def.stats().maxEntries !== 24 || def.size() !== 0 || Array.from(def.keys()).length !== 0) {
@@ -3890,13 +4641,14 @@ async function evalHygiene() {
     ];
   })()));
 
-  // 7.2 Zero unvendored runtime imports & pure-core isolation (22 pts)
-  cases.push(await runCase('hygiene.zero-unvendored-runtime-imports', 'Zero unvendored imports, pinned lazy CDNs & pure-core boundaries', 22, (() => {
+  // 7.2 Zero unvendored runtime imports & pure-core isolation (27 pts)
+  cases.push(await runCase('hygiene.zero-unvendored-runtime-imports', 'Zero unvendored imports, pinned lazy CDNs & pure-core boundaries', 27, (() => {
     const prodFiles = [
       'app.js', 'layout.js', 'background.js', 'prompt.js', 'ocr.js',
       'translator.js', 'cache.js', 'export.js', 'workers/translate.worker.js',
     ];
     if (existsSync(resolve(REPO_ROOT, 'state.js'))) prodFiles.push('state.js');
+    if (existsSync(resolve(REPO_ROOT, 'truetype.js'))) prodFiles.push('truetype.js');
     const pureCoreFiles = ['layout.js', 'background.js', 'prompt.js'];
 
     return [
@@ -3984,6 +4736,28 @@ async function evalHygiene() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
+      ['truetype.js exists as Pure Core module (zero DOM/browser/Node-builtin/network globals) and is deployable via .assetsignore', 5, () => {
+        const ttfPath = resolve(REPO_ROOT, 'truetype.js');
+        if (!existsSync(ttfPath)) return { pass: false, detail: 'truetype.js not present yet' };
+        const code = stripJsComments(readFileSync(ttfPath, 'utf8'));
+        const bad = [];
+        if (/\b(?:document|window|indexedDB|navigator|localStorage|sessionStorage)\s*\./.test(code)) {
+          bad.push('truetype.js references browser global');
+        }
+        if (/\bnew\s+Worker\b/.test(code) || /\bfetch\s*\(/.test(code)) {
+          bad.push('truetype.js references Worker/fetch');
+        }
+        if (/['"]node:[^'"]+['"]/.test(code) || /\bBuffer\s*\./.test(code)) {
+          bad.push('truetype.js references Node builtin/Buffer');
+        }
+        if (/https?:\/\/cdn\./i.test(code) || /\bimport\s*\(/.test(code)) {
+          bad.push('truetype.js has CDN or dynamic import');
+        }
+        if (isIgnoredByAssetsIgnore('truetype.js', ignorePatterns)) {
+          bad.push('truetype.js is excluded by .assetsignore');
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
     ];
   })()));
 
@@ -4005,7 +4779,7 @@ async function evalHygiene() {
     ];
     const mustInclude = [
       'index.html', 'style.css', '_headers',
-      'app.js', 'layout.js', 'background.js', 'prompt.js', 'state.js',
+      'app.js', 'layout.js', 'background.js', 'prompt.js', 'state.js', 'truetype.js',
       'ocr.js', 'translator.js', 'cache.js', 'export.js',
       'workers/translate.worker.js',
       'vendor/pdf.js', 'vendor/pdf.worker.js', 'vendor/pdf-lib.esm.min.js',
@@ -4051,7 +4825,7 @@ async function evalHygiene() {
   cases.push(await runCase('hygiene.deploy-manifest-audit', 'Real-disk .assetsignore deploy manifest audit (100% runtime, 0 non-runtime leaks)', 18, (() => {
     const requiredRuntime = [
       'index.html', 'style.css', 'app.js', 'state.js', 'layout.js',
-      'background.js', 'prompt.js', 'ocr.js', 'translator.js', 'cache.js', 'export.js',
+      'background.js', 'prompt.js', 'ocr.js', 'translator.js', 'cache.js', 'truetype.js', 'export.js',
       'workers/translate.worker.js',
       'vendor/pdf.js', 'vendor/pdf.worker.js', 'vendor/pdf-lib.esm.min.js',
       '_headers',
@@ -4069,7 +4843,7 @@ async function evalHygiene() {
     ];
 
     return [
-      ['100% of 16 required runtime assets exist on disk and are included in deploy manifest', 7, () => {
+      ['100% of 17 required runtime assets exist on disk and are included in deploy manifest', 7, () => {
         const missingDisk = requiredRuntime.filter((p) => !diskSet.has(p));
         const excluded = requiredRuntime.filter((p) => diskSet.has(p) && !deployedSet.has(p));
         const issues = [];
@@ -4108,13 +4882,13 @@ export async function runScoreboard() {
   const tStart = performance.now();
 
   const categories = [
-    await runCategory('layout', 'Layout & Typography Fidelity', 240, evalLayout, diagnostics),
-    await runCategory('color', 'Color & Contrast Safety', 120, evalColor, diagnostics),
-    await runCategory('prompt', 'Prompt, Glossary & Output Sanitizer', 125, evalPrompt, diagnostics),
-    await runCategory('concurrency', 'Concurrency, Timeouts & OCR Queue', 160, evalConcurrency, diagnostics),
-    await runCategory('export', 'Lossless PDF Export Quality & Efficiency', 155, evalExport, diagnostics),
-    await runCategory('state', 'Content-Addressed ID, State & Page Cache', 115, evalState, diagnostics),
-    await runCategory('hygiene', 'Static / CSP / Deploy Hygiene', 85, evalHygiene, diagnostics),
+    await runCategory('layout', 'Layout & Typography Fidelity', 250, evalLayout, diagnostics),
+    await runCategory('color', 'Color & Contrast Safety', 130, evalColor, diagnostics),
+    await runCategory('prompt', 'Prompt, Glossary & Output Sanitizer', 105, evalPrompt, diagnostics),
+    await runCategory('concurrency', 'Concurrency, Timeouts & OCR Queue', 150, evalConcurrency, diagnostics),
+    await runCategory('export', 'Lossless PDF Export Quality & Efficiency', 180, evalExport, diagnostics),
+    await runCategory('state', 'Content-Addressed ID, State & Page Cache', 95, evalState, diagnostics),
+    await runCategory('hygiene', 'Static / CSP / Deploy Hygiene', 90, evalHygiene, diagnostics),
   ];
 
   diagnostics.timingsMs.total = +(performance.now() - tStart).toFixed(2);

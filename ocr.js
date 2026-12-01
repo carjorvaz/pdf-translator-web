@@ -13,6 +13,30 @@ function makeAbortError() {
   return err;
 }
 
+const OCR_PREDICT_PARAM_LIMITS = Object.freeze({
+  textDetLimitSideLen: Object.freeze({ min: 320, max: 4096, minInclusive: true }),
+  textDetBoxThresh: Object.freeze({ min: 0, max: 1, minInclusive: false }),
+  textDetThresh: Object.freeze({ min: 0, max: 1, minInclusive: false }),
+  textDetUnclipRatio: Object.freeze({ min: 1, max: 4, minInclusive: true }),
+  textRecScoreThresh: Object.freeze({ min: 0, max: 1, minInclusive: true }),
+});
+
+// Pure, Node-importable whitelist sanitizer for @paddleocr/paddleocr-js predict() runtime overrides.
+export function sanitizeOcrPredictParams(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const key of Object.keys(OCR_PREDICT_PARAM_LIMITS)) {
+    if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
+    const val = raw[key];
+    if (typeof val !== 'number' || !Number.isFinite(val)) continue;
+    const { min, max, minInclusive } = OCR_PREDICT_PARAM_LIMITS[key];
+    if ((minInclusive ? val >= min : val > min) && val <= max) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
 // Pure, Node-importable, strictly serial (activeCount <= 1) prioritized & cancellable OCR queue.
 // Queued 'high' priority jobs preempt queued 'low' priority jobs (FIFO within each priority).
 // Pre-aborted or mid-queue aborted AbortSignals reject immediately with AbortError without invoking fn.
@@ -218,18 +242,27 @@ export function ocrCanvas(canvas, sourceLang = 'fr', opts = {}, extraOpts = null
   const onStatus = isFn ? opts : (typeof options.onStatus === 'function' ? options.onStatus : null);
   const priority = options.priority || 'high';
   const signal = options.signal;
+  const rawParams = (options.predictParams && typeof options.predictParams === 'object')
+    ? options.predictParams
+    : (options.params && typeof options.params === 'object' ? options.params : options);
+  const predictParams = sanitizeOcrPredictParams(rawParams);
+  const hasPredictParams = Object.keys(predictParams).length > 0;
 
   return defaultOcrQueue.enqueue(async () => {
     const ocr = await getEngine(sourceLang, onStatus);
     if (signal?.aborted) throw makeAbortError();
     let result;
     try {
-      [result] = await ocr.predict(canvas);
+      [result] = hasPredictParams
+        ? await ocr.predict(canvas, predictParams)
+        : await ocr.predict(canvas);
     } catch {
       if (signal?.aborted) throw makeAbortError();
       const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
       if (!blob) throw new Error('OCR canvas snapshot failed');
-      [result] = await ocr.predict(blob);
+      [result] = hasPredictParams
+        ? await ocr.predict(blob, predictParams)
+        : await ocr.predict(blob);
     }
     const out = [];
     for (const i of result?.items || []) {

@@ -461,6 +461,10 @@ kbd { background: var(--panel); border: 1px solid var(--border-hi); border-radiu
   hyphens: auto;
   -webkit-hyphens: auto;
 }
+.blk.vertical-rl {
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+}
 .blk.label {
   white-space: nowrap;
   font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;

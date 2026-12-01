@@ -4,9 +4,10 @@
 import * as pdfjsLib from './vendor/pdf.js';
 import {
   extractDigitalBlocks, groupOcrItems, computeSafeSlack, coordinateTierSizes,
-  harmonizeBlockWeights, detectFullPageImage,
+  harmonizeBlockWeights, detectFullPageImage, detectInvisibleOcrLayer,
+  resolveOverlayWritingMode,
 } from './layout.js';
-import { sampleBlockColors, rgbCss } from './background.js';
+import { sampleBlockColors, rgbCss, preprocessForOcr } from './background.js';
 import { ocrCanvas } from './ocr.js';
 import {
   LANGUAGES, API_PRESETS, PROMPT_VERSION, isNonLatinLang, isRtlLang, isRtlText, langInfo,
@@ -21,6 +22,7 @@ import {
   getPageBlocks, setPageBlocks, getAllPageBlocks, getDocMeta, setDocMeta,
 } from './cache.js';
 import { exportPdf, downloadBytes } from './export.js';
+import { isSupportedTrueType } from './truetype.js';
 import {
   computeDocId, createReaderState, transition,
   canLoadDoc, canStartBatch, canStartExport, isNavCurrent, createPageCache,
@@ -32,8 +34,9 @@ const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const ZOOM_STEPS = [0.75, 1, 1.25, 1.5, 2];
 const API_CONCURRENCY = 5;
-const LAYOUT_CACHE_REV = 'v5';
+const LAYOUT_CACHE_REV = 'v6';
 const PAGE_CACHE_MAX = 24;
+const EXPORT_FONT_IDB_KEY = '__export_ttf__';
 
 const FONT_STACKS = {
   serif: 'Charter, "Iowan Old Style", Georgia, "Liberation Serif", "Times New Roman", serif',
@@ -71,6 +74,7 @@ let ocrReleases = 0;
 let pageCleanups = 0;
 let pinnedPage = null;
 let hasTranslatedPages = false;
+let customExportFont = null; // { name: string, bytes: Uint8Array } | null
 
 function dispatch(event) {
   reader = transition(reader, event);
@@ -149,12 +153,14 @@ const cfg = {
   targetLang: 'en',
   autoTranslate: false,
   forceOcr: false,
+  preserveTechnical: true,
   fontPref: 'auto',
 };
 
 function modeCacheKey() {
   const ocrLang = langInfo(cfg.sourceLang === 'auto' ? 'fr' : cfg.sourceLang).ocr || 'fr';
-  return cfg.forceOcr ? `ocr-${ocrLang}-${LAYOUT_CACHE_REV}` : `auto-${ocrLang}-${LAYOUT_CACHE_REV}`;
+  const tech = cfg.preserveTechnical ? 'tech1' : 'tech0';
+  return cfg.forceOcr ? `ocr-${ocrLang}-${tech}-${LAYOUT_CACHE_REV}` : `auto-${ocrLang}-${tech}-${LAYOUT_CACHE_REV}`;
 }
 
 function setStatus(msg, tone = '') {
@@ -264,6 +270,23 @@ function populateSelects() {
   pSel.value = cfg.preset;
 }
 
+function updateExportFontUI() {
+  const scriptNote = $('exportScriptNote');
+  const clearBtn = $('btnClearExportFont');
+  const nameEl = $('exportFontName');
+  if (clearBtn) clearBtn.hidden = !customExportFont;
+  if (nameEl) nameEl.textContent = customExportFont ? customExportFont.name : '';
+  if (scriptNote) {
+    if (customExportFont) {
+      scriptNote.textContent = `Using selectable vector font (${customExportFont.name}) for CJK/Cyrillic/Greek export (Arabic/RTL uses 2× crisp plates).`;
+      scriptNote.hidden = false;
+    } else {
+      scriptNote.textContent = 'Non-Latin export uses 2× crisp plates; load a local .ttf for selectable vector text.';
+      scriptNote.hidden = !isNonLatinLang(cfg.targetLang);
+    }
+  }
+}
+
 function syncSettingsUI() {
   $('providerSel').value = cfg.provider;
   $('localNote').hidden = cfg.provider !== 'local';
@@ -276,9 +299,9 @@ function syncSettingsUI() {
   $('dstLang').value = cfg.targetLang;
   $('chkAuto').checked = cfg.autoTranslate;
   $('chkForceOcr').checked = cfg.forceOcr;
+  if ($('chkPreserveTech')) $('chkPreserveTech').checked = cfg.preserveTechnical;
   if ($('fontPref')) $('fontPref').value = cfg.fontPref;
-  const scriptNote = $('exportScriptNote');
-  if (scriptNote) scriptNote.hidden = !isNonLatinLang(cfg.targetLang);
+  updateExportFontUI();
   $('glossaryText').value = glossaryRaw;
   $('glossaryCount').textContent = `${glossaryEntries.length} terms`;
   $('cfgPill').textContent = `${cfg.sourceLang.toUpperCase()}→${cfg.targetLang.toUpperCase()} · ${providerShortLabel()}`;
@@ -325,6 +348,7 @@ async function saveDocMetaNow(extra = {}) {
       ...cur,
       lastPage: reader.currentPage,
       forceOcr: cfg.forceOcr,
+      preserveTechnical: cfg.preserveTechnical,
       fontPref: cfg.fontPref,
       glossaryText: glossaryRaw,
       ...extra,
@@ -418,16 +442,18 @@ function resolveFontStack(b) {
   return FONT_STACKS[b.family] || FONT_STACKS.serif;
 }
 
-function fitText(el, start, min, oneLine, lineHeight, maxH = null) {
+function fitText(el, start, min, oneLine, lineHeight, maxH = null, { vertical = false } = {}) {
   const hiStart = Math.max(min, start);
   el.style.fontSize = `${hiStart}px`;
   if (!oneLine) el.style.lineHeight = String(lineHeight || 1.24);
-  // Before shrinking a prose block, allow safe empty vertical slack below it if text overflows slightly.
-  if (!oneLine && maxH && el.scrollHeight > el.clientHeight + 1) {
+  // Before shrinking a horizontal prose block, allow safe empty vertical slack below it if text overflows slightly.
+  if (!oneLine && !vertical && maxH && el.scrollHeight > el.clientHeight + 1) {
     const needed = Math.min(maxH, el.scrollHeight + 1);
     el.style.height = `${needed}px`;
   }
-  const overflows = () => (oneLine ? el.scrollWidth > el.clientWidth + 1 : el.scrollHeight > el.clientHeight + 1);
+  const overflows = () => (vertical
+    ? (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1)
+    : (oneLine ? el.scrollWidth > el.clientWidth + 1 : el.scrollHeight > el.clientHeight + 1));
   if (!overflows() || hiStart <= min) return hiStart;
 
   let lo = min;
@@ -457,7 +483,7 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
   layer.lang = cfg.targetLang || 'en';
   const key = String(b.id);
   let el = layer.querySelector(`.blk[data-block-id="${key}"]`);
-  if (!b.tr) {
+  if (b.preserve || !b.tr) {
     if (el) el.remove();
     return null;
   }
@@ -468,9 +494,12 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
     layer.appendChild(el);
   }
   el._block = b;
-  const justified = b.kind === 'prose' && b.align === 'justify';
-  const rtl = isBlockRtl(b.tr);
-  el.className = `blk ${b.kind}${justified ? ' justified' : ''}${streaming ? ' streaming' : ''}`;
+  const wm = resolveOverlayWritingMode(b, cfg.targetLang);
+  const isVertical = wm === 'vertical-rl';
+  const justified = !isVertical && b.kind === 'prose' && b.align === 'justify';
+  const rtl = !isVertical && isBlockRtl(b.tr);
+  el.className = `blk ${b.kind}${isVertical ? ' vertical-rl' : ''}${justified ? ' justified' : ''}${streaming ? ' streaming' : ''}`;
+  el.dataset.writingMode = wm;
   el.dir = rtl ? 'rtl' : 'ltr';
   el.style.direction = rtl ? 'rtl' : 'ltr';
   el.style.unicodeBidi = 'isolate';
@@ -491,10 +520,12 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
   el.style.fontFamily = resolveFontStack(b);
   el.style.fontWeight = (b.bold || b.kind === 'label' || b.bg?.inverted) ? '700' : '400';
   el.style.fontStyle = b.italic ? 'italic' : 'normal';
-  el.style.textAlign = rtl
-    ? (b.align === 'center' ? 'center' : (b.align === 'justify' ? 'justify' : 'right'))
-    : (b.align || 'left');
-  el.style.textIndent = b.kind === 'prose' && b.indent ? `${b.indent * k}px` : '0';
+  el.style.textAlign = isVertical
+    ? 'start'
+    : (rtl
+      ? (b.align === 'center' ? 'center' : (b.align === 'justify' ? 'justify' : 'right'))
+      : (b.align || 'left'));
+  el.style.textIndent = !isVertical && b.kind === 'prose' && b.indent ? `${b.indent * k}px` : '0';
   el.textContent = b.tr;
   el.title = b.text;
 
@@ -503,15 +534,15 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
   const startPx = b.kind === 'label'
     ? Math.min((b.size || 10) * k * 1.08, availLabelH * 0.88)
     : baseSize * k;
-  const maxHPx = b.kind === 'prose' && slackPt > 0 ? (b.box.h + slackPt) * k : null;
-  const fittedPx = fitText(el, Math.max(6.5, startPx), 5.5, b.kind === 'label', b.lineHeight || 1.24, maxHPx);
+  const maxHPx = !isVertical && b.kind === 'prose' && slackPt > 0 ? (b.box.h + slackPt) * k : null;
+  const fittedPx = fitText(el, Math.max(6.5, startPx), 5.5, b.kind === 'label' && !isVertical, b.lineHeight || 1.24, maxHPx, { vertical: isVertical });
   return fittedPx / k;
 }
 
 // Coordinate fitted font sizes across siblings in the same typographic tier so all
 // same-size paragraphs/items on a page render at one calm, uniform English font size.
 function harmonizeOverlayTiers(blocks, k) {
-  const translated = (blocks || []).filter((b) => b.tr);
+  const translated = (blocks || []).filter((b) => !b.preserve && b.tr);
   if (!translated.length) return;
   const slack = computeSafeSlack(blocks, pageH);
   const fittedById = new Map();
@@ -621,6 +652,23 @@ async function ensureLocalModelReady() {
   localModelConfirmed = true;
 }
 
+function enrichTextContentStyles(tc, pdfPage) {
+  if (!tc?.styles || !pdfPage?.commonObjs) return tc;
+  for (const [loadedName, st] of Object.entries(tc.styles)) {
+    if (!st || typeof st !== 'object') continue;
+    try {
+      if (!pdfPage.commonObjs.has(loadedName)) continue;
+      const fo = pdfPage.commonObjs.get(loadedName);
+      if (!fo) continue;
+      if (typeof fo.name === 'string' && fo.name) st.fontName = fo.name;
+      if (typeof fo.bold === 'boolean') st.bold = fo.bold;
+      if (typeof fo.italic === 'boolean') st.italic = fo.italic;
+      if (typeof fo.isMonospace === 'boolean') st.isMonospace = fo.isMonospace;
+    } catch {}
+  }
+  return tc;
+}
+
 async function extractPage(n, { silent = false, signal = null } = {}) {
   if (signal?.aborted) throw new Error('Cancelled');
   const activeDocId = reader.docId;
@@ -647,10 +695,16 @@ async function extractPage(n, { silent = false, signal = null } = {}) {
     if (!cfg.forceOcr) {
       const tc = await pdfPage.getTextContent();
       if (signal?.aborted) throw new Error('Cancelled');
+      enrichTextContentStyles(tc, pdfPage);
       const opList = await pdfPage.getOperatorList().catch(() => null);
       if (signal?.aborted) throw new Error('Cancelled');
       const hasFullPageImage = detectFullPageImage(opList, vp1.width, vp1.height, pdfjsLib.OPS);
-      const res = extractDigitalBlocks(tc, vp1, { hasFullPageImage });
+      const hasInvisibleOcrLayer = detectInvisibleOcrLayer(opList, pdfjsLib.OPS);
+      const res = extractDigitalBlocks(tc, vp1, {
+        hasFullPageImage,
+        hasInvisibleOcrLayer,
+        preserveTechnical: cfg.preserveTechnical,
+      });
       if (res.isDigital) blocks = res.blocks;
       else mode = 'ocr';
     } else {
@@ -659,14 +713,34 @@ async function extractPage(n, { silent = false, signal = null } = {}) {
 
     if (mode === 'ocr') {
       if (!silent) startActivity(`Page ${n}: scanning with PP-OCRv6…`);
-      const raw = await ocrCanvas(c, cfg.sourceLang, {
-        priority: silent ? 'low' : 'high',
-        signal,
-        onStatus: silent ? null : (msg) => startActivity(msg),
-      });
-      if (signal?.aborted) throw new Error('Cancelled');
-      const isDark = (pxBox) => sampleBlockColors(rgba, c.width, c.height, pxBox, { preferSides: true }).dark;
-      blocks = groupOcrItems(raw, c.width, c.height, vp1.width, vp1.height, isDark);
+      let ocrInput = c;
+      let prepCanvas = null;
+      try {
+        const prep = preprocessForOcr(rgba, c.width, c.height);
+        if (prep?.applied && prep.data?.length === rgba.length) {
+          prepCanvas = document.createElement('canvas');
+          prepCanvas.width = c.width;
+          prepCanvas.height = c.height;
+          const pCtx = prepCanvas.getContext('2d');
+          if (pCtx) {
+            const clamped = prep.data instanceof Uint8ClampedArray ? prep.data : new Uint8ClampedArray(prep.data);
+            pCtx.putImageData(new ImageData(clamped, c.width, c.height), 0, 0);
+            ocrInput = prepCanvas;
+          }
+        }
+        const raw = await ocrCanvas(ocrInput, cfg.sourceLang, {
+          priority: silent ? 'low' : 'high',
+          signal,
+          onStatus: silent ? null : (msg) => startActivity(msg),
+        });
+        if (signal?.aborted) throw new Error('Cancelled');
+        const isDark = (pxBox) => sampleBlockColors(rgba, c.width, c.height, pxBox, { preferSides: true }).dark;
+        blocks = groupOcrItems(raw, c.width, c.height, vp1.width, vp1.height, isDark, {
+          preserveTechnical: cfg.preserveTechnical,
+        });
+      } finally {
+        if (prepCanvas) releaseCanvas(prepCanvas);
+      }
     }
 
     for (const b of blocks) {
@@ -694,6 +768,10 @@ async function restoreCachedTranslations(blocks) {
   let hits = 0;
   const out = [];
   for (const b of blocks) {
+    if (b.preserve) {
+      out.push({ ...b, tr: '' });
+      continue;
+    }
     const k = await translationKey(b.text);
     const val = await getTranslation(k);
     if (val !== null) {
@@ -711,6 +789,7 @@ function buildPageContext(blocks) {
   const parts = [];
   let total = 0;
   for (const b of blocks) {
+    if (b?.preserve) continue;
     const t = String(b?.text || '').replace(/\s+/g, ' ').trim();
     if (!t) continue;
     const slice = t.length > 140 ? `${t.slice(0, 140)}…` : t;
@@ -739,6 +818,10 @@ async function translateBlocksForPage(n, { forceSingleBlock = null, silent = fal
   const byText = new Map();
 
   for (const b of blocks) {
+    if (b.preserve) {
+      b.tr = '';
+      continue;
+    }
     const key = await translationKey(b.text);
     const force = forceSingleBlock && b.id === forceSingleBlock.id;
     const cached = force ? null : await getTranslation(key);
@@ -1128,7 +1211,7 @@ async function loadPdfBytes(bytes, name, startPage = null) {
   let nextTask = null;
   try {
     // Copy buffer before handing to pdf.js so worker transfer never detaches originalBytes.
-    nextTask = pdfjsLib.getDocument({ data: originalBytes.slice() });
+    nextTask = pdfjsLib.getDocument({ data: originalBytes.slice(), fontExtraProperties: true });
     const loadedDoc = await nextTask.promise;
     if (!isNavCurrent(reader, loadNav)) {
       try { await nextTask.destroy(); } catch {}
@@ -1147,6 +1230,7 @@ async function loadPdfBytes(bytes, name, startPage = null) {
     glossaryRaw = meta.glossaryText || '';
     glossaryEntries = parseGlossary(glossaryRaw);
     cfg.forceOcr = !!meta.forceOcr;
+    cfg.preserveTechnical = meta.preserveTechnical !== undefined ? !!meta.preserveTechnical : true;
     if (meta.fontPref) cfg.fontPref = meta.fontPref;
     $('docTitle').textContent = docName;
     $('docTitle').title = docName;
@@ -1278,6 +1362,56 @@ function wrapCanvasLines(ctx, text, maxW, firstIndent = 0) {
   return lines;
 }
 
+function drawVerticalCanvasText(ctx, text, { widthPt, heightPt, topOffset, size: initSize, lh, pad, makeFont }) {
+  const innerW = Math.max(8, widthPt - pad * 2);
+  const innerH = Math.max(8, heightPt - topOffset - pad * 2);
+  const chars = Array.from(String(text || '').replace(/\r\n/g, '\n'));
+  const layoutCols = (sz) => {
+    const stepY = sz * 1.05;
+    const maxPerCol = Math.max(1, Math.floor(innerH / stepY));
+    const cols = [[]];
+    for (const ch of chars) {
+      if (ch === '\n') {
+        if (cols.at(-1).length) cols.push([]);
+        continue;
+      }
+      if (cols.at(-1).length >= maxPerCol) cols.push([]);
+      cols.at(-1).push(ch);
+    }
+    return { cols, stepY };
+  };
+  let size = Math.max(5.5, Math.min(48, Number.isFinite(initSize) && initSize > 0 ? initSize : 11));
+  let laid = layoutCols(size);
+  while (size > 5.5 && laid.cols.length * size * lh > innerW + 1) {
+    size = Math.max(5.5, +(size - 0.4).toFixed(2));
+    laid = layoutCols(size);
+  }
+  ctx.font = makeFont(size);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const colStep = size * lh;
+  let x = widthPt - pad - size * 0.5;
+  for (const col of laid.cols) {
+    if (x < pad - size * 0.25) break;
+    let y = topOffset + pad + size * 0.5;
+    for (const ch of col) {
+      if (y > heightPt - pad + size * 0.2) break;
+      const isAscii = ch.codePointAt(0) < 0x80 && /\S/.test(ch);
+      if (isAscii) {
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(Math.PI / 2);
+        ctx.fillText(ch, 0, 0);
+        ctx.restore();
+      } else {
+        ctx.fillText(ch, x, y);
+      }
+      y += laid.stepY;
+    }
+    x -= colStep;
+  }
+}
+
 // Render non-Latin Unicode blocks on a crisp 2x offscreen canvas using local system fonts
 // (zero external font downloads / zero CSP changes); returns PNG Uint8Array or null.
 async function renderUnicodeBlockCanvas(block, spec = {}) {
@@ -1320,11 +1454,18 @@ async function renderUnicodeBlockCanvas(block, spec = {}) {
     const style = block.italic ? 'italic' : 'normal';
     const makeFont = (sz) => `${style} ${weight} ${sz}px ${fam}`;
 
-    const isRtl = isRtlLang(cfg.targetLang) || isRtlText(block.tr);
+    const isVertical = spec?.writingMode === 'vertical-rl' || resolveOverlayWritingMode(block, cfg.targetLang) === 'vertical-rl';
+    const isRtl = !isVertical && (isRtlLang(cfg.targetLang) || isRtlText(block.tr));
     ctx.direction = isRtl ? 'rtl' : 'ltr';
     ctx.fillStyle = rgbCss(block.bg?.fg || [22, 22, 24]);
 
-    if (block.kind === 'label') {
+    if (isVertical) {
+      const pad = 2;
+      const lh = Math.max(1.1, Math.min(1.55, block.lineHeight || 1.24));
+      drawVerticalCanvasText(ctx, block.tr, {
+        widthPt, heightPt, topOffset, size: block.size, lh, pad, makeFont,
+      });
+    } else if (block.kind === 'label') {
       const text = String(block.tr).replace(/\s+/g, ' ').trim();
       const availH = Math.max(6, heightPt - topOffset);
       const availW = Math.max(8, widthPt - 4);
@@ -1404,6 +1545,8 @@ async function doExport() {
       mode,
       title: docName,
       fontPref: cfg.fontPref,
+      targetLang: cfg.targetLang,
+      customFontBytes: customExportFont?.bytes || null,
       pageCount: reader.totalPages,
       renderUnicodeBlock: renderUnicodeBlockCanvas,
       renderFallbackPage: async (n) => {
@@ -1615,6 +1758,42 @@ function bindEvents() {
     await saveDocMetaNow();
     invalidateTranslations();
   };
+  if ($('chkPreserveTech')) {
+    $('chkPreserveTech').onchange = async (e) => {
+      cfg.preserveTechnical = e.target.checked;
+      await saveDocMetaNow();
+      invalidateTranslations();
+    };
+  }
+  if ($('exportFontFile')) {
+    $('exportFontFile').onchange = async (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      try {
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        if (!isSupportedTrueType(bytes)) {
+          showActionableError('Unsupported font', new Error('Please choose a valid TrueType (.ttf or .ttc) font file (CFF/WOFF fonts are not supported).'));
+          return;
+        }
+        customExportFont = { name: f.name, bytes };
+        await setDocMeta(EXPORT_FONT_IDB_KEY, { name: f.name, bytes }).catch(() => {});
+        syncSettingsUI();
+        setStatus(`Loaded export font: ${f.name}`, 'ok');
+      } catch (err) {
+        showActionableError('Font load failed', err);
+      } finally {
+        e.target.value = '';
+      }
+    };
+  }
+  if ($('btnClearExportFont')) {
+    $('btnClearExportFont').onclick = async () => {
+      customExportFont = null;
+      await setDocMeta(EXPORT_FONT_IDB_KEY, null).catch(() => {});
+      syncSettingsUI();
+      setStatus('Cleared custom export font');
+    };
+  }
   $('fontPref').onchange = async (e) => {
     cfg.fontPref = e.target.value;
     await saveDocMetaNow();
@@ -1761,6 +1940,17 @@ function bindEvents() {
     cfg.thinkingMode = API_PRESETS.custom.thinkingMode;
     if (params.get('model')) cfg.model = params.get('model');
   }
+  try {
+    const savedFont = await getDocMeta(EXPORT_FONT_IDB_KEY);
+    if (savedFont?.name && savedFont?.bytes) {
+      const u8 = savedFont.bytes instanceof Uint8Array
+        ? savedFont.bytes
+        : (savedFont.bytes instanceof ArrayBuffer ? new Uint8Array(savedFont.bytes) : null);
+      if (u8 && u8.byteLength > 0 && isSupportedTrueType(u8)) {
+        customExportFont = { name: String(savedFont.name), bytes: u8 };
+      }
+    }
+  } catch {}
   syncSettingsUI();
   bindEvents();
   $('file').disabled = false;

@@ -413,6 +413,10 @@ export async function translateBatch(blocks, cfg, glossary = [], opts = {}) {
   const remaining = [];
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
+    if (item && typeof item === 'object' && item.preserve === true) {
+      results[i] = '';
+      continue;
+    }
     const text = typeof item === 'string' ? item : String(item?.text || '');
     const exact = lookupGlossaryExact(text, glossary);
     if (exact !== null) {
