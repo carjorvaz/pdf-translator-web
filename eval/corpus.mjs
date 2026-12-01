@@ -509,7 +509,7 @@ export async function extractPdfPageOps(pdfBytes, pageIndex = 0) {
   const contents = page.node.Contents();
   if (!contents) {
     return {
-      raw: '', fillCount: 0, fontSizes: [], textOps: 0,
+      raw: '', fillCount: 0, fillRects: [], fontSizes: [], textOps: 0,
       doOps: 0, doNames: [], imageXObjectCount: 0, imageDoOps: 0,
     };
   }
@@ -528,6 +528,20 @@ export async function extractPdfPageOps(pdfBytes, pageIndex = 0) {
 
   // Count filled rectangle/path operators (`h\nf` or `re\nf` or standalone `f` / `f*` fill ops)
   const fillMatches = raw.match(/(?:^|\s)(?:h\s+f\*?|re\s+f\*?)(?=\s|$)/gm) || [];
+  // Extract filled rectangle bounds in PDF bottom-left coordinates (pdf-lib drawRectangle path + `re f`)
+  const fillRects = [];
+  const numRe = '(-?(?:\\d+\\.?\\d*|\\.\\d+))';
+  const pdfLibRectRe = new RegExp(
+    `1\\s+0\\s+0\\s+1\\s+${numRe}\\s+${numRe}\\s+cm(?:\\s+1\\s+0\\s+0\\s+1\\s+0\\s+0\\s+cm)*\\s+0\\s+0\\s+m\\s+0\\s+${numRe}\\s+l\\s+${numRe}\\s+${numRe}\\s+l\\s+${numRe}\\s+0\\s+l\\s+h\\s+f\\*?`,
+    'g'
+  );
+  for (const m of raw.matchAll(pdfLibRectRe)) {
+    fillRects.push({ x: Number(m[1]), y: Number(m[2]), w: Number(m[4]), h: Number(m[3]) });
+  }
+  const rawRectRe = new RegExp(`${numRe}\\s+${numRe}\\s+${numRe}\\s+${numRe}\\s+re\\s+f\\*?`, 'g');
+  for (const m of raw.matchAll(rawRectRe)) {
+    fillRects.push({ x: Number(m[1]), y: Number(m[2]), w: Number(m[3]), h: Number(m[4]) });
+  }
   // Extract Tf font sizes: `/FontName <size> Tf`
   const fontSizes = [];
   for (const m of raw.matchAll(/\/\S+\s+([0-9]+(?:\.[0-9]+)?)\s+Tf\b/g)) {
@@ -559,7 +573,7 @@ export async function extractPdfPageOps(pdfBytes, pageIndex = 0) {
   const imageXObjectCount = imageXObjNames.size;
   const imageDoOps = doNames.filter((name) => imageXObjNames.has(name)).length;
 
-  return { raw, fillCount: fillMatches.length, fontSizes, textOps, doOps, doNames, imageXObjectCount, imageDoOps };
+  return { raw, fillCount: fillMatches.length, fillRects, fontSizes, textOps, doOps, doNames, imageXObjectCount, imageDoOps };
 }
 
 // --- PDF operator-list fixtures for layout.js detectFullPageImage ---
@@ -1722,5 +1736,326 @@ export function makeRealBookColorFixtures() {
     darkMagenta: { rgba: darkMagenta, w: bw, h: bh, box: magentaBox, lineBoxesPx: [magentaLine] },
     thinNeutral: { rgba: thinNeutral, w: thinW, h: thinH, box: thinBox, lineBoxesPx: [thinLine] },
     coloredInk: { rgba: coloredInk, w: thinW, h: thinH, box: thinBox, lineBoxesPx: [thinLine] },
+  };
+}
+
+// ============================================================================
+// Phase 7 Fixtures: Auto-Glossary Miner & Exported-PDF Roundtrip Parity
+// ============================================================================
+
+export function makeGlossaryMinerFixtures() {
+  let seq = 0;
+  const mkBlk = (text, extra = {}) => ({
+    id: seq++,
+    kind: 'prose',
+    size: 10.5,
+    bold: false,
+    lines: [{}],
+    text,
+    ...extra,
+  });
+
+  const longProse = 'Maintenez toujours le dos parfaitement droit pendant toute la descente lente et contrôlée.';
+  const overWordLimit = 'un deux trois quatre cinq six sept'; // 34 chars, 7 words (> 5 words)
+
+  const pages = [
+    {
+      page: 1,
+      blocks: [
+        mkBlk('POSITION BASSE', { kind: 'label', size: 12, bold: true }),
+        mkBlk('ÉCHAUFFEMENT', { kind: 'label', size: 12, bold: true }),
+        mkBlk('Entraînement fractionné', { kind: 'prose', size: 20, bold: true, tier: 1 }),
+        mkBlk('Tractions pronation'),
+        mkBlk(longProse, { lines: [{}, {}, {}] }),
+        mkBlk(overWordLimit),
+        mkBlk('E = mc^2', { kind: 'label', size: 12, preserve: true, preserveReason: 'math' }),
+        mkBlk('def forward', { kind: 'label', size: 12, preserve: true, preserveReason: 'code' }),
+        mkBlk('SECRET HIDDEN LABEL', { kind: 'label', size: 12, hidden: true }),
+        mkBlk('142'),
+        mkBlk('12 / 340'),
+        mkBlk('--==--'),
+        mkBlk('https://example.org/p'),
+        mkBlk('a'),
+        mkBlk('...'),
+        mkBlk('the'),
+        mkBlk('les'),
+        mkBlk('der'),
+        mkBlk('para'),
+        mkBlk('del'),
+      ],
+    },
+    {
+      page: 2,
+      blocks: [
+        mkBlk('Position basse', { kind: 'label', size: 12, bold: true }),
+        mkBlk('E\u0301chauffement', { kind: 'label', size: 12, bold: true }), // NFD combining accent
+        mkBlk('Tractions pronation'),
+        mkBlk('Gainage abdominal'),
+        mkBlk(longProse, { lines: [{}, {}, {}] }),
+        mkBlk(overWordLimit),
+        mkBlk('E = mc^2', { kind: 'label', size: 12, preserve: true, preserveReason: 'math' }),
+        mkBlk('def forward', { kind: 'label', size: 12, preserve: true, preserveReason: 'code' }),
+        mkBlk('SECRET HIDDEN LABEL', { kind: 'label', size: 12, hidden: true }),
+        mkBlk('142'),
+        mkBlk('12 / 340'),
+        mkBlk('--==--'),
+        mkBlk('https://example.org/p'),
+        mkBlk('a'),
+        mkBlk('...'),
+        mkBlk('the'),
+        mkBlk('and'),
+        mkBlk('with'),
+        mkBlk('les'),
+        mkBlk('dans'),
+        mkBlk('pour'),
+        mkBlk('der'),
+        mkBlk('und'),
+        mkBlk('para'),
+        mkBlk('del'),
+        mkBlk('che'),
+      ],
+    },
+    {
+      page: 3,
+      blocks: [
+        mkBlk('echauffement', { kind: 'label', size: 12, bold: true }),
+        mkBlk('VARIANTE 1', { kind: 'label', size: 12, bold: true }),
+        mkBlk('Entraînement fractionné', { kind: 'prose', size: 20, bold: true, tier: 1 }),
+        mkBlk('Gainage abdominal'),
+        mkBlk('Remarque isolée'), // count=1 prose -> must NOT pass default minCount=2
+        mkBlk(longProse, { lines: [{}, {}, {}] }),
+        mkBlk(overWordLimit),
+        mkBlk('E = mc^2', { kind: 'label', size: 12, preserve: true, preserveReason: 'math' }),
+        mkBlk('SECRET HIDDEN LABEL', { kind: 'label', size: 12, hidden: true }),
+        mkBlk('and'),
+        mkBlk('with'),
+        mkBlk('dans'),
+        mkBlk('pour'),
+        mkBlk('und'),
+        mkBlk('che'),
+      ],
+    },
+    {
+      page: 4,
+      blocks: [
+        mkBlk('position basse', { kind: 'label', size: 12, bold: true }),
+        mkBlk('Tractions pronation'),
+        mkBlk('the'),
+        mkBlk('and'),
+        mkBlk('with'),
+        mkBlk('les'),
+        mkBlk('dans'),
+        mkBlk('pour'),
+        mkBlk('der'),
+        mkBlk('und'),
+        mkBlk('para'),
+        mkBlk('del'),
+        mkBlk('che'),
+      ],
+    },
+  ];
+
+  const flatBlocks = pages.flatMap((p) => p.blocks);
+  const pageMap = new Map(pages.map((p) => [p.page, { mode: 'ocr', blocks: p.blocks }]));
+
+  const enBody = 'Regular calibration prevents long-term drift across every thermal measurement cycle in laboratory settings.';
+  const englishPages = [
+    {
+      page: 1,
+      blocks: [
+        mkBlk('Safety Warning', { kind: 'label', size: 12, bold: true }),
+        mkBlk('Calibration Mode', { kind: 'prose', size: 20, bold: true, tier: 1 }),
+        mkBlk('Delta Term'),
+        mkBlk('Charlie Term'),
+        mkBlk('Bravo Term'),
+        mkBlk(enBody, { lines: [{}, {}, {}] }),
+        mkBlk('This'),
+        mkBlk('From'),
+        mkBlk('That'),
+        mkBlk('For'),
+      ],
+    },
+    {
+      page: 2,
+      blocks: [
+        mkBlk('Safety Warning', { kind: 'label', size: 12, bold: true }),
+        mkBlk('Calibration Mode', { kind: 'prose', size: 20, bold: true, tier: 1 }),
+        mkBlk('Delta Term'),
+        mkBlk('Charlie Term'),
+        mkBlk('Bravo Term'),
+        mkBlk(enBody, { lines: [{}, {}, {}] }),
+        mkBlk('This'),
+        mkBlk('From'),
+        mkBlk('That'),
+        mkBlk('For'),
+      ],
+    },
+    {
+      page: 3,
+      blocks: [
+        mkBlk('Safety Warning', { kind: 'label', size: 12, bold: true }),
+        mkBlk(enBody, { lines: [{}, {}, {}] }),
+        mkBlk('This'),
+        mkBlk('From'),
+        mkBlk('That'),
+        mkBlk('For'),
+      ],
+    },
+  ];
+  const englishPagesReversed = [...englishPages].reverse().map((p) => ({
+    page: p.page,
+    blocks: [...p.blocks].reverse(),
+  }));
+
+  return {
+    frenchBook: {
+      pages,
+      flatBlocks,
+      pageMap,
+      longProse,
+      overWordLimit,
+    },
+    englishTieBreak: {
+      pages: englishPages,
+      reversedPages: englishPagesReversed,
+    },
+  };
+}
+
+export async function buildExportRoundtripFixture() {
+  const pageW = 612;
+  const pageH = 792;
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const page = doc.addPage([pageW, pageH]);
+
+  const coveredSourceTexts = [
+    'CHAPITRE 7 - PARITE',
+    'Texte original colonne gauche.',
+    'Texte original colonne droite.',
+    'Source tight above hidden',
+  ];
+  const untouchedTexts = [
+    'E = mc^2 + alpha',
+    'Keep original hidden paragraph intact',
+    'Protected hidden obstacle below',
+  ];
+
+  page.drawText(coveredSourceTexts[0], { x: 54, y: 740, size: 13, font, color: rgb(0, 0, 0) });
+  page.drawText(coveredSourceTexts[1], { x: 54, y: 675, size: 11, font, color: rgb(0, 0, 0) });
+  page.drawText(coveredSourceTexts[2], { x: 330, y: 675, size: 11, font, color: rgb(0, 0, 0) });
+  page.drawText(untouchedTexts[0], { x: 54, y: 560, size: 11, font, color: rgb(0, 0, 0) });
+  page.drawText(untouchedTexts[1], { x: 54, y: 480, size: 11, font, color: rgb(0, 0, 0) });
+  page.drawText(coveredSourceTexts[3], { x: 330, y: 560, size: 11, font, color: rgb(0, 0, 0) });
+  page.drawText(untouchedTexts[2], { x: 330, y: 514, size: 11, font, color: rgb(0, 0, 0) });
+
+  const bytes = await doc.save();
+
+  const uniText = '日本語ベクトル検証 Привет мир';
+  const synthChars = `${uniText} ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,:;!?-()`;
+  const synthTtf = buildSyntheticTtf([...new Set([...synthChars].map((c) => c.codePointAt(0)))], {
+    hasComposite: true,
+    postscriptName: 'RoundtripMulti',
+  });
+
+  const blockTightAbove = {
+    id: 6,
+    kind: 'prose',
+    box: { x: 330, y: 215, w: 220, h: 40 },
+    size: 12,
+    lineHeight: 1.25,
+    family: 'serif',
+    tr: 'A somewhat longer translated paragraph that would expand downward into slack if no obstacle sat right below it.',
+    bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true },
+  };
+  const blockHiddenObstacle = {
+    id: 7,
+    kind: 'prose',
+    hidden: true,
+    box: { x: 330, y: 259, w: 220, h: 24 }, // 4pt below blockTightAbove (215+40=255) -> slack MUST stay 0!
+    size: 11,
+    tr: 'SUPPRESSED_OBSTACLE_HIDDEN',
+    bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true },
+  };
+
+  const blocks = [
+    {
+      id: 1,
+      kind: 'label',
+      box: { x: 54, y: 34, w: 260, h: 26 },
+      size: 13,
+      align: 'center',
+      bold: true,
+      tr: 'CHAPTER 7 - ROUNDTRIP PARITY',
+      bg: { bg: [24, 38, 68], fg: [250, 250, 248], confident: true },
+    },
+    {
+      id: 2,
+      kind: 'prose',
+      box: { x: 54, y: 96, w: 240, h: 64 },
+      size: 11,
+      lineHeight: 1.25,
+      family: 'serif',
+      tr: 'Left column translated paragraph verifies exact vector text extraction without overlap.',
+      bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true },
+    },
+    {
+      id: 3,
+      kind: 'prose',
+      box: { x: 330, y: 96, w: 230, h: 64 },
+      size: 11,
+      lineHeight: 1.25,
+      tr: uniText,
+      bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true },
+    },
+    {
+      id: 4,
+      kind: 'prose',
+      preserve: true,
+      preserveReason: 'math',
+      box: { x: 54, y: 215, w: 220, h: 26 },
+      size: 11,
+      tr: 'SUPPRESSED_PRESERVE_TEXT',
+      bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true },
+    },
+    {
+      id: 5,
+      kind: 'prose',
+      hidden: true,
+      box: { x: 54, y: 295, w: 240, h: 26 },
+      size: 11,
+      tr: 'SUPPRESSED_HIDDEN_TEXT',
+      bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true },
+    },
+    blockTightAbove,
+    blockHiddenObstacle,
+  ];
+
+  return {
+    bytes,
+    pageW,
+    pageH,
+    synthTtf,
+    uniText,
+    pageMap: new Map([[1, blocks]]),
+    tightObstaclePageMap: new Map([[1, [blockTightAbove, blockHiddenObstacle]]]),
+    unobstructedPageMap: new Map([[1, [blockTightAbove]]]),
+    blockTightAbove,
+    blockHiddenObstacle,
+    coveredSourceTexts,
+    untouchedTexts,
+    expectedTranslatedNeedles: [
+      'CHAPTER 7 - ROUNDTRIP PARITY',
+      'Left column translated paragraph',
+      'vector text extraction without overlap.',
+      '日本語ベクトル検証',
+      'Привет мир',
+      'A somewhat longer translated paragraph',
+    ],
+    suppressedNeedles: [
+      'SUPPRESSED_PRESERVE_TEXT',
+      'SUPPRESSED_HIDDEN_TEXT',
+      'SUPPRESSED_OBSTACLE_HIDDEN',
+    ],
   };
 }

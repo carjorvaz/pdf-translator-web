@@ -374,12 +374,12 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
   );
   if (!normBlocks.length) return;
 
-  // Compute safe vertical slack across ALL blocks (including preserve:true math/code blocks
-  // so adjacent prose cover boxes stop cleanly before preserved original regions).
+  // Compute safe vertical slack across ALL blocks (including preserve:true math/code and
+  // hidden:true blocks so adjacent prose cover boxes stop cleanly before original regions).
   const slack = layoutMod.computeSafeSlack(normBlocks, pageH);
 
   // Classify blocks into:
-  // 1) preserve:true -> skip completely (0 cover rects, 0 text, 0 plates).
+  // 1) preserve:true or hidden:true -> skip completely (0 cover rects, 0 text, 0 plates).
   // 2) effectiveWM === 'vertical-rl' -> route to renderUnicodeBlock with writingMode:'vertical-rl'
   //    (or -90° rotated WinAnsi text if renderUnicodeBlock is absent and text is WinAnsi Latin).
   // 3) needsUnicodePlate(b.tr) -> selectable subsetted TrueType vector text if customFontSession
@@ -425,7 +425,7 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
   };
 
   for (const b of normBlocks) {
-    if (b?.preserve) continue;
+    if (b?.preserve || b?.hidden === true) continue;
     if (!b?.tr || !String(b.tr).trim()) continue;
     const boxW = Number(b.box?.w);
     const boxH = Number(b.box?.h);
