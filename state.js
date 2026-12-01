@@ -401,3 +401,107 @@ export function createPageCache(maxEntries = 24, opts = {}) {
     },
   };
 }
+
+// Pure immutable per-block edit & hide overrides (plain JSON-serializable object).
+export function createBlockOverrides() {
+  return { edited: {}, hidden: {} };
+}
+
+export function overrideKey(pageNum, blockId) {
+  return `${pageNum}:${blockId}`;
+}
+
+export function applyBlockOverride(overrides, pageNum, blockId, patch) {
+  const edited = overrides && typeof overrides.edited === 'object' && overrides.edited !== null
+    ? { ...overrides.edited }
+    : {};
+  const hidden = overrides && typeof overrides.hidden === 'object' && overrides.hidden !== null
+    ? { ...overrides.hidden }
+    : {};
+
+  if (!patch || typeof patch !== 'object') {
+    return { edited, hidden };
+  }
+
+  const key = overrideKey(pageNum, blockId);
+  if (patch.text === null) {
+    delete edited[key];
+  } else if (typeof patch.text === 'string') {
+    const trimmed = patch.text.trim();
+    if (trimmed.length > 0) edited[key] = trimmed;
+    else delete edited[key];
+  }
+
+  if (patch.hidden === true) {
+    hidden[key] = true;
+  } else if (patch.hidden === false) {
+    delete hidden[key];
+  }
+
+  return { edited, hidden };
+}
+
+export function applyOverridesToBlocks(blocks, pageNum, overrides) {
+  if (!Array.isArray(blocks) || blocks.length === 0) return [];
+  const edited = overrides && typeof overrides.edited === 'object' && overrides.edited !== null
+    ? overrides.edited
+    : null;
+  const hidden = overrides && typeof overrides.hidden === 'object' && overrides.hidden !== null
+    ? overrides.hidden
+    : null;
+
+  return blocks.map((b) => {
+    if (!b || typeof b !== 'object') return b;
+    const out = { ...b };
+    const key = overrideKey(pageNum, b.id);
+    const hasEdit = Boolean(
+      edited &&
+      Object.prototype.hasOwnProperty.call(edited, key) &&
+      typeof edited[key] === 'string' &&
+      edited[key].trim().length > 0
+    );
+    const isHidden = Boolean(
+      hidden &&
+      Object.prototype.hasOwnProperty.call(hidden, key) &&
+      hidden[key] === true
+    );
+
+    if (hasEdit) {
+      out.tr = edited[key];
+      out.userEdited = true;
+    } else {
+      delete out.userEdited;
+    }
+
+    if (isHidden) {
+      out.hidden = true;
+    } else {
+      delete out.hidden;
+    }
+    return out;
+  });
+}
+
+export function countOverrides(overrides, pageNum = null) {
+  if (!overrides || typeof overrides !== 'object') {
+    return { editedCount: 0, hiddenCount: 0 };
+  }
+  const edited = overrides.edited && typeof overrides.edited === 'object' ? overrides.edited : null;
+  const hidden = overrides.hidden && typeof overrides.hidden === 'object' ? overrides.hidden : null;
+
+  const filterPrefix = pageNum == null ? null : `${pageNum}:`;
+  let editedCount = 0;
+  let hiddenCount = 0;
+
+  if (edited) {
+    for (const k of Object.keys(edited)) {
+      if (filterPrefix === null || k.startsWith(filterPrefix)) editedCount++;
+    }
+  }
+  if (hidden) {
+    for (const k of Object.keys(hidden)) {
+      if (hidden[k] === true && (filterPrefix === null || k.startsWith(filterPrefix))) hiddenCount++;
+    }
+  }
+  return { editedCount, hiddenCount };
+}

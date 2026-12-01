@@ -4076,6 +4076,346 @@ async function runPromptSeed(seed, rng, violations) {
       );
     }
   });
+
+  // --- Part F: Phase 7 Recurring-Term Auto-Glossary Miner (extractGlossaryCandidates) ---
+  await runPart(violations, () => {
+    const extractGlossaryCandidates = promptMod?.extractGlossaryCandidates;
+    check(
+      typeof extractGlossaryCandidates === 'function',
+      'prompt.extractGlossaryCandidates-exported',
+      'prompt.js must export extractGlossaryCandidates(blocksOrPages, opts?)',
+      { seed }
+    );
+
+    const r = createRng('prompt:p7-glossary-miner', seed);
+
+    // 1. Safe on empty, null, and malformed inputs (never throws)
+    for (const badInput of [
+      null,
+      undefined,
+      [],
+      new Map(),
+      new Set(),
+      {},
+      [null, undefined, {}, { text: '' }, { text: '   ' }, { text: 42 }],
+      [{ blocks: null }, { blocks: [null, undefined, { text: '' }] }],
+    ]) {
+      const res = extractGlossaryCandidates(badInput);
+      check(
+        Array.isArray(res) && res.length === 0,
+        'prompt.miner-empty-malformed-safe',
+        `extractGlossaryCandidates did not return [] for empty/malformed input`,
+        { seed, got: res }
+      );
+    }
+
+    // 2. Randomized multi-page stream with accents, labels, headings, repeated terms,
+    //    stopwords, noise, preserve/hidden blocks, oversized prose, and existing glossaries.
+    const DOMAIN_POOL = [
+      ['Position basse', 'position basse'],
+      ['Échauffement', 'echauffement'],
+      ['Avant-bras', 'avant-bras'],
+      ['Gainage lombaire', 'gainage lombaire'],
+      ['Répétitions lentes', 'repetitions lentes'],
+      ['Série complète', 'serie complete'],
+      ['Amplitude maximale', 'amplitude maximale'],
+      ['Tractions pronation', 'tractions pronation'],
+      ['Pompes inclinées', 'pompes inclinees'],
+      ['Développé couché', 'developpe couche'],
+    ];
+    const STOPWORD_POOL = [
+      'the', 'and', 'for', 'with', 'from', 'that', 'this',
+      'les', 'des', 'pour', 'avec', 'dans', 'une', 'sur',
+      'der', 'die', 'das', 'und', 'mit', 'von', 'für',
+      'los', 'las', 'para', 'con', 'por', 'una',
+      'che', 'per', 'della', 'del',
+    ];
+    const NOISE_POOL = ['1234', '42.5%', '---', '•••', '1 / 12', '!!! ???', '98,76', '==='];
+    const OVERSIZED_POOL = [
+      'Superlongueexpressiontechniqueininterrompuedepassantcinquante',
+      'une petite phrase de sept mots simples',
+      'Pour proteger le bas du dos, gardez toujours le ventre gaine pendant toute la montee et respirez calmement.',
+    ];
+
+    const shuffledDomain = r.shuffle(DOMAIN_POOL);
+    const existingPairs = shuffledDomain.slice(0, 2);
+    const activeLabels = shuffledDomain.slice(2, 5);
+    const activeHeadings = shuffledDomain.slice(5, 7);
+    const activeTerms = shuffledDomain.slice(7, 9);
+
+    const existingGlossaryRaw = [
+      `${existingPairs[0][0]} = Existing Target One`,
+      `${existingPairs[1][1].toUpperCase()} = Existing Target Two`,
+    ].join('\n');
+    const existingGlossary = parseGlossary(existingGlossaryRaw);
+    const existingKeys = new Set(existingGlossary.map((e) => e.key));
+
+    const numPages = r.int(3, 6);
+    const pageBuckets = Array.from({ length: numPages }, (_, idx) => ({ page: idx + 1, blocks: [] }));
+    let nextBlockId = 0;
+    const pushBlock = (pageIdx, blk) => {
+      pageBuckets[pageIdx].blocks.push({ id: nextBlockId++, ...blk });
+    };
+
+    const pickVariant = ([accented, unaccented], idx) => {
+      const modes = [accented.toUpperCase(), accented, unaccented.toLowerCase(), unaccented.toUpperCase()];
+      return modes[idx % modes.length];
+    };
+
+    // Existing-glossary terms repeated 4 times in mixed casing/accents (MUST be excluded)
+    for (const pair of existingPairs) {
+      for (let k = 0; k < 4; k++) {
+        pushBlock(k % numPages, { kind: 'label', text: pickVariant(pair, k), size: 12, bold: true });
+      }
+    }
+
+    // Active recurring labels (3-4 occurrences across pages with accent/case variation -> NFD dedup!)
+    const expectedActiveCounts = new Map();
+    for (const pair of activeLabels) {
+      const cnt = r.int(3, 4);
+      expectedActiveCounts.set(normText(pair[0]), cnt);
+      for (let k = 0; k < cnt; k++) {
+        pushBlock((k + r.int(0, numPages - 1)) % numPages, {
+          kind: 'label',
+          text: pickVariant(pair, k),
+          size: 12,
+          bold: true,
+        });
+      }
+    }
+
+    // Active recurring headings (2-3 occurrences)
+    for (const pair of activeHeadings) {
+      const cnt = r.int(2, 3);
+      expectedActiveCounts.set(normText(pair[0]), cnt);
+      for (let k = 0; k < cnt; k++) {
+        pushBlock((k + 1) % numPages, {
+          kind: 'prose',
+          text: pickVariant(pair, k % 2),
+          size: 16,
+          bold: true,
+        });
+      }
+    }
+
+    // Active recurring short prose terms (3-4 occurrences)
+    for (const pair of activeTerms) {
+      const cnt = r.int(3, 4);
+      expectedActiveCounts.set(normText(pair[0]), cnt);
+      for (let k = 0; k < cnt; k++) {
+        pushBlock(k % numPages, {
+          kind: 'prose',
+          text: k % 2 === 0 ? pair[0] : pair[1],
+          size: 10.5,
+          bold: false,
+        });
+      }
+    }
+
+    // Equal-frequency tie-break pair
+    for (let k = 0; k < 3; k++) {
+      pushBlock(k % numPages, { kind: 'label', text: 'ZETA REPERE', size: 12, bold: true });
+      pushBlock(k % numPages, { kind: 'label', text: 'ALPHA REPERE', size: 12, bold: true });
+    }
+    expectedActiveCounts.set(normText('ZETA REPERE'), 3);
+    expectedActiveCounts.set(normText('ALPHA REPERE'), 3);
+
+    // Single-occurrence uppercase label (included for minLabelCount=1, excluded for minLabelCount=2)
+    pushBlock(0, { kind: 'label', text: 'ETIQUETTE UNIQUE', size: 12, bold: true });
+
+    // Single-occurrence short prose block (excluded for minCount=2)
+    pushBlock(1 % numPages, { kind: 'prose', text: 'remarque isolee', size: 10.5, bold: false });
+    const singletonProseKey = normText('remarque isolee');
+
+    // preserve:true & hidden:true high-frequency sentinels (MUST be skipped)
+    const preserveSentinels = [
+      { kind: 'label', text: 'Formule Tensorielle', preserve: true, preserveReason: 'math', size: 12, bold: true },
+      { kind: 'prose', text: 'matrice inverse', preserve: true, preserveReason: 'math', size: 11, bold: false },
+      { kind: 'prose', text: 'const step = 1', preserve: true, preserveReason: 'code', size: 10, bold: false },
+    ];
+    const hiddenSentinels = [
+      { kind: 'label', text: 'Repere Masque', hidden: true, size: 12, bold: true },
+      { kind: 'prose', text: 'note cachee', hidden: true, size: 10.5, bold: false },
+    ];
+    for (let k = 0; k < 5; k++) {
+      for (const ps of preserveSentinels) pushBlock(k % numPages, { ...ps });
+      for (const hs of hiddenSentinels) pushBlock(k % numPages, { ...hs });
+    }
+    const preserveOnlyKeys = new Set(preserveSentinels.map((s) => normText(s.text)));
+    const hiddenOnlyKeys = new Set(hiddenSentinels.map((s) => normText(s.text)));
+
+    // Repeated stopwords, noise, and oversized prose (5 occurrences each -> MUST be skipped)
+    const pickedStopwords = r.shuffle(STOPWORD_POOL).slice(0, 8);
+    const stopwordKeys = new Set(STOPWORD_POOL.map((w) => normText(w)));
+    for (let k = 0; k < 5; k++) {
+      for (const sw of pickedStopwords) {
+        pushBlock(k % numPages, { kind: k % 2 === 0 ? 'prose' : 'label', text: sw, size: 10.5, bold: false });
+      }
+      for (const ns of NOISE_POOL) {
+        pushBlock(k % numPages, { kind: k % 2 === 0 ? 'label' : 'prose', text: ns, size: 11, bold: false });
+      }
+      for (const ov of OVERSIZED_POOL) {
+        pushBlock(k % numPages, { kind: 'prose', text: ov, size: 10.5, bold: false });
+      }
+    }
+    const oversizedFullKeys = new Set(OVERSIZED_POOL.map((s) => normText(s)));
+
+    // Shuffle blocks inside each page deterministically
+    const pagesArr = pageBuckets.map((pg) => ({ page: pg.page, blocks: r.shuffle(pg.blocks) }));
+    const pagesMap = new Map(pagesArr.map((pg) => [pg.page, pg]));
+    const pagesSet = new Set(pagesArr);
+    const flatBlocks = pagesArr.flatMap((pg) => pg.blocks);
+
+    const pagesSnap = structuredClone(pagesArr);
+    const flatSnap = structuredClone(flatBlocks);
+    const glossSnap = structuredClone(existingGlossary);
+
+    const baseOpts = {
+      existingGlossary,
+      maxCandidates: 25,
+      minCount: 2,
+      minLabelCount: 1,
+      sourceLang: r.pick(['auto', 'fr', 'en']),
+    };
+
+    const out1 = extractGlossaryCandidates(pagesArr, baseOpts);
+    const out2 = extractGlossaryCandidates(pagesArr, baseOpts);
+    const outMap = extractGlossaryCandidates(pagesMap, baseOpts);
+    const outSet = extractGlossaryCandidates(pagesSet, baseOpts);
+    const outFlat = extractGlossaryCandidates(flatBlocks, baseOpts);
+
+    const mCtx = { seed, numPages, outLen: out1?.length, flatLen: outFlat?.length };
+
+    check(deepEqual(pagesArr, pagesSnap), 'prompt.miner-no-mutate-pages', 'extractGlossaryCandidates mutated input pages array', mCtx);
+    check(deepEqual(flatBlocks, flatSnap), 'prompt.miner-no-mutate-blocks', 'extractGlossaryCandidates mutated input flat blocks array', mCtx);
+    check(deepEqual(existingGlossary, glossSnap), 'prompt.miner-no-mutate-glossary', 'extractGlossaryCandidates mutated existingGlossary array', mCtx);
+    check(deepEqual(out1, out2), 'prompt.miner-deterministic', 'extractGlossaryCandidates not deterministic across identical calls', mCtx);
+    check(deepEqual(outMap, out1), 'prompt.miner-map-equiv', 'Map<pageNum, {blocks}> output diverged from pages array output', mCtx);
+    check(deepEqual(outSet, out1), 'prompt.miner-iterable-equiv', 'Set<{blocks}> iterable output diverged from pages array output', mCtx);
+
+    const validateCandidates = (list, cap, label) => {
+      check(Array.isArray(list), 'prompt.miner-returns-array', `${label}: did not return array`, { ...mCtx, label });
+      check(list.length <= cap, 'prompt.miner-maxCandidates-bound', `${label}: length ${list.length} > maxCandidates ${cap}`, { ...mCtx, label, len: list.length, cap });
+
+      const seenNorm = new Set();
+      for (let i = 0; i < list.length; i++) {
+        const c = list[i];
+        check(
+          c && typeof c === 'object' &&
+          typeof c.term === 'string' && c.term.length > 0 && c.term === c.term.trim(),
+          'prompt.miner-valid-term',
+          `${label}: invalid candidate term at index ${i}: ${JSON.stringify(c)}`,
+          { ...mCtx, label, i, c }
+        );
+        check(
+          Number.isInteger(c.count) && c.count >= 1,
+          'prompt.miner-valid-count',
+          `${label}: invalid count at index ${i}: ${c.count}`,
+          { ...mCtx, label, i, c }
+        );
+        check(
+          c.kind === 'label' || c.kind === 'heading' || c.kind === 'term',
+          'prompt.miner-valid-kind',
+          `${label}: invalid kind "${c.kind}" at index ${i}`,
+          { ...mCtx, label, i, c }
+        );
+        check(
+          isFiniteNum(c.score) && c.score > 0,
+          'prompt.miner-valid-score',
+          `${label}: invalid score ${c.score} at index ${i}`,
+          { ...mCtx, label, i, c }
+        );
+
+        const words = c.term.split(/\s+/).filter(Boolean);
+        check(c.term.length <= 48, 'prompt.miner-max-chars-48', `${label}: oversized term (${c.term.length} chars): ${c.term}`, { ...mCtx, label, term: c.term });
+        check(words.length <= 5, 'prompt.miner-max-words-5', `${label}: oversized term (${words.length} words): ${c.term}`, { ...mCtx, label, term: c.term });
+        check(/\p{L}/u.test(c.term) && !isNoiseText(c.term), 'prompt.miner-no-noise', `${label}: noise/non-letter term emitted: ${JSON.stringify(c.term)}`, { ...mCtx, label, term: c.term });
+
+        const nk = normText(c.term);
+        check(nk.length > 0 && !seenNorm.has(nk), 'prompt.miner-nfd-dedup', `${label}: duplicate NFD key "${nk}" for "${c.term}"`, { ...mCtx, label, nk, term: c.term });
+        seenNorm.add(nk);
+
+        check(!existingKeys.has(nk), 'prompt.miner-excludes-existing-glossary', `${label}: emitted existing glossary term "${c.term}"`, { ...mCtx, label, term: c.term });
+        check(!preserveOnlyKeys.has(nk), 'prompt.miner-skips-preserve', `${label}: emitted preserve:true term "${c.term}"`, { ...mCtx, label, term: c.term });
+        check(!hiddenOnlyKeys.has(nk), 'prompt.miner-skips-hidden', `${label}: emitted hidden:true term "${c.term}"`, { ...mCtx, label, term: c.term });
+        check(!stopwordKeys.has(nk), 'prompt.miner-skips-stopwords', `${label}: emitted stopword "${c.term}"`, { ...mCtx, label, term: c.term });
+        check(!oversizedFullKeys.has(nk), 'prompt.miner-skips-oversized', `${label}: emitted oversized prose "${c.term}"`, { ...mCtx, label, term: c.term });
+        check(nk !== singletonProseKey, 'prompt.miner-respects-minCount', `${label}: emitted count-1 prose block "${c.term}" with minCount=2`, { ...mCtx, label, term: c.term });
+
+        if (i > 0) {
+          const prev = list[i - 1];
+          const ordered = prev.score > c.score || (prev.score === c.score && prev.term < c.term);
+          check(
+            ordered,
+            'prompt.miner-sort-order',
+            `${label}: invalid sort order at [${i - 1},${i}]: (${prev.score}, ${JSON.stringify(prev.term)}) before (${c.score}, ${JSON.stringify(c.term)})`,
+            { ...mCtx, label, i, prev, cur: c }
+          );
+        }
+      }
+      return seenNorm;
+    };
+
+    const pagesNormSet = validateCandidates(out1, 25, 'pagesArr');
+    const flatNormSet = validateCandidates(outFlat, 25, 'flatBlocks');
+
+    // Positive recall + NFD accent merge verification on both pagesArr and flatBlocks
+    const byKeyPages = new Map(out1.map((c) => [normText(c.term), c]));
+    for (const [expKey, expCount] of expectedActiveCounts) {
+      check(
+        pagesNormSet.has(expKey) && flatNormSet.has(expKey),
+        'prompt.miner-recalls-recurring',
+        `expected recurring term "${expKey}" missing from candidates`,
+        { ...mCtx, expKey, gotKeys: [...pagesNormSet] }
+      );
+      const got = byKeyPages.get(expKey);
+      if (got) {
+        check(
+          got.count >= expCount,
+          'prompt.miner-merges-nfd-counts',
+          `term "${expKey}" count=${got.count} < expected merged count ${expCount}`,
+          { ...mCtx, expKey, gotCount: got.count, expCount }
+        );
+      }
+    }
+
+    // minLabelCount=1 vs minLabelCount=2 behavior on single-occurrence label
+    const singleLabelKey = normText('ETIQUETTE UNIQUE');
+    check(
+      pagesNormSet.has(singleLabelKey),
+      'prompt.miner-minLabelCount-1-includes',
+      'single-occurrence label excluded despite minLabelCount=1',
+      mCtx
+    );
+    const stricterOut = extractGlossaryCandidates(pagesArr, { ...baseOpts, minLabelCount: 2 });
+    const stricterKeys = new Set(stricterOut.map((c) => normText(c.term)));
+    check(
+      !stricterKeys.has(singleLabelKey),
+      'prompt.miner-minLabelCount-2-excludes',
+      'single-occurrence label emitted despite minLabelCount=2',
+      { ...mCtx, stricterOut }
+    );
+
+    // Randomized tight maxCandidates slicing check
+    const maxCand = r.int(2, 6);
+    const capped = extractGlossaryCandidates(pagesArr, { ...baseOpts, maxCandidates: maxCand });
+    validateCandidates(capped, maxCand, 'capped');
+    check(
+      capped.length === Math.min(maxCand, out1.length) && deepEqual(capped, out1.slice(0, maxCand)),
+      'prompt.miner-maxCandidates-slice',
+      `maxCandidates=${maxCand} output did not equal top-${maxCand} slice`,
+      { ...mCtx, maxCand, cappedLen: capped.length }
+    );
+
+    // Default options call (opts omitted)
+    const defaultOut = extractGlossaryCandidates(pagesArr);
+    check(
+      Array.isArray(defaultOut) && defaultOut.length > 0 && defaultOut.length <= 20,
+      'prompt.miner-default-opts',
+      `default extractGlossaryCandidates(pagesArr) returned invalid length ${defaultOut?.length}`,
+      { ...mCtx, defaultLen: defaultOut?.length }
+    );
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -5080,6 +5420,232 @@ async function runPoolSeed(seed, rng, violations) {
       globalThis.fetch = origFetch;
     }
   });
+
+  // --- Part F: Phase 7 Hidden-Block & Preserve Skip in translateBatch ---
+  await runPart(violations, async () => {
+    const translateBatch = translatorMod?.translateBatch;
+    check(
+      typeof translateBatch === 'function',
+      'pool.batch-hidden-exported',
+      'translator.js must export translateBatch(blocks, cfg, glossary?, opts?)',
+      { seed }
+    );
+
+    const r = createRng('pool:p7-hidden-skip', seed);
+    const origFetch = globalThis.fetch;
+    const baseCfg = {
+      provider: 'api',
+      preset: 'openai',
+      endpoint: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+      apiKey: 'sk-dst-hidden',
+      sourceLang: 'fr',
+      targetLang: 'en',
+      timeoutMs: 2000,
+    };
+
+    const n = r.int(8, 14);
+    const idxs = r.shuffle(Array.from({ length: n }, (_, i) => i));
+    const nHidden = r.int(3, Math.max(3, Math.floor(n / 3)));
+    const nPreserve = r.int(1, Math.max(1, Math.floor((n - nHidden - 3) / 2)));
+    const nGloss = r.int(1, Math.min(2, n - nHidden - nPreserve - 2));
+
+    const hiddenIdxs = idxs.slice(0, nHidden);
+    const preserveIdxs = idxs.slice(nHidden, nHidden + nPreserve);
+    const glossIdxs = idxs.slice(nHidden + nPreserve, nHidden + nPreserve + nGloss);
+    const hiddenSet = new Set(hiddenIdxs);
+    const preserveSet = new Set(preserveIdxs);
+    const glossSet = new Set(glossIdxs);
+
+    const hiddenGlossIdx = hiddenIdxs[0]; // hidden:true whose text ALSO matches an exact glossary entry
+    const bothFlagsIdx = hiddenIdxs[1];   // both hidden:true AND preserve:true
+    const preserveGlossIdx = preserveIdxs[0]; // preserve:true whose text ALSO matches an exact glossary entry
+
+    const glossLines = [];
+    const blocks = [];
+    const expected = [];
+    const hiddenTokens = [];
+    const preservedTokens = [];
+
+    for (let i = 0; i < n; i++) {
+      if (hiddenSet.has(i)) {
+        const tok = `HIDBLK_${seed}_${i}`;
+        hiddenTokens.push(tok);
+        const text = i === hiddenGlossIdx
+          ? `label masque ${tok}`
+          : `Hidden block ${tok} should never translate.`;
+        if (i === hiddenGlossIdx) {
+          glossLines.push(`${text} = MUST_NOT_MATCH_HIDDEN`);
+        }
+        const blk = { id: i, text, hidden: true };
+        if (i === bothFlagsIdx) {
+          blk.preserve = true;
+          blk.preserveReason = 'math';
+          preservedTokens.push(tok);
+        }
+        blocks.push(blk);
+        expected.push('');
+      } else if (preserveSet.has(i)) {
+        const tok = `PRSBLK_${seed}_${i}`;
+        preservedTokens.push(tok);
+        const text = i === preserveGlossIdx
+          ? `softmax(${tok})`
+          : `∑ ${tok} = ∫ f(x) dx`;
+        if (i === preserveGlossIdx) {
+          glossLines.push(`${text} = MUST_NOT_MATCH_PRESERVED`);
+        }
+        blocks.push({ id: i, text, preserve: true, preserveReason: 'math', hidden: false });
+        expected.push('');
+      } else if (glossSet.has(i)) {
+        const src = `terme visible ${seed} ${i}`;
+        const dst = `VGLOSS_${seed}_${i}`;
+        glossLines.push(`${src} = ${dst}`);
+        blocks.push({ id: i, text: src, hidden: false });
+        expected.push(dst);
+      } else {
+        const blk = { id: i, text: `Visible prose VBLK_${seed}_${i} for translation.` };
+        if (r.bool(0.5)) blk.hidden = false;
+        blocks.push(blk);
+        expected.push(`VTR_${seed}_${i}`);
+      }
+    }
+
+    const glossary = parseGlossary(glossLines.join('\n'));
+    const vTokRe = new RegExp(`VBLK_${seed}_(\\d+)`);
+    const injectPartialFallback = r.bool(0.5);
+
+    const runOnce = async () => {
+      let fetchCalls = 0;
+      let leakedHidden = null;
+      let leakedPreserved = null;
+      let didPartialDrop = false;
+      const doneCalls = new Map();
+
+      globalThis.fetch = async (_url, opts) => {
+        fetchCalls++;
+        const body = JSON.parse(opts?.body || '{}');
+        const userMsg = (body.messages || []).find((m) => m.role === 'user')?.content || '';
+        const sysMsg = (body.messages || []).find((m) => m.role === 'system')?.content || '';
+        const combined = `${sysMsg}\n${userMsg}`;
+        for (const ht of hiddenTokens) {
+          if (combined.includes(ht)) leakedHidden = ht;
+        }
+        for (const pt of preservedTokens) {
+          if (combined.includes(pt)) leakedPreserved = pt;
+        }
+
+        const markers = [...userMsg.matchAll(/<<<(\d+)>>>/g)];
+        let content;
+        if (markers.length >= 1) {
+          const slots = markers.map((m, k) => {
+            const start = m.index + m[0].length;
+            const end = k + 1 < markers.length ? markers[k + 1].index : userMsg.length;
+            const seg = userMsg.slice(start, end);
+            const tm = seg.match(vTokRe);
+            return { num: m[1], tr: tm ? `VTR_${seed}_${tm[1]}` : `LEAKED_${m[1]}` };
+          });
+          // Optionally drop the last slot on the first multi-block batch to exercise selective fallback
+          const emitSlots = injectPartialFallback && !didPartialDrop && slots.length >= 2
+            ? ((didPartialDrop = true), slots.slice(0, -1))
+            : slots;
+          content = emitSlots.map((s) => `<<<${s.num}>>>\n${s.tr}`).join('\n');
+        } else {
+          const tm = userMsg.match(vTokRe);
+          content = tm ? `VTR_${seed}_${tm[1]}` : 'LEAKED_SINGLE';
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      };
+
+      const out = await translateBatch(blocks, baseCfg, glossary, {
+        timeoutMs: 2000,
+        onBlockDone: (idx, tr) => { doneCalls.set(idx, tr); },
+      });
+      return { out, fetchCalls, leakedHidden, leakedPreserved, doneCalls };
+    };
+
+    try {
+      const r1 = await runOnce();
+      const r2 = await runOnce();
+      const ctx = { seed, n, nHidden, nPreserve, nGloss, injectPartialFallback, fetchCalls: r1.fetchCalls };
+
+      check(deepEqual(r1.out, r2.out), 'pool.batch-hidden-deterministic', 'translateBatch with hidden blocks not deterministic', ctx);
+      check(r1.leakedHidden === null, 'pool.batch-hidden-zero-fetch', `hidden:true token "${r1.leakedHidden}" leaked to API fetch`, { ...ctx, leaked: r1.leakedHidden });
+      check(r1.leakedPreserved === null, 'pool.batch-hidden-preserve-zero-fetch', `preserve:true token "${r1.leakedPreserved}" leaked to API fetch`, { ...ctx, leaked: r1.leakedPreserved });
+      check(
+        Array.isArray(r1.out) && r1.out.length === n && deepEqual(r1.out, expected),
+        'pool.batch-hidden-aligned',
+        'translateBatch mixing hidden:true & preserve:true returned wrong output or shifted indices',
+        { ...ctx, got: r1.out, expected }
+      );
+      for (const hi of hiddenSet) {
+        check(r1.out[hi] === '', 'pool.batch-hidden-empty', `hidden:true block ${hi} returned ${JSON.stringify(r1.out[hi])}, expected ""`, { ...ctx, hi });
+        check(!r1.doneCalls.has(hi) || r1.doneCalls.get(hi) === '', 'pool.batch-hidden-onBlockDone', `onBlockDone emitted non-empty text for hidden block ${hi}`, { ...ctx, hi, val: r1.doneCalls.get(hi) });
+      }
+      for (const pi of preserveSet) {
+        check(r1.out[pi] === '', 'pool.batch-hidden-preserve-empty', `preserve:true block ${pi} returned ${JSON.stringify(r1.out[pi])}, expected ""`, { ...ctx, pi });
+        check(!r1.doneCalls.has(pi) || r1.doneCalls.get(pi) === '', 'pool.batch-hidden-preserve-onBlockDone', `onBlockDone emitted non-empty text for preserve block ${pi}`, { ...ctx, pi, val: r1.doneCalls.get(pi) });
+      }
+
+      // All-hidden + preserve-only page -> strictly 0 fetches AND strictly 0 glossary lookups
+      let allSkippedFetches = 0;
+      let glossaryReads = 0;
+      const trackedGlossary = glossary.map((entry) => ({
+        src: entry.src,
+        dst: entry.dst,
+        get key() {
+          glossaryReads++;
+          return entry.key;
+        },
+      }));
+      globalThis.fetch = async () => {
+        allSkippedFetches++;
+        return new Response(JSON.stringify({ choices: [{ message: { content: 'LEAKED_SKIPPED' } }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      };
+      const onlySkipped = [...hiddenIdxs, ...preserveIdxs].map((i) => blocks[i]);
+      const onlyOut = await translateBatch(onlySkipped, baseCfg, trackedGlossary, { timeoutMs: 2000 });
+      check(
+        allSkippedFetches === 0,
+        'pool.batch-all-hidden-zero-fetch',
+        `all-hidden/preserve translateBatch made ${allSkippedFetches} API fetch(es)`,
+        { seed, allSkippedFetches }
+      );
+      check(
+        glossaryReads === 0,
+        'pool.batch-all-hidden-zero-glossary',
+        `all-hidden/preserve translateBatch performed ${glossaryReads} glossary key lookup(s)`,
+        { seed, glossaryReads }
+      );
+      check(
+        deepEqual(onlyOut, onlySkipped.map(() => '')),
+        'pool.batch-all-hidden-empty',
+        `all-hidden/preserve translateBatch returned ${JSON.stringify(onlyOut)}, expected all ""`,
+        { seed, onlyOut }
+      );
+
+      // Local provider with all-hidden/preserve blocks -> resolves all '' without spawning Worker
+      let localErr = null;
+      let localOut = null;
+      try {
+        localOut = await translateBatch(onlySkipped, { provider: 'local', sourceLang: 'auto', targetLang: 'en' }, trackedGlossary);
+      } catch (err) {
+        localErr = err;
+      }
+      check(
+        localErr === null && deepEqual(localOut, onlySkipped.map(() => '')),
+        'pool.batch-hidden-local-skip',
+        `local-provider all-hidden/preserve translateBatch failed: ${localErr?.message || JSON.stringify(localOut)}`,
+        { seed, localErr: localErr?.message || null }
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -5799,6 +6365,362 @@ async function runExportSeed(seed, rng, violations) {
     const reloadedEn = await PDFDocument.load(vertEnBytes);
     check(reloadedEn.getPageCount() === 1 && enPngCalls === 0, 'export.vertical-rl-en-wide-horizontal', `wide vertical-rl -> en unexpectedly invoked PNG plate (${enPngCalls})`, { ...uniCtx, enPngCalls });
   });
+
+  // --- Part F: Phase 7 Hidden-Block Non-Destructive Skip & Obstacle Preservation in exportPdf ---
+  await runPart(violations, async () => {
+    const r = createRng('export:p7-hidden-skip', seed);
+    const baseOps = await inspectPdfPage(uniBytes, 0);
+
+    // F1: All-hidden (+ preserve) page mixing Latin, CJK (Type0), Arabic (PNG plate), and vertical-rl
+    const hiddenOnlyBlocks = [
+      {
+        id: 0,
+        kind: r.bool(0.4) ? 'label' : 'prose',
+        tier: 0,
+        hidden: true,
+        userEdited: r.bool(0.5),
+        box: { x: 24, y: 36, w: Math.min(240, visW - 48), h: 32 },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'left',
+        family: 'serif',
+        tr: `Hidden Latin text seed ${seed} must never paint.`,
+        bg: {
+          bg: [250, 248, 244],
+          fg: [20, 20, 22],
+          confident: true,
+          splitBg: r.bool(0.35) ? { top: [150, 154, 158], bottom: [255, 255, 255], seamRatio: 0.4 } : null,
+        },
+      },
+      {
+        id: 1,
+        kind: 'prose',
+        tier: 0,
+        hidden: true,
+        box: { x: 24, y: 82, w: Math.min(240, visW - 48), h: 34 },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'left',
+        family: 'sans',
+        tr: `${ttfComp} ${ttfCjk}`,
+        bg: { bg: [252, 250, 246], fg: [22, 22, 24], confident: true },
+      },
+      {
+        id: 2,
+        kind: 'prose',
+        tier: 0,
+        hidden: true,
+        box: { x: 24, y: 130, w: Math.min(240, visW - 48), h: 34 },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'right',
+        family: 'sans',
+        tr: arabicSample,
+        bg: { bg: [252, 250, 246], fg: [22, 22, 24], confident: true },
+      },
+      {
+        id: 3,
+        kind: 'prose',
+        tier: 0,
+        hidden: true,
+        writingMode: 'vertical-rl',
+        box: { x: 24, y: 176, w: Math.min(100, visW - 48), h: Math.min(140, Math.max(40, visH - 220)) },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'left',
+        family: 'serif',
+        tr: '日本語の縦書き非表示テスト。',
+        bg: { bg: [252, 250, 246], fg: [22, 22, 24], confident: true },
+      },
+      {
+        id: 4,
+        kind: 'prose',
+        tier: 1,
+        preserve: true,
+        preserveReason: 'math',
+        hidden: r.bool(0.5),
+        box: { x: Math.min(140, Math.max(24, visW - 180)), y: 176, w: Math.min(160, visW - 48), h: 30 },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'center',
+        family: 'serif',
+        tr: 'E = mc^2 preserved',
+        bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true },
+      },
+    ];
+    const hiddenOnlyMap = new Map([[1, hiddenOnlyBlocks]]);
+
+    for (const mode of ['overlay', 'spread']) {
+      const pngCalls = [];
+      const outBytes = await exportPdf(uniBytes, hiddenOnlyMap, {
+        mode,
+        fontPref,
+        customFontBytes: paddedTtfBuf,
+        targetLang: r.pick(['en', 'ja', 'ar']),
+        renderUnicodeBlock: (blk) => {
+          pngCalls.push(blk?.id);
+          return makeMinimalPng(6, 6, [180, 180, 180]);
+        },
+      });
+      const reloaded = await PDFDocument.load(outBytes);
+      check(reloaded.getPageCount() === 1, 'export.hidden-only-reload', `${mode} all-hidden PDF reload failed`, { ...uniCtx, mode });
+      const sz = reloaded.getPage(0).getSize();
+      const expW = mode === 'spread' ? visW * 2 : uW;
+      const expH = mode === 'spread' ? visH : uH;
+      check(
+        Math.abs(sz.width - expW) < 0.5 && Math.abs(sz.height - expH) < 0.5,
+        'export.hidden-only-dims',
+        `${mode} all-hidden PDF dims mismatch: got ${sz.width}x${sz.height}, expected ${expW}x${expH}`,
+        { ...uniCtx, mode, sz, expW, expH }
+      );
+
+      const ops = await inspectPdfPage(outBytes, 0);
+      const t0 = await inspectPdfType0Fonts(outBytes, 0);
+      const expFills = mode === 'overlay' ? baseOps.fillCount : 0;
+      const expBt = mode === 'overlay' ? baseOps.btOps : 0;
+      const expShow = mode === 'overlay' ? baseOps.textShowOps : 0;
+      const expImgs = mode === 'overlay' ? baseOps.imageXObjectCount : 0;
+
+      check(
+        ops.fillCount === expFills,
+        'export.hidden-zero-cover-rects',
+        `${mode} hidden:true blocks painted ${ops.fillCount - expFills} cover rect(s)`,
+        { ...uniCtx, mode, expFills, gotFills: ops.fillCount }
+      );
+      check(
+        ops.btOps === expBt && ops.textShowOps === expShow,
+        'export.hidden-zero-text-ops',
+        `${mode} hidden:true blocks emitted text ops (bt=${ops.btOps} vs ${expBt}, show=${ops.textShowOps} vs ${expShow})`,
+        { ...uniCtx, mode, expBt, gotBt: ops.btOps, expShow, gotShow: ops.textShowOps }
+      );
+      check(
+        pngCalls.length === 0 && ops.imageXObjectCount === expImgs && ops.imageDoOps === 0 && t0.type0Fonts.length === 0,
+        'export.hidden-zero-plates-and-type0',
+        `${mode} hidden:true blocks invoked plates/Type0 (pngCalls=${JSON.stringify(pngCalls)}, imgs=${ops.imageXObjectCount}, type0=${t0.type0Fonts.length})`,
+        { ...uniCtx, mode, pngCalls, ops, type0Count: t0.type0Fonts.length }
+      );
+    }
+
+    // F2: Mixed visible + hidden:true + preserve:true parity across overlay & spread
+    const mixedBlocks = [
+      {
+        id: 10,
+        kind: 'prose',
+        tier: 0,
+        ...(r.bool(0.5) ? { hidden: false } : {}),
+        box: { x: 24, y: 32, w: Math.min(260, visW - 48), h: 30 },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'left',
+        family: 'serif',
+        tr: `Visible prose block seed ${seed}.`,
+        bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true },
+      },
+      {
+        id: 11,
+        kind: 'prose',
+        tier: 0,
+        box: { x: 24, y: 74, w: Math.min(260, visW - 48), h: 30 },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'left',
+        family: 'sans',
+        tr: ttfCjk,
+        bg: { bg: [252, 250, 246], fg: [20, 20, 22], confident: true },
+      },
+      {
+        id: 12,
+        kind: 'prose',
+        tier: 0,
+        box: { x: 24, y: 116, w: Math.min(260, visW - 48), h: 30 },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'right',
+        family: 'sans',
+        tr: arabicSample,
+        bg: { bg: [252, 250, 246], fg: [20, 20, 22], confident: true },
+      },
+      {
+        id: 13,
+        kind: 'prose',
+        tier: 0,
+        hidden: true,
+        box: { x: 24, y: 158, w: Math.min(260, visW - 48), h: 30 },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'left',
+        family: 'serif',
+        tr: `Hidden Latin mixed seed ${seed}.`,
+        bg: { bg: [240, 240, 236], fg: [18, 18, 20], confident: true },
+      },
+      {
+        id: 14,
+        kind: 'prose',
+        tier: 0,
+        hidden: true,
+        box: { x: 24, y: 200, w: Math.min(260, visW - 48), h: 30 },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'left',
+        family: 'sans',
+        tr: ttfCyr, // distinct covered Cyrillic sentinel: must NOT appear in Type0 recovered text!
+        bg: { bg: [252, 250, 246], fg: [20, 20, 22], confident: true },
+      },
+      {
+        id: 15,
+        kind: 'prose',
+        tier: 0,
+        hidden: true,
+        box: { x: 24, y: 242, w: Math.min(260, visW - 48), h: 30 },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'right',
+        family: 'sans',
+        tr: arabicSample,
+        bg: { bg: [252, 250, 246], fg: [20, 20, 22], confident: true },
+      },
+      {
+        id: 16,
+        kind: 'prose',
+        tier: 1,
+        preserve: true,
+        preserveReason: 'code',
+        box: { x: 24, y: 284, w: Math.min(260, visW - 48), h: 30 },
+        size: 10,
+        lineHeight: 1.25,
+        align: 'left',
+        family: 'mono',
+        tr: 'def kept(): return 1',
+        bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true },
+      },
+    ];
+    const presEquivBlocks = mixedBlocks.map((b) => (
+      b.hidden ? { ...b, hidden: undefined, preserve: true, preserveReason: 'math' } : b
+    ));
+
+    for (const mode of ['overlay', 'spread']) {
+      const mixedPngCalls = [];
+      const presPngCalls = [];
+      const mixedBytes = await exportPdf(uniBytes, new Map([[1, mixedBlocks]]), {
+        mode,
+        fontPref,
+        customFontBytes: paddedTtfBuf,
+        targetLang: 'ja',
+        renderUnicodeBlock: (blk) => {
+          mixedPngCalls.push(blk.id);
+          return makeMinimalPng(8, 6, [100, 120, 140]);
+        },
+      });
+      const presBytes = await exportPdf(uniBytes, new Map([[1, presEquivBlocks]]), {
+        mode,
+        fontPref,
+        customFontBytes: paddedTtfBuf,
+        targetLang: 'ja',
+        renderUnicodeBlock: (blk) => {
+          presPngCalls.push(blk.id);
+          return makeMinimalPng(8, 6, [100, 120, 140]);
+        },
+      });
+
+      const reloadedMixed = await PDFDocument.load(mixedBytes);
+      check(reloadedMixed.getPageCount() === 1, 'export.hidden-mixed-reload', `${mode} mixed hidden/preserve PDF reload failed`, { ...uniCtx, mode });
+
+      const mixedOps = await inspectPdfPage(mixedBytes, 0);
+      const presOps = await inspectPdfPage(presBytes, 0);
+      check(
+        mixedOps.fillCount === presOps.fillCount &&
+        mixedOps.btOps === presOps.btOps &&
+        mixedOps.textShowOps === presOps.textShowOps &&
+        mixedOps.imageXObjectCount === presOps.imageXObjectCount &&
+        mixedOps.imageDoOps === presOps.imageDoOps,
+        'export.hidden-mixed-matches-preserve-parity',
+        `${mode} mixed hidden:true ops diverged from preserve:true parity`,
+        { ...uniCtx, mode, mixedOps, presOps }
+      );
+      check(
+        deepEqual(mixedPngCalls, [12]) && deepEqual(presPngCalls, [12]),
+        'export.hidden-mixed-plate-only-visible',
+        `${mode} unexpected PNG plate calls: got ${JSON.stringify(mixedPngCalls)}, expected [12]`,
+        { ...uniCtx, mode, mixedPngCalls }
+      );
+
+      const t0 = await inspectPdfType0Fonts(mixedBytes, 0);
+      const normRec = t0.recoveredText.replace(/\s+/g, '');
+      check(
+        normRec.includes(ttfCjk) && !normRec.includes(ttfCyr),
+        'export.hidden-mixed-type0-clean',
+        `${mode} Type0 text leaked hidden Cyrillic or dropped visible CJK (got "${normRec.slice(0, 80)}")`,
+        { ...uniCtx, mode, normRec: normRec.slice(0, 80) }
+      );
+    }
+
+    // F3: Hidden block remains an obstacle in computeSafeSlack so visible prose above stops cleanly before it
+    const obsDoc = await PDFDocument.create();
+    const obsFont = await obsDoc.embedFont(StandardFonts.Helvetica);
+    const obsPageW = 595;
+    const obsPageH = 842;
+    const obsPage = obsDoc.addPage([obsPageW, obsPageH]);
+    obsPage.drawText(`Obstacle base seed ${seed}`, { x: 36, y: obsPageH - 24, size: 10, font: obsFont, color: rgb(0.1, 0.1, 0.1) });
+    const obsBaseBytes = await obsDoc.save();
+
+    const gap = r.int(4, 10);
+    const visTop = {
+      id: 0,
+      kind: 'prose',
+      tier: 0,
+      box: { x: 40, y: 50, w: 220, h: 24 },
+      size: 11,
+      lineHeight: 1.25,
+      align: 'left',
+      family: 'serif',
+      tr: 'This deliberately verbose translated paragraph requires several wrapped lines and would expand downward significantly if no obstacle existed beneath it.',
+      bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true },
+    };
+    const hidBelow = {
+      id: 1,
+      kind: 'prose',
+      tier: 0,
+      hidden: true,
+      box: { x: 40, y: visTop.box.y + visTop.box.h + gap, w: 220, h: 36 },
+      size: 11,
+      lineHeight: 1.25,
+      align: 'left',
+      family: 'serif',
+      tr: 'Hidden obstacle text must never paint.',
+      bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true },
+    };
+    const presBelow = { ...hidBelow, hidden: undefined, preserve: true, preserveReason: 'math' };
+
+    for (const mode of ['overlay', 'spread']) {
+      const hidOut = await exportPdf(obsBaseBytes, new Map([[1, [visTop, hidBelow]]]), { mode, fontPref });
+      const presOut = await exportPdf(obsBaseBytes, new Map([[1, [visTop, presBelow]]]), { mode, fontPref });
+      const hidOps = await inspectPdfPage(hidOut, 0);
+      const presOps = await inspectPdfPage(presOut, 0);
+      const hidTopPdfY = obsPageH - hidBelow.box.y;
+
+      check(
+        hidOps.fillCount === 1 && hidOps.fillRects.length === 1,
+        'export.hidden-obstacle-single-cover',
+        `${mode} expected exactly 1 cover rect (for visTop only), got fillCount=${hidOps.fillCount}`,
+        { seed, mode, gap, fillCount: hidOps.fillCount, fillRects: hidOps.fillRects }
+      );
+      check(
+        deepEqual(hidOps.fillRects, presOps.fillRects),
+        'export.hidden-obstacle-slack-matches-preserve',
+        `${mode} visTop cover rect with hidden obstacle diverged from preserve obstacle`,
+        { seed, mode, gap, hidRects: hidOps.fillRects, presRects: presOps.fillRects }
+      );
+      if (hidOps.fillRects.length === 1) {
+        const coverRect = hidOps.fillRects[0];
+        check(
+          coverRect.y >= hidTopPdfY - 0.5,
+          'export.hidden-obstacle-no-overlap',
+          `${mode} visTop cover rect bottom y=${coverRect.y} crossed into hidden block top y=${hidTopPdfY}`,
+          { seed, mode, gap, coverRect, hidTopPdfY }
+        );
+      }
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -6471,7 +7393,30 @@ async function inspectPdfPage(pdfBytes, pageIndex = 0) {
   }
   const raw = chunks.join('\n');
   const fillCount = (raw.match(/(?:^|\s)(?:h\s+f\*?|re\s+f\*?)(?=\s|$)/gm) || []).length;
+  const btOps = (raw.match(/(?:^|\s)BT(?=\s|$)/gm) || []).length;
+  const textShowOps = (raw.match(/(?:>|(?<!\\)\))\s*Tj\b|\]\s*TJ\b/g) || []).length;
   const doMatches = [...raw.matchAll(/\/([^\s/\[\]()<>]+)\s+Do\b/g)].map((m) => m[1]);
+
+  // Parse filled rectangles emitted by pdf-lib drawRectangle (cm + m/l/l/l/h/f) or standard re f
+  const fillRects = [];
+  const pdfLibRectRe = /1\s+0\s+0\s+1\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+cm(?:\s+1\s+0\s+0\s+1\s+0\s+0\s+cm)*\s+0\s+0\s+m\s+0\s+([-+]?\d+(?:\.\d+)?)\s+l\s+([-+]?\d+(?:\.\d+)?)\s+[-+]?\d+(?:\.\d+)?\s+l\s+[-+]?\d+(?:\.\d+)?\s+0\s+l\s+h\s+f\*?/g;
+  for (const m of raw.matchAll(pdfLibRectRe)) {
+    fillRects.push({
+      x: +Number(m[1]).toFixed(3),
+      y: +Number(m[2]).toFixed(3),
+      w: +Number(m[4]).toFixed(3),
+      h: +Number(m[3]).toFixed(3),
+    });
+  }
+  const reRectRe = /([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+re\s+f\*?/g;
+  for (const m of raw.matchAll(reRectRe)) {
+    fillRects.push({
+      x: +Number(m[1]).toFixed(3),
+      y: +Number(m[2]).toFixed(3),
+      w: +Number(m[3]).toFixed(3),
+      h: +Number(m[4]).toFixed(3),
+    });
+  }
 
   // Inspect /Resources /XObject dictionary for /Subtype /Image entries
   const imageNames = new Set();
@@ -6492,6 +7437,9 @@ async function inspectPdfPage(pdfBytes, pageIndex = 0) {
 
   return {
     fillCount,
+    btOps,
+    textShowOps,
+    fillRects,
     doOps: doMatches.length,
     imageXObjectCount: imageNames.size,
     imageDoOps,
@@ -7576,6 +8524,308 @@ async function runStateSeed(seed, rng, violations) {
       'replaying identical 200-step workload produced different cache state or evictions',
       { seed, cap, origStats: endStatsSnap, replayStats: replayCache.stats() }
     );
+  });
+
+  // --- Part D: Phase 7 Immutable Block Overrides (edit / clear / hide / unhide) ---
+  await runPart(violations, () => {
+    const createBlockOverrides = stateMod?.createBlockOverrides;
+    const overrideKey = stateMod?.overrideKey;
+    const applyBlockOverride = stateMod?.applyBlockOverride;
+    const applyOverridesToBlocks = stateMod?.applyOverridesToBlocks;
+    const countOverrides = stateMod?.countOverrides;
+
+    check(
+      typeof createBlockOverrides === 'function' &&
+      typeof overrideKey === 'function' &&
+      typeof applyBlockOverride === 'function' &&
+      typeof applyOverridesToBlocks === 'function' &&
+      typeof countOverrides === 'function',
+      'state.block-overrides-exported',
+      'state.js missing one or more Phase 7 block override exports (createBlockOverrides, overrideKey, applyBlockOverride, applyOverridesToBlocks, countOverrides)',
+      { seed }
+    );
+
+    const r = createRng('state:p7-overrides', seed);
+
+    // D1: Initial shape, fresh instances, overrideKey format, and empty count/apply
+    const initA = createBlockOverrides();
+    const initB = createBlockOverrides();
+    check(deepEqual(initA, { edited: {}, hidden: {} }), 'state.overrides-initial-shape', `unexpected createBlockOverrides() shape: ${JSON.stringify(initA)}`, { seed, initA });
+    check(
+      initA !== initB && initA.edited !== initB.edited && initA.hidden !== initB.hidden,
+      'state.overrides-initial-fresh',
+      'createBlockOverrides() must return fresh object & inner maps each call',
+      { seed }
+    );
+    check(
+      deepEqual(JSON.parse(JSON.stringify(initA)), initA),
+      'state.overrides-initial-json',
+      'createBlockOverrides() is not cleanly JSON-serializable',
+      { seed }
+    );
+
+    const pagePool = [1, 2, 10, 11, 12, r.int(13, 30)];
+    const blockIds = Array.from({ length: r.int(5, 8) }, (_, i) => i);
+    for (const p of pagePool) {
+      for (const bId of [0, 1, blockIds.at(-1)]) {
+        const k = overrideKey(p, bId);
+        check(k === `${p}:${bId}`, 'state.overrides-key-format', `overrideKey(${p}, ${bId}) returned ${JSON.stringify(k)}, expected "${p}:${bId}"`, { seed, p, bId, k });
+      }
+    }
+
+    check(
+      deepEqual(countOverrides(initA), { editedCount: 0, hiddenCount: 0 }) &&
+      deepEqual(countOverrides(initA, null), { editedCount: 0, hiddenCount: 0 }) &&
+      deepEqual(countOverrides(initA, 1), { editedCount: 0, hiddenCount: 0 }),
+      'state.overrides-empty-counts',
+      'countOverrides on empty overrides did not return { editedCount: 0, hiddenCount: 0 }',
+      { seed }
+    );
+    const emptyApplied = applyOverridesToBlocks([], 1, initA);
+    check(Array.isArray(emptyApplied) && emptyApplied.length === 0, 'state.overrides-apply-empty', 'applyOverridesToBlocks([], 1, init) must return []', { seed });
+
+    // D2: 100-step randomized sequence against exact reference oracle
+    const oracleEdited = new Map();
+    const oracleHidden = new Map();
+    const oracleCount = (pageNum = null) => {
+      if (pageNum == null) {
+        return { editedCount: oracleEdited.size, hiddenCount: oracleHidden.size };
+      }
+      const prefix = `${pageNum}:`;
+      let editedCount = 0;
+      let hiddenCount = 0;
+      for (const k of oracleEdited.keys()) if (k.startsWith(prefix)) editedCount++;
+      for (const k of oracleHidden.keys()) if (k.startsWith(prefix)) hiddenCount++;
+      return { editedCount, hiddenCount };
+    };
+
+    const verifyApplyForPage = (curOverrides, pageNum, step) => {
+      const baseBlocks = blockIds.map((id, idx) => {
+        const blk = {
+          id,
+          kind: idx % 2 === 0 ? 'label' : 'prose',
+          text: `Source p${pageNum} b${id} seed ${seed}`,
+          box: { x: 24, y: 24 + idx * 36, w: 220, h: 26 },
+          size: idx % 2 === 0 ? 12 : 10.5,
+        };
+        if (idx < blockIds.length - 1) blk.tr = `AutoTR p${pageNum} b${id}`;
+        return blk;
+      });
+      const baseSnap = structuredClone(baseBlocks);
+      const out = applyOverridesToBlocks(baseBlocks, pageNum, curOverrides);
+      const ctx = { seed, step, pageNum };
+
+      check(deepEqual(baseBlocks, baseSnap), 'state.overrides-apply-no-mutate', `applyOverridesToBlocks mutated input blocks on page ${pageNum}`, ctx);
+      check(Array.isArray(out) && out !== baseBlocks && out.length === baseBlocks.length, 'state.overrides-apply-new-array', `applyOverridesToBlocks returned wrong array shape on page ${pageNum}`, ctx);
+
+      for (let i = 0; i < baseBlocks.length; i++) {
+        const srcBlk = baseBlocks[i];
+        const dstBlk = out[i];
+        const key = `${pageNum}:${srcBlk.id}`;
+        check(dstBlk && typeof dstBlk === 'object' && dstBlk !== srcBlk, 'state.overrides-apply-shallow-clone', `block ${srcBlk.id} on page ${pageNum} was not shallow-cloned`, { ...ctx, id: srcBlk.id });
+        check(
+          dstBlk.id === srcBlk.id && dstBlk.kind === srcBlk.kind && dstBlk.text === srcBlk.text && dstBlk.size === srcBlk.size,
+          'state.overrides-apply-preserves-fields',
+          `block ${srcBlk.id} base metadata mutated by applyOverridesToBlocks`,
+          { ...ctx, id: srcBlk.id }
+        );
+
+        const hasEdit = oracleEdited.has(key);
+        const hasHidden = oracleHidden.has(key);
+        if (hasEdit) {
+          check(
+            dstBlk.tr === oracleEdited.get(key) && dstBlk.userEdited === true,
+            'state.overrides-apply-edited',
+            `edited block ${key} expected tr=${JSON.stringify(oracleEdited.get(key))} & userEdited=true, got tr=${JSON.stringify(dstBlk.tr)} userEdited=${JSON.stringify(dstBlk.userEdited)}`,
+            { ...ctx, key }
+          );
+        } else {
+          check(
+            dstBlk.tr === srcBlk.tr && !Object.prototype.hasOwnProperty.call(dstBlk, 'userEdited'),
+            'state.overrides-apply-unedited-omits-flag',
+            `unedited block ${key} unexpectedly modified tr or set userEdited property`,
+            { ...ctx, key, gotTr: dstBlk.tr, hasFlag: Object.prototype.hasOwnProperty.call(dstBlk, 'userEdited') }
+          );
+        }
+
+        if (hasHidden) {
+          check(
+            dstBlk.hidden === true,
+            'state.overrides-apply-hidden',
+            `hidden block ${key} did not receive hidden=true`,
+            { ...ctx, key, gotHidden: dstBlk.hidden }
+          );
+        } else {
+          check(
+            !Object.prototype.hasOwnProperty.call(dstBlk, 'hidden'),
+            'state.overrides-apply-visible-omits-flag',
+            `visible block ${key} unexpectedly kept own "hidden" property (${JSON.stringify(dstBlk.hidden)})`,
+            { ...ctx, key, gotHidden: dstBlk.hidden }
+          );
+        }
+      }
+    };
+
+    const EDIT_TEXTS = [
+      'Custom user edited translation',
+      'Position basse révisée — étape 2',
+      '日本語ユーザー編集テキスト',
+      'Edited with punctuation: 100% ok!',
+      'Line one\nLine two trimmed',
+    ];
+    const WS_CLEARS = ['', ' ', '   ', '\t\n  '];
+
+    let overrides = initA;
+    const trace = [];
+    const historySnapshots = [];
+    const STEPS = 100;
+
+    for (let step = 0; step < STEPS; step++) {
+      let pageNum;
+      let blockId;
+      let patch;
+
+      // Scripted opening steps guarantee every critical edge case on every seed
+      if (step === 0) {
+        pageNum = 1; blockId = 0; patch = { text: `  ${r.pick(EDIT_TEXTS)}  ` };
+      } else if (step === 1) {
+        pageNum = 10; blockId = 0; patch = { text: 'Page ten must not bleed into page one', hidden: true };
+      } else if (step === 2) {
+        pageNum = 11; blockId = 1; patch = { hidden: true };
+      } else if (step === 3) {
+        pageNum = 1; blockId = 0; patch = { text: '   \t  ' }; // whitespace-clear
+      } else if (step === 4) {
+        pageNum = 1; blockId = 1; patch = { text: 'Edited before null clear', hidden: true };
+      } else if (step === 5) {
+        pageNum = 1; blockId = 1; patch = { text: null }; // null-clear keeps hidden=true
+      } else if (step === 6) {
+        pageNum = 1; blockId = 1; patch = { hidden: false }; // unhide deletes key
+      } else if (step === 7) {
+        pageNum = 10; blockId = 0; patch = { hidden: false }; // unhide preserves edited text
+      } else {
+        pageNum = r.pick(pagePool);
+        blockId = r.pick(blockIds);
+        const mode = r.int(0, 9);
+        if (mode <= 2) {
+          const padL = r.pick(['', ' ', '  \t']);
+          const padR = r.pick(['', ' ', '\n  ']);
+          patch = { text: `${padL}${r.pick(EDIT_TEXTS)} [${seed}:${step}]${padR}` };
+        } else if (mode === 3) {
+          patch = { text: r.pick(WS_CLEARS) };
+        } else if (mode === 4) {
+          patch = { text: null };
+        } else if (mode === 5) {
+          patch = { hidden: true };
+        } else if (mode === 6) {
+          patch = { hidden: false };
+        } else if (mode === 7) {
+          patch = { text: `  Both ${seed}-${step}  `, hidden: r.bool(0.6) };
+        } else if (mode === 8) {
+          patch = { text: r.bool(0.5) ? null : r.pick(WS_CLEARS), hidden: r.bool(0.5) };
+        } else {
+          patch = {};
+        }
+      }
+
+      trace.push({ pageNum, blockId, patch });
+      const key = `${pageNum}:${blockId}`;
+
+      // Advance reference oracle according to frozen Phase 7 contract
+      if (patch.text === null) {
+        oracleEdited.delete(key);
+      } else if (typeof patch.text === 'string') {
+        const trimmed = patch.text.trim();
+        if (trimmed.length > 0) oracleEdited.set(key, trimmed);
+        else oracleEdited.delete(key);
+      }
+      if (patch.hidden === true) oracleHidden.set(key, true);
+      else if (patch.hidden === false) oracleHidden.delete(key);
+
+      const beforeSnap = structuredClone(overrides);
+      if (step % 10 === 0) historySnapshots.push({ step, ref: overrides, snap: beforeSnap });
+
+      const next = applyBlockOverride(overrides, pageNum, blockId, patch);
+      const stepCtx = { seed, step, pageNum, blockId, patch };
+
+      // 1. Strict input immutability
+      check(deepEqual(overrides, beforeSnap), 'state.overrides-input-immutable', `applyBlockOverride mutated input overrides at step ${step}`, stepCtx);
+
+      // 2. Clean plain-object structure & JSON roundtrip cleanliness
+      check(
+        next && typeof next === 'object' &&
+        next.edited && typeof next.edited === 'object' && !Array.isArray(next.edited) &&
+        next.hidden && typeof next.hidden === 'object' && !Array.isArray(next.hidden),
+        'state.overrides-valid-structure',
+        `invalid overrides structure at step ${step}`,
+        stepCtx
+      );
+      for (const [ek, ev] of Object.entries(next.edited)) {
+        check(typeof ev === 'string' && ev.length > 0 && ev === ev.trim(), 'state.overrides-edited-clean-strings', `dirty edited entry "${ek}": ${JSON.stringify(ev)}`, { ...stepCtx, ek, ev });
+      }
+      for (const [hk, hv] of Object.entries(next.hidden)) {
+        check(hv === true, 'state.overrides-hidden-strict-true', `dirty hidden entry "${hk}": ${JSON.stringify(hv)}`, { ...stepCtx, hk, hv });
+      }
+      const jsonRoundtrip = JSON.parse(JSON.stringify(next));
+      check(deepEqual(jsonRoundtrip, next), 'state.overrides-json-roundtrip', `overrides failed clean JSON roundtrip at step ${step}`, stepCtx);
+
+      // 3. Exact oracle parity on edited & hidden maps
+      check(
+        deepEqual(next.edited, Object.fromEntries(oracleEdited)) &&
+        deepEqual(next.hidden, Object.fromEntries(oracleHidden)),
+        'state.overrides-oracle-parity',
+        `overrides map diverged from oracle at step ${step}`,
+        { ...stepCtx, got: next, expected: { edited: Object.fromEntries(oracleEdited), hidden: Object.fromEntries(oracleHidden) } }
+      );
+
+      // 4. Exact doc-wide and per-page countOverrides parity (including 1: vs 10:/11:/12: prefix isolation)
+      const expDoc = oracleCount(null);
+      const gotDocDefault = countOverrides(next);
+      const gotDocNull = countOverrides(next, null);
+      check(
+        deepEqual(gotDocDefault, expDoc) && deepEqual(gotDocNull, expDoc),
+        'state.overrides-count-doc',
+        `doc-wide countOverrides mismatch at step ${step}: got ${JSON.stringify(gotDocDefault)} / ${JSON.stringify(gotDocNull)}, expected ${JSON.stringify(expDoc)}`,
+        stepCtx
+      );
+      for (const p of [...pagePool, 999]) {
+        const expP = oracleCount(p);
+        const gotP = countOverrides(next, p);
+        check(
+          deepEqual(gotP, expP),
+          'state.overrides-count-page',
+          `per-page countOverrides(page=${p}) mismatch at step ${step}: got ${JSON.stringify(gotP)}, expected ${JSON.stringify(expP)}`,
+          { ...stepCtx, checkPage: p, gotP, expP }
+        );
+      }
+
+      if (step % 20 === 0 || step === STEPS - 1) {
+        for (const p of pagePool) verifyApplyForPage(next, p, step);
+      }
+
+      overrides = next;
+    }
+
+    // 5. Verify no prior historical override reference was retroactively mutated
+    for (const h of historySnapshots) {
+      check(
+        deepEqual(h.ref, h.snap),
+        'state.overrides-history-immutable',
+        `historical overrides snapshot from step ${h.step} was retroactively mutated`,
+        { seed, snapshotStep: h.step }
+      );
+    }
+
+    // 6. Verify applying override on JSON-deserialized state & full 100-step deterministic replay
+    const fromJson = JSON.parse(JSON.stringify(overrides));
+    const afterJson1 = applyBlockOverride(fromJson, 2, 0, { text: `  PostJSON ${seed}  `, hidden: true });
+    const afterJson2 = applyBlockOverride(overrides, 2, 0, { text: `  PostJSON ${seed}  `, hidden: true });
+    check(deepEqual(afterJson1, afterJson2), 'state.overrides-post-json-equiv', 'applyBlockOverride diverged after JSON roundtrip', { seed });
+
+    let replayed = createBlockOverrides();
+    for (const t of trace) {
+      replayed = applyBlockOverride(replayed, t.pageNum, t.blockId, t.patch);
+    }
+    check(deepEqual(replayed, overrides), 'state.overrides-deterministic-replay', 'replaying 100-step override sequence produced different state', { seed });
   });
 }
 

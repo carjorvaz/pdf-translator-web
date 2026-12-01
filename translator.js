@@ -413,7 +413,7 @@ export async function translateBatch(blocks, cfg, glossary = [], opts = {}) {
   const remaining = [];
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
-    if (item && typeof item === 'object' && item.preserve === true) {
+    if (item && typeof item === 'object' && (item.preserve === true || item.hidden === true)) {
       results[i] = '';
       continue;
     }

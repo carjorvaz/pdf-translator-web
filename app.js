@@ -12,6 +12,7 @@ import { ocrCanvas } from './ocr.js';
 import {
   LANGUAGES, API_PRESETS, PROMPT_VERSION, isNonLatinLang, isRtlLang, isRtlText, langInfo,
   parseGlossary, lookupGlossaryExact, cleanOutput, aggregateShardProgress,
+  normText, extractGlossaryCandidates,
 } from './prompt.js';
 import {
   translateText, translateBatch, providerCacheId, onProgress, onPhase,
@@ -26,6 +27,7 @@ import { isSupportedTrueType } from './truetype.js';
 import {
   computeDocId, createReaderState, transition,
   canLoadDoc, canStartBatch, canStartExport, isNavCurrent, createPageCache,
+  createBlockOverrides, overrideKey, applyBlockOverride, applyOverridesToBlocks, countOverrides,
 } from './state.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.js', import.meta.url).href;
@@ -75,6 +77,24 @@ let pageCleanups = 0;
 let pinnedPage = null;
 let hasTranslatedPages = false;
 let customExportFont = null; // { name: string, bytes: Uint8Array } | null
+let blockOverrides = createBlockOverrides();
+let suggestingGlossary = false;
+
+function sanitizeOverrides(raw) {
+  const base = createBlockOverrides();
+  if (!raw || typeof raw !== 'object') return base;
+  if (raw.edited && typeof raw.edited === 'object') {
+    for (const [k, v] of Object.entries(raw.edited)) {
+      if (typeof v === 'string' && v.trim()) base.edited[k] = v.trim();
+    }
+  }
+  if (raw.hidden && typeof raw.hidden === 'object') {
+    for (const [k, v] of Object.entries(raw.hidden)) {
+      if (v === true) base.hidden[k] = true;
+    }
+  }
+  return base;
+}
 
 function dispatch(event) {
   reader = transition(reader, event);
@@ -122,7 +142,7 @@ function pinActivePage(pageNo) {
 
 function setPageState(pageNo, entry) {
   pageState.set(pageNo, entry);
-  if (entry?.blocks?.some((b) => b.tr)) hasTranslatedPages = true;
+  if (entry?.blocks?.some((b) => !b.preserve && !b.hidden && b.tr)) hasTranslatedPages = true;
   if (pageNo === reader.currentPage) {
     if (pinnedPage !== null && pinnedPage !== pageNo) pageState.unpin(pinnedPage);
     pageState.pin(pageNo);
@@ -338,6 +358,23 @@ function updateChrome() {
   $('btnCancel').disabled = !reader.batchRunning;
   const hasAny = hasTranslatedPages;
   $('btnExport').disabled = !loaded || !canStartExport(reader) || reader.translating || !hasAny;
+
+  const pageOv = loaded ? countOverrides(blockOverrides, reader.currentPage) : { editedCount: 0, hiddenCount: 0 };
+  const showHiddenBtn = $('btnShowHidden');
+  if (showHiddenBtn) {
+    const hasHidden = loaded && pageOv.hiddenCount > 0;
+    showHiddenBtn.hidden = !hasHidden;
+    showHiddenBtn.disabled = !hasHidden || reader.translating || !canLoadDoc(reader);
+    if (hasHidden) {
+      showHiddenBtn.textContent = pageOv.hiddenCount === 1
+        ? 'Show 1 hidden'
+        : `Show ${pageOv.hiddenCount} hidden`;
+    }
+  }
+  const suggestBtn = $('btnSuggestGlossary');
+  if (suggestBtn) {
+    suggestBtn.disabled = !loaded || reader.translating || !canLoadDoc(reader) || suggestingGlossary;
+  }
 }
 
 async function saveDocMetaNow(extra = {}) {
@@ -351,6 +388,7 @@ async function saveDocMetaNow(extra = {}) {
       preserveTechnical: cfg.preserveTechnical,
       fontPref: cfg.fontPref,
       glossaryText: glossaryRaw,
+      overrides: blockOverrides,
       ...extra,
     });
   } catch {}
@@ -483,7 +521,7 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
   layer.lang = cfg.targetLang || 'en';
   const key = String(b.id);
   let el = layer.querySelector(`.blk[data-block-id="${key}"]`);
-  if (b.preserve || !b.tr) {
+  if (b.preserve || b.hidden || !b.tr) {
     if (el) el.remove();
     return null;
   }
@@ -542,7 +580,7 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
 // Coordinate fitted font sizes across siblings in the same typographic tier so all
 // same-size paragraphs/items on a page render at one calm, uniform English font size.
 function harmonizeOverlayTiers(blocks, k) {
-  const translated = (blocks || []).filter((b) => !b.preserve && b.tr);
+  const translated = (blocks || []).filter((b) => !b.preserve && !b.hidden && b.tr);
   if (!translated.length) return;
   const slack = computeSafeSlack(blocks, pageH);
   const fittedById = new Map();
@@ -572,6 +610,7 @@ function showPopover(block, ev) {
   activePopoverBlock = block;
   const srcEl = $('popSrc');
   const trEl = $('popTr');
+  const editEl = $('popEditTr');
   srcEl.textContent = block.text;
   const srcRtl = isRtlLang(cfg.sourceLang) || isRtlText(block.text);
   srcEl.dir = srcRtl ? 'rtl' : 'ltr';
@@ -585,11 +624,18 @@ function showPopover(block, ev) {
   trEl.style.direction = trRtl ? 'rtl' : 'ltr';
   trEl.style.textAlign = trRtl ? 'right' : 'left';
 
+  if (editEl) {
+    editEl.value = trText;
+    editEl.dir = trRtl ? 'rtl' : 'ltr';
+    editEl.style.direction = trRtl ? 'rtl' : 'ltr';
+    editEl.style.textAlign = trRtl ? 'right' : 'left';
+  }
+
   $('btnCopyPop').textContent = 'Copy';
   const pop = $('popover');
   pop.hidden = false;
-  const x = Math.min(window.innerWidth - 390, Math.max(12, ev.clientX + 10));
-  const y = Math.min(window.innerHeight - 280, Math.max(58, ev.clientY + 10));
+  const x = Math.min(window.innerWidth - 390, Math.max(12, (ev?.clientX || 0) + 10));
+  const y = Math.min(window.innerHeight - 360, Math.max(58, (ev?.clientY || 0) + 10));
   pop.style.left = `${x}px`;
   pop.style.top = `${y}px`;
 }
@@ -764,22 +810,21 @@ async function extractPage(n, { silent = false, signal = null } = {}) {
   }
 }
 
-async function restoreCachedTranslations(blocks) {
-  let hits = 0;
-  const out = [];
+async function restoreCachedTranslations(blocks, pageNum = reader.currentPage) {
+  const raw = [];
   for (const b of blocks) {
     if (b.preserve) {
-      out.push({ ...b, tr: '' });
+      raw.push({ ...b, tr: '' });
       continue;
     }
     const k = await translationKey(b.text);
     const val = await getTranslation(k);
-    if (val !== null) {
-      hits++;
-      out.push({ ...b, tr: cleanOutput(val) });
-    } else {
-      out.push({ ...b, tr: '' });
-    }
+    raw.push({ ...b, tr: val !== null ? cleanOutput(val) : '' });
+  }
+  const out = applyOverridesToBlocks(raw, pageNum, blockOverrides);
+  let hits = 0;
+  for (const b of out) {
+    if (!b.preserve && !b.hidden && b.tr) hits++;
   }
   return { blocks: out, hits };
 }
@@ -789,7 +834,7 @@ function buildPageContext(blocks) {
   const parts = [];
   let total = 0;
   for (const b of blocks) {
-    if (b?.preserve) continue;
+    if (b?.preserve || b?.hidden) continue;
     const t = String(b?.text || '').replace(/\s+/g, ' ').trim();
     if (!t) continue;
     const slice = t.length > 140 ? `${t.slice(0, 140)}…` : t;
@@ -805,7 +850,7 @@ async function translateBlocksForPage(n, { forceSingleBlock = null, silent = fal
   const stopCheck = () => Boolean(signal?.aborted || (shouldStop ? shouldStop() : (pageCancel || batchCancel)));
   const extracted = await extractPage(n, { silent, signal });
   if (stopCheck()) throw new Error('Cancelled');
-  const blocks = extracted.blocks.map((b) => ({ ...b }));
+  const blocks = applyOverridesToBlocks(extracted.blocks, n, blockOverrides);
   if (!blocks.length) {
     if (!silent) setPageState(n, { mode: extracted.mode, blocks: [] });
     return { mode: extracted.mode, blocks: [], hits: 0, translated: 0 };
@@ -823,7 +868,18 @@ async function translateBlocksForPage(n, { forceSingleBlock = null, silent = fal
       continue;
     }
     const key = await translationKey(b.text);
+    if (b.hidden) {
+      if (!b.userEdited) {
+        const cachedHidden = await getTranslation(key);
+        b.tr = cachedHidden !== null ? cleanOutput(cachedHidden) : '';
+      }
+      continue;
+    }
     const force = forceSingleBlock && b.id === forceSingleBlock.id;
+    if (b.userEdited && !force) {
+      hits++;
+      continue;
+    }
     const cached = force ? null : await getTranslation(key);
     if (cached !== null) {
       b.tr = cleanOutput(cached);
@@ -1095,7 +1151,7 @@ async function showPage(n, { allowAuto = true } = {}) {
     if (!isNavCurrent(reader, myNav)) return;
     let restoredHits = 0;
     if (stored?.blocks) {
-      const res = await restoreCachedTranslations(stored.blocks);
+      const res = await restoreCachedTranslations(stored.blocks, targetPage);
       if (!isNavCurrent(reader, myNav)) return;
       restoredHits = res.hits;
       setPageState(targetPage, { mode: stored.mode, blocks: res.blocks });
@@ -1203,6 +1259,11 @@ async function loadPdfBytes(bytes, name, startPage = null) {
   pageState.clear();
   pinnedPage = null;
   hasTranslatedPages = false;
+  blockOverrides = createBlockOverrides();
+  if ($('glossarySuggestions')) {
+    $('glossarySuggestions').innerHTML = '';
+    $('glossarySuggestions').hidden = true;
+  }
   originalBytes = new Uint8Array(bytes);
   docName = name || 'document.pdf';
   const mb = (originalBytes.byteLength / 1048576).toFixed(1);
@@ -1229,6 +1290,7 @@ async function loadPdfBytes(bytes, name, startPage = null) {
 
     glossaryRaw = meta.glossaryText || '';
     glossaryEntries = parseGlossary(glossaryRaw);
+    blockOverrides = sanitizeOverrides(meta.overrides);
     cfg.forceOcr = !!meta.forceOcr;
     cfg.preserveTechnical = meta.preserveTechnical !== undefined ? !!meta.preserveTechnical : true;
     if (meta.fontPref) cfg.fontPref = meta.fontPref;
@@ -1534,12 +1596,15 @@ async function doExport() {
     const pageMap = new Map();
     for (const [n, st] of storedPages.entries()) {
       const mem = pageState.has(n) ? pageState.get(n) : null;
-      const blocks = mem?.blocks || (await restoreCachedTranslations(st.blocks || [])).blocks;
-      if (blocks.some((b) => b.tr)) pageMap.set(n, blocks);
+      const baseBlocks = mem?.blocks || (await restoreCachedTranslations(st.blocks || [], n)).blocks;
+      const blocks = applyOverridesToBlocks(baseBlocks, n, blockOverrides);
+      if (blocks.some((b) => !b.preserve && !b.hidden && b.tr)) pageMap.set(n, blocks);
     }
     for (const n of [...pageState.keys()]) {
       const st = pageState.get(n);
-      if (st?.blocks?.some((b) => b.tr)) pageMap.set(n, st.blocks);
+      if (!st?.blocks) continue;
+      const blocks = applyOverridesToBlocks(st.blocks, n, blockOverrides);
+      if (blocks.some((b) => !b.preserve && !b.hidden && b.tr)) pageMap.set(n, blocks);
     }
     const bytes = await exportPdf(originalBytes, pageMap, {
       mode,
@@ -1576,13 +1641,17 @@ async function doExport() {
   }
 }
 
-function invalidateTranslations(refresh = true) {
+function invalidateTranslations(refresh = true, { clearEdits = false } = {}) {
   cancelPrefetch();
   if (reader.translating) {
     pageCancel = true;
     abortActiveTranslate();
     cancelActive('Cancelled', { keepWorker: true });
     stopActivity();
+  }
+  if (clearEdits && Object.keys(blockOverrides?.edited || {}).length > 0) {
+    blockOverrides = { edited: {}, hidden: { ...(blockOverrides?.hidden || {}) } };
+    saveDocMetaNow().catch(() => {});
   }
   dispatch({ type: 'INVALIDATE_TRANSLATIONS' });
   pageState.clear();
@@ -1592,6 +1661,137 @@ function invalidateTranslations(refresh = true) {
   $('overlay').innerHTML = '';
   updateChrome();
   return Promise.resolve();
+}
+
+function glossaryLeftKeys(raw) {
+  const keys = new Set();
+  for (const line of String(raw || '').split(/\r?\n/)) {
+    const clean = line.trim();
+    if (!clean || clean.startsWith('#')) continue;
+    const eq = clean.indexOf('=');
+    const lhs = eq > 0 ? clean.slice(0, eq).trim() : clean;
+    const k = normText(lhs);
+    if (k) keys.add(k);
+  }
+  return keys;
+}
+
+async function appendGlossaryTerm(term) {
+  const cleanTerm = String(term || '').trim();
+  const termKey = normText(cleanTerm);
+  if (!cleanTerm || !termKey) return false;
+  const ta = $('glossaryText');
+  const cur = ta ? ta.value : glossaryRaw;
+  if (glossaryLeftKeys(cur).has(termKey)) return false;
+  const sep = cur.length === 0 ? '' : (cur.endsWith('\n') ? '' : '\n');
+  const nextVal = `${cur}${sep}${cleanTerm} = `;
+  glossaryRaw = nextVal;
+  glossaryEntries = parseGlossary(glossaryRaw);
+  if (ta) {
+    ta.value = nextVal;
+    ta.focus();
+    ta.selectionStart = ta.selectionEnd = nextVal.length;
+  }
+  $('glossaryCount').textContent = `${glossaryEntries.length} terms`;
+  await saveDocMetaNow();
+  return true;
+}
+
+function renderGlossarySuggestions(candidates) {
+  const box = $('glossarySuggestions');
+  if (!box) return;
+  box.innerHTML = '';
+  const presentKeys = glossaryLeftKeys(glossaryRaw);
+  const filtered = (candidates || []).filter((c) => c?.term && !presentKeys.has(normText(c.term)));
+  if (!filtered.length) {
+    const msg = document.createElement('span');
+    msg.className = 'hint';
+    msg.textContent = 'No recurring glossary candidates found.';
+    box.appendChild(msg);
+    box.hidden = false;
+    return;
+  }
+  for (const c of filtered) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chip small';
+    btn.dataset.term = c.term;
+    btn.title = `${c.term} (${c.kind}, ×${c.count}) — click to add`;
+    btn.textContent = `${c.term} (${c.count})`;
+    btn.onclick = async () => {
+      const added = await appendGlossaryTerm(c.term);
+      if (added) {
+        btn.disabled = true;
+        btn.classList.add('added');
+      }
+    };
+    box.appendChild(btn);
+  }
+  box.hidden = false;
+}
+
+async function runSuggestGlossary() {
+  if (!doc || !reader.docId || suggestingGlossary || !canLoadDoc(reader)) return;
+  const activeDocId = reader.docId;
+  const btn = $('btnSuggestGlossary');
+  suggestingGlossary = true;
+  if (btn) btn.textContent = 'Scanning…';
+  updateChrome();
+  try {
+    const MAX_MINE_PAGES = 30;
+    const total = Math.min(reader.totalPages || 0, MAX_MINE_PAGES);
+    const modeKey = modeCacheKey();
+    const pagesForMiner = [];
+    for (let p = 1; p <= total; p++) {
+      if (reader.docId !== activeDocId || !doc) return;
+      const mem = pageState.get(p);
+      if (mem?.blocks?.length) {
+        pagesForMiner.push({ blocks: applyOverridesToBlocks(mem.blocks, p, blockOverrides) });
+        continue;
+      }
+      const cached = await getPageBlocks(activeDocId, p, modeKey).catch(() => null);
+      if (cached?.blocks?.length) {
+        pagesForMiner.push({ blocks: applyOverridesToBlocks(cached.blocks, p, blockOverrides) });
+        continue;
+      }
+      let pdfPage = null;
+      try {
+        pdfPage = await doc.getPage(p);
+        if (reader.docId !== activeDocId) return;
+        const vp1 = pdfPage.getViewport({ scale: 1 });
+        const tc = await pdfPage.getTextContent();
+        enrichTextContentStyles(tc, pdfPage);
+        const opList = await pdfPage.getOperatorList().catch(() => null);
+        const hasFullPageImage = detectFullPageImage(opList, vp1.width, vp1.height, pdfjsLib.OPS);
+        const hasInvisibleOcrLayer = detectInvisibleOcrLayer(opList, pdfjsLib.OPS);
+        const res = extractDigitalBlocks(tc, vp1, {
+          hasFullPageImage,
+          hasInvisibleOcrLayer,
+          preserveTechnical: cfg.preserveTechnical,
+        });
+        if (res.isDigital && res.blocks?.length) {
+          pagesForMiner.push({ blocks: applyOverridesToBlocks(res.blocks, p, blockOverrides) });
+        }
+      } finally {
+        cleanupPdfPage(pdfPage);
+      }
+    }
+    if (reader.docId !== activeDocId) return;
+    const candidates = extractGlossaryCandidates(pagesForMiner, {
+      existingGlossary: parseGlossary(glossaryRaw),
+      maxCandidates: 20,
+      minCount: 2,
+      minLabelCount: 1,
+      sourceLang: cfg.sourceLang,
+    });
+    renderGlossarySuggestions(candidates);
+  } catch (err) {
+    showActionableError('Glossary scan failed', err);
+  } finally {
+    suggestingGlossary = false;
+    if (btn) btn.textContent = 'Suggest terms';
+    updateChrome();
+  }
 }
 
 function stepZoom(dir) {
@@ -1718,8 +1918,8 @@ function bindEvents() {
   });
 
   $('apiConfig').addEventListener('submit', (e) => e.preventDefault());
-  $('srcLang').onchange = (e) => { cfg.sourceLang = e.target.value; syncSettingsUI(); invalidateTranslations(); };
-  $('dstLang').onchange = (e) => { cfg.targetLang = e.target.value; syncSettingsUI(); invalidateTranslations(); };
+  $('srcLang').onchange = (e) => { cfg.sourceLang = e.target.value; syncSettingsUI(); invalidateTranslations(true, { clearEdits: true }); };
+  $('dstLang').onchange = (e) => { cfg.targetLang = e.target.value; syncSettingsUI(); invalidateTranslations(true, { clearEdits: true }); };
   $('providerSel').onchange = (e) => {
     cfg.provider = e.target.value;
     if (cfg.provider !== 'local') {
@@ -1729,7 +1929,7 @@ function bindEvents() {
       maxModelPct = 0;
     }
     syncSettingsUI();
-    invalidateTranslations();
+    invalidateTranslations(true, { clearEdits: true });
   };
   $('presetSel').onchange = (e) => {
     cfg.preset = e.target.value;
@@ -1742,7 +1942,7 @@ function bindEvents() {
       }
     }
     syncSettingsUI();
-    invalidateTranslations();
+    invalidateTranslations(true, { clearEdits: true });
   };
   $('apiEndpoint').oninput = (e) => { cfg.endpoint = e.target.value.trim(); invalidateTranslations(false); };
   $('apiEndpoint').onchange = () => { if (doc) showPage(reader.currentPage, { allowAuto: false }); };
@@ -1825,10 +2025,40 @@ function bindEvents() {
   $('btnClearGlossary').onclick = async () => {
     glossaryRaw = '';
     glossaryEntries = [];
+    if ($('glossarySuggestions')) {
+      $('glossarySuggestions').innerHTML = '';
+      $('glossarySuggestions').hidden = true;
+    }
     syncSettingsUI();
     await saveDocMetaNow();
     invalidateTranslations();
   };
+  if ($('btnSuggestGlossary')) {
+    $('btnSuggestGlossary').onclick = () => runSuggestGlossary();
+  }
+  if ($('btnShowHidden')) {
+    $('btnShowHidden').onclick = async () => {
+      if (!doc || !reader.docId || reader.translating || !canLoadDoc(reader)) return;
+      const pageNum = reader.currentPage;
+      const prefix = overrideKey(pageNum, '');
+      const hiddenIds = Object.keys(blockOverrides?.hidden || {})
+        .filter((k) => k.startsWith(prefix))
+        .map((k) => k.slice(prefix.length));
+      if (!hiddenIds.length) return;
+      for (const idStr of hiddenIds) {
+        blockOverrides = applyBlockOverride(blockOverrides, pageNum, idStr, { hidden: false });
+      }
+      const st = pageState.get(pageNum);
+      if (st?.blocks) {
+        const nextBlocks = applyOverridesToBlocks(st.blocks, pageNum, blockOverrides);
+        setPageState(pageNum, { ...st, blocks: nextBlocks });
+        drawOverlay(nextBlocks);
+      }
+      updateChrome();
+      setStatus(`Restored ${hiddenIds.length} hidden block(s)`, 'ok');
+      await saveDocMetaNow();
+    };
+  }
 
   $('btnBatch').onclick = () => runBatch();
   $('btnCancel').onclick = () => {
@@ -1848,6 +2078,50 @@ function bindEvents() {
       $('btnCopyPop').textContent = 'Copied!';
     } catch {}
   };
+  if ($('btnPopSaveEdit')) {
+    $('btnPopSaveEdit').onclick = async () => {
+      if (!activePopoverBlock || !doc || !reader.docId) return;
+      const blk = activePopoverBlock;
+      const pageNum = reader.currentPage;
+      const raw = $('popEditTr')?.value ?? '';
+      const trimmed = raw.trim();
+      blockOverrides = applyBlockOverride(blockOverrides, pageNum, blk.id, {
+        text: trimmed ? trimmed : null,
+      });
+      const st = pageState.get(pageNum);
+      if (st?.blocks) {
+        let nextBlocks = applyOverridesToBlocks(st.blocks, pageNum, blockOverrides);
+        if (!trimmed) {
+          const restored = await restoreCachedTranslations(st.blocks, pageNum);
+          nextBlocks = restored.blocks;
+        }
+        setPageState(pageNum, { ...st, blocks: nextBlocks });
+        drawOverlay(nextBlocks);
+      }
+      hidePopover();
+      updateChrome();
+      setStatus(trimmed ? 'Saved block edit' : 'Reset block edit', 'ok');
+      await saveDocMetaNow();
+    };
+  }
+  if ($('btnPopHide')) {
+    $('btnPopHide').onclick = async () => {
+      if (!activePopoverBlock || !doc || !reader.docId) return;
+      const blk = activePopoverBlock;
+      const pageNum = reader.currentPage;
+      blockOverrides = applyBlockOverride(blockOverrides, pageNum, blk.id, { hidden: true });
+      const st = pageState.get(pageNum);
+      if (st?.blocks) {
+        const nextBlocks = applyOverridesToBlocks(st.blocks, pageNum, blockOverrides);
+        setPageState(pageNum, { ...st, blocks: nextBlocks });
+        drawOverlay(nextBlocks);
+      }
+      hidePopover();
+      updateChrome();
+      setStatus('Block hidden (original visible)', 'ok');
+      await saveDocMetaNow();
+    };
+  }
   $('btnRetranslate').onclick = async () => {
     if (!activePopoverBlock || !doc || !reader.docId || reader.translating || !canLoadDoc(reader)) return;
     cancelPrefetch();
@@ -1855,6 +2129,10 @@ function bindEvents() {
     hidePopover();
     const myNav = reader.navSeq;
     const targetPage = reader.currentPage;
+    if (blockOverrides?.edited?.[overrideKey(targetPage, blk.id)]) {
+      blockOverrides = applyBlockOverride(blockOverrides, targetPage, blk.id, { text: null });
+      await saveDocMetaNow();
+    }
     dispatch({ type: 'START_TRANSLATE', navSeq: myNav });
     if (!reader.translating) return;
     pageCancel = false;

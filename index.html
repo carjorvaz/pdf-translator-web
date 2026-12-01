@@ -139,9 +139,11 @@
       <textarea id="glossaryText" rows="5" placeholder="source = target (one per line, accent-insensitive)"></textarea>
       <div class="row">
         <label class="btn small">Load .txt<input type="file" id="glossaryFile" accept=".txt,text/plain"></label>
-        <button id="btnClearGlossary" class="small">Clear</button>
+        <button id="btnSuggestGlossary" type="button" class="small" disabled>Suggest terms</button>
+        <button id="btnClearGlossary" type="button" class="small">Clear</button>
         <span class="hint">Saved per document in IndexedDB.</span>
       </div>
+      <div id="glossarySuggestions" class="glossary-suggestions" hidden></div>
     </section>
 
     <section class="card">
@@ -226,6 +228,7 @@
 
     <div id="viewerMeta" hidden>
       <span id="status" class="status-pill" aria-live="polite">Loading app…</span>
+      <button id="btnShowHidden" type="button" class="small" hidden>Show hidden</button>
     </div>
 
     <div id="stageWrap" hidden>
@@ -250,9 +253,13 @@
   <div id="popSrc" class="pop-text"></div>
   <div class="pop-label">Translation</div>
   <div id="popTr" class="pop-text pop-tr"></div>
+  <label class="pop-label" for="popEditTr">Edit translation</label>
+  <textarea id="popEditTr" class="pop-edit-ta" rows="3" aria-label="Edit translation"></textarea>
   <div class="pop-actions">
-    <button id="btnCopyPop" class="small">Copy</button>
-    <button id="btnRetranslate" class="small primary">Re-translate block</button>
+    <button id="btnPopHide" type="button" class="small danger">Hide</button>
+    <button id="btnCopyPop" type="button" class="small">Copy</button>
+    <button id="btnRetranslate" type="button" class="small">Re-translate block</button>
+    <button id="btnPopSaveEdit" type="button" class="small primary">Save edit</button>
   </div>
 </div>
 

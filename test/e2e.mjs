@@ -571,16 +571,16 @@ function buildSyntheticTtf(codePoints, { hasComposite = true, psName = 'Syntheti
     out.set(data, offsets[i]);
   }
   dv.setUint32(headOffset + 8, (0xB1B0AFBA - checksum(out)) >>> 0, false);
-  return { bytes: out, cpToGid: new Map(uniqueCps.map((cp, i) => [cp, i + 1])), widths };
+  return { bytes: out, cpToGid: new Map(uniqueCps.map((cp, i) => [cp, i + 1])), widths, psName };
 }
 
 function makeFixtureFontkit(ttfInfo) {
   return {
     create() {
-      const { cpToGid, widths } = ttfInfo;
+      const { cpToGid, widths, psName } = ttfInfo;
       return {
         unitsPerEm: 1000,
-        postscriptName: 'SyntheticCjkFixture',
+        postscriptName: psName || 'SyntheticCjkFixture',
         ascent: 800,
         descent: -200,
         capHeight: 700,
@@ -831,6 +831,99 @@ async function makeVectorNonLatinSourcePdf() {
   return doc.save();
 }
 
+// --- Phase 7A Synthetic Fixtures (zero copyrighted material) ---
+
+// 19: Exported-PDF Visual Roundtrip Parity page (dark navy header + 2-col prose + CMMI math + CJK/Cyrillic + Arabic RTL)
+const PARITY_EXPECTED = {
+  header: 'ANNUAL TECHNICAL REPORT',
+  leftProse: 'Modular design ensures reliable offline reader engine evolution in every browser.',
+  rightProse: 'Isolated components preserve geometric stability and typographic clarity on every export.',
+  mathOrig: 'E = mc²',
+  cjkCyr: '多言語要約 — Архитектура',
+  arabic: 'مرحبا بالعالم في النظام',
+};
+
+async function makeExportParityPdf() {
+  const mathCps = [...PARITY_EXPECTED.mathOrig].map((ch) => ch.codePointAt(0));
+  const cmmiInfo = buildSyntheticTtf(mathCps, { hasComposite: false, psName: 'CMMI10' });
+  const doc = await PDFDocument.create();
+  doc.registerFontkit(makeFixtureFontkit(cmmiInfo));
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const cmmiFont = await doc.embedFont(cmmiInfo.bytes);
+  const p = doc.addPage([612, 792]);
+  const ink = rgb(0.1, 0.1, 0.12);
+
+  // 1) Dark navy header bar with crisp white bold title
+  p.drawRectangle({ x: 54, y: 718, width: 504, height: 38, color: rgb(0.08, 0.14, 0.28) });
+  p.drawText('RAPPORT TECHNIQUE ANNUEL', { x: 196, y: 732, size: 13, font: bold, color: rgb(0.97, 0.98, 0.99) });
+
+  // 2) Multi-column prose (left & right columns)
+  const leftLines = [
+    'La conception modulaire garantit une',
+    'évolution fiable du moteur de lecture',
+    'hors ligne dans chaque navigateur.',
+  ];
+  leftLines.forEach((line, i) => {
+    p.drawText(line, { x: 54, y: 676 - i * 15, size: 11, font, color: ink });
+  });
+  const rightLines = [
+    'Les composants isolés préservent la',
+    'stabilité géométrique et la netteté',
+    'typographique lors de chaque export.',
+  ];
+  rightLines.forEach((line, i) => {
+    p.drawText(line, { x: 322, y: 676 - i * 15, size: 11, font, color: ink });
+  });
+
+  // 3) Preserved display math formula in CMMI10 math font (must stay untouched: 0 overlay, 0 API tokens, 0 covers)
+  p.drawText(PARITY_EXPECTED.mathOrig, { x: 256, y: 575, size: 14, font: cmmiFont, color: rgb(0.08, 0.08, 0.1) });
+
+  // 4) Block that translates to selectable subsetted .ttf CJK + Cyrillic
+  p.drawText('Bloc multilingue : principes clés et architecture locale.', { x: 54, y: 490, size: 12, font, color: ink });
+
+  // 5) Block that translates to Arabic RTL (2x PNG plate)
+  p.drawText('Bloc arabe : rendu droite à gauche haute précision.', { x: 54, y: 410, size: 12, font, color: ink });
+
+  return doc.save();
+}
+
+// 21: Multi-page French synthetic book with recurring labels/headings, pre-existing glossary term, and stopwords
+async function makeGlossaryMinerBookPdf() {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const ink = rgb(0.1, 0.1, 0.12);
+
+  for (let pageNo = 1; pageNo <= 3; pageNo++) {
+    const p = doc.addPage([612, 792]);
+    // Recurring dark-bar label across all 3 pages (count = 3)
+    p.drawRectangle({ x: 54, y: 716, width: 504, height: 36, color: rgb(0.12, 0.16, 0.22) });
+    p.drawText('POSITION BASSE', { x: 245, y: 729, size: 13, font: bold, color: rgb(0.97, 0.97, 0.97) });
+    // Recurring bold heading across all 3 pages (count = 3)
+    p.drawText('ÉCHAUFFEMENT', { x: 54, y: 650, size: 15, font: bold, color: ink });
+    // Recurring subheading on pages 1 & 2 (count = 2)
+    if (pageNo <= 2) {
+      p.drawText('VARIANTE 1', { x: 54, y: 585, size: 12, font: bold, color: ink });
+    }
+    // Recurring term pre-populated in #glossaryText as "repetitions = reps" (must be excluded NFD-insensitively)
+    p.drawText('RÉPÉTITIONS', { x: 54, y: 520, size: 12, font: bold, color: ink });
+    // Recurring French stopwords (must be excluded by stopword filter)
+    p.drawText('Pour', { x: 54, y: 455, size: 11, font, color: ink });
+    p.drawText('Dans', { x: 54, y: 400, size: 11, font, color: ink });
+    // Unique long prose paragraph (> 48 chars and > 5 words)
+    const prose = [
+      `Chapitre ${pageNo} : gardez le buste parfaitement stable et respirez calmement`,
+      `tout au long de cette séquence technique prévue pour la séance numéro ${pageNo}`,
+      'en évitant toute tension inutile au niveau des épaules et de la nuque.',
+    ];
+    prose.forEach((line, idx) => {
+      p.drawText(line, { x: 54, y: 310 - idx * 16, size: 11, font, color: ink });
+    });
+  }
+  return doc.save();
+}
+
 const BATCH_MARKER_RE = /<<<(\d+)>>>\s*([\s\S]*?)(?=(?:\r?\n)*<<<\d+>>>|$)/g;
 
 function makeBatchAwareMock(translateSingle, { onBatch = null, onSingle = null } = {}) {
@@ -1016,6 +1109,8 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     '/fixtures/vertical-cjk.pdf': await makeVerticalCjkPdf(),
     '/fixtures/two-up-spread.pdf': await makeTwoUpSpreadPdf(),
     '/fixtures/vector-nonlatin.pdf': await makeVectorNonLatinSourcePdf(),
+    '/fixtures/export-parity.pdf': await makeExportParityPdf(),
+    '/fixtures/glossary-miner.pdf': await makeGlossaryMinerBookPdf(),
     '/fixtures/scan.pdf': null,
     '/fixtures/scan-with-stamp.pdf': null,
     '/fixtures/scan-invisible-ocr.pdf': null,
@@ -2543,6 +2638,477 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.ok(compact.includes(VECTOR_NONLATIN_EXPECTED.ja.replace(/\s+/g, '')), `pdf.js getTextContent() must recover selectable Japanese "${VECTOR_NONLATIN_EXPECTED.ja}", got "${extracted.text}"`);
       assert.ok(compact.includes(VECTOR_NONLATIN_EXPECTED.ru.replace(/\s+/g, '')), `pdf.js getTextContent() must recover selectable Russian "${VECTOR_NONLATIN_EXPECTED.ru}", got "${extracted.text}"`);
       assert.ok(compact.includes(VECTOR_NONLATIN_EXPECTED.el.replace(/\s+/g, '')), `pdf.js getTextContent() must recover selectable Greek + composite 'É' "${VECTOR_NONLATIN_EXPECTED.el}", got "${extracted.text}"`);
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+    });
+
+    // --- 19. Exported-PDF Visual Roundtrip Parity (vendor/pdf.js Re-Render Audit) ---
+    await t.test('19. exported-PDF visual roundtrip parity (vendor/pdf.js re-render, selectable text + untouched math + dark header/light paper pixel audit)', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      mockTranslate = makeBatchAwareMock((seg) => {
+        const s = String(seg || '').trim();
+        if (s.includes('RAPPORT TECHNIQUE')) return PARITY_EXPECTED.header;
+        if (s.includes('conception modulaire')) return PARITY_EXPECTED.leftProse;
+        if (s.includes('composants isolés')) return PARITY_EXPECTED.rightProse;
+        if (s.includes('Bloc multilingue')) return PARITY_EXPECTED.cjkCyr;
+        if (s.includes('Bloc arabe')) return PARITY_EXPECTED.arabic;
+        return `[EN] ${s}`;
+      });
+
+      // Build offline synthetic .ttf covering ASCII + CJK/Cyrillic translation (NOT Arabic -> PNG plate)
+      const fontCps = [];
+      for (let cp = 0x20; cp <= 0x7E; cp++) fontCps.push(cp);
+      for (const ch of PARITY_EXPECTED.cjkCyr) fontCps.push(ch.codePointAt(0));
+      const parityTtf = buildSyntheticTtf(fontCps, { hasComposite: false, psName: 'SyntheticParityVec' });
+      const ttfPath = path.join(userDataDir, 'parity-unicode.ttf');
+      fs.writeFileSync(ttfPath, parityTtf.bytes);
+
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await clearIdb();
+      await navigateAndWait(
+        `${base}/?pdf=/fixtures/export-parity.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+        `document.getElementById('docTitle')?.textContent === 'export-parity.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+      );
+      await evalJs(installExportSpy);
+
+      // Upload local synthetic .ttf via #exportFontFile
+      await evalJs(`document.getElementById('btnSettings').click()`);
+      await waitFor(`document.getElementById('drawer')?.hidden === false`);
+      const docNode19 = await cdp('DOM.getDocument');
+      const fontInput19 = await cdp('DOM.querySelector', { nodeId: docNode19.root.nodeId, selector: '#exportFontFile' });
+      assert.ok(fontInput19.nodeId > 0, '#exportFontFile input must exist');
+      await cdp('DOM.setFileInputFiles', { nodeId: fontInput19.nodeId, files: [ttfPath] });
+      await waitFor(`(document.getElementById('exportScriptNote')?.textContent || '').toLowerCase().includes('using selectable vector font')`, 10000);
+      await evalJs(`document.getElementById('btnCloseDrawer').click()`);
+
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled && !document.getElementById('btnExport').disabled`);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      const domBlocks = await collectOverlayBlocks();
+      assert.ok(domBlocks.length >= 5, `expected >= 5 translated overlay blocks (header + 2-col prose + CJK/Cyr + Arabic), got ${domBlocks.length}`);
+      assert.ok(!domBlocks.some((b) => /E\s*=\s*mc/i.test(b.src)), `preserved math formula E = mc² must not be overlaid in DOM: ${JSON.stringify(domBlocks.map((b) => b.src))}`);
+      const allPromptText = apiCalls.map((c) => (c.messages || []).map((m) => m.content || '').join('\n')).join('\n');
+      assert.ok(!/E\s*=\s*mc/i.test(allPromptText), 'preserved math formula E = mc² must spend 0 API tokens');
+      const arabicDom = domBlocks.find((b) => /[\u0600-\u06FF]/.test(b.text));
+      assert.ok(arabicDom && arabicDom.dir === 'rtl' && arabicDom.direction === 'rtl', `Arabic block must render RTL in DOM, got ${JSON.stringify(arabicDom)}`);
+      const vis = checkDomVisualInvariants(domBlocks);
+      assert.deepEqual(vis.overlaps, [], `[export-parity] DOM overlaps: ${JSON.stringify(vis.overlaps)}`);
+      assert.deepEqual(vis.overflows, [], `[export-parity] DOM overflows: ${JSON.stringify(vis.overflows)}`);
+      assert.deepEqual(vis.lowContrast, [], `[export-parity] DOM WCAG failures: ${JSON.stringify(vis.lowContrast)}`);
+
+      // Export PDF in-browser
+      await evalJs(`document.getElementById('btnExport').click()`);
+      await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`);
+      const expBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
+      const expOps = await inspectPdfPageOps(expBytes, 0);
+      assert.ok(expOps.imageXObjectCount >= 1 && expOps.imageXObjectCount < 5, `expected Arabic block as PNG plate while Latin & CJK/Cyrillic stay vector, got ${JSON.stringify(expOps)}`);
+      assert.ok(expOps.textOps >= 4, `expected >= 4 vector text draw ops, got ${JSON.stringify(expOps)}`);
+
+      // Re-load exported PDF bytes directly through vendor/pdf.js in Brave to audit geometry & text recovery
+      const pdfJsAudit = await evalJs(`(async () => {
+        const bin = atob(window.__lastExportB64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const pdfjsLib = await import('./vendor/pdf.js');
+        const task = pdfjsLib.getDocument({ data: bytes, fontExtraProperties: true });
+        const d = await task.promise;
+        try {
+          const p = await d.getPage(1);
+          const vp = p.getViewport({ scale: 1 });
+          const tc = await p.getTextContent();
+          const items = (tc.items || []).map((it) => String(it.str || ''));
+          p.cleanup();
+          return {
+            numPages: d.numPages,
+            width: vp.width,
+            height: vp.height,
+            text: items.join(' '),
+            rawJoined: items.join(''),
+          };
+        } finally {
+          await task.destroy();
+        }
+      })()`);
+
+      assert.equal(pdfJsAudit.numPages, 1, 'exported parity PDF must have exactly 1 page');
+      assert.ok(Math.abs(pdfJsAudit.width - 612) < 0.01 && Math.abs(pdfJsAudit.height - 792) < 0.01, `exported parity PDF must keep exact 612x792 dimensions, got ${pdfJsAudit.width}x${pdfJsAudit.height}`);
+      const normText = pdfJsAudit.text.replace(/\s+/g, ' ');
+      const compactText = pdfJsAudit.rawJoined.replace(/\s+/g, '');
+      assert.ok(normText.includes('ANNUAL TECHNICAL REPORT'), `exported PDF must recover translated Latin header, got "${normText}"`);
+      assert.ok(normText.includes('Modular design') && normText.includes('every browser'), `exported PDF must recover translated left column prose, got "${normText}"`);
+      assert.ok(normText.includes('Isolated components') && normText.includes('every export'), `exported PDF must recover translated right column prose, got "${normText}"`);
+      assert.ok(compactText.includes('多言語要約') && compactText.includes('Архитектура'), `exported PDF must recover selectable CJK/Cyrillic text, got "${pdfJsAudit.text}"`);
+      assert.ok(compactText.includes('E=mc²') || compactText.includes('E=mc2'), `exported PDF must retain untouched original math formula "E = mc²", got "${pdfJsAudit.text}"`);
+
+      // Re-load the exported PDF into the Brave reader canvas (#page) via vendor/pdf.js for visual pixel audit & screenshot
+      const exportedPath = path.join(userDataDir, 'exported-parity-roundtrip.pdf');
+      fs.writeFileSync(exportedPath, expBytes);
+      const reloadDocNode = await cdp('DOM.getDocument');
+      const reloadFileInput = await cdp('DOM.querySelector', { nodeId: reloadDocNode.root.nodeId, selector: '#file' });
+      await cdp('DOM.setFileInputFiles', { nodeId: reloadFileInput.nodeId, files: [exportedPath] });
+      await waitFor(`document.getElementById('docTitle')?.textContent === 'exported-parity-roundtrip.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && document.getElementById('page').width > 0`);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      // Pixel-audit the re-rendered exported PDF canvas: dark header stays dark (not punched white), body paper stays light
+      const pixelAudit = await evalJs(`(() => {
+        const c = document.getElementById('page');
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        const sampleRegion = (ptX0, ptTopY0, ptX1, ptTopY1) => {
+          const x0 = Math.max(0, Math.floor((ptX0 / 612) * c.width));
+          const y0 = Math.max(0, Math.floor((ptTopY0 / 792) * c.height));
+          const x1 = Math.min(c.width, Math.ceil((ptX1 / 612) * c.width));
+          const y1 = Math.min(c.height, Math.ceil((ptTopY1 / 792) * c.height));
+          const w = Math.max(1, x1 - x0);
+          const h = Math.max(1, y1 - y0);
+          const data = ctx.getImageData(x0, y0, w, h).data;
+          const lums = [];
+          let darkCount = 0;
+          for (let i = 0; i < data.length; i += 4) {
+            const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+            lums.push(lum);
+            if (lum < 120) darkCount++;
+          }
+          lums.sort((a, b) => a - b);
+          const medianLum = lums[lums.length >> 1] ?? 0;
+          return { medianLum: +medianLum.toFixed(1), darkRatio: +(darkCount / Math.max(1, lums.length)).toFixed(4), samples: lums.length };
+        };
+        return {
+          canvasW: c.width,
+          canvasH: c.height,
+          // Header cover center (x=196..415, PDF y=724..748 -> topY=44..68)
+          headerCenter: sampleRegion(196, 44, 415, 68),
+          // Left prose cover area (x=54..285, PDF y=635..688 -> topY=104..157)
+          prosePaper: sampleRegion(54, 104, 285, 157),
+          // Open body paper below content (x=120..490, topY=520..680)
+          openPaper: sampleRegion(120, 520, 490, 680),
+          // Arabic RTL PNG plate region (x=54..320, PDF y=402..428 -> topY=364..390)
+          arabicPlate: sampleRegion(54, 364, 320, 390),
+        };
+      })()`);
+
+      assert.ok(pixelAudit.headerCenter.medianLum < 95, `re-rendered dark navy header cover must stay dark (medianLum < 95, not punched white), got ${JSON.stringify(pixelAudit.headerCenter)}`);
+      assert.ok(pixelAudit.prosePaper.medianLum > 210, `re-rendered body prose paper must stay light (medianLum > 210), got ${JSON.stringify(pixelAudit.prosePaper)}`);
+      assert.ok(pixelAudit.openPaper.medianLum > 235, `re-rendered open body paper must stay light (medianLum > 235), got ${JSON.stringify(pixelAudit.openPaper)}`);
+      assert.ok(pixelAudit.arabicPlate.darkRatio > 0.004, `re-rendered Arabic RTL PNG plate must draw visible dark ink pixels, got ${JSON.stringify(pixelAudit.arabicPlate)}`);
+
+      // Capture full-window screenshot of the re-rendered exported PDF
+      const parityShot = await cdp('Page.captureScreenshot', { format: 'png' });
+      const parityShotBuf = Buffer.from(parityShot.data, 'base64');
+      assert.ok(
+        parityShotBuf.byteLength > 5000 && parityShotBuf.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])),
+        'CDP Page.captureScreenshot must return a valid PNG for exported-PDF roundtrip parity'
+      );
+      if (process.env.E2E_PARITY_SCREENSHOT_PATH) {
+        fs.mkdirSync(path.dirname(process.env.E2E_PARITY_SCREENSHOT_PATH), { recursive: true });
+        fs.writeFileSync(process.env.E2E_PARITY_SCREENSHOT_PATH, parityShotBuf);
+      }
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/pdf.js/CSP errors: ${pageErrors.join('; ')}`);
+    });
+
+    // --- 20. Inline Block Edit & Hide/Restore Persistence + Export Respect ---
+    await t.test('20. inline block edit (#popEditTr/#btnPopSaveEdit) & hide/restore (#btnPopHide/#btnShowHidden) persistence + export respect', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      mockTranslate = defaultMockTranslate;
+
+      const CUSTOM_EDIT = 'Custom user edited paragraph';
+      const letterUrl = `${base}/?pdf=/fixtures/letter.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`;
+
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await clearIdb();
+      await navigateAndWait(
+        letterUrl,
+        `document.getElementById('docTitle')?.textContent === 'letter.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+      );
+      await evalJs(installExportSpy);
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled && !document.getElementById('btnExport').disabled`);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      const initialBlocks = await collectOverlayBlocks();
+      assert.ok(initialBlocks.length >= 2, `letter.pdf must yield >= 2 visible translated blocks, got ${initialBlocks.length}`);
+      const block0 = initialBlocks[0];
+      const block1 = initialBlocks[1];
+
+      // Record block 1's PDF-point bounding box (bottom-left origin) before hiding so we can verify 0 cover rects on export
+      const block1PdfBox = await evalJs(`(() => {
+        const c = document.getElementById('page').getBoundingClientRect();
+        const el = document.querySelector('#overlay .blk[data-block-id="${block1.id}"]');
+        const r = el.getBoundingClientRect();
+        const sx = 612 / c.width;
+        const sy = 792 / c.height;
+        const x = (r.left - c.left) * sx;
+        const w = r.width * sx;
+        const topY = (r.top - c.top) * sy;
+        const h = r.height * sy;
+        return { x, y: 792 - (topY + h), w, h };
+      })()`);
+
+      // Click block 0 to open #popover and verify Phase 7 inline edit & hide controls exist
+      await evalJs(`document.querySelector('#overlay .blk[data-block-id="${block0.id}"]').click()`);
+      await waitFor(`document.getElementById('popover')?.hidden === false`);
+      const popControls = await evalJs(`(() => {
+        const ta = document.getElementById('popEditTr');
+        const saveBtn = document.getElementById('btnPopSaveEdit');
+        const hideBtn = document.getElementById('btnPopHide');
+        return {
+          hasEditTa: Boolean(ta && ta.tagName === 'TEXTAREA'),
+          hasSaveBtn: Boolean(saveBtn),
+          hasHideBtn: Boolean(hideBtn),
+        };
+      })()`);
+      assert.equal(popControls.hasEditTa, true, '#popover must contain textarea #popEditTr for inline translation editing');
+      assert.equal(popControls.hasSaveBtn, true, '#popover must contain #btnPopSaveEdit button');
+      assert.equal(popControls.hasHideBtn, true, '#popover must contain #btnPopHide button');
+
+      // Edit block 0's translation to "Custom user edited paragraph" via #popEditTr + #btnPopSaveEdit
+      await evalJs(`(() => {
+        const ta = document.getElementById('popEditTr');
+        ta.value = ${JSON.stringify(CUSTOM_EDIT)};
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        ta.dispatchEvent(new Event('change', { bubbles: true }));
+        document.getElementById('btnPopSaveEdit').click();
+      })()`);
+      await waitFor(`document.querySelector('#overlay .blk[data-block-id="${block0.id}"]')?.textContent?.trim() === ${JSON.stringify(CUSTOM_EDIT)}`, 5000);
+      await new Promise((r) => setTimeout(r, 250));
+
+      // Verify edit survives full page reload from IndexedDB with 0 new API calls
+      const callsBeforeEditReload = apiCalls.length;
+      await navigateAndWait(
+        letterUrl,
+        `document.getElementById('docTitle')?.textContent === 'letter.pdf' && document.querySelectorAll('#overlay .blk').length >= 2 && !document.getElementById('btnTranslate').disabled && !document.getElementById('btnExport').disabled`
+      );
+      await evalJs(installExportSpy);
+      assert.equal(apiCalls.length - callsBeforeEditReload, 0, 'reloading edited block from IndexedDB must make 0 new API calls');
+      const reloadedAfterEdit = await collectOverlayBlocks();
+      const reloadedBlock0 = reloadedAfterEdit.find((b) => b.id === block0.id);
+      assert.equal(reloadedBlock0?.text?.trim(), CUSTOM_EDIT, `block 0 must preserve edited text "${CUSTOM_EDIT}" after reload, got ${JSON.stringify(reloadedBlock0)}`);
+
+      // Export PDF and verify "Custom user edited paragraph" is embedded via pdf.js getTextContent()
+      await evalJs(`document.getElementById('btnExport').click()`);
+      await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`);
+      const expEditBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
+      const expEditText = await extractPdfTextWithPdfJs(expEditBytes, 1);
+      assert.ok(
+        expEditText.text.replace(/\s+/g, ' ').includes(CUSTOM_EDIT),
+        `exported PDF must embed edited translation "${CUSTOM_EDIT}", got "${expEditText.text}"`
+      );
+
+      // Click block 1 -> click #btnPopHide -> verify block 1 disappears from #overlay
+      await evalJs(`document.querySelector('#overlay .blk[data-block-id="${block1.id}"]').click()`);
+      await waitFor(`document.getElementById('popover')?.hidden === false`);
+      await evalJs(`document.getElementById('btnPopHide').click()`);
+      await waitFor(`(() => {
+        const el = document.querySelector('#overlay .blk[data-block-id="${block1.id}"]');
+        if (!el) return true;
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        return r.width === 0 || r.height === 0 || cs.display === 'none' || cs.visibility === 'hidden';
+      })()`, 5000);
+      await new Promise((r) => setTimeout(r, 250));
+
+      const afterHide = await collectOverlayBlocks();
+      assert.ok(!afterHide.some((b) => b.id === block1.id), `hidden block ${block1.id} must disappear from #overlay`);
+      assert.equal(afterHide.find((b) => b.id === block0.id)?.text?.trim(), CUSTOM_EDIT, 'edited block 0 must remain visible after hiding block 1');
+
+      // Verify hidden state survives full page reload with 0 new API calls
+      const callsBeforeHideReload = apiCalls.length;
+      await navigateAndWait(
+        letterUrl,
+        `document.getElementById('docTitle')?.textContent === 'letter.pdf' && document.querySelectorAll('#overlay .blk').length >= 1 && !document.getElementById('btnTranslate').disabled && !document.getElementById('btnExport').disabled`
+      );
+      await evalJs(installExportSpy);
+      assert.equal(apiCalls.length - callsBeforeHideReload, 0, 'reloading hidden block state from IndexedDB must make 0 new API calls');
+      const reloadedAfterHide = await collectOverlayBlocks();
+      assert.ok(!reloadedAfterHide.some((b) => b.id === block1.id), `hidden block ${block1.id} must remain hidden after reload`);
+      assert.equal(reloadedAfterHide.find((b) => b.id === block0.id)?.text?.trim(), CUSTOM_EDIT, 'edited block 0 must survive reload alongside hidden block 1');
+
+      // Export PDF while block 1 is hidden: verify 0 cover rects over block 1 & untouched original text preserved
+      await evalJs(`document.getElementById('btnExport').click()`);
+      await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`);
+      const expHideBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
+      const expHideText = await extractPdfTextWithPdfJs(expHideBytes, 1);
+      const normHideText = expHideText.text.replace(/\s+/g, ' ');
+      assert.ok(normHideText.includes(CUSTOM_EDIT), `exported PDF with hidden block 1 must still embed edited block 0 "${CUSTOM_EDIT}", got "${normHideText}"`);
+      assert.ok(!normHideText.includes(block1.text.trim()), `exported PDF must not paint hidden block 1's translation "${block1.text}", got "${normHideText}"`);
+      const origProbe = (block1.src.split(/\s+/).find((w) => w.length >= 5 && !/entraî/i.test(w)) || block1.src.slice(0, 12)).replace(/[.,;:!?]+$/, '');
+      assert.ok(normHideText.includes(origProbe), `exported PDF must leave hidden block 1's original source text ("${origProbe}") untouched, got "${normHideText}"`);
+
+      const coverRects = await extractPdfFilledRects(expHideBytes, 0);
+      const intersects = (a, b) =>
+        Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) > 1 &&
+        Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 1;
+      const hiddenHits = coverRects.filter((r) => intersects(r, block1PdfBox));
+      assert.ok(coverRects.length >= 2, `expected >= 2 cover rects for remaining visible blocks, got ${coverRects.length}`);
+      assert.deepEqual(hiddenHits, [], `exported PDF must paint 0 cover rects over hidden block 1 (${JSON.stringify(block1PdfBox)}), found ${JSON.stringify(hiddenHits)}`);
+
+      // Click #btnShowHidden and verify block 1 is restored visibly in #overlay
+      const showHiddenState = await evalJs(`(() => {
+        const btn = document.getElementById('btnShowHidden');
+        if (!btn) return { exists: false };
+        const inDrawer = Boolean(btn.closest('#drawer'));
+        return { exists: true, inDrawer };
+      })()`);
+      assert.equal(showHiddenState.exists, true, '#btnShowHidden button must exist to restore hidden blocks');
+      if (showHiddenState.inDrawer) {
+        await evalJs(`if (document.getElementById('drawer')?.hidden) document.getElementById('btnSettings').click()`);
+        await waitFor(`document.getElementById('drawer')?.hidden === false`);
+      }
+      const btnReady = await evalJs(`(() => {
+        const btn = document.getElementById('btnShowHidden');
+        return { hidden: !!btn.hidden, disabled: !!btn.disabled };
+      })()`);
+      assert.equal(btnReady.hidden, false, '#btnShowHidden must be visible when hidden blocks exist on the page');
+      assert.equal(btnReady.disabled, false, '#btnShowHidden must be enabled when hidden blocks exist on the page');
+      await evalJs(`document.getElementById('btnShowHidden').click()`);
+      if (showHiddenState.inDrawer) {
+        await evalJs(`if (!document.getElementById('drawer')?.hidden) document.getElementById('btnCloseDrawer').click()`);
+      }
+      await waitFor(`(() => {
+        const el = document.querySelector('#overlay .blk[data-block-id="${block1.id}"]');
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+      })()`, 5000);
+
+      const restoredBlocks = await collectOverlayBlocks();
+      assert.ok(restoredBlocks.some((b) => b.id === block1.id), `clicking #btnShowHidden must restore block ${block1.id} visibly in #overlay`);
+      assert.equal(restoredBlocks.find((b) => b.id === block0.id)?.text?.trim(), CUSTOM_EDIT, 'edited block 0 must remain intact after restoring hidden blocks');
+      const visRestored = checkDomVisualInvariants(restoredBlocks);
+      assert.deepEqual(visRestored.overlaps, [], `[block-overrides] restored DOM overlaps: ${JSON.stringify(visRestored.overlaps)}`);
+      assert.deepEqual(visRestored.overflows, [], `[block-overrides] restored DOM overflows: ${JSON.stringify(visRestored.overflows)}`);
+      assert.deepEqual(visRestored.lowContrast, [], `[block-overrides] restored DOM WCAG failures: ${JSON.stringify(visRestored.lowContrast)}`);
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+    });
+
+    // --- 21. One-Click Auto-Glossary Miner ---
+    await t.test('21. one-click auto-glossary miner (#btnSuggestGlossary -> #glossarySuggestions chips -> clean non-duplicating #glossaryText append)', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      mockTranslate = defaultMockTranslate;
+
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await clearIdb();
+      await navigateAndWait(
+        `${base}/?pdf=/fixtures/glossary-miner.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+        `document.getElementById('docTitle')?.textContent === 'glossary-miner.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 3') && !document.getElementById('btnTranslate').disabled`
+      );
+
+      // Open Settings/Glossary drawer and pre-enter an accented term in unaccented lowercase to verify NFD exclusion
+      await evalJs(`document.getElementById('btnSettings').click()`);
+      await waitFor(`document.getElementById('drawer')?.hidden === false`);
+      await evalJs(`(() => {
+        const ta = document.getElementById('glossaryText');
+        ta.value = 'repetitions = reps';
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+
+      // Verify #btnSuggestGlossary and #glossarySuggestions exist in the Glossary card
+      const minerControls = await evalJs(`(() => ({
+        hasSuggestBtn: Boolean(document.getElementById('btnSuggestGlossary')),
+        hasSuggestionsBox: Boolean(document.getElementById('glossarySuggestions')),
+      }))()`);
+      assert.equal(minerControls.hasSuggestBtn, true, 'Settings/Glossary drawer must contain #btnSuggestGlossary button');
+      assert.equal(minerControls.hasSuggestionsBox, true, 'Settings/Glossary drawer must contain #glossarySuggestions container');
+
+      // Click #btnSuggestGlossary and wait for candidate chips/buttons to render
+      await evalJs(`document.getElementById('btnSuggestGlossary').click()`);
+      await waitFor(`(() => {
+        const btn = document.getElementById('btnSuggestGlossary');
+        const box = document.getElementById('glossarySuggestions');
+        const chips = box ? box.querySelectorAll('button, [role="button"], .chip') : [];
+        return !btn.disabled && chips.length >= 3;
+      })()`, 15000);
+
+      const normNfd = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      const collectChips = () => evalJs(`(() => {
+        const box = document.getElementById('glossarySuggestions');
+        return [...box.querySelectorAll('button, [role="button"], .chip')].map((el, idx) => ({
+          idx,
+          term: el.dataset.term || '',
+          text: (el.textContent || '').trim(),
+          disabled: !!el.disabled,
+        }));
+      })()`);
+
+      const chips = await collectChips();
+      const chipTermOf = (c) => (c.term || c.text.replace(/\s*[([×x]\s*\d+\s*[\])]?\s*$/i, '').replace(/^\+\s*/, '').trim());
+      const chipNorms = chips.map((c) => normNfd(chipTermOf(c)));
+
+      // Assert all 3 recurring French labels/headings are suggested
+      for (const expectedTerm of ['POSITION BASSE', 'ÉCHAUFFEMENT', 'VARIANTE 1']) {
+        const expectedNorm = normNfd(expectedTerm);
+        assert.ok(
+          chipNorms.some((n) => n === expectedNorm || n.includes(expectedNorm)),
+          `#glossarySuggestions must include recurring candidate "${expectedTerm}", got ${JSON.stringify(chips)}`
+        );
+      }
+
+      // Assert already-entered glossary term (NFD-insensitively) and stopwords are excluded
+      assert.ok(
+        !chipNorms.some((n) => n === 'repetitions'),
+        `#glossarySuggestions must exclude already-entered glossary term "RÉPÉTITIONS" (matches "repetitions = reps"), got ${JSON.stringify(chips)}`
+      );
+      for (const sw of ['pour', 'dans', 'les', 'avec']) {
+        assert.ok(
+          !chipNorms.some((n) => n === sw),
+          `#glossarySuggestions must exclude stopword "${sw}", got ${JSON.stringify(chips)}`
+        );
+      }
+
+      // Click the "POSITION BASSE" suggestion chip -> must append "<term> = " cleanly into #glossaryText
+      const posChipIdx = chips.findIndex((c) => normNfd(chipTermOf(c)) === 'position basse');
+      assert.ok(posChipIdx >= 0, `expected clickable chip for "POSITION BASSE", got ${JSON.stringify(chips)}`);
+      await evalJs(`(() => {
+        const box = document.getElementById('glossarySuggestions');
+        const list = [...box.querySelectorAll('button, [role="button"], .chip')];
+        list[${posChipIdx}].click();
+      })()`);
+
+      const afterFirstClick = await evalJs(`document.getElementById('glossaryText').value`);
+      const firstLines = afterFirstClick.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      assert.ok(firstLines.some((l) => l.trim() === 'repetitions = reps'), `pre-existing glossary entry must be preserved, got ${JSON.stringify(afterFirstClick)}`);
+      const posMatches1 = firstLines.filter((l) => normNfd(l.split('=')[0]) === 'position basse');
+      assert.equal(posMatches1.length, 1, `clicking suggestion must append "POSITION BASSE = " exactly once, got ${JSON.stringify(afterFirstClick)}`);
+      assert.match(posMatches1[0], /^\s*position basse\s*=\s*$/i, `appended line must follow "<term> = " format, got ${JSON.stringify(posMatches1[0])}`);
+      assert.ok(afterFirstClick.includes(' = '), `appended glossary entry must include " = ", got ${JSON.stringify(afterFirstClick)}`);
+
+      // Clicking the same suggestion again (if still present/enabled) must NOT duplicate the entry
+      await evalJs(`(() => {
+        const box = document.getElementById('glossarySuggestions');
+        const norm = (s) => String(s || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+        const el = [...box.querySelectorAll('button, [role="button"], .chip')].find((c) => {
+          const t = c.dataset.term || (c.textContent || '').replace(/\\s*[([×x]\\s*\\d+\\s*[\\])]?\\s*$/i, '').replace(/^\\+\\s*/, '').trim();
+          return norm(t) === 'position basse';
+        });
+        if (el && !el.disabled) el.click();
+      })()`);
+      const afterSecondClick = await evalJs(`document.getElementById('glossaryText').value`);
+      const posMatches2 = afterSecondClick.split(/\r?\n/).filter((l) => normNfd(l.split('=')[0]) === 'position basse');
+      assert.equal(posMatches2.length, 1, `re-clicking same suggestion must NOT duplicate "POSITION BASSE = ", got ${JSON.stringify(afterSecondClick)}`);
+
+      // Click a second distinct suggestion ("ÉCHAUFFEMENT") -> must append cleanly on its own line
+      await evalJs(`(() => {
+        const box = document.getElementById('glossarySuggestions');
+        const norm = (s) => String(s || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+        const el = [...box.querySelectorAll('button, [role="button"], .chip')].find((c) => {
+          const t = c.dataset.term || (c.textContent || '').replace(/\\s*[([×x]\\s*\\d+\\s*[\\])]?\\s*$/i, '').replace(/^\\+\\s*/, '').trim();
+          return norm(t) === 'echauffement';
+        });
+        if (el) el.click();
+      })()`);
+      const afterThirdClick = await evalJs(`document.getElementById('glossaryText').value`);
+      const echMatches = afterThirdClick.split(/\r?\n/).filter((l) => normNfd(l.split('=')[0]) === 'echauffement');
+      assert.equal(echMatches.length, 1, `clicking second suggestion must append "ÉCHAUFFEMENT = " cleanly once, got ${JSON.stringify(afterThirdClick)}`);
+      assert.match(echMatches[0], /^\s*[eé]chauffement\s*=\s*$/i, `second appended line must follow "<term> = " format, got ${JSON.stringify(echMatches[0])}`);
+      assert.equal(afterThirdClick.split(/\r?\n/).filter((l) => normNfd(l.split('=')[0]) === 'position basse').length, 1, 'first suggestion must still appear exactly once');
+
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
   } finally {

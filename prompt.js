@@ -444,3 +444,230 @@ export function aggregateShardProgress(shards, ev, prevPct = 0) {
   const pct = prevTotal > 0 && total >= prevTotal * 4 ? rawPct : Math.max(safePrev, rawPct);
   return { pct, loaded, total };
 }
+
+// Common EN/FR/DE/ES/IT stopwords (NFD-normalized lowercase keys) excluded from auto-glossary mining.
+const GLOSSARY_STOPWORDS = new Set([
+  // English
+  'a', 'an', 'the', 'and', 'or', 'but', 'nor', 'for', 'with', 'from', 'that', 'this',
+  'these', 'those', 'into', 'onto', 'about', 'above', 'after', 'again', 'all', 'also',
+  'am', 'any', 'are', 'as', 'at', 'be', 'been', 'being', 'between', 'both', 'by', 'can',
+  'did', 'do', 'does', 'during', 'each', 'few', 'had', 'has', 'have', 'he', 'her', 'hers',
+  'him', 'his', 'how', 'i', 'if', 'in', 'is', 'it', 'its', 'may', 'me', 'more', 'most',
+  'must', 'my', 'no', 'not', 'now', 'of', 'off', 'on', 'once', 'only', 'other', 'our',
+  'out', 'over', 'own', 'same', 'she', 'should', 'so', 'some', 'such', 'than', 'their',
+  'them', 'then', 'there', 'they', 'through', 'to', 'too', 'under', 'until', 'up', 'very',
+  'was', 'we', 'were', 'what', 'when', 'where', 'which', 'while', 'who', 'whom', 'why',
+  'will', 'would', 'you', 'your',
+  // French
+  'le', 'la', 'les', 'un', 'une', 'des', 'du', 'de', 'au', 'aux', 'et', 'ou', 'mais',
+  'donc', 'ni', 'car', 'pour', 'avec', 'dans', 'sur', 'sous', 'par', 'sans', 'chez',
+  'entre', 'vers', 'contre', 'avant', 'apres', 'pendant', 'depuis', 'comme', 'que', 'qui',
+  'quoi', 'dont', 'ce', 'cet', 'cette', 'ces', 'mon', 'ma', 'mes', 'ton', 'ta', 'tes',
+  'son', 'sa', 'ses', 'notre', 'nos', 'votre', 'vos', 'leur', 'leurs', 'je', 'tu', 'il',
+  'elle', 'on', 'nous', 'vous', 'ils', 'elles', 'se', 'ne', 'pas', 'plus', 'tout', 'tous',
+  'toute', 'toutes', 'est', 'sont', 'etre', 'avoir', 'fait', 'aussi', 'bien', 'tres',
+  'ici', 'oui', 'non',
+  // German
+  'der', 'die', 'das', 'den', 'dem', 'ein', 'eine', 'einem', 'einen', 'einer', 'eines',
+  'und', 'oder', 'aber', 'denn', 'doch', 'mit', 'von', 'vom', 'zu', 'zum', 'zur', 'fur',
+  'auf', 'aus', 'bei', 'nach', 'seit', 'uber', 'unter', 'vor', 'zwischen', 'durch',
+  'gegen', 'ohne', 'um', 'im', 'ist', 'sind', 'war', 'waren', 'wird', 'werden', 'hat',
+  'haben', 'nicht', 'kein', 'keine', 'auch', 'als', 'wie', 'wenn', 'weil', 'dass', 'ich',
+  'er', 'sie', 'es', 'wir', 'ihr', 'sich', 'man', 'sehr', 'nur', 'noch', 'schon', 'hier',
+  'dort',
+  // Spanish
+  'el', 'los', 'las', 'una', 'unos', 'unas', 'del', 'al', 'y', 'o', 'pero', 'sino', 'para',
+  'por', 'con', 'sin', 'en', 'sobre', 'bajo', 'hacia', 'desde', 'hasta', 'segun', 'como',
+  'quien', 'cual', 'este', 'esta', 'estos', 'estas', 'ese', 'esa', 'esos', 'esas', 'aquel',
+  'su', 'sus', 'mi', 'mis', 'nuestro', 'nuestra', 'yo', 'nosotros', 'vosotros', 'ellos',
+  'ellas', 'si', 'mas', 'muy', 'ya', 'tambien', 'todo', 'toda', 'todos', 'todas', 'ser',
+  'estar', 'hay', 'fue',
+  // Italian
+  'lo', 'gli', 'uno', 'di', 'da', 'per', 'tra', 'fra', 'dello', 'della', 'dei', 'degli',
+  'delle', 'allo', 'alla', 'ai', 'agli', 'alle', 'dal', 'dallo', 'dalla', 'nel', 'nello',
+  'nella', 'sul', 'sullo', 'sulla', 'e', 'che', 'chi', 'cui', 'come', 'dove', 'quando',
+  'quanto', 'questo', 'questa', 'questi', 'queste', 'quello', 'quella', 'io', 'lui', 'lei',
+  'noi', 'voi', 'loro', 'piu', 'anche', 'tutto', 'tutti', 'tutta', 'tutte', 'essere',
+  'avere', 'sono', 'era', 'molto',
+]);
+
+const MINER_URL_RE = /(?:https?:\/\/|www\.|[a-z0-9.-]+\.[a-z]{2,}\/)/i;
+const MINER_CJK_SINGLE_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const KIND_RANK = { term: 1, heading: 2, label: 3 };
+const KIND_WEIGHT = { term: 0, heading: 2.5, label: 4 };
+
+function isMinerNoise(text) {
+  if (!text || MINER_URL_RE.test(text)) return true;
+  const letters = (text.match(/\p{L}/gu) || []).length;
+  const nonSpace = text.replace(/\s+/g, '').length;
+  if (nonSpace === 0) return true;
+  if (letters === 1 && MINER_CJK_SINGLE_RE.test(text)) return false;
+  if (letters < 2) return true;
+  if (letters / nonSpace >= 0.45) return false;
+  if (/\p{L}{2,}/u.test(text)) {
+    const digits = (text.match(/\p{Nd}/gu) || []).length;
+    if ((letters + digits) / nonSpace >= 0.75) return false;
+  }
+  return true;
+}
+
+function collectMinerBlocks(input) {
+  const out = [];
+  if (!input || typeof input !== 'object') return out;
+  const pushItem = (item) => {
+    if (!item || typeof item !== 'object') return;
+    if (Array.isArray(item)) {
+      for (const sub of item) pushItem(sub);
+    } else if (Array.isArray(item.blocks)) {
+      for (const b of item.blocks) {
+        if (b && typeof b === 'object') out.push(b);
+      }
+    } else if (typeof item.text === 'string') {
+      out.push(item);
+    }
+  };
+  if (input instanceof Map) {
+    for (const v of input.values()) pushItem(v);
+  } else if (Array.isArray(input)) {
+    for (const item of input) pushItem(item);
+  } else if (Array.isArray(input.blocks)) {
+    for (const b of input.blocks) {
+      if (b && typeof b === 'object') out.push(b);
+    }
+  } else if (typeof input[Symbol.iterator] === 'function') {
+    for (const item of input) pushItem(item);
+  }
+  return out;
+}
+
+function buildExistingGlossaryKeys(existingGlossary) {
+  const keys = new Set();
+  if (!existingGlossary) return keys;
+  const list = typeof existingGlossary === 'string'
+    ? parseGlossary(existingGlossary)
+    : (Array.isArray(existingGlossary) ? existingGlossary : []);
+  for (const e of list) {
+    if (!e) continue;
+    if (typeof e === 'string') {
+      const eq = e.indexOf('=');
+      const src = eq > 0 ? e.slice(0, eq) : e;
+      const k = normText(src);
+      if (k) keys.add(k);
+    } else if (typeof e === 'object') {
+      const k = normText(e.key || e.src || '');
+      if (k) keys.add(k);
+    }
+  }
+  return keys;
+}
+
+function classifyMinerKind(block) {
+  if (block.kind === 'label') return 'label';
+  const sz = Number(block.size);
+  if (block.kind === 'heading' || (block.bold === true && sz >= 14) || sz >= 15) return 'heading';
+  return 'term';
+}
+
+function displayCasingRank(s) {
+  const hasUpper = /\p{Lu}/u.test(s);
+  const hasLower = /\p{Ll}/u.test(s);
+  if (hasUpper && hasLower) return 2;
+  if (hasUpper) return 1;
+  return 0;
+}
+
+function diacriticCount(s) {
+  const m = s.normalize('NFD').match(/[\u0300-\u036f]/g);
+  return m ? m.length : 0;
+}
+
+function pickCleanestDisplay(variantCounts) {
+  let best = '';
+  let bestAccents = -1;
+  let bestCase = -1;
+  let bestFreq = -1;
+  for (const [variant, freq] of variantCounts.entries()) {
+    const accents = diacriticCount(variant);
+    const caseRank = displayCasingRank(variant);
+    const better =
+      accents > bestAccents ||
+      (accents === bestAccents && (
+        caseRank > bestCase ||
+        (caseRank === bestCase && (
+          freq > bestFreq ||
+          (freq === bestFreq && (best === '' || variant < best))
+        ))
+      ));
+    if (better) {
+      best = variant;
+      bestAccents = accents;
+      bestCase = caseRank;
+      bestFreq = freq;
+    }
+  }
+  return best;
+}
+
+// Pure, non-mutating recurring-term auto-glossary miner over blocks, pages, Maps, or iterables.
+export function extractGlossaryCandidates(blocksOrPages, opts = {}) {
+  const rawMax = opts?.maxCandidates;
+  const maxCandidates = rawMax == null
+    ? 20
+    : (Number.isFinite(Number(rawMax)) ? Math.floor(Number(rawMax)) : 20);
+  if (maxCandidates <= 0) return [];
+
+  const rawMinCount = opts?.minCount;
+  const minCount = rawMinCount == null
+    ? 2
+    : Math.max(1, Number.isFinite(Number(rawMinCount)) ? Math.floor(Number(rawMinCount)) : 2);
+  const rawMinLabel = opts?.minLabelCount;
+  const minLabelCount = rawMinLabel == null
+    ? 1
+    : Math.max(1, Number.isFinite(Number(rawMinLabel)) ? Math.floor(Number(rawMinLabel)) : 1);
+
+  const blocks = collectMinerBlocks(blocksOrPages);
+  if (!blocks.length) return [];
+
+  const existingKeys = buildExistingGlossaryKeys(opts?.existingGlossary);
+  const buckets = new Map();
+
+  for (const b of blocks) {
+    if (!b || b.preserve === true || b.hidden === true) continue;
+    if (typeof b.text !== 'string') continue;
+
+    const clean = b.text.replace(/\s+/g, ' ').trim().normalize('NFC');
+    if (!clean || clean.length > 48) continue;
+    const words = clean.split(' ').filter(Boolean);
+    if (words.length === 0 || words.length > 5) continue;
+    if (isMinerNoise(clean)) continue;
+
+    const key = normText(clean);
+    if (!key || existingKeys.has(key)) continue;
+    if (GLOSSARY_STOPWORDS.has(key)) continue;
+    const keyTokens = key.split(' ').filter(Boolean);
+    if (keyTokens.length > 0 && keyTokens.every((tok) => GLOSSARY_STOPWORDS.has(tok))) continue;
+
+    const kind = classifyMinerKind(b);
+    let entry = buckets.get(key);
+    if (!entry) {
+      entry = { count: 0, kind, variants: new Map() };
+      buckets.set(key, entry);
+    }
+    entry.count += 1;
+    if (KIND_RANK[kind] > KIND_RANK[entry.kind]) entry.kind = kind;
+    entry.variants.set(clean, (entry.variants.get(clean) || 0) + 1);
+  }
+
+  const out = [];
+  for (const entry of buckets.values()) {
+    const threshold = entry.kind === 'label' ? minLabelCount : minCount;
+    if (entry.count < threshold) continue;
+    const term = pickCleanestDisplay(entry.variants);
+    if (!term) continue;
+    const score = +(entry.count * 2 + KIND_WEIGHT[entry.kind]).toFixed(2);
+    out.push({ term, count: entry.count, kind: entry.kind, score });
+  }
+
+  out.sort((a, b) => (b.score - a.score) || (a.term < b.term ? -1 : a.term > b.term ? 1 : 0));
+  return out.slice(0, maxCandidates);
+}
