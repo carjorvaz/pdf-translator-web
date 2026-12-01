@@ -9,11 +9,11 @@ import {
 import { sampleBlockColors, rgbCss } from './background.js';
 import { ocrCanvas } from './ocr.js';
 import {
-  LANGUAGES, API_PRESETS, PROMPT_VERSION, isNonLatinLang, langInfo,
+  LANGUAGES, API_PRESETS, PROMPT_VERSION, isNonLatinLang, isRtlLang, isRtlText, langInfo,
   parseGlossary, lookupGlossaryExact, cleanOutput, aggregateShardProgress,
 } from './prompt.js';
 import {
-  translateText, providerCacheId, onProgress, onPhase,
+  translateText, translateBatch, providerCacheId, onProgress, onPhase,
   resetWorker, cancelActive, isLocalWorkerReady, runConcurrentPool,
 } from './translator.js';
 import {
@@ -447,6 +447,10 @@ function fitText(el, start, min, oneLine, lineHeight, maxH = null) {
   return best;
 }
 
+function isBlockRtl(text) {
+  return isRtlLang(cfg.targetLang) || isRtlText(text);
+}
+
 // Incremental single-block DOM update (avoids tearing down #overlay during live token streaming).
 function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = null } = {}) {
   const layer = $('overlay');
@@ -465,7 +469,11 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
   }
   el._block = b;
   const justified = b.kind === 'prose' && b.align === 'justify';
+  const rtl = isBlockRtl(b.tr);
   el.className = `blk ${b.kind}${justified ? ' justified' : ''}${streaming ? ' streaming' : ''}`;
+  el.dir = rtl ? 'rtl' : 'ltr';
+  el.style.direction = rtl ? 'rtl' : 'ltr';
+  el.style.unicodeBidi = 'isolate';
   el.style.left = `${b.box.x * k}px`;
   el.style.top = `${b.box.y * k}px`;
   el.style.width = `${b.box.w * k}px`;
@@ -483,7 +491,9 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
   el.style.fontFamily = resolveFontStack(b);
   el.style.fontWeight = (b.bold || b.kind === 'label' || b.bg?.inverted) ? '700' : '400';
   el.style.fontStyle = b.italic ? 'italic' : 'normal';
-  el.style.textAlign = b.align || 'left';
+  el.style.textAlign = rtl
+    ? (b.align === 'center' ? 'center' : (b.align === 'justify' ? 'justify' : 'right'))
+    : (b.align || 'left');
   el.style.textIndent = b.kind === 'prose' && b.indent ? `${b.indent * k}px` : '0';
   el.textContent = b.tr;
   el.title = b.text;
@@ -529,8 +539,21 @@ function drawOverlay(blocks) {
 
 function showPopover(block, ev) {
   activePopoverBlock = block;
-  $('popSrc').textContent = block.text;
-  $('popTr').textContent = block.tr || '';
+  const srcEl = $('popSrc');
+  const trEl = $('popTr');
+  srcEl.textContent = block.text;
+  const srcRtl = isRtlLang(cfg.sourceLang) || isRtlText(block.text);
+  srcEl.dir = srcRtl ? 'rtl' : 'ltr';
+  srcEl.style.direction = srcRtl ? 'rtl' : 'ltr';
+  srcEl.style.textAlign = srcRtl ? 'right' : 'left';
+
+  const trText = block.tr || '';
+  trEl.textContent = trText;
+  const trRtl = isBlockRtl(trText);
+  trEl.dir = trRtl ? 'rtl' : 'ltr';
+  trEl.style.direction = trRtl ? 'rtl' : 'ltr';
+  trEl.style.textAlign = trRtl ? 'right' : 'left';
+
   $('btnCopyPop').textContent = 'Copy';
   const pop = $('popover');
   pop.hidden = false;
@@ -683,6 +706,22 @@ async function restoreCachedTranslations(blocks) {
   return { blocks: out, hits };
 }
 
+function buildPageContext(blocks) {
+  if (!blocks?.length) return '';
+  const parts = [];
+  let total = 0;
+  for (const b of blocks) {
+    const t = String(b?.text || '').replace(/\s+/g, ' ').trim();
+    if (!t) continue;
+    const slice = t.length > 140 ? `${t.slice(0, 140)}…` : t;
+    if (total + slice.length > 260 && parts.length > 0) break;
+    parts.push(slice);
+    total += slice.length + 3;
+    if (parts.length >= 2) break;
+  }
+  return parts.join(' | ');
+}
+
 async function translateBlocksForPage(n, { forceSingleBlock = null, silent = false, signal = null, shouldStop = null } = {}) {
   const stopCheck = () => Boolean(signal?.aborted || (shouldStop ? shouldStop() : (pageCancel || batchCancel)));
   const extracted = await extractPage(n, { silent, signal });
@@ -732,51 +771,100 @@ async function translateBlocksForPage(n, { forceSingleBlock = null, silent = fal
     if (!silent) await ensureLocalModelReady();
   }
 
-  // Phase 2: Bounded concurrent pool (5x for API, 1x for local WebGPU with live TextStreamer).
-  const concurrency = cfg.provider === 'api' ? API_CONCURRENCY : 1;
+  // Phase 2: Context-aware batched API translation for multi-block pages (reducing HTTP calls with
+  // automatic per-block fallback), or single-block API / local WebGPU streaming pool.
   let doneGroups = 0;
   const totalGroups = workGroups.length;
 
-  await runConcurrentPool(workGroups, concurrency, async (grp, _idx, poolSignal) => {
-    const effSignal = poolSignal || signal;
-    if (stopCheck() || effSignal?.aborted) throw new Error('Cancelled');
-    const idxNow = Math.min(totalGroups, doneGroups + 1);
+  if (cfg.provider === 'api' && !forceSingleBlock && totalGroups > 1) {
+    if (stopCheck()) throw new Error('Cancelled');
+    const pageContext = buildPageContext(blocks);
+    const recorded = new Set();
+    const applyGroupResult = (idx, rawTr) => {
+      const grp = workGroups[idx];
+      if (!grp || recorded.has(idx) || stopCheck()) return;
+      recorded.add(idx);
+      const clean = cleanOutput(rawTr);
+      doneGroups++;
+      for (const b of grp.blocks) {
+        b.tr = clean;
+        translated++;
+        if (!silent && n === reader.currentPage && !stopCheck()) {
+          upsertBlockEl(b, dispScale(), { streaming: false });
+        }
+      }
+      if (!silent) {
+        const pct = Math.round((doneGroups / Math.max(1, totalGroups)) * 100);
+        currentBlockLabel = `Page ${n} (${extracted.mode.toUpperCase()}): translating ${Math.min(totalGroups, doneGroups + 1)} / ${totalGroups}…`;
+        currentBlockPct = pct;
+        if (doneGroups < totalGroups) startActivity(currentBlockLabel, pct);
+      }
+    };
+
     if (!silent) {
-      const pct = Math.round(((doneGroups + 0.5) / Math.max(1, totalGroups)) * 100);
-      currentBlockLabel = `Page ${n} (${extracted.mode.toUpperCase()}): translating ${idxNow} / ${totalGroups}…`;
-      currentBlockPct = pct;
-      const indet = cfg.provider === 'local' && !isLocalWorkerReady();
-      startActivity(currentBlockLabel, indet ? null : pct);
+      currentBlockLabel = `Page ${n} (${extracted.mode.toUpperCase()}): translating 1 / ${totalGroups}…`;
+      currentBlockPct = Math.round((0.5 / Math.max(1, totalGroups)) * 100);
+      startActivity(currentBlockLabel, currentBlockPct);
     }
 
-    const tr = await translateText(grp.text, cfg, glossaryEntries, {
-      signal: effSignal,
-      onToken: silent ? null : (partial) => {
-        if (n !== reader.currentPage || stopCheck() || effSignal?.aborted) return;
-        const k = dispScale();
-        for (const b of grp.blocks) {
-          b.tr = partial;
-          upsertBlockEl(b, k, { streaming: true });
-        }
-      },
+    const batchInputs = workGroups.map((g) => ({ text: g.text }));
+    const results = await translateBatch(batchInputs, cfg, glossaryEntries, {
+      signal,
+      concurrency: API_CONCURRENCY,
+      pageContext,
+      onBlockDone: (idx, tr) => applyGroupResult(idx, tr),
     });
 
-    await setTranslation(grp.key, tr);
-    doneGroups++;
-    for (const b of grp.blocks) {
-      b.tr = tr;
-      translated++;
-      if (!silent && n === reader.currentPage && !stopCheck()) {
-        upsertBlockEl(b, dispScale(), { streaming: false });
+    if (stopCheck()) throw new Error('Cancelled');
+    for (let i = 0; i < workGroups.length; i++) {
+      const rawTr = results?.[i] ?? '';
+      applyGroupResult(i, rawTr);
+      const finalTr = workGroups[i].blocks[0]?.tr ?? cleanOutput(rawTr);
+      await setTranslation(workGroups[i].key, finalTr);
+    }
+  } else {
+    const concurrency = cfg.provider === 'api' ? API_CONCURRENCY : 1;
+    await runConcurrentPool(workGroups, concurrency, async (grp, _idx, poolSignal) => {
+      const effSignal = poolSignal || signal;
+      if (stopCheck() || effSignal?.aborted) throw new Error('Cancelled');
+      const idxNow = Math.min(totalGroups, doneGroups + 1);
+      if (!silent) {
+        const pct = Math.round(((doneGroups + 0.5) / Math.max(1, totalGroups)) * 100);
+        currentBlockLabel = `Page ${n} (${extracted.mode.toUpperCase()}): translating ${idxNow} / ${totalGroups}…`;
+        currentBlockPct = pct;
+        const indet = cfg.provider === 'local' && !isLocalWorkerReady();
+        startActivity(currentBlockLabel, indet ? null : pct);
       }
-    }
-    if (!silent) {
-      const pct = Math.round((doneGroups / Math.max(1, totalGroups)) * 100);
-      currentBlockLabel = `Page ${n} (${extracted.mode.toUpperCase()}): translating ${Math.min(totalGroups, doneGroups + 1)} / ${totalGroups}…`;
-      currentBlockPct = pct;
-      if (doneGroups < totalGroups) startActivity(currentBlockLabel, pct);
-    }
-  }, signal || stopCheck);
+
+      const tr = await translateText(grp.text, cfg, glossaryEntries, {
+        signal: effSignal,
+        onToken: silent ? null : (partial) => {
+          if (n !== reader.currentPage || stopCheck() || effSignal?.aborted) return;
+          const k = dispScale();
+          for (const b of grp.blocks) {
+            b.tr = partial;
+            upsertBlockEl(b, k, { streaming: true });
+          }
+        },
+      });
+
+      await setTranslation(grp.key, tr);
+      doneGroups++;
+      for (const b of grp.blocks) {
+        b.tr = tr;
+        translated++;
+        if (!silent && n === reader.currentPage && !stopCheck()) {
+          upsertBlockEl(b, dispScale(), { streaming: false });
+        }
+      }
+      if (!silent) {
+        const pct = Math.round((doneGroups / Math.max(1, totalGroups)) * 100);
+        currentBlockLabel = `Page ${n} (${extracted.mode.toUpperCase()}): translating ${Math.min(totalGroups, doneGroups + 1)} / ${totalGroups}…`;
+        currentBlockPct = pct;
+        if (doneGroups < totalGroups) startActivity(currentBlockLabel, pct);
+      }
+    }, signal || stopCheck);
+  }
 
   if (stopCheck()) throw new Error('Cancelled');
   if (!silent) {
@@ -1232,7 +1320,7 @@ async function renderUnicodeBlockCanvas(block, spec = {}) {
     const style = block.italic ? 'italic' : 'normal';
     const makeFont = (sz) => `${style} ${weight} ${sz}px ${fam}`;
 
-    const isRtl = /[\u0590-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(block.tr) || /^(?:ar|he|fa|ur)\b/i.test(cfg.targetLang || '');
+    const isRtl = isRtlLang(cfg.targetLang) || isRtlText(block.tr);
     ctx.direction = isRtl ? 'rtl' : 'ltr';
     ctx.fillStyle = rgbCss(block.bg?.fg || [22, 22, 24]);
 
@@ -1264,9 +1352,9 @@ async function renderUnicodeBlockCanvas(block, spec = {}) {
         lines = wrapCanvasLines(ctx, block.tr, innerW, indent);
       }
       ctx.textBaseline = 'top';
-      const align = block.align === 'center' || block.align === 'right'
-        ? block.align
-        : (isRtl ? 'right' : 'left');
+      const align = isRtl
+        ? (block.align === 'center' ? 'center' : 'right')
+        : (block.align === 'center' || block.align === 'right' ? block.align : 'left');
       ctx.textAlign = align;
       let y = topOffset + pad;
       const yMax = heightPt - pad + 1;

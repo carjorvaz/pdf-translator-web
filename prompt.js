@@ -21,9 +21,31 @@ export const LANGUAGES = [
 ];
 
 export const NON_LATIN_LANGS = new Set(['ru', 'uk', 'el', 'ar', 'he', 'ja', 'zh-CN', 'ko']);
+export const RTL_LANGS = new Set(['ar', 'he', 'fa', 'ur', 'yi', 'ps', 'sd']);
+
+const RTL_LETTER_RE = /(?=\p{L})[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Syriac}\p{Script=Thaana}]/gu;
+const ANY_LETTER_RE = /\p{L}/gu;
 
 export function isNonLatinLang(code) {
   return NON_LATIN_LANGS.has(code);
+}
+
+export function isRtlLang(lang) {
+  if (typeof lang !== 'string') return false;
+  const clean = lang.trim().toLowerCase();
+  if (!clean) return false;
+  const base = clean.split(/[-_]/, 1)[0];
+  return RTL_LANGS.has(base);
+}
+
+export function isRtlText(text) {
+  const s = String(text || '');
+  if (!s) return false;
+  const rtlChars = (s.match(RTL_LETTER_RE) || []).length;
+  if (rtlChars === 0) return false;
+  const totalLetters = (s.match(ANY_LETTER_RE) || []).length;
+  const ltrChars = Math.max(0, totalLetters - rtlChars);
+  return rtlChars >= ltrChars * 0.5;
 }
 
 export const LOCAL_MODEL = {
@@ -278,6 +300,125 @@ export function cleanOutput(raw) {
   }
   if (isRefusal(t)) return '';
   return t;
+}
+
+function blockTextOf(block) {
+  if (typeof block === 'string') return block;
+  return String(block?.text ?? '');
+}
+
+// Pack page blocks into order-preserving disjoint translation batches bounded by maxBlocks & maxChars.
+// Oversized single blocks (> maxChars) are isolated into their own 1-element batch without truncation.
+export function packTranslationBatches(blocks, opts = {}) {
+  const list = Array.isArray(blocks) ? blocks : [];
+  if (!list.length) return [];
+  const rawMaxBlocks = opts?.maxBlocks;
+  const rawMaxChars = opts?.maxChars;
+  const maxBlocks = rawMaxBlocks == null
+    ? 6
+    : Math.max(1, Number.isFinite(Number(rawMaxBlocks)) ? Math.floor(Number(rawMaxBlocks)) : 6);
+  const maxChars = rawMaxChars == null
+    ? 1400
+    : Math.max(1, Number.isFinite(Number(rawMaxChars)) ? Math.floor(Number(rawMaxChars)) : 1400);
+
+  const batches = [];
+  let cur = [];
+  let curChars = 0;
+
+  for (const block of list) {
+    const len = blockTextOf(block).length;
+    if (len > maxChars) {
+      if (cur.length) {
+        batches.push(cur);
+        cur = [];
+        curChars = 0;
+      }
+      batches.push([block]);
+      continue;
+    }
+    if (cur.length > 0 && (cur.length >= maxBlocks || curChars + len > maxChars)) {
+      batches.push(cur);
+      cur = [];
+      curChars = 0;
+    }
+    cur.push(block);
+    curChars += len;
+  }
+  if (cur.length) batches.push(cur);
+  return batches;
+}
+
+// Build system + user messages for multi-block numbered translation (`<<<1>>>`..`<<<N>>>`).
+export function buildBatchPrompt(blocks, opts = {}) {
+  const list = Array.isArray(blocks) ? blocks : [];
+  const sourceLang = opts?.sourceLang;
+  const targetLang = opts?.targetLang || 'en';
+  const glossaryNote = opts?.glossaryNote ? String(opts.glossaryNote).trim() : '';
+  const pageContext = opts?.pageContext ? String(opts.pageContext).trim() : '';
+
+  const from = sourceLang && sourceLang !== 'auto' ? ` from ${langInfo(sourceLang).name}` : '';
+  const to = langInfo(targetLang).name;
+  let system = `You are a faithful translator${from} into ${to}. ` +
+    'Translate each numbered block marked <<<1>>>..<<<N>>> naturally and accurately while keeping tone consistent across the page. ' +
+    'Preserve every <<<1>>>..<<<N>>> marker in exact ascending order, and preserve every number, unit, and label code exactly. ' +
+    'Output ONLY the numbered translations with no commentary, code fences, or extra markers. ' +
+    'If an individual block is unreadable OCR noise or non-text symbols, output NONE for that block.';
+  if (glossaryNote) system += ` Use this terminology: ${glossaryNote}.`;
+  if (pageContext) system += `\nPage context (for reference only; do not translate or number it): ${pageContext}`;
+
+  const user = list.map((b, i) => `<<<${i + 1}>>>\n${blockTextOf(b)}`).join('\n\n');
+  return { system, user };
+}
+
+// Strict zero-shift parser for numbered `<<<1>>>`..`<<<N>>>` batch outputs.
+// Returns [] for expectedCount <= 0, null on structural corruption (duplicates, out-of-order,
+// out-of-range, or zero valid markers), or an exact length-expectedCount array of cleaned strings / null.
+export function parseBatchOutput(raw, expectedCount) {
+  if (!Number.isFinite(expectedCount) || expectedCount <= 0) return [];
+  if (raw == null) return null;
+
+  let s = String(raw).trim();
+  for (let pass = 0; pass < 6; pass++) {
+    const prev = s;
+    s = s
+      .replace(/<(think|thought|reasoning)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+      .replace(/<(?:think|thought|reasoning)\b[^>]*>[\s\S]*$/gi, '')
+      .replace(/<\/(?:think|thought|reasoning)>/gi, '')
+      .trim();
+    const fence = s.match(/^```[^\n]*\r?\n([\s\S]*?)\r?\n```$/) || s.match(/^```[^\n]*\s*```$/);
+    if (fence) {
+      s = (fence[1] ?? '').trim();
+    } else {
+      const prefFence = s.match(/^([\s\S]*?)```[^\n]*\r?\n([\s\S]*?)\r?\n```$/);
+      if (prefFence && !/<<<\d+>>>/.test(prefFence[1])) {
+        s = prefFence[2].trim();
+      }
+    }
+    if (s === prev) break;
+  }
+
+  const matches = [...s.matchAll(/<<<(\d+)>>>/g)];
+  if (!matches.length) return null;
+
+  const seen = new Set();
+  let prevId = 0;
+  for (const m of matches) {
+    const id = Number(m[1]);
+    if (!Number.isInteger(id) || id < 1 || id > expectedCount) return null;
+    if (seen.has(id) || id <= prevId) return null;
+    seen.add(id);
+    prevId = id;
+  }
+
+  const out = new Array(expectedCount).fill(null);
+  for (let i = 0; i < matches.length; i++) {
+    const id = Number(matches[i][1]);
+    const start = matches[i].index + matches[i][0].length;
+    const end = i + 1 < matches.length ? matches[i + 1].index : s.length;
+    const cleaned = cleanOutput(s.slice(start, end).trim());
+    out[id - 1] = cleaned || null;
+  }
+  return out;
 }
 
 // Aggregate parallel model-shard download progress monotonically across files.

@@ -218,6 +218,175 @@ async function makeThirtyPageDigitalPdf() {
   return doc.save();
 }
 
+const ARCHETYPES_TABLE_CELLS = [
+  ['Composant actif', 'Active module'],
+  ['Latence médiane', 'Median latency'],
+  ['Débit maximal', 'Max throughput'],
+  ['Moteur stockage', 'Storage engine'],
+  ['12 millisecondes', '12 milliseconds'],
+  ['4800 requêtes', '4800 requests'],
+  ['Cache distribué', 'Shared cache'],
+  ['18 millisecondes', '18 milliseconds'],
+  ['9200 requêtes', '9200 requests'],
+];
+
+async function makeArchetypesPdf() {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const p = doc.addPage([612, 792]);
+  const ink = rgb(0.1, 0.1, 0.12);
+
+  // 1) Drop-cap intro paragraph: 28pt "L" beside 11pt opening lines, line 3 wrapping beneath.
+  p.drawText('L', { x: 64, y: 701, size: 28, font: bold, color: ink });
+  p.drawText('es systèmes distribués modernes assurent la tolérance aux pannes.', { x: 86, y: 716, size: 11, font, color: ink });
+  p.drawText('Ils répliquent chaque état critique sur plusieurs serveurs distants', { x: 86, y: 701, size: 11, font, color: ink });
+  p.drawText('afin de maintenir une disponibilité continue face aux défaillances.', { x: 64, y: 686, size: 11, font, color: ink });
+
+  // 2) 3x3 table with aligned columns and narrow (~15-24pt, ~20pt typical) cell gutters.
+  const colX = [64, 165, 269];
+  const rowY = [580, 556, 532];
+  for (let r = 0; r < 3; r++) {
+    const f = r === 0 ? bold : font;
+    for (let c = 0; c < 3; c++) {
+      const [cellText] = ARCHETYPES_TABLE_CELLS[r * 3 + c];
+      p.drawText(cellText, { x: colX[c], y: rowY[r], size: 11, font: f, color: ink });
+    }
+  }
+
+  // 3) Lower body prose (11pt) immediately above a tight 8pt bottom footnote (15pt baseline pitch).
+  p.drawText('Les protocoles de consensus maintiennent la cohérence globale des journaux distribués', {
+    x: 64, y: 240, size: 11, font, color: ink,
+  });
+  p.drawText('même lorsque plusieurs noeuds subissent des partitions réseau prolongées [1].', {
+    x: 64, y: 225, size: 11, font, color: ink,
+  });
+  p.drawText('1. Voir Lamport (1998) sur le consensus tolérant aux pannes byzantines dans les', {
+    x: 64, y: 210, size: 8, font, color: ink,
+  });
+  p.drawText('réseaux asynchrones à grande échelle avec délais de transmission variables.', {
+    x: 64, y: 199, size: 8, font, color: ink,
+  });
+  return doc.save();
+}
+
+const RTL_AR_EXPECTED = [
+  'الفصل الأول: مقدمة في الأنظمة الموزعة',
+  'تتيح الخوارزميات الحديثة معالجة متوازية عالية الكفاءة.',
+];
+
+async function makeRtlSourcePdf() {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const p = doc.addPage([612, 792]);
+  const ink = rgb(0.1, 0.1, 0.12);
+
+  p.drawText('Chapitre premier : introduction aux systèmes distribués modernes', {
+    x: 72, y: 700, size: 14, font: bold, color: ink,
+  });
+  p.drawText('Les algorithmes modernes permettent un traitement parallèle', {
+    x: 72, y: 630, size: 12, font, color: ink,
+  });
+  p.drawText('efficace et fiable sur des architectures distribuées.', {
+    x: 72, y: 612, size: 12, font, color: ink,
+  });
+  return doc.save();
+}
+
+const BATCH6_PAIRS = [
+  [
+    'Bloc un : le coordinateur distribue les requêtes entre les serveurs actifs.',
+    'Block one: the coordinator distributes requests across active servers.',
+  ],
+  [
+    'Bloc deux : chaque noeud valide les sommes de contrôle avant écriture.',
+    'Block two: each node validates checksums before writing data.',
+  ],
+  [
+    'Bloc trois : la réplication asynchrone réduit la latence de lecture.',
+    'Block three: asynchronous replication lowers read latency.',
+  ],
+  [
+    'Bloc quatre : les journaux compacts accélèrent la reprise après panne.',
+    'Block four: compacted logs accelerate recovery after failure.',
+  ],
+  [
+    'Bloc cinq : le cache local conserve les résultats validés sans réseau.',
+    'Block five: the local cache retains verified results offline.',
+  ],
+  [
+    'Bloc six : la télémétrie confirme la stabilité complète du système.',
+    'Block six: telemetry confirms complete stability of the system.',
+  ],
+];
+
+async function makeBatchSixBlockPdf() {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const p = doc.addPage([612, 792]);
+  const ys = [700, 610, 520, 430, 340, 250];
+  BATCH6_PAIRS.forEach(([src], idx) => {
+    p.drawText(src, { x: 64, y: ys[idx], size: 11, font, color: rgb(0.1, 0.1, 0.12) });
+  });
+  return doc.save();
+}
+
+const BATCH_MARKER_RE = /<<<(\d+)>>>\s*([\s\S]*?)(?=(?:\r?\n)*<<<\d+>>>|$)/g;
+
+function makeBatchAwareMock(translateSingle, { onBatch = null, onSingle = null } = {}) {
+  return (user) => {
+    const raw = String(user || '');
+    const matches = [...raw.matchAll(BATCH_MARKER_RE)];
+    if (matches.length > 0) {
+      if (onBatch) onBatch(matches);
+      return matches.map((m) => `<<<${m[1]}>>>\n${translateSingle(m[2].trim())}`).join('\n\n');
+    }
+    if (onSingle) onSingle(raw);
+    return translateSingle(raw);
+  };
+}
+
+function checkDomVisualInvariants(domBlocks) {
+  const overlaps = [];
+  for (let i = 0; i < domBlocks.length; i++) {
+    for (let j = i + 1; j < domBlocks.length; j++) {
+      const a = domBlocks[i];
+      const b = domBlocks[j];
+      const overlapW = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+      const overlapH = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+      if (overlapW > 1 && overlapH > 1) {
+        overlaps.push({ a: a.id, b: b.id, overlapW: +overlapW.toFixed(2), overlapH: +overlapH.toFixed(2) });
+      }
+    }
+  }
+  const overflows = [];
+  for (const b of domBlocks) {
+    if (b.scrollHeight > b.clientHeight + 2 || b.scrollWidth > b.clientWidth + 2) {
+      overflows.push({
+        id: b.id, cls: b.cls, fontSize: b.fontSize,
+        scrollH: b.scrollHeight, clientH: b.clientHeight,
+        scrollW: b.scrollWidth, clientW: b.clientWidth,
+        sample: b.text.slice(0, 48),
+      });
+    }
+  }
+  const lowContrast = [];
+  for (const b of domBlocks) {
+    const bg = parseCssRgb(b.backgroundColor);
+    const fg = parseCssRgb(b.color);
+    if (!bg || bg.alpha < 0.95 || !fg || fg.alpha < 0.95) {
+      lowContrast.push({ id: b.id, reason: 'non-opaque-color', bg: b.backgroundColor, bgImg: b.backgroundImage, fg: b.color });
+      continue;
+    }
+    const ratio = contrastRatio(bg.rgb, fg.rgb);
+    if (ratio < 4.5) {
+      lowContrast.push({ id: b.id, ratio: +ratio.toFixed(2), bg: b.backgroundColor, fg: b.color });
+    }
+  }
+  return { overlaps, overflows, lowContrast };
+}
+
 function parseCssRgb(str) {
   const m = String(str || '').match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
   if (!m) return null;
@@ -288,6 +457,9 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     '/fixtures/nonlatin.pdf': await makeNonLatinSourcePdf(),
     '/fixtures/sparse-chapter.pdf': await makeSparseChapterPdf(),
     '/fixtures/thirty.pdf': await makeThirtyPageDigitalPdf(),
+    '/fixtures/archetypes.pdf': await makeArchetypesPdf(),
+    '/fixtures/rtl-source.pdf': await makeRtlSourcePdf(),
+    '/fixtures/batch6.pdf': await makeBatchSixBlockPdf(),
     '/fixtures/scan.pdf': null,
     '/fixtures/scan-with-stamp.pdf': null,
   };
@@ -296,7 +468,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
   let apiDelayMs = 70;
   let inFlightApi = 0;
   let maxConcurrentApi = 0;
-  const defaultMockTranslate = (user) => `[EN] ${user}`;
+  const defaultMockTranslate = makeBatchAwareMock((seg) => `[EN] ${seg}`);
   let mockTranslate = defaultMockTranslate;
 
   const server = http.createServer(async (req, res) => {
@@ -508,6 +680,38 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       })`);
     };
 
+    const collectOverlayBlocks = () => evalJs(`(() => {
+      return [...document.querySelectorAll('#overlay .blk')].map((el, idx) => {
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        return {
+          idx,
+          id: el.dataset.blockId || String(idx),
+          cls: el.className,
+          src: el.title || '',
+          text: el.textContent || '',
+          dir: el.dir || '',
+          direction: cs.direction || '',
+          textAlign: cs.textAlign || '',
+          visible: r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden',
+          left: r.left,
+          right: r.right,
+          top: r.top,
+          bottom: r.bottom,
+          width: r.width,
+          height: r.height,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          fontSize: cs.fontSize,
+          backgroundColor: cs.backgroundColor,
+          backgroundImage: cs.backgroundImage,
+          color: cs.color,
+        };
+      }).filter((b) => b.visible);
+    })()`);
+
     await t.test('0-6. core reader, OCR scan, settings, errors, and WebGPU CTA invariants', async () => {
     pageErrors.length = 0;
     mockTranslate = defaultMockTranslate;
@@ -575,7 +779,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     assert.equal(digital.peekOff, true);
     assert.ok(digital.wIn > digital.w0 && digital.wReset === digital.w0, `zoom must grow and reset cleanly (${JSON.stringify(digital)})`);
     assert.ok(digital.blks.length >= 2, 'should separate columns');
-    assert.ok(maxConcurrentApi >= 2, `API blocks should execute concurrently in pool, observed maxConcurrent=${maxConcurrentApi}`);
     assert.ok(!digital.blks.some((b) => b.src.includes('MARGINHEAD')), 'rotated margin text must be dropped');
     assert.ok(digital.blks.some((b) => b.src.includes('entraînement')), 'hyphenated word must be joined');
     assert.equal(apiCalls.at(-1).thinking, undefined, '?api= must not leak DeepSeek thinking parameter');
@@ -752,13 +955,14 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     await t.test('7. DOM visual layout invariants (#overlay .blk zero-overlap, bounded overflow, WCAG >= 4.5:1)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
-      apiDelayMs = 15;
-      mockTranslate = (user) => {
+      maxConcurrentApi = 0;
+      apiDelayMs = 40;
+      mockTranslate = makeBatchAwareMock((seg) => {
         for (const [needle, expanded] of EXPAND_40_TRANSLATIONS) {
-          if (user.includes(needle)) return expanded;
+          if (seg.includes(needle)) return expanded;
         }
-        return `${user} — expanded detailed verification prose for layout fitting check.`;
-      };
+        return `${seg} — expanded detailed verification prose for layout fitting check.`;
+      });
 
       await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
       await navigateAndWait(
@@ -767,6 +971,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       );
       await evalJs(`document.getElementById('btnTranslate').click()`);
       await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
+      assert.ok(maxConcurrentApi >= 2, `API pool must execute multi-batch/block requests concurrently, observed maxConcurrent=${maxConcurrentApi}`);
       // Let layout/paint settle before DOM measurement and CDP screenshot capture.
       await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
 
@@ -879,12 +1084,12 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         'مرحبا بالعالم في النظام',
         'Введение в архитектуру',
       ];
-      mockTranslate = (user) => {
-        if (user.includes('Chapitre premier')) return nonLatinExpected[0];
-        if (user.includes('Bonjour le monde')) return nonLatinExpected[1];
-        if (user.includes('Introduction complete')) return nonLatinExpected[2];
+      mockTranslate = makeBatchAwareMock((seg) => {
+        if (seg.includes('Chapitre premier')) return nonLatinExpected[0];
+        if (seg.includes('Bonjour le monde')) return nonLatinExpected[1];
+        if (seg.includes('Introduction complete')) return nonLatinExpected[2];
         return nonLatinExpected[0];
-      };
+      });
 
       await navigateAndWait(
         `${base}/?pdf=/fixtures/nonlatin.pdf&source=fr&target=ja&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
@@ -1094,6 +1299,283 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         `30-page batch must call pdfPage.cleanup() at least 30 times (pageCleanups >= 30), got ${JSON.stringify(diag)}`
       );
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+    });
+
+    // --- 12. Real-World Ugly PDF Archetypes (Drop-Cap, 3x3 Table, Tight 8pt Footnote) ---
+    await t.test('12. real-world ugly PDF archetypes (drop-cap merge, 3x3 table distinct cells, tight 8pt footnote, DOM invariants)', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      const translateArchetype = (seg) => {
+        const s = String(seg || '').trim();
+        if (s.includes('systèmes distribués') && s.includes('répliquent')) {
+          return 'Modern distributed systems ensure fault tolerance. They replicate every critical state across multiple remote servers to maintain continuous availability despite failures.';
+        }
+        if (s.includes('systèmes distribués')) return 'Modern distributed systems ensure fault tolerance.';
+        if (s.includes('répliquent')) return 'They replicate every critical state across remote servers';
+        if (s.includes('disponibilité continue')) return 'to maintain continuous availability despite failures.';
+        if (s.includes('Composant actif') && s.includes('Latence médiane')) {
+          return 'Active module Median latency Max throughput';
+        }
+        for (const [srcCell, trCell] of ARCHETYPES_TABLE_CELLS) {
+          if (s.includes(srcCell)) return trCell;
+        }
+        if (s.includes('protocoles de consensus') && s.includes('Lamport')) {
+          return 'Consensus protocols maintain global consistency across distributed logs even when multiple nodes endure extended network partitions [1]. 1. See Lamport (1998) on Byzantine fault-tolerant consensus in large-scale asynchronous networks with variable transmission delays.';
+        }
+        if (s.includes('protocoles de consensus')) {
+          return 'Consensus protocols maintain global consistency across distributed logs even when multiple nodes endure extended network partitions [1].';
+        }
+        if (s.includes('Lamport')) {
+          return '1. See Lamport (1998) on Byzantine fault-tolerant consensus in large-scale asynchronous networks with variable transmission delays.';
+        }
+        return `[EN] ${s}`;
+      };
+      mockTranslate = makeBatchAwareMock(translateArchetype);
+
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await clearIdb();
+      await navigateAndWait(
+        `${base}/?pdf=/fixtures/archetypes.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+        `document.getElementById('docTitle')?.textContent === 'archetypes.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+      );
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
+      // Re-trigger drawOverlay via resize at identical viewport so DOM order matches exact layout.js reading order.
+      await evalJs(`window.dispatchEvent(new Event('resize'))`);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      const domBlocks = await collectOverlayBlocks();
+      const failures = [];
+
+      // (1) Drop-cap merged into opening word, zero orphan 1-char block
+      const orphanSingleChar = domBlocks.filter((b) => b.src.trim().length <= 1);
+      if (orphanSingleChar.length > 0) {
+        failures.push(`drop-cap orphan 1-char block(s): ${JSON.stringify(orphanSingleChar.map((b) => b.src))}`);
+      }
+      const mergedDropCap = domBlocks.find((b) => b.src.startsWith('Les systèmes distribués modernes assurent la tolérance aux pannes.'));
+      if (!mergedDropCap) {
+        failures.push(`drop-cap "L" not merged into opening word "Les systèmes..."; observed blocks: ${JSON.stringify(domBlocks.slice(0, 4).map((b) => b.src))}`);
+      }
+      const brokenDropCap = domBlocks.find((b) => b.src.startsWith('es systèmes') || b.src.startsWith('L Ils'));
+      if (brokenDropCap) {
+        failures.push(`broken drop-cap split detected: ${JSON.stringify(brokenDropCap.src)}`);
+      }
+
+      // (2) 3x3 table cells distinct (>= 9 cell blocks, never merged into 3 row/col blobs, row-major order)
+      const cellMatches = ARCHETYPES_TABLE_CELLS.map(([srcCell]) => ({
+        srcCell,
+        domIdx: domBlocks.findIndex((b) => b.src.includes(srcCell)),
+      }));
+      const missingCells = cellMatches.filter((m) => m.domIdx < 0).map((m) => m.srcCell);
+      if (missingCells.length > 0) {
+        failures.push(`missing 3x3 table cells: ${JSON.stringify(missingCells)}`);
+      } else {
+        const distinctCellIds = new Set(cellMatches.map((m) => domBlocks[m.domIdx].id));
+        if (distinctCellIds.size < 9) {
+          failures.push(`3x3 table cells merged into ${distinctCellIds.size} block(s) instead of 9 distinct cells: ${JSON.stringify([...distinctCellIds].map((id) => domBlocks.find((b) => b.id === id)?.src))}`);
+        }
+        for (const m of cellMatches) {
+          const blk = domBlocks[m.domIdx];
+          const extraCells = ARCHETYPES_TABLE_CELLS.filter(([other]) => other !== m.srcCell && blk.src.includes(other));
+          if (extraCells.length > 0) {
+            failures.push(`table cell "${m.srcCell}" merged with ${JSON.stringify(extraCells.map((x) => x[0]))}`);
+          }
+        }
+        const domOrder = cellMatches.map((m) => m.domIdx);
+        const strictlyRowMajor = domOrder.every((v, i) => i === 0 || v > domOrder[i - 1]);
+        if (!strictlyRowMajor) {
+          failures.push(`3x3 table cells not in row-major reading order (domIndices=${JSON.stringify(domOrder)})`);
+        }
+      }
+
+      // (3) Tight 8pt footnote kept separate from 11pt body prose
+      const bodyBlk = domBlocks.find((b) => b.src.includes('protocoles de consensus'));
+      const footnoteBlk = domBlocks.find((b) => b.src.includes('Lamport (1998)'));
+      if (!bodyBlk || !footnoteBlk) {
+        failures.push(`missing body (${Boolean(bodyBlk)}) or footnote (${Boolean(footnoteBlk)}) block`);
+      } else if (bodyBlk.id === footnoteBlk.id || bodyBlk.src.includes('Lamport') || footnoteBlk.src.includes('protocoles de consensus')) {
+        failures.push(`tight 8pt footnote merged into 11pt body prose (id=${bodyBlk.id}): ${JSON.stringify(bodyBlk.src)}`);
+      }
+
+      // (4) DOM visual layout invariants: zero pairwise overlap <= 1px, bounded overflow <= 2px, WCAG >= 4.5:1
+      const vis = checkDomVisualInvariants(domBlocks);
+      if (vis.overlaps.length > 0) {
+        failures.push(`#overlay .blk pairwise collisions: ${JSON.stringify(vis.overlaps)}`);
+      }
+      if (vis.overflows.length > 0) {
+        failures.push(`#overlay .blk text overflows: ${JSON.stringify(vis.overflows)}`);
+      }
+      if (vis.lowContrast.length > 0) {
+        failures.push(`#overlay .blk WCAG < 4.5:1 failures: ${JSON.stringify(vis.lowContrast)}`);
+      }
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `archetypes.pdf E2E invariant failures:\n- ${failures.join('\n- ')}`);
+    });
+
+    // --- 13. Arabic RTL DOM Layout & RTL PNG Plate PDF Export ---
+    await t.test('13. Arabic RTL DOM layout (dir="rtl", computed direction="rtl", visual invariants) & RTL PNG plate PDF export', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      mockTranslate = makeBatchAwareMock((seg) => {
+        if (seg.includes('Chapitre premier')) return RTL_AR_EXPECTED[0];
+        if (seg.includes('algorithmes modernes')) return RTL_AR_EXPECTED[1];
+        return RTL_AR_EXPECTED[1];
+      });
+
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await clearIdb();
+      await navigateAndWait(
+        `${base}/?pdf=/fixtures/rtl-source.pdf&source=fr&target=ar&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+        `document.getElementById('docTitle')?.textContent === 'rtl-source.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+      );
+      await evalJs(installExportSpy);
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled && !document.getElementById('btnExport').disabled`);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      // Capture full-window screenshot via CDP BEFORE RTL assertions so baseline PNG is always saved when requested.
+      const shot = await cdp('Page.captureScreenshot', { format: 'png' });
+      const shotBuf = Buffer.from(shot.data, 'base64');
+      assert.ok(
+        shotBuf.byteLength > 5000 && shotBuf.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])),
+        'CDP Page.captureScreenshot must return a valid PNG for Arabic RTL layout'
+      );
+      if (process.env.E2E_RTL_SCREENSHOT_PATH) {
+        fs.mkdirSync(path.dirname(process.env.E2E_RTL_SCREENSHOT_PATH), { recursive: true });
+        fs.writeFileSync(process.env.E2E_RTL_SCREENSHOT_PATH, shotBuf);
+      }
+
+      const domBlocks = await collectOverlayBlocks();
+      assert.ok(domBlocks.length >= 2, `expected >= 2 visible Arabic RTL overlay blocks, got ${domBlocks.length}`);
+      for (const expected of RTL_AR_EXPECTED) {
+        assert.ok(
+          domBlocks.some((b) => b.text.includes(expected)),
+          `DOM overlay must render Arabic RTL translation "${expected}", got ${JSON.stringify(domBlocks.map((b) => b.text))}`
+        );
+      }
+
+      // Verify zero pairwise overlap, bounded overflow, and computed WCAG >= 4.5:1
+      const vis = checkDomVisualInvariants(domBlocks);
+      assert.deepEqual(vis.overlaps, [], `[rtl-ar] visible #overlay .blk pairwise collisions: ${JSON.stringify(vis.overlaps)}`);
+      assert.deepEqual(vis.overflows, [], `[rtl-ar] visible #overlay .blk text overflow: ${JSON.stringify(vis.overflows)}`);
+      assert.deepEqual(vis.lowContrast, [], `[rtl-ar] visible #overlay .blk WCAG < 4.5:1 failures: ${JSON.stringify(vis.lowContrast)}`);
+
+      // Export PDF and verify embedded Arabic RTL PNG plates reload cleanly in pdf-lib
+      await evalJs(`document.getElementById('btnExport').click()`);
+      await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`);
+      const expRtlBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
+      const expRtlDoc = await PDFDocument.load(expRtlBytes);
+      assert.equal(expRtlDoc.getPageCount(), 1);
+      assert.deepEqual(expRtlDoc.getPage(0).getSize(), { width: 612, height: 792 });
+      const ops = await inspectPdfPageOps(expRtlBytes, 0);
+      assert.ok(ops.imageXObjectCount >= 2, `expected >= 2 embedded Arabic PNG Image XObjects, got ${ops.imageXObjectCount}`);
+      assert.ok(ops.imageDoOps >= 2, `expected >= 2 Arabic Image Do draw ops in content stream, got ${ops.imageDoOps}`);
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+
+      // Verify every visible Arabic block sets dir="rtl" and computes CSS direction === "rtl"
+      const arabicBlocks = domBlocks.filter((b) => /[\u0600-\u06FF]/.test(b.text));
+      assert.ok(arabicBlocks.length >= 2, `expected >= 2 Arabic blocks in DOM, got ${arabicBlocks.length}`);
+      const rtlFailures = arabicBlocks
+        .filter((b) => b.dir !== 'rtl' || b.direction !== 'rtl')
+        .map((b) => ({ id: b.id, dir: b.dir, direction: b.direction, textAlign: b.textAlign, sample: b.text.slice(0, 32) }));
+      assert.deepEqual(
+        rtlFailures,
+        [],
+        `every visible Arabic .blk must have el.dir === 'rtl' and getComputedStyle(el).direction === 'rtl': ${JSON.stringify(rtlFailures)}`
+      );
+    });
+
+    // --- 14. Context-Aware Batched API Translation & Malformed-Batch Fallback ---
+    await t.test('14. context-aware batched API translation (<= 2 HTTP calls) & malformed-batch per-block fallback (zero shift)', async () => {
+      pageErrors.length = 0;
+      apiDelayMs = 15;
+      const translateBatch6 = (seg) => {
+        const s = String(seg || '').trim();
+        for (const [src, tr] of BATCH6_PAIRS) {
+          const prefix = src.split(':')[0].trim();
+          if (s.includes(prefix)) return tr;
+        }
+        return `[EN] ${s}`;
+      };
+      const assertAllSixAccurate = (domBlocks, phaseLabel) => {
+        assert.equal(
+          domBlocks.length,
+          6,
+          `[${phaseLabel}] expected exactly 6 visible translated blocks, got ${domBlocks.length}: ${JSON.stringify(domBlocks.map((b) => ({ src: b.src, tr: b.text })))}`
+        );
+        for (const [expectedSrc, expectedTr] of BATCH6_PAIRS) {
+          const hit = domBlocks.find((b) => b.src === expectedSrc);
+          assert.ok(hit, `[${phaseLabel}] missing source block "${expectedSrc}"`);
+          assert.equal(
+            hit.text,
+            expectedTr,
+            `[${phaseLabel}] block translation mismatch/shift for "${expectedSrc}": expected "${expectedTr}", got "${hit.text}"`
+          );
+        }
+      };
+
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+
+      // (A) Healthy <<<1>>>..<<<N>>> batched API response -> all 6 blocks accurate in <= 2 HTTP calls
+      await clearIdb();
+      apiCalls.length = 0;
+      let partABatchRequests = 0;
+      mockTranslate = makeBatchAwareMock(translateBatch6, {
+        onBatch: () => { partABatchRequests++; },
+      });
+      await navigateAndWait(
+        `${base}/?pdf=/fixtures/batch6.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+        `document.getElementById('docTitle')?.textContent === 'batch6.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+      );
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
+      const domA = await collectOverlayBlocks();
+      assertAllSixAccurate(domA, 'Part A healthy batch');
+      const partACallCount = apiCalls.length;
+
+      // (B) Malformed/untagged batch response on fresh load -> automatic per-block fallback with zero shift
+      await clearIdb();
+      apiCalls.length = 0;
+      let partBMalformedBatchRequests = 0;
+      let partBFallbackSingleRequests = 0;
+      mockTranslate = (user) => {
+        const raw = String(user || '');
+        if (/<<<\d+>>>/.test(raw)) {
+          partBMalformedBatchRequests++;
+          return 'Malformed untagged paragraph without any block markers at all.';
+        }
+        partBFallbackSingleRequests++;
+        return translateBatch6(raw);
+      };
+      await navigateAndWait(
+        `${base}/?pdf=/fixtures/batch6.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+        `document.getElementById('docTitle')?.textContent === 'batch6.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+      );
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
+      const domB = await collectOverlayBlocks();
+      assertAllSixAccurate(domB, 'Part B malformed-batch fallback');
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+
+      const batchFailures = [];
+      if (!(partACallCount >= 1 && partACallCount <= 2)) {
+        batchFailures.push(`Part A healthy 6-block page must complete in <= 2 HTTP calls (observed ${partACallCount} HTTP calls, batchRequests=${partABatchRequests})`);
+      }
+      if (partABatchRequests < 1) {
+        batchFailures.push(`Part A expected >= 1 <<<1>>>..<<<N>>> batched API request, observed ${partABatchRequests}`);
+      }
+      if (partBMalformedBatchRequests < 1) {
+        batchFailures.push(`Part B expected >= 1 batched request returning malformed/untagged output before per-block fallback, observed ${partBMalformedBatchRequests}`);
+      }
+      if (partBFallbackSingleRequests < 6) {
+        batchFailures.push(`Part B expected >= 6 per-block fallback requests after malformed batch response, observed ${partBFallbackSingleRequests}`);
+      }
+      assert.deepEqual(batchFailures, [], `batched API translation E2E failures:\n- ${batchFailures.join('\n- ')}`);
     });
   } finally {
     if (ws) ws.close();
