@@ -493,11 +493,24 @@ const GLOSSARY_STOPWORDS = new Set([
 
 const MINER_URL_RE = /(?:https?:\/\/|www\.|[a-z0-9.-]+\.[a-z]{2,}\/)/i;
 const MINER_CJK_SINGLE_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const MINER_QUIZ_FRAG_RE = /^[a-e]\)\s/i;
+const MINER_MIXED_ALNUM_RE = /(?:\p{Nd}\p{L}|\p{L}\p{Nd})/u;
+const MINER_ORDINAL_RE = /^\p{Nd}+(?:er|re|ere|ère|e|eme|ème|st|nd|rd|th)$/iu;
 const KIND_RANK = { term: 1, heading: 2, label: 3 };
 const KIND_WEIGHT = { term: 0, heading: 2.5, label: 4 };
 
+function hasMixedDigitLetterTypo(text) {
+  for (const raw of text.split(/\s+/)) {
+    const tok = raw.replace(/^[^\p{L}\p{Nd}]+|[^\p{L}\p{Nd}]+$/gu, '');
+    if (!tok) continue;
+    if (MINER_MIXED_ALNUM_RE.test(tok) && !MINER_ORDINAL_RE.test(tok)) return true;
+  }
+  return false;
+}
+
 function isMinerNoise(text) {
   if (!text || MINER_URL_RE.test(text)) return true;
+  if (text.includes('@') || MINER_QUIZ_FRAG_RE.test(text) || hasMixedDigitLetterTypo(text)) return true;
   const letters = (text.match(/\p{L}/gu) || []).length;
   const nonSpace = text.replace(/\s+/g, '').length;
   if (nonSpace === 0) return true;

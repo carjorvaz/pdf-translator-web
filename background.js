@@ -485,12 +485,12 @@ function detectInteriorBgCandidates(rgba, imgW, imgH, lineBoxesPx, outerBg) {
   return candidates;
 }
 
-// Recover dominant dark textured cover/brushstroke interior when perimeter-ring sampling fails
-// (e.g. ragged brushstroke edges mixing white paper into the ring), while strictly rejecting
-// 50/50 checkerboards and continuous bright high-chroma photo gradients.
+// Recover dominant dark or mid-tone colored cover/brushstroke interior when perimeter-ring
+// sampling fails (e.g. ragged brushstroke edges or tall display cover headlines bordered by
+// heterogeneous artwork), while strictly rejecting 50/50 checkerboards and photo gradients.
 function recoverTexturedDarkInteriorBg(rgba, imgW, imgH, lineBoxesPx) {
   if (!lineBoxesPx?.length || imgW <= 0 || imgH <= 0) return null;
-  const darkPx = [];
+  const coverPx = [];
   let lightInkCount = 0;
   let total = 0;
 
@@ -512,8 +512,8 @@ function recoverTexturedDarkInteriorBg(rgba, imgW, imgH, lineBoxesPx) {
         const lum = rgbLum(r, g, b);
         const chroma = rgbChroma(r, g, b);
         total++;
-        if (lum < 120) {
-          darkPx.push([r, g, b]);
+        if (lum < 160) {
+          coverPx.push([r, g, b]);
         } else if (lum >= 200 && chroma <= 45) {
           lightInkCount++;
         }
@@ -521,19 +521,31 @@ function recoverTexturedDarkInteriorBg(rgba, imgW, imgH, lineBoxesPx) {
     }
   }
 
-  if (total < MIN_SAMPLES * 2 || darkPx.length < MIN_SAMPLES) return null;
-  const darkFrac = darkPx.length / total;
+  if (total < MIN_SAMPLES * 2 || coverPx.length < MIN_SAMPLES) return null;
+  const coverFrac = coverPx.length / total;
   const lightFrac = lightInkCount / total;
-  if (darkFrac < 0.54 || lightFrac < 0.03 || lightFrac > 0.45) return null;
-  if (darkFrac - lightFrac < 0.12) return null;
-  if (darkFrac + lightFrac < 0.72) return null;
+  if (coverFrac < 0.54 || lightFrac < 0.03 || lightFrac > 0.45) return null;
+  if (coverFrac - lightFrac < 0.12) return null;
+  if (coverFrac + lightFrac < 0.72) return null;
 
-  const med = medianRgb(darkPx);
-  const inliers = darkPx.filter((p) => colorDist(p, med) <= 56);
-  if (inliers.length < darkPx.length * 0.72) return null;
+  const med = medianRgb(coverPx);
+  const inliers = coverPx.filter((p) => colorDist(p, med) <= 56);
+  if (inliers.length < coverPx.length * 0.72) return null;
   const refined = medianRgb(inliers);
-  if (rgbLum(refined[0], refined[1], refined[2]) >= 95 || relLuminance(refined) >= 0.18) return null;
-  return refined;
+  const refinedLum = rgbLum(refined[0], refined[1], refined[2]);
+  const refinedRel = relLuminance(refined);
+  if (refinedLum < 95 && refinedRel < 0.18) return refined;
+
+  // Mid-tone non-white colored covers (lum 95..145): require tighter color coherence so
+  // steep multi-hue photo gradients are strictly rejected while tall cover headlines recover.
+  if (refinedLum <= 145 && refinedRel < 0.34) {
+    const tightInliers = coverPx.filter((p) => colorDist(p, refined) <= 42);
+    if (tightInliers.length < coverPx.length * 0.72) return null;
+    const devs = tightInliers.map((p) => colorDist(p, refined)).sort((a, b) => a - b);
+    const p90 = devs[Math.floor((devs.length - 1) * 0.9)];
+    if (p90 <= 32) return medianRgb(tightInliers);
+  }
+  return null;
 }
 
 function percentileFromHist(hist, total, q) {

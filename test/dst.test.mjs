@@ -124,3 +124,25 @@ test('DST harness: multi-seed Phase 7 runs (state, prompt, pool, export) are 100
     }
   }
 });
+
+test('DST harness: multi-seed Phase 8 runs (layout, background, prompt, export) are 100% deterministic with zero uncaught crashes', async () => {
+  const probeSeeds = [1, 7, 42];
+  for (const suite of ['layout', 'background', 'prompt', 'export']) {
+    const r1 = await runSuite(suite, probeSeeds);
+    const r2 = await runSuite(suite, probeSeeds);
+    assert.deepEqual(
+      { suite: r1.suite, total: r1.total, passed: r1.passed, failed: r1.failed, failures: r1.failures },
+      { suite: r2.suite, total: r2.total, passed: r2.passed, failed: r2.failed, failures: r2.failures },
+      `Phase 8 multi-seed run for suite "${suite}" was not deterministic`
+    );
+    for (const f of r1.failures) {
+      assert.equal(f.repro, `node eval/dst.mjs --seed ${f.seed} --only ${suite}`);
+      assert.ok(f.violations.length >= 1, `failure on ${suite} seed ${f.seed} missing structured violations`);
+      for (const v of f.violations) {
+        assert.notEqual(v.invariant, 'no-throw', `uncaught harness error in ${suite} seed ${f.seed}: ${v.message}`);
+        assert.ok(typeof v.invariant === 'string' && v.invariant.length > 0, `empty invariant on ${suite} seed ${f.seed}`);
+        assert.ok(typeof v.message === 'string' && v.message.length > 0, `empty message on ${suite} seed ${f.seed}`);
+      }
+    }
+  }
+});

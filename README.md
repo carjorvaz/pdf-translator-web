@@ -58,17 +58,17 @@ Heavy ML runtimes (`@huggingface/transformers@4.3.2` and `@paddleocr/paddleocr-j
 
 ## Tests
 
-Pure core invariants (`layout`, `background`, `prompt`, `state`, `truetype`, `export`, `ocr`, `translator`), seeded Deterministic Simulation Testing (`eval/dst.mjs`), the deterministic 0–1000 reward scoreboard (`eval/scoreboard.mjs`), and the 17-subtest headless browser E2E harness (enforcing the exact `_headers` CSP across digital, PP-OCRv6 scan, RTL, math/code, vertical CJK, selectable vector `.ttf` export, exported-PDF roundtrip parity, inline edit/hide persistence, and auto-glossary suggestions) run with Node's built-in test runner and zero npm dependencies:
+Pure core invariants (`layout`, `background`, `prompt`, `state`, `truetype`, `export`, `ocr`, `translator`) and bounded DST (**28** Node tests), seeded Deterministic Simulation Testing (`eval/dst.mjs`, 1400 runs), the deterministic 0–1000 reward scoreboard (`eval/scoreboard.mjs`), and the **18-subtest** headless browser E2E harness (enforcing the exact `_headers` CSP across digital, PP-OCRv6 scan, RTL, arXiv LaTeX/tables/math/code, vertical CJK, selectable vector `.ttf` export, exported-PDF roundtrip parity & label fit safety, inline edit/hide persistence, and `>30p` auto-glossary suggestions) run with Node's built-in test runner and zero npm dependencies:
 
 ```bash
-# Fast pure unit + bounded DST tests (~1-2 s, offline)
+# Fast pure unit + bounded DST tests (28 tests, ~1-2 s, offline)
 node --test test/core.test.mjs test/dst.test.mjs
 
 # Deterministic 0-1000 reward scoreboard & 7-suite seeded DST (1400 runs)
 node eval/scoreboard.mjs
 node eval/dst.mjs --seeds 200
 
-# 17-subtest headless Brave/Chromium E2E invariants under exact _headers CSP
+# 18-subtest headless Brave/Chromium E2E invariants under exact _headers CSP
 node test/e2e.mjs
 
 # Full suite

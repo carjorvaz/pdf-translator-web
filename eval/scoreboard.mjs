@@ -19,6 +19,7 @@ import * as layoutMod from '../layout.js';
 const {
   extractDigitalBlocks, groupOcrItems, measureTypography, harmonizeTiers,
   harmonizeBlockWeights, computeSafeSlack, coordinateTierSizes, dehyphenate, isNoiseText,
+  mulTransform,
 } = layoutMod;
 import * as backgroundMod from '../background.js';
 const {
@@ -49,6 +50,8 @@ import {
   buildSyntheticTtf, makeInvisibleOcrOpLists, makeRealBookLayoutFixtures,
   makeArxivTechnicalFixtures, makeVerticalCjkAndSpreadFixtures, makeRealBookColorFixtures,
   makeGlossaryMinerFixtures, buildExportRoundtripFixture,
+  makePhase8ArxivFixtures, makePhase8RealBookOcrFixtures, makePhase8TallCoverColorFixture,
+  makePhase8GlossaryOcrNoiseFixture, buildPhase8LabelSafetyFixture,
 } from './corpus.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -110,7 +113,7 @@ function boxOverlapArea(a, b) {
 }
 
 // ============================================================================
-// Category 1: Layout & Typography Fidelity (230 pts)
+// Category 1: Layout & Typography Fidelity (246 pts)
 // ============================================================================
 
 async function evalLayout() {
@@ -424,9 +427,9 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.7 Non-overlapping overlay geometry & computeSafeSlack collision safety (14 pts)
-  cases.push(await runCase('layout.non-overlapping-geometry', 'Non-overlapping block boxes & safe vertical slack', 14, [
-    ['tightly spaced sibling labels & paragraphs do not overlap after padding', 5, () => {
+  // 1.7 Non-overlapping overlay geometry & computeSafeSlack collision safety (12 pts)
+  cases.push(await runCase('layout.non-overlapping-geometry', 'Non-overlapping block boxes & safe vertical slack', 12, [
+    ['tightly spaced sibling labels & paragraphs do not overlap after padding', 3, () => {
       // Two dark-bar labels only 4pt apart horizontally + two paragraphs separated tightly vertically
       const raw = [
         { text: 'LEFT BAR', score: 0.99, x0: 100, y0: 200, x1: 240, y1: 224 },
@@ -518,9 +521,9 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.9 Tier harmonization, anti-chaining drift, and relative boldness (15 pts)
-  cases.push(await runCase('layout.tier-harmonization', 'Typographic tier harmonization & weight consistency', 15, [
-    ['unifies jittered OCR siblings (including 1-line body) while separating headings', 6, () => {
+  // 1.9 Tier harmonization, anti-chaining drift, and relative boldness (12 pts)
+  cases.push(await runCase('layout.tier-harmonization', 'Typographic tier harmonization & weight consistency', 12, [
+    ['unifies jittered OCR siblings (including 1-line body) while separating headings', 4, () => {
       const blocks = harmonizeTiers([
         { id: 0, kind: 'prose', source: 'ocr', lines: [{}, {}, {}], size: 10.8, lineHeight: 1.40, pitch: 15.1, hasPitch: true },
         { id: 1, kind: 'prose', source: 'ocr', lines: [{}, {}, {}, {}], size: 9.8, lineHeight: 1.46, pitch: 14.3, hasPitch: true },
@@ -533,7 +536,7 @@ async function evalLayout() {
       const sepHead = blocks[4].tier !== blocks[0].tier && blocks[4].size > 19;
       return { pass: sameTier && sameSize && sepHead, detail: `tiers=${blocks.map((b) => b.tier).join(',')}` };
     }],
-    ['prevents transitive chaining drift across 8pt footnote -> 10pt body -> 12.5pt lead -> 15.5pt subhead', 5, () => {
+    ['prevents transitive chaining drift across 8pt footnote -> 10pt body -> 12.5pt lead -> 15.5pt subhead', 4, () => {
       const orig = [
         { id: 0, kind: 'prose', source: 'ocr', lines: [{}], size: 8.0, lineHeight: 1.25, pitch: 10.0, hasPitch: true },
         { id: 1, kind: 'prose', source: 'ocr', lines: [{}, {}, {}, {}, {}, {}], size: 10.0, lineHeight: 1.28, pitch: 12.8, hasPitch: true },
@@ -607,9 +610,9 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.11 Frontier: Sparse born-digital pages vs scan-only margin stamps & full-page image override (18 pts)
-  cases.push(await runCase('layout.sparse-digital-vs-scan-heuristic', 'Sparse born-digital title pages vs scan stamps & image override', 18, [
-    ['recognizes short born-digital cover/chapter/dedication pages (4-39 alpha chars) as digital', 6, () => {
+  // 1.11 Frontier: Sparse born-digital pages vs scan-only margin stamps & full-page image override (15 pts)
+  cases.push(await runCase('layout.sparse-digital-vs-scan-heuristic', 'Sparse born-digital title pages vs scan stamps & image override', 15, [
+    ['recognizes short born-digital cover/chapter/dedication pages (4-39 alpha chars) as digital', 5, () => {
       const pages = [
         {
           name: 'chapter-cover',
@@ -653,7 +656,7 @@ async function evalLayout() {
       }
       return { pass: bad.length === 0, detail: bad.join('; ') };
     }],
-    ['discriminates interior sparse digital text from tiny <=10pt top/bottom 8% edge scan stamps', 6, () => {
+    ['discriminates interior sparse digital text from tiny <=10pt top/bottom 8% edge scan stamps', 5, () => {
       const vp = topLeftViewport(595, 842);
       // Scan with <=10pt stamps only in top/bottom 8% margin edges + URL + page number (29 alpha chars)
       const scanRes = extractDigitalBlocks({
@@ -678,7 +681,7 @@ async function evalLayout() {
         detail: (scanOk && digOk) ? '' : `scan=(isDigital=${scanRes.isDigital},blocks=${scanRes.blocks.length}) dig=(isDigital=${digRes.isDigital},blocks=${digRes.blocks.length})`,
       };
     }],
-    ['honors { hasFullPageImage: true } override on <40-char pages while keeping >=40-char digital pages', 6, () => {
+    ['honors { hasFullPageImage: true } override on <40-char pages while keeping >=40-char digital pages', 5, () => {
       const vp = topLeftViewport(612, 792);
       const sparseTc = {
         items: [
@@ -704,15 +707,15 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.12 Frontier: PDF operator-list full-page image detection & CTM stack fidelity (20 pts)
+  // 1.12 Frontier: PDF operator-list full-page image detection & CTM stack fidelity (16 pts)
   const detectFullPageImage = layoutMod.detectFullPageImage;
   const missingDetectMsg = 'detectFullPageImage not exported from layout.js';
-  cases.push(await runCase('layout.detect-full-page-image', 'PDF CTM stack full-page scan image detection & extractDigitalBlocks integration', 20, (() => {
+  cases.push(await runCase('layout.detect-full-page-image', 'PDF CTM stack full-page scan image detection & extractDigitalBlocks integration', 16, (() => {
     const pageW = 612;
     const pageH = 792;
     const fx = makeFullPageImageOpLists(pageW, pageH, DEFAULT_PDF_OPS);
     return [
-      ['detects full-page scaled, nested-CTM, 90°/270° rotated, inline/mask/repeat & custom-OPS scans (>=65%)', 5, () => {
+      ['detects full-page scaled, nested-CTM, 90°/270° rotated, inline/mask/repeat & custom-OPS scans (>=65%)', 4, () => {
         if (typeof detectFullPageImage !== 'function') return { pass: false, detail: missingDetectMsg };
         const mustBeTrue = [
           ['fullScaled', fx.fullScaled],
@@ -742,7 +745,7 @@ async function evalLayout() {
         }
         return { pass: failed.length === 0, detail: failed.length ? `failed: ${failed.join(', ')}` : '' };
       }],
-      ['rejects 20% logos, 4x22% multi-image pages, restored-CTM traps, 64% threshold & text-only pages', 5, () => {
+      ['rejects 20% logos, 4x22% multi-image pages, restored-CTM traps, 64% threshold & text-only pages', 4, () => {
         if (typeof detectFullPageImage !== 'function') return { pass: false, detail: missingDetectMsg };
         const mustBeFalse = [
           ['smallLogo20Pct', fx.smallLogo20Pct],
@@ -758,7 +761,7 @@ async function evalLayout() {
         }
         return { pass: failed.length === 0, detail: failed.length ? `false positives: ${failed.join(', ')}` : '' };
       }],
-      ['handles empty, malformed, unmatched restore & non-positive page dimensions safely without throwing', 5, () => {
+      ['handles empty, malformed, unmatched restore & non-positive page dimensions safely without throwing', 4, () => {
         if (typeof detectFullPageImage !== 'function') return { pass: false, detail: missingDetectMsg };
         const badCases = [];
         const expectFalse = [
@@ -782,7 +785,7 @@ async function evalLayout() {
         }
         return { pass: badCases.length === 0, detail: badCases.join(', ') };
       }],
-      ['integrates with extractDigitalBlocks({ hasFullPageImage }) to route scans-with-stamp to OCR while keeping sparse covers digital', 5, () => {
+      ['integrates with extractDigitalBlocks({ hasFullPageImage }) to route scans-with-stamp to OCR while keeping sparse covers digital', 4, () => {
         if (typeof detectFullPageImage !== 'function') return { pass: false, detail: missingDetectMsg };
         const vp = topLeftViewport(pageW, pageH);
         const sparseScanStampTc = {
@@ -823,9 +826,9 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.13 Frontier (Phase 5): Real-world ugly PDF archetypes (tables, footnotes, drop-caps, skewed OCR) (24 pts)
-  cases.push(await runCase('layout.realworld-archetypes', 'Real-world ugly PDF archetypes (3x4 tables, footnotes, drop-caps & 3.5-deg skewed OCR)', 24, [
-    ['3x4 digital table with narrow 14-18pt gaps keeps all 12 cells separate in strict row-major order', 6, () => {
+  // 1.13 Frontier (Phase 5): Real-world ugly PDF archetypes (tables, footnotes, drop-caps, skewed OCR) (20 pts)
+  cases.push(await runCase('layout.realworld-archetypes', 'Real-world ugly PDF archetypes (3x4 tables, footnotes, drop-caps & 3.5-deg skewed OCR)', 20, [
+    ['3x4 digital table with narrow 14-18pt gaps keeps all 12 cells separate in strict row-major order', 5, () => {
       const fx = makeTable3x4Fixture();
       const res = extractDigitalBlocks(fx.textContent, fx.viewport);
       if (!res.isDigital) return { pass: false, detail: 'table page misclassified as scan' };
@@ -862,7 +865,7 @@ async function evalLayout() {
         detail: maxOverlap <= 0.5 ? '' : `table cell boxes overlap by ${maxOverlap.toFixed(1)} pt^2`,
       };
     }],
-    ['dense 8.0pt & 8.5pt footnotes tightly below 11pt body column stay separate with smaller size', 6, () => {
+    ['dense 8.0pt & 8.5pt footnotes tightly below 11pt body column stay separate with smaller size', 5, () => {
       const fx = makeDenseFootnoteFixture();
       const failures = [];
       for (const [label, sub] of [['8.0pt', fx.tight8pt], ['8.5pt', fx.tight85pt]]) {
@@ -889,7 +892,7 @@ async function evalLayout() {
       }
       return { pass: failures.length === 0, detail: failures.join('; ') };
     }],
-    ['2-line and 3-line ornamental drop-caps merge cleanly into opening word with zero orphan 1-char block', 6, () => {
+    ['2-line and 3-line ornamental drop-caps merge cleanly into opening word with zero orphan 1-char block', 5, () => {
       const fx = makeDropCapFixture();
       const failures = [];
       for (const [label, sub] of [['2-line', fx.twoLine], ['3-line', fx.threeLine]]) {
@@ -916,7 +919,7 @@ async function evalLayout() {
       }
       return { pass: failures.length === 0, detail: failures.join('; ') };
     }],
-    ['3.5-degree skewed OCR scans (+3.5 deg chunked 2-para & -3.5 deg full-line) cluster intact without shattering', 6, () => {
+    ['3.5-degree skewed OCR scans (+3.5 deg chunked 2-para & -3.5 deg full-line) cluster intact without shattering', 5, () => {
       const fx = makeSkewedOcrScanFixture(3.5);
       const failures = [];
 
@@ -948,9 +951,9 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.14 Phase 6 Real-Book Regressions (21 pts): 3 Tr invisible OCR, narrow justified cols, multi-choice/headline overlap, generous leading, OCR 3-col table, edge scanner-URL footer
+  // 1.14 Phase 6 Real-Book Regressions (18 pts): 3 Tr invisible OCR, narrow justified cols, multi-choice/headline overlap, generous leading, OCR 3-col table, edge scanner-URL footer
   const detectInvisibleOcrLayer = layoutMod.detectInvisibleOcrLayer;
-  cases.push(await runCase('layout.realbook-regressions', 'Real-book regressions (3 Tr OCR layer, narrow cols, overlap-free choices/headlines, leading, OCR tables, scanner URL)', 21, (() => {
+  cases.push(await runCase('layout.realbook-regressions', 'Real-book regressions (3 Tr OCR layer, narrow cols, overlap-free choices/headlines, leading, OCR tables, scanner URL)', 18, (() => {
     const invOps = makeInvisibleOcrOpLists(DEFAULT_PDF_OPS);
     const rb = makeRealBookLayoutFixtures();
     const maxPairOverlap = (blocks) => {
@@ -963,7 +966,7 @@ async function evalLayout() {
       return worst;
     };
     return [
-      ['detectInvisibleOcrLayer tracks 3 Tr across save/restore & routes full-page 3 Tr scans to OCR', 4, () => {
+      ['detectInvisibleOcrLayer tracks 3 Tr across save/restore & routes full-page 3 Tr scans to OCR', 3, () => {
         if (typeof detectInvisibleOcrLayer !== 'function') {
           return { pass: false, detail: 'detectInvisibleOcrLayer not exported from layout.js' };
         }
@@ -995,7 +998,7 @@ async function evalLayout() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['narrow 140pt justified column stays intact without false horizontal splitting or pairwise overlap', 4, () => {
+      ['narrow 140pt justified column stays intact without false horizontal splitting or pairwise overlap', 3, () => {
         const res = extractDigitalBlocks(rb.narrowJustified.textContent, rb.narrowJustified.viewport);
         const ov = maxPairOverlap(res.blocks);
         const ok = res.isDigital && res.blocks.length === 1 && ov <= 0.5 &&
@@ -1006,7 +1009,7 @@ async function evalLayout() {
           detail: ok ? '' : `blocks=${res.blocks.length} maxOverlap=${ov.toFixed(1)} text="${res.blocks[0]?.text?.slice(0, 60)}"`,
         };
       }],
-      ['multi-choice a)/b)/c) row, tightly stacked display headlines & gutter noise resolve to strict 0 overlap', 4, () => {
+      ['multi-choice a)/b)/c) row, tightly stacked display headlines & gutter noise resolve to strict 0 overlap', 3, () => {
         const fx = rb.multiChoiceAndHeadlines;
         const blocks = groupOcrItems(fx.items, fx.canvasW, fx.canvasH, fx.pageW, fx.pageH);
         const ov = maxPairOverlap(blocks);
@@ -1149,13 +1152,13 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.16 Phase 6 Frontier 2: Vertical CJK, Side-Margin Marginalia & Two-Up Spreads (15 pts)
+  // 1.16 Phase 6 Frontier 2: Vertical CJK, Side-Margin Marginalia & Two-Up Spreads (14 pts)
   const isCjkVerticalText = layoutMod.isCjkVerticalText;
   const resolveOverlayWritingMode = layoutMod.resolveOverlayWritingMode;
-  cases.push(await runCase('layout.vertical-cjk-marginalia-spreads', 'Vertical CJK (4 encodings), upright marginalia vs watermarks & two-up spreads', 15, (() => {
+  cases.push(await runCase('layout.vertical-cjk-marginalia-spreads', 'Vertical CJK (4 encodings), upright marginalia vs watermarks & two-up spreads', 14, (() => {
     const cjk = makeVerticalCjkAndSpreadFixtures();
     return [
-      ['all 4 vertical CJK encodings extract writingMode=vertical-rl in right-to-left order while dropping rotated Latin watermarks', 6, () => {
+      ['all 4 vertical CJK encodings extract writingMode=vertical-rl in right-to-left order while dropping rotated Latin watermarks', 5, () => {
         if (typeof isCjkVerticalText !== 'function') {
           return { pass: false, detail: 'isCjkVerticalText not exported from layout.js' };
         }
@@ -1253,6 +1256,269 @@ async function evalLayout() {
     ];
   })()));
 
+  // 1.17 Phase 8B: Real-world LaTeX / arXiv fidelity (24 pts)
+  cases.push(await runCase('layout.arxiv-latex-fidelity', 'Real-world LaTeX/arXiv fidelity (super/subscripts, tight booktabs tables, multi-fn equations, noise obstacles, font hints, digital tiers/align)', 24, (() => {
+    const arx8 = makePhase8ArxivFixtures();
+    const maxPairOverlap = (blocks) => {
+      let worst = 0;
+      for (let i = 0; i < blocks.length; i++) {
+        for (let j = i + 1; j < blocks.length; j++) {
+          worst = Math.max(worst, boxOverlapArea(blocks[i].box, blocks[j].box));
+        }
+      }
+      return worst;
+    };
+    return [
+      ['LaTeX prose with -3.6pt 0.7x superscripts (d^2, 10^-9), +2pt subscripts & -7.5pt surd stays 1 intact block with zero dropped tokens', 4, () => {
+        const res = extractDigitalBlocks(arx8.inlineScriptsProse.textContent, arx8.inlineScriptsProse.viewport, { preserveTechnical: true });
+        const bad = [];
+        if (!res.isDigital) bad.push('misclassified as scan');
+        if (res.blocks.length !== 1) {
+          bad.push(`expected 1 intact block, got ${res.blocks.length} (${res.blocks.map((b) => JSON.stringify(b.text.slice(0, 28))).join(', ')})`);
+        } else {
+          const blk = res.blocks[0];
+          const t = blk.text;
+          if (blk.preserve === true) bad.push('inline-math prose falsely flagged preserve=true');
+          if (!/We scale the dot products/.test(t) || !/multi-head attention sublayers\./.test(t)) bad.push('prose opening/closing truncated');
+          if (!/√/.test(t)) bad.push('dropped -7.5pt surd (√)');
+          if (!/d\s*k\b/.test(t)) bad.push('dropped +2pt subscript (d_k)');
+          if (!/d\s*2\b/.test(t)) bad.push('dropped -3.6pt superscript (d^2)');
+          if (!/10\s*[−-]9\b/.test(t)) bad.push('dropped -3.6pt superscript (10^-9)');
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['tight 1.15x 4-col booktabs table (with n^2/10^20 cells & 2-line headers) keeps per-cell separation, row-major order before heading & non-label kind', 4, () => {
+        const fx = arx8.tightBooktabsTable;
+        const res = extractDigitalBlocks(fx.textContent, fx.viewport, { preserveTechnical: true });
+        const bad = [];
+        if (!res.isDigital) return { pass: false, detail: 'booktabs page misclassified as scan' };
+        const cellRes = [
+          /Self-Attention/, /O\(n\s*2\s*·\s*d\)/, /Constant Ops/, /10\s*20\s*FLOPs/,
+          /Recurrent/, /O\(n\s*·\s*d\s*2\)/, /Linear Ops/, /10\s*19\s*FLOPs/,
+          /Convolutional/, /O\(k\s*·\s*n\s*·\s*d\s*2\)/, /Local Kernel/, /10\s*18\s*FLOPs/,
+        ];
+        const merged = res.blocks.filter((b) => cellRes.filter((re) => re.test(b.text)).length > 1);
+        if (merged.length > 0) bad.push(`merged ${merged.length} table cell blob(s): "${merged[0].text.slice(0, 50)}"`);
+        const indices = cellRes.map((re) => res.blocks.findIndex((b) => re.test(b.text)));
+        const missingCount = indices.filter((idx) => idx < 0).length;
+        if (missingCount > 0) bad.push(`missing ${missingCount}/12 data cells`);
+        let rowMajor = missingCount === 0;
+        for (let i = 1; rowMajor && i < indices.length; i++) {
+          if (indices[i] <= indices[i - 1]) rowMajor = false;
+        }
+        if (missingCount === 0 && !rowMajor) bad.push(`non-row-major order: [${indices.join(',')}]`);
+        const headIdx = res.blocks.findIndex((b) => b.text.includes(fx.headingNeedle));
+        if (headIdx < 0) bad.push('missing following heading');
+        else if (missingCount === 0 && indices.some((idx) => idx >= headIdx)) {
+          bad.push(`table cell ordered after heading (headIdx=${headIdx}, maxCell=${Math.max(...indices)})`);
+        }
+        const promotedLabels = res.blocks.filter((b) => b.kind === 'label' && b.box.y < 200);
+        if (promotedLabels.length > 0) {
+          bad.push(`table cell promoted to label: ${promotedLabels.map((b) => b.text).join(',')}`);
+        }
+        const ov = maxPairOverlap(res.blocks);
+        if (ov > 0.5) bad.push(`maxOverlap=${ov.toFixed(1)}`);
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['multi-function display equations & split exponents preserve while flush-left sentence-ending inline-math tail stays translatable', 4, () => {
+        const fx = arx8.equationsAndInlineTail;
+        const res = extractDigitalBlocks(fx.textContent, fx.viewport, { preserveTechnical: true });
+        const bad = [];
+        const mhBlk = res.blocks.find((b) => /MultiHead/.test(b.text));
+        const whereBlk = res.blocks.find((b) => /where\s+head/i.test(b.text));
+        const peBlk = res.blocks.find((b) => /sin\(pos/.test(b.text));
+        const leakedExp = res.blocks.find((b) => !b.preserve && (/(?:2i\s*\/\s*d|d\s*model)/i.test(b.text)));
+        const tailBlk = res.blocks.find((b) => /warmup_steps\s*=\s*4000\./.test(b.text));
+
+        if (!mhBlk || mhBlk.preserve !== true || mhBlk.preserveReason !== 'math') {
+          bad.push(`MultiHead not preserved (found=${!!mhBlk},preserve=${mhBlk?.preserve},reason=${mhBlk?.preserveReason})`);
+        }
+        if (!whereBlk || whereBlk.preserve !== true || whereBlk.preserveReason !== 'math') {
+          bad.push(`where head_i not preserved (found=${!!whereBlk},preserve=${whereBlk?.preserve},reason=${whereBlk?.preserveReason})`);
+        }
+        if (!peBlk || peBlk.preserve !== true || peBlk.preserveReason !== 'math') {
+          bad.push(`PE equation not preserved (found=${!!peBlk},preserve=${peBlk?.preserve})`);
+        }
+        if (leakedExp) bad.push(`split exponent leaked as translatable block: "${leakedExp.text}"`);
+        if (!tailBlk) bad.push('inline-math tail warmup_steps=4000. missing');
+        else if (tailBlk.preserve === true) bad.push('flush-left inline-math tail warmup_steps=4000. falsely preserved');
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['isNoiseText-dropped cells (O(1), numeric 28.4) act as invisible computeSafeSlack obstacles with 0 cover expansion over them', 4, async () => {
+        const fx = arx8.droppedNoiseObstacles;
+        const res = extractDigitalBlocks(fx.textContent, fx.viewport);
+        const bad = [];
+        const translatableNoise = res.blocks.filter((b) => !b.preserve && !b.hidden && /^(?:O\(1\)|28\.4)$/.test(b.text.trim()));
+        if (translatableNoise.length > 0) {
+          bad.push(`noise cell emitted as translatable: ${translatableNoise.map((b) => b.text).join(',')}`);
+        }
+        const withBg = res.blocks.map((b) => ({
+          ...b,
+          bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true },
+          tr: `${b.text} — expanded translated description requiring extra vertical breathing room below`,
+        }));
+        const slack = computeSafeSlack(withBg, fx.viewport.height);
+        const seqBlk = withBg.find((b) => /Sequential Operations/.test(b.text));
+        const bleuBlk = withBg.find((b) => /BLEU Score/.test(b.text));
+        const freeBlk = withBg.find((b) => /Unobstructed Summary/.test(b.text));
+        if (!seqBlk || !bleuBlk || !freeBlk) {
+          return { pass: false, detail: `missing headers (seq=${!!seqBlk},bleu=${!!bleuBlk},free=${!!freeBlk})` };
+        }
+        const seqBottom = seqBlk.box.y + seqBlk.box.h + (slack.get(seqBlk.id) || 0);
+        const bleuBottom = bleuBlk.box.y + bleuBlk.box.h + (slack.get(bleuBlk.id) || 0);
+        const freeSlack = slack.get(freeBlk.id) || 0;
+        if (seqBottom > fx.o1TopY - 1) {
+          bad.push(`Sequential Operations slack expanded over O(1) (${seqBottom.toFixed(1)} > ${(fx.o1TopY - 1).toFixed(1)})`);
+        }
+        if (bleuBottom > fx.numTopY - 1) {
+          bad.push(`BLEU Score slack expanded over 28.4 (${bleuBottom.toFixed(1)} > ${(fx.numTopY - 1).toFixed(1)})`);
+        }
+        if (freeSlack < 5) {
+          bad.push(`unobstructed control lost slack (${freeSlack})`);
+        }
+        // Verify real exportPdf cover rects never paint over O(1) or 28.4
+        const d = await PDFDocument.create();
+        d.addPage([fx.viewport.width, fx.viewport.height]);
+        const orig = await d.save();
+        const out = await exportPdf(orig, new Map([[1, withBg]]), { mode: 'overlay' });
+        const ops = await extractPdfPageOps(out, 0);
+        const topRects = ops.fillRects.map((r) => ({ x: r.x, y: fx.viewport.height - r.y - r.h, w: r.w, h: r.h }));
+        for (const r of topRects) {
+          if (boxOverlapArea(r, fx.o1Box) > 0.5) bad.push(`exportPdf cover rect overlapped O(1)`);
+          if (boxOverlapArea(r, fx.numBox) > 0.5) bad.push(`exportPdf cover rect overlapped 28.4`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['parseFontHints classifies NimbusRomNo9L-{Regu,Medi,ReguItal}, CMR10, CMBX10, CMTI10 & CMBSY10 accurately under generic sans-serif', 4, () => {
+        if (typeof parseFontHints !== 'function') {
+          return { pass: false, detail: 'parseFontHints not exported from layout.js' };
+        }
+        const bad = [];
+        for (const c of arx8.fontHintCases) {
+          const got = parseFontHints(c.fontName, c.style);
+          if (got.family !== c.exp.family || got.bold !== c.exp.bold || got.italic !== c.exp.italic || got.isMathFont !== c.exp.isMathFont) {
+            bad.push(`${c.name}: got(${got.family},b=${got.bold},i=${got.italic},m=${got.isMathFont}) exp(${c.exp.family},b=${c.exp.bold},i=${c.exp.italic},m=${c.exp.isMathFont})`);
+          }
+        }
+        return { pass: bad.length === 0, detail: bad.slice(0, 4).join('; ') };
+      }],
+      ['born-digital harmonizeTiers keeps 12pt headings, 10pt body & 9pt footnotes distinct and inferAlign rejects sub-4pt jitter as center', 4, () => {
+        const fx = arx8.digitalTiersAndAlign;
+        const bad = [];
+        // 1. Direct born-digital harmonizeTiers check
+        const direct = harmonizeTiers(fx.directTierBlocks.map((b) => ({ ...b })));
+        const [dHead, dBody1, dBody2, dFoot] = direct;
+        if (dHead.tier === dBody1.tier || dBody1.tier !== dBody2.tier || dBody1.tier === dFoot.tier || dHead.tier === dFoot.tier) {
+          bad.push(`direct digital tiers collapsed: [${direct.map((b) => `${b.size}pt:t${b.tier}`).join(', ')}]`);
+        }
+        if (!(dHead.size >= 11.5 && dBody1.size >= 9.5 && dBody1.size <= 10.5 && dFoot.size <= 9.3)) {
+          bad.push(`direct digital sizes distorted: [${direct.map((b) => b.size).join(', ')}]`);
+        }
+        // 2. End-to-end digital extraction: distinct tiers + inferAlign center floor
+        const res = extractDigitalBlocks(fx.textContent, fx.viewport);
+        const titleBlk = res.blocks.find((b) => /Attention Mechanisms/.test(b.text));
+        const headBlk = res.blocks.find((b) => /3 Model Architecture/.test(b.text));
+        const bodyBlk = res.blocks.find((b) => /Most competitive neural/.test(b.text));
+        const footBlk = res.blocks.find((b) => /1Equal contribution/.test(b.text));
+        if (!titleBlk || !headBlk || !bodyBlk || !footBlk) {
+          bad.push(`missing blocks (title=${!!titleBlk},head=${!!headBlk},body=${!!bodyBlk},foot=${!!footBlk})`);
+        } else {
+          if (headBlk.tier === bodyBlk.tier || bodyBlk.tier === footBlk.tier || headBlk.tier === footBlk.tier) {
+            bad.push(`extracted digital tiers collapsed (head=${headBlk.size}pt:t${headBlk.tier}, body=${bodyBlk.size}pt:t${bodyBlk.tier}, foot=${footBlk.size}pt:t${footBlk.tier})`);
+          }
+          if (bodyBlk.align === 'center') {
+            bad.push(`full-width justified prose with 0.8pt jitter falsely marked align='center'`);
+          }
+          if (titleBlk.align !== 'center') {
+            bad.push(`genuinely centered 2-line title lost align='center' (got ${titleBlk.align})`);
+          }
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+    ];
+  })()));
+
+  // 1.18 Phase 8B: Real-book OCR clustering, scanner-URL & wide dark brushstroke regressions (12 pts)
+  cases.push(await runCase('layout.realbook-ocr-regressions', 'Real-book OCR regressions (tight-leading 10-line para, h=14pt edge scanner URL & wide dark brushstroke prose)', 12, (() => {
+    const ocr8 = makePhase8RealBookOcrFixtures();
+    const maxPairOverlap = (blocks) => {
+      let worst = 0;
+      for (let i = 0; i < blocks.length; i++) {
+        for (let j = i + 1; j < blocks.length; j++) {
+          worst = Math.max(worst, boxOverlapArea(blocks[i].box, blocks[j].box));
+        }
+      }
+      return worst;
+    };
+    return [
+      ['tightly-leaded 10-line OCR paragraph (h=18pt, pitch=15pt, 3pt overlap) clusters into 1 dehyphenated block while keeping a)/b)/c) rows separate', 4, () => {
+        const fx = ocr8.tightLeadingOcr;
+        const blocks = groupOcrItems(fx.items, fx.canvasW, fx.canvasH, fx.pageW, fx.pageH);
+        const bad = [];
+        const paraBlks = blocks.filter((b) => b.box.y < 380);
+        if (paraBlks.length !== 1) {
+          bad.push(`tight 10-line OCR para shattered into ${paraBlks.length} block(s)`);
+        } else {
+          const p = paraBlks[0];
+          if (p.lines.length !== 10) bad.push(`expected 10 lines, got ${p.lines.length}`);
+          for (const w of fx.expectedJoinedWords) {
+            if (!p.text.includes(w)) bad.push(`broken hyphen word missing "${w}"`);
+          }
+          if (/phy-|complète-|systémati-|progres-|équili-/.test(p.text)) {
+            bad.push('mid-word hyphen fragment remained');
+          }
+        }
+        const qBlk = blocks.find((b) => /Comment évaluez-vous/.test(b.text));
+        const aBlk = blocks.find((b) => /très difficile/.test(b.text));
+        const bBlk = blocks.find((b) => /assez dur/.test(b.text));
+        const cBlk = blocks.find((b) => /facile/.test(b.text));
+        if (!(qBlk && aBlk && bBlk && cBlk && qBlk !== aBlk && aBlk !== bBlk && bBlk !== cBlk)) {
+          bad.push('multi-choice a)/b)/c) row swallowed or lost');
+        }
+        const ov = maxPairOverlap(blocks);
+        if (ov > 0.5) bad.push(`maxOverlap=${ov.toFixed(1)}`);
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['OCR extreme-edge (h=14pt, cy=0.989*H) scanner-URL footer is dropped without dropping body prose or mid-page URLs', 4, () => {
+        const fxBody = ocr8.ocrScannerUrlWithBody;
+        const fxEdge = ocr8.ocrScannerUrlEdgeOnly;
+        const bBody = groupOcrItems(fxBody.items, fxBody.canvasW, fxBody.canvasH, fxBody.pageW, fxBody.pageH);
+        const bEdge = groupOcrItems(fxEdge.items, fxEdge.canvasW, fxEdge.canvasH, fxEdge.pageW, fxEdge.pageH);
+        const bad = [];
+        if (bBody.some((b) => /scanpapyrus/i.test(b.text))) bad.push('edge h=14pt scanpapyrus footer leaked with body');
+        if (!bBody.some((b) => /rythme contrôlé/.test(b.text))) bad.push('body prose dropped');
+        if (!bBody.some((b) => /www\.example\.org\/guide/.test(b.text))) bad.push('in-body URL sentence falsely dropped');
+        if (bEdge.length !== 0) bad.push(`edge-only scanner URLs leaked ${bEdge.length} block(s)`);
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['wide (w > 0.45*pageW) 4-line stacked dark brushstroke OCR callout clusters into 1 dark prose block while narrow POSITION BASSE stays label', 4, () => {
+        const fx = ocr8.wideDarkBrushstroke;
+        const blocks = groupOcrItems(fx.items, fx.canvasW, fx.canvasH, fx.pageW, fx.pageH, fx.isDarkFn);
+        const bad = [];
+        const brushBlks = blocks.filter((b) => b.box.y >= 540);
+        if (brushBlks.length !== 1) {
+          bad.push(`wide dark brushstroke callout shattered into ${brushBlks.length} block(s) (kinds=${brushBlks.map((b) => b.kind).join(',')})`);
+        } else {
+          const br = brushBlks[0];
+          if (br.kind !== 'prose') bad.push(`wide dark callout kind=${br.kind} (expected prose)`);
+          if (br.lines.length !== 4) bad.push(`wide dark callout lines=${br.lines.length} (expected 4)`);
+          if (!/Maintenez toujours/.test(br.text) || !/respiration naturelle\./.test(br.text)) {
+            bad.push('wide dark callout text incomplete');
+          }
+        }
+        const badge = blocks.find((b) => /POSITION BASSE/.test(b.text));
+        if (!badge || badge.kind !== 'label') {
+          bad.push(`narrow POSITION BASSE badge wrong (found=${!!badge},kind=${badge?.kind})`);
+        }
+        const body = blocks.find((b) => /phase excentrique/.test(b.text));
+        if (!body || body.kind !== 'prose') bad.push('white-paper body prose missing or wrong kind');
+        const ov = maxPairOverlap(blocks);
+        if (ov > 0.5) bad.push(`maxOverlap=${ov.toFixed(1)}`);
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+    ];
+  })()));
+
   return cases;
 }
 
@@ -1263,9 +1529,9 @@ async function evalLayout() {
 async function evalColor() {
   const cases = [];
 
-  // 2.1 Solid light/cream/dark banners & thin dark bar (13 pts)
-  cases.push(await runCase('color.solid-paper-and-dark-banners', 'Light, cream, dark & thin-bar color recovery', 13, [
-    ['recovers white & warm cream paper with dark ink and WCAG >= 4.5', 5, () => {
+  // 2.1 Solid light/cream/dark banners & thin dark bar (11 pts)
+  cases.push(await runCase('color.solid-paper-and-dark-banners', 'Light, cream, dark & thin-bar color recovery', 11, [
+    ['recovers white & warm cream paper with dark ink and WCAG >= 4.5', 4, () => {
       const surfaces = [
         { bg: [255, 255, 255], ink: [28, 28, 30] },
         { bg: [244, 236, 218], ink: [42, 34, 26] },
@@ -1280,7 +1546,7 @@ async function evalColor() {
       }
       return true;
     }],
-    ['recovers dark charcoal & deep navy banners with light ink and WCAG >= 4.5', 5, () => {
+    ['recovers dark charcoal & deep navy banners with light ink and WCAG >= 4.5', 4, () => {
       const surfaces = [
         { bg: [22, 24, 28], ink: [248, 248, 246] },
         { bg: [20, 42, 78], ink: [242, 245, 250] },
@@ -1336,9 +1602,9 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.3 Bordered callout frames & tightly-cropped shaded/dark badges (13 pts)
-  cases.push(await runCase('color.bordered-and-framed-callouts', 'Framed callout borders & tight highlight/dark badges', 13, [
-    ['white callout box framed by 3px black border recovers light interior (never black border)', 5, () => {
+  // 2.3 Bordered callout frames & tightly-cropped shaded/dark badges (11 pts)
+  cases.push(await runCase('color.bordered-and-framed-callouts', 'Framed callout borders & tight highlight/dark badges', 11, [
+    ['white callout box framed by 3px black border recovers light interior (never black border)', 4, () => {
       // White page + 3px black frame directly hugging boxPx perimeter + white interior + dark text
       const img = makeSolidRgba(140, 70, [255, 255, 255]);
       paintBorder(img, 140, 70, { x: 17, y: 17, w: 106, h: 36 }, 3, [20, 20, 22]);
@@ -1349,7 +1615,7 @@ async function evalColor() {
       const ok = !r.dark && r.bg[0] >= 220 && r.fg[0] <= 60 && contrastRatio(r.bg, r.fg) >= 4.5;
       return { pass: ok, detail: ok ? '' : `border poisoned sampler: bg=${JSON.stringify(r.bg)} fg=${JSON.stringify(r.fg)} dark=${r.dark}` };
     }],
-    ['tightly-cropped dark navy badge with white text on white paper recovers dark bg & white ink', 5, () => {
+    ['tightly-cropped dark navy badge with white text on white paper recovers dark bg & white ink', 4, () => {
       // White outer paper; dark navy pill [28,48,88] fills the tight box; 25% white text inside
       const img = makeSolidRgba(140, 60, [255, 255, 255]);
       paintRect(img, 140, 60, { x: 16, y: 20, w: 108, h: 20 }, [28, 48, 88]);
@@ -1499,9 +1765,9 @@ async function evalColor() {
     ];
   })()));
 
-  // 2.7 Frontier (Phase 5): Shadowed book-gutter gradients & verso bleed-through scans (18 pts)
-  cases.push(await runCase('color.shadowed-scan-gradients', 'Book-gutter linear shadows, bleed-through speckle & local bg fidelity', 18, [
-    ['horizontal book-gutter shadow (155->245) recovers accurate local block bg (MAE <= 18) & WCAG >= 4.5', 6, () => {
+  // 2.7 Frontier (Phase 5): Shadowed book-gutter gradients & verso bleed-through scans (15 pts)
+  cases.push(await runCase('color.shadowed-scan-gradients', 'Book-gutter linear shadows, bleed-through speckle & local bg fidelity', 15, [
+    ['horizontal book-gutter shadow (155->245) recovers accurate local block bg (MAE <= 18) & WCAG >= 4.5', 5, () => {
       const imgW = 360, imgH = 180;
       const clean = makeSolidRgba(imgW, imgH, [200, 196, 189]);
       paintHorizontalGradient(clean, imgW, imgH, [155, 151, 144], [245, 241, 234]);
@@ -1523,7 +1789,7 @@ async function evalColor() {
         detail: ok ? '' : `conf=${r.confident} bg=${JSON.stringify(r.bg)} trueBg=${JSON.stringify(trueBg)} mae=${mae.toFixed(1)} cr=${cr.toFixed(2)}`,
       };
     }],
-    ['vertical uneven lighting (158->246) + bleed-through speckle recovers local bg & repairs faint ink to WCAG >= 4.5', 6, () => {
+    ['vertical uneven lighting (158->246) + bleed-through speckle recovers local bg & repairs faint ink to WCAG >= 4.5', 5, () => {
       const imgW = 240, imgH = 260;
       const clean = makeSolidRgba(imgW, imgH, [202, 198, 190]);
       paintVerticalGradient(clean, imgW, imgH, [158, 154, 146], [246, 242, 234]);
@@ -1548,7 +1814,7 @@ async function evalColor() {
         detail: ok ? '' : `conf=${r.confident} bg=${JSON.stringify(r.bg)} trueBg=${JSON.stringify(trueBg)} mae=${mae.toFixed(1)} cr=${cr.toFixed(2)}`,
       };
     }],
-    ['staggered spine-to-margin blocks across shadowed scan (145->245) + bleed-through track monotonic local bg & WCAG >= 4.5', 6, () => {
+    ['staggered spine-to-margin blocks across shadowed scan (145->245) + bleed-through track monotonic local bg & WCAG >= 4.5', 5, () => {
       const imgW = 320, imgH = 240;
       const clean = makeSolidRgba(imgW, imgH, [195, 191, 184]);
       paintHorizontalGradient(clean, imgW, imgH, [145, 141, 134], [245, 241, 234]);
@@ -1583,9 +1849,9 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.8 Phase 6: HN Stage 0 OCR Preprocessing, Textured Dark Brushstrokes & Thin-Stroke Dark Ink (22 pts)
+  // 2.8 Phase 6: HN Stage 0 OCR Preprocessing, Textured Dark Brushstrokes & Thin-Stroke Dark Ink (19 pts)
   const preprocessForOcr = backgroundMod.preprocessForOcr;
-  cases.push(await runCase('color.ocr-preprocess-and-brushstroke', 'Adaptive OCR preprocessing, textured dark brushstroke recovery & thin-stroke ink saturation', 22, (() => {
+  cases.push(await runCase('color.ocr-preprocess-and-brushstroke', 'Adaptive OCR preprocessing, textured dark brushstroke recovery & thin-stroke ink saturation', 19, (() => {
     const fx = makeRealBookColorFixtures();
     const lumaRange = (rgba) => {
       const lums = [];
@@ -1612,7 +1878,7 @@ async function evalColor() {
       return Math.abs(bandMedian(0, Math.floor(w * 0.25)) - bandMedian(Math.floor(w * 0.75), w));
     };
     return [
-      ['preprocessForOcr boosts faded/shadowed scans non-mutatingly while passing crisp scans through untouched', 8, () => {
+      ['preprocessForOcr boosts faded/shadowed scans non-mutatingly while passing crisp scans through untouched', 7, () => {
         if (typeof preprocessForOcr !== 'function') {
           return { pass: false, detail: 'preprocessForOcr not exported from background.js' };
         }
@@ -1646,7 +1912,7 @@ async function evalColor() {
         if (rEmpty?.applied !== false) bad.push('empty input did not return applied=false');
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['textured dark brushstroke covers & banners recover dark interior bg (no bright-white punch-out) while preserving photo fallback', 8, () => {
+      ['textured dark brushstroke covers & banners recover dark interior bg (no bright-white punch-out) while preserving photo fallback', 7, () => {
         const bad = [];
         const rTeal = sampleBlockColors(fx.darkTeal.rgba, fx.darkTeal.w, fx.darkTeal.h, fx.darkTeal.box, { lineBoxesPx: fx.darkTeal.lineBoxesPx });
         if (!rTeal.dark || !rTeal.confident || rTeal.bg[0] >= 120 || contrastRatio(rTeal.bg, rTeal.fg) < 4.5) {
@@ -1668,7 +1934,7 @@ async function evalColor() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['thin-stroke dark-on-light neutral ink saturates to crisp dark ink (luma <= 70, WCAG >= 7:1) without altering colored headings', 6, () => {
+      ['thin-stroke dark-on-light neutral ink saturates to crisp dark ink (luma <= 70, WCAG >= 7:1) without altering colored headings', 5, () => {
         const bad = [];
         const rThin = sampleBlockColors(fx.thinNeutral.rgba, fx.thinNeutral.w, fx.thinNeutral.h, fx.thinNeutral.box, { lineBoxesPx: fx.thinNeutral.lineBoxesPx });
         const fgLuma = 0.299 * rThin.fg[0] + 0.587 * rThin.fg[1] + 0.114 * rThin.fg[2];
@@ -1679,6 +1945,43 @@ async function evalColor() {
         const rBlue = sampleBlockColors(fx.coloredInk.rgba, fx.coloredInk.w, fx.coloredInk.h, fx.coloredInk.box, { lineBoxesPx: fx.coloredInk.lineBoxesPx });
         if (!(rBlue.fg[2] > rBlue.fg[0] + 45) || contrastRatio(rBlue.bg, rBlue.fg) < 4.5) {
           bad.push(`coloredInk lost hue: fg=${JSON.stringify(rBlue.fg)}`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+    ];
+  })()));
+
+  // 2.9 Phase 8B: Tall display headlines on mid-tone colored covers & photo-gradient guardrails (10 pts)
+  cases.push(await runCase('color.tall-colored-cover', 'Tall white-ink headlines on mid-tone colored covers (no #fcfbf8 punch-out) & photo fallback guardrail', 10, (() => {
+    const fx = makePhase8TallCoverColorFixture();
+    return [
+      ['tall (h=87px) white-ink headlines on mid-tone colored covers (lum ~85-110) recover cover bg (confident=true, not #fcfbf8, WCAG >= 4.5)', 5, () => {
+        const bad = [];
+        for (const [name, sub] of [['tallTealCover', fx.tallTealCover], ['tallSlateCover', fx.tallSlateCover]]) {
+          const r = sampleBlockColors(sub.rgba, sub.w, sub.h, sub.box, { lineBoxesPx: sub.lineBoxesPx });
+          const cr = contrastRatio(r.bg, r.fg);
+          const isFallbackWhite = r.bg[0] >= 240 && r.bg[1] >= 240 && r.bg[2] >= 240;
+          const hueOk = r.bg[2] > r.bg[0] + 30 && channelMaxDiff(r.bg, sub.targetRgb) <= 45;
+          if (!r.confident || isFallbackWhite || !hueOk || r.fg[0] < 225 || cr < 4.5) {
+            bad.push(`${name}(conf=${r.confident},bg=${JSON.stringify(r.bg)},fg=${JSON.stringify(r.fg)},cr=${cr.toFixed(2)})`);
+          }
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['tall (h=87px) chaotic checkerboard & bright steep photo gradient [25,55,175]->[240,195,45] preserve confident=false fallback with WCAG >= 4.5', 5, () => {
+        const bad = [];
+        const checks = [
+          ['checker', fx.tallChecker, {}],
+          ['checkerWithLines', fx.tallChecker, { lineBoxesPx: fx.tallChecker.lineBoxesPx }],
+          ['steepGrad', fx.tallSteepGrad, {}],
+          ['steepGradWithLines', fx.tallSteepGrad, { lineBoxesPx: fx.tallSteepGrad.lineBoxesPx }],
+        ];
+        for (const [name, sub, opts] of checks) {
+          const r = sampleBlockColors(sub.rgba, sub.w, sub.h, sub.box, opts);
+          const cr = contrastRatio(r.bg, r.fg);
+          if (r.confident !== false || cr < 4.5) {
+            bad.push(`${name}(conf=${r.confident},bg=${JSON.stringify(r.bg)},cr=${cr.toFixed(2)})`);
+          }
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
@@ -1958,13 +2261,13 @@ async function evalPrompt() {
     }],
   ]));
 
-  // 3.7 Frontier (Phase 5): RTL detection & context-aware batch translation protocol (20 pts)
+  // 3.7 Frontier (Phase 5): RTL detection & context-aware batch translation protocol (16 pts)
   const isRtlLang = promptMod.isRtlLang;
   const isRtlText = promptMod.isRtlText;
   const packTranslationBatches = promptMod.packTranslationBatches;
   const buildBatchPrompt = promptMod.buildBatchPrompt;
   const parseBatchOutput = promptMod.parseBatchOutput;
-  cases.push(await runCase('prompt.rtl-and-batch-protocol', 'RTL detection & context-aware batched translation protocol', 20, [
+  cases.push(await runCase('prompt.rtl-and-batch-protocol', 'RTL detection & context-aware batched translation protocol', 16, [
     ['isRtlLang classifies RTL & locale-suffixed codes case-insensitively and rejects non-RTL', 4, () => {
       if (typeof isRtlLang !== 'function') return { pass: false, detail: 'isRtlLang not exported from prompt.js' };
       const mustTrue = ['ar', 'he', 'fa', 'ur', 'yi', 'ps', 'sd', 'ar-SA', 'ar_EG', 'he_IL', 'HE-IL', 'FA', 'Fa-IR', 'ur_PK'];
@@ -1977,7 +2280,7 @@ async function evalPrompt() {
         detail: ok ? '' : `missedRtl=${JSON.stringify(badTrue)} falsePos=${JSON.stringify(badFalse)}`,
       };
     }],
-    ['isRtlText distinguishes Arabic/Hebrew RTL dominance from LTR, CJK, digits & mixed prose', 4, () => {
+    ['isRtlText distinguishes Arabic/Hebrew RTL dominance from LTR, CJK, digits & mixed prose', 3, () => {
       if (typeof isRtlText !== 'function') return { pass: false, detail: 'isRtlText not exported from prompt.js' };
       const mustTrue = [
         'الفصل الأول: مقدمة في الأنظمة الموزعة',
@@ -2007,7 +2310,7 @@ async function evalPrompt() {
         detail: ok ? '' : `missedRtl=${badTrue.length} falsePos=${badFalse.length}`,
       };
     }],
-    ['packTranslationBatches enforces maxBlocks/maxChars bounds, oversized isolation & clamping', 4, () => {
+    ['packTranslationBatches enforces maxBlocks/maxChars bounds, oversized isolation & clamping', 3, () => {
       if (typeof packTranslationBatches !== 'function') {
         return { pass: false, detail: 'packTranslationBatches not exported from prompt.js' };
       }
@@ -2051,7 +2354,7 @@ async function evalPrompt() {
         flatClamp.every((b, i) => b === mixed[i]);
       return { pass: clampOk, detail: clampOk ? '' : `clamp pack sizes=${JSON.stringify(bClamp.map((b) => b.length))}` };
     }],
-    ['buildBatchPrompt formats <<<1>>>..<<<N>>> markers, language/glossary rules & untranslated pageContext', 4, () => {
+    ['buildBatchPrompt formats <<<1>>>..<<<N>>> markers, language/glossary rules & untranslated pageContext', 3, () => {
       if (typeof buildBatchPrompt !== 'function') {
         return { pass: false, detail: 'buildBatchPrompt not exported from prompt.js' };
       }
@@ -2090,7 +2393,7 @@ async function evalPrompt() {
         detail: (p1Ok && pAutoOk) ? '' : `p1Ok=${p1Ok} pAutoOk=${pAutoOk} markers=[${i1},${i2},${i3}] ctx=${hasCtx}`,
       };
     }],
-    ['parseBatchOutput strips wrappers, flags missing/refusal slots as null & rejects malformed markers with zero shift', 4, () => {
+    ['parseBatchOutput strips wrappers, flags missing/refusal slots as null & rejects malformed markers with zero shift', 3, () => {
       if (typeof parseBatchOutput !== 'function') {
         return { pass: false, detail: 'parseBatchOutput not exported from prompt.js' };
       }
@@ -2149,16 +2452,16 @@ async function evalPrompt() {
     }],
   ]));
 
-  // 3.8 Phase 7: Recurring-term auto-glossary miner (20 pts)
+  // 3.8 Phase 7: Recurring-term auto-glossary miner (16 pts)
   const extractGlossaryCandidates = promptMod.extractGlossaryCandidates;
   const missingMinerMsg = 'extractGlossaryCandidates not exported from prompt.js';
-  cases.push(await runCase('prompt.glossary-miner', 'Auto-glossary miner (labels/headings/terms, NFD dedup, stopword/existing exclusion & deterministic ranking)', 20, (() => {
+  cases.push(await runCase('prompt.glossary-miner', 'Auto-glossary miner (labels/headings/terms, NFD dedup, stopword/existing exclusion & deterministic ranking)', 16, (() => {
     const fx = makeGlossaryMinerFixtures();
     const fr = fx.frenchBook;
     const en = fx.englishTieBreak;
     const byNorm = (list, key) => list.filter((c) => normText(c.term) === key);
     return [
-      ['mines recurring labels, headings & short terms consistently across flat, pages & Map inputs', 5, () => {
+      ['mines recurring labels, headings & short terms consistently across flat, pages & Map inputs', 4, () => {
         if (typeof extractGlossaryCandidates !== 'function') {
           return { pass: false, detail: missingMinerMsg };
         }
@@ -2201,7 +2504,7 @@ async function evalPrompt() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['deduplicates NFD accents & case variants and excludes existingGlossary entries NFD-case-insensitively', 5, () => {
+      ['deduplicates NFD accents & case variants and excludes existingGlossary entries NFD-case-insensitively', 4, () => {
         if (typeof extractGlossaryCandidates !== 'function') {
           return { pass: false, detail: missingMinerMsg };
         }
@@ -2230,7 +2533,7 @@ async function evalPrompt() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['skips preserve, hidden, stopwords (EN/FR/DE/ES/IT), pure numeric/noise & overly long prose (>48 chars or >5 words)', 5, () => {
+      ['skips preserve, hidden, stopwords (EN/FR/DE/ES/IT), pure numeric/noise & overly long prose (>48 chars or >5 words)', 4, () => {
         if (typeof extractGlossaryCandidates !== 'function') {
           return { pass: false, detail: missingMinerMsg };
         }
@@ -2255,7 +2558,7 @@ async function evalPrompt() {
         }
         return { pass: bad.length === 0, detail: bad.slice(0, 5).join('; ') };
       }],
-      ['ranks deterministically (score desc, UTF-16 tie-break), slices to maxCandidates, never mutates & handles malformed inputs', 5, () => {
+      ['ranks deterministically (score desc, UTF-16 tie-break), slices to maxCandidates, never mutates & handles malformed inputs', 4, () => {
         if (typeof extractGlossaryCandidates !== 'function') {
           return { pass: false, detail: missingMinerMsg };
         }
@@ -2307,11 +2610,48 @@ async function evalPrompt() {
     ];
   })()));
 
+  // 3.9 Phase 8B: Auto-glossary OCR noise & quiz-fragment filter (8 pts)
+  cases.push(await runCase('prompt.glossary-ocr-filter', 'Auto-glossary OCR typo (@/digit-letter) & quiz-option filter while preserving numbered terms', 8, (() => {
+    const fx = makePhase8GlossaryOcrNoiseFixture();
+    return [
+      ['excludes @-prefixed/mixed digit-letter OCR typos (@mphora, 8O EXERCICES, 0PTIMAL GAIN) and ^[a-e]) quiz fragments', 4, () => {
+        if (typeof extractGlossaryCandidates !== 'function') {
+          return { pass: false, detail: missingMinerMsg };
+        }
+        const cands = extractGlossaryCandidates(fx.pages);
+        const leaked = [];
+        for (const c of cands) {
+          const k = normText(c.term);
+          if (fx.bannedNormKeys.includes(k) || /@/.test(c.term) || /^[a-e]\)\s/i.test(c.term)) {
+            leaked.push(c.term);
+          }
+        }
+        return { pass: leaked.length === 0, detail: leaked.length ? `leaked OCR noise/quiz: ${leaked.join(', ')}` : '' };
+      }],
+      ['preserves valid numbered & recurring terms (VARIANTE 1, NIVEAU 2, POSITION BASSE, TESTS CUISSES)', 4, () => {
+        if (typeof extractGlossaryCandidates !== 'function') {
+          return { pass: false, detail: missingMinerMsg };
+        }
+        const cands = extractGlossaryCandidates(fx.pages);
+        const keys = new Set(cands.map((c) => normText(c.term)));
+        const missing = fx.requiredNormKeys.filter((k) => !keys.has(k));
+        const strict = extractGlossaryCandidates(fx.pages, { minLabelCount: 2 });
+        const strictKeys = new Set(strict.map((c) => normText(c.term)));
+        const bad = [];
+        if (missing.length) bad.push(`missing valid terms: ${missing.join(', ')}`);
+        if (!strictKeys.has('niveau 2') || !strictKeys.has('position basse') || strictKeys.has('variante 1')) {
+          bad.push(`minLabelCount=2 mismatch: ${JSON.stringify([...strictKeys])}`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+    ];
+  })()));
+
   return cases;
 }
 
 // ============================================================================
-// Category 4: Concurrency, Timeouts & OCR Queue (145 pts)
+// Category 4: Concurrency, Timeouts & OCR Queue (137 pts)
 // ============================================================================
 
 async function evalConcurrency() {
@@ -2707,9 +3047,9 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.7 Frontier: Fail-fast pool sibling abort & per-request API timeout (18 pts)
-    cases.push(await runCase('concurrency.failfast-pool-and-api-timeout', 'Fail-fast sibling poolSignal abort & API timeoutMs enforcement', 18, [
-      ['runConcurrentPool passes per-run poolSignal as 3rd arg and aborts in-flight siblings immediately on firstErr', 6, async () => {
+    // 4.7 Frontier: Fail-fast pool sibling abort & per-request API timeout (15 pts)
+    cases.push(await runCase('concurrency.failfast-pool-and-api-timeout', 'Fail-fast sibling poolSignal abort & API timeoutMs enforcement', 15, [
+      ['runConcurrentPool passes per-run poolSignal as 3rd arg and aborts in-flight siblings immediately on firstErr', 5, async () => {
         const beforeUnhandled = unhandled.length;
         const clock = new VirtualClock();
         let started = 0;
@@ -2754,7 +3094,7 @@ async function evalConcurrency() {
           detail: ok ? '' : `missingSignal=${missingSignal} caught=${caught?.message} siblingAborts=${siblingAborts} clockNow=${clock.now} started=${started}`,
         };
       }],
-      ['runConcurrentPool accepts external AbortSignal as 4th arg and propagates abort into poolSignal', 6, async () => {
+      ['runConcurrentPool accepts external AbortSignal as 4th arg and propagates abort into poolSignal', 5, async () => {
         const beforeUnhandled = unhandled.length;
         // 1. Pre-aborted AbortSignal -> 0 items dispatched
         const preAc = new AbortController();
@@ -2809,7 +3149,7 @@ async function evalConcurrency() {
           detail: ok ? '' : `missingSignal=${missingSignal} siblingAborts=${siblingAborts} clockNow=${clock.now} started=${started}`,
         };
       }],
-      ['API request enforces timeoutMs (aborts stalled fetch with TimeoutError) and 0/Infinity disables timeout', 6, async () => {
+      ['API request enforces timeoutMs (aborts stalled fetch with TimeoutError) and 0/Infinity disables timeout', 5, async () => {
         const origFetch = globalThis.fetch;
         const baseCfg = {
           provider: 'api', preset: 'openai', endpoint: 'https://api.openai.com/v1', model: 'gpt-4o-mini',
@@ -2885,11 +3225,11 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.8 Frontier: Cancellable prioritized serial OCR queue (18 pts)
+    // 4.8 Frontier: Cancellable prioritized serial OCR queue (16 pts)
     const ocrMod = await import('../ocr.js').catch(() => null);
     const createOcrQueue = ocrMod?.createOcrQueue;
-    cases.push(await runCase('concurrency.ocr-priority-queue', 'Cancellable prioritized serial OCR queue (createOcrQueue)', 18, [
-      ['enforces strict serial execution (activeCount <= 1) and tracks pendingCount accurately', 5, async () => {
+    cases.push(await runCase('concurrency.ocr-priority-queue', 'Cancellable prioritized serial OCR queue (createOcrQueue)', 16, [
+      ['enforces strict serial execution (activeCount <= 1) and tracks pendingCount accurately', 4, async () => {
         if (typeof createOcrQueue !== 'function') {
           return { pass: false, detail: 'createOcrQueue not exported from ocr.js' };
         }
@@ -2917,7 +3257,7 @@ async function evalConcurrency() {
           results.every((r, i) => r === `r${i}`);
         return { pass: ok, detail: ok ? '' : `maxActive=${maxActive} reported=${maxReportedActive} sawPending=${sawPending} end=(${q.activeCount()},${q.pendingCount()})` };
       }],
-      ['high-priority tasks preempt queued low-priority tasks with FIFO order within each priority', 5, async () => {
+      ['high-priority tasks preempt queued low-priority tasks with FIFO order within each priority', 4, async () => {
         if (typeof createOcrQueue !== 'function') {
           return { pass: false, detail: 'createOcrQueue not exported from ocr.js' };
         }
@@ -3048,8 +3388,8 @@ async function evalConcurrency() {
       provider: 'api', preset: 'openai', endpoint: 'https://api.openai.com/v1', model: 'gpt-4o-mini',
       apiKey: 'sk-test', sourceLang: 'fr', targetLang: 'en',
     };
-    cases.push(await runCase('concurrency.translate-batch-resilience', 'Context-aware batched API translation, glossary fast-path & fallback resilience', 22, [
-      ['translateBatch packs multi-block pages into fewer HTTP calls, forwards pageContext & fires onBlockDone', 6, async () => {
+    cases.push(await runCase('concurrency.translate-batch-resilience', 'Context-aware batched API translation, glossary fast-path & fallback resilience', 19, [
+      ['translateBatch packs multi-block pages into fewer HTTP calls, forwards pageContext & fires onBlockDone', 5, async () => {
         if (typeof translateBatch !== 'function') return { pass: false, detail: missingBatchMsg };
         const origFetch = globalThis.fetch;
         let fetchCalls = 0;
@@ -3104,7 +3444,7 @@ async function evalConcurrency() {
           globalThis.fetch = origFetch;
         }
       }],
-      ['translateBatch applies 0-ms exact glossary fast-path and batches only remaining blocks with zero shift', 6, async () => {
+      ['translateBatch applies 0-ms exact glossary fast-path and batches only remaining blocks with zero shift', 5, async () => {
         if (typeof translateBatch !== 'function') return { pass: false, detail: missingBatchMsg };
         const origFetch = globalThis.fetch;
         const glossary = parseGlossary([
@@ -3239,7 +3579,7 @@ async function evalConcurrency() {
           globalThis.fetch = origFetch;
         }
       }],
-      ['translateBatch enforces pre-abort, mid-flight AbortSignal cancellation & timeoutMs with zero unhandled rejections', 5, async () => {
+      ['translateBatch enforces pre-abort, mid-flight AbortSignal cancellation & timeoutMs with zero unhandled rejections', 4, async () => {
         if (typeof translateBatch !== 'function') return { pass: false, detail: missingBatchMsg };
         const origFetch = globalThis.fetch;
         const beforeUnhandled = unhandled.length;
@@ -3861,10 +4201,10 @@ async function evalExport(diagnostics) {
     }],
   ]));
 
-  // 5.8 Frontier: Non-Latin Unicode plate detection & PNG XObject export (30 pts)
+  // 5.8 Frontier: Non-Latin Unicode plate detection & PNG XObject export (26 pts)
   const needsUnicodePlate = exportMod.needsUnicodePlate;
-  cases.push(await runCase('export.unicode-plate-rendering', 'Non-Latin Unicode plate detection & PNG XObject export', 30, [
-    ['needsUnicodePlate distinguishes WinAnsi Latin from CJK, Arabic, Cyrillic, Greek, Hebrew, Devanagari & mixed text', 7, () => {
+  cases.push(await runCase('export.unicode-plate-rendering', 'Non-Latin Unicode plate detection & PNG XObject export', 26, [
+    ['needsUnicodePlate distinguishes WinAnsi Latin from CJK, Arabic, Cyrillic, Greek, Hebrew, Devanagari & mixed text', 6, () => {
       if (typeof needsUnicodePlate !== 'function') {
         return { pass: false, detail: 'needsUnicodePlate not exported from export.js' };
       }
@@ -3894,7 +4234,7 @@ async function evalExport(diagnostics) {
         detail: ok ? '' : `falsePos=${JSON.stringify(falsePos)} falseNeg=${JSON.stringify(falseNeg)}`,
       };
     }],
-    ['exportPdf embeds & draws PNG plates via renderUnicodeBlock in overlay mode (Image XObject + Do op)', 9, async () => {
+    ['exportPdf embeds & draws PNG plates via renderUnicodeBlock in overlay mode (Image XObject + Do op)', 8, async () => {
       if (typeof needsUnicodePlate !== 'function') {
         return { pass: false, detail: 'needsUnicodePlate not exported from export.js' };
       }
@@ -3935,7 +4275,7 @@ async function evalExport(diagnostics) {
         detail: ok ? '' : `called=[${calledSet}] badArgs=${badArgs} imgXObj=${ops.imageXObjectCount} imgDo=${ops.imageDoOps} textOps=${ops.textOps}`,
       };
     }],
-    ['exportPdf renders Unicode PNG plates cleanly in spread mode and on /Rotate 90 pages', 8, async () => {
+    ['exportPdf renders Unicode PNG plates cleanly in spread mode and on /Rotate 90 pages', 7, async () => {
       if (typeof needsUnicodePlate !== 'function') {
         return { pass: false, detail: 'needsUnicodePlate not exported from export.js' };
       }
@@ -3984,7 +4324,7 @@ async function evalExport(diagnostics) {
         detail: ok ? '' : `ov=(${ov0.imageDoOps},${ov1.imageDoOps}) sp=(${sp0.imageDoOps},${sp1.imageDoOps}) sp1Size=${sp1Size.width}x${sp1Size.height}`,
       };
     }],
-    ['renderUnicodeBlock returning null falls back non-destructively (0 Image XObjects & 0 blank cover rects)', 6, async () => {
+    ['renderUnicodeBlock returning null falls back non-destructively (0 Image XObjects & 0 blank cover rects)', 5, async () => {
       if (typeof needsUnicodePlate !== 'function') {
         return { pass: false, detail: 'needsUnicodePlate not exported from export.js' };
       }
@@ -4021,8 +4361,8 @@ async function evalExport(diagnostics) {
     }],
   ]));
 
-  // 5.9 Phase 6 Frontier 3 + Preserve + Vertical-RL Export (39 pts)
-  cases.push(await runCase('export.truetype-vector-and-frontiers', 'Pure-JS TrueType subsetting, selectable Unicode PDF roundtrip, preserve & vertical-rl export', 39, (() => {
+  // 5.9 Phase 6 Frontier 3 + Preserve + Vertical-RL Export (35 pts)
+  cases.push(await runCase('export.truetype-vector-and-frontiers', 'Pure-JS TrueType subsetting, selectable Unicode PDF roundtrip, preserve & vertical-rl export', 35, (() => {
     const jpLine = '日本語テスト：東京の図書館';
     const ruLine = 'Привет мир, проверка кириллицы';
     const elLine = 'Καλημέρα κόσμε, θεωρία';
@@ -4073,7 +4413,7 @@ async function evalExport(diagnostics) {
     };
 
     return [
-      ['truetype.js validates/rejects font formats, parses tables safely on non-zero Buffer byteOffset & classifies shaping', 9, () => {
+      ['truetype.js validates/rejects font formats, parses tables safely on non-zero Buffer byteOffset & classifies shaping', 8, () => {
         if (!truetypeMod) return { pass: false, detail: 'truetype.js module not present yet' };
         const {
           isSupportedTrueType, parseTrueType, createMiniFontkit,
@@ -4116,7 +4456,7 @@ async function evalExport(diagnostics) {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['embedSubsetTrueType subsets composite glyphs cleanly & chunks ToUnicode beginbfchar to <=100 entries per section', 9, async () => {
+      ['embedSubsetTrueType subsets composite glyphs cleanly & chunks ToUnicode beginbfchar to <=100 entries per section', 8, async () => {
         if (!truetypeMod?.embedSubsetTrueType) return { pass: false, detail: 'truetype.js embedSubsetTrueType missing' };
         const bad = [];
         // 1. Composite-only subset ('É' without explicitly drawing 'E'): must preserve composite components + valid loca/maxp
@@ -4151,7 +4491,7 @@ async function evalExport(diagnostics) {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['exportPdf({ customFontBytes }) embeds selectable vector CJK, Cyrillic & Greek verified via pdf-lib + pdf.js getTextContent()', 9, async () => {
+      ['exportPdf({ customFontBytes }) embeds selectable vector CJK, Cyrillic & Greek verified via pdf-lib + pdf.js getTextContent()', 8, async () => {
         if (!truetypeMod?.embedSubsetTrueType) return { pass: false, detail: 'truetype.js not present yet' };
         const d = await PDFDocument.create();
         const f = await d.embedFont(StandardFonts.Helvetica);
@@ -4210,7 +4550,7 @@ async function evalExport(diagnostics) {
           detail: ok ? '' : `plateIds=[${sortedPlates}] imgDo=${ops.imageDoOps}`,
         };
       }],
-      ['preserve:true blocks paint 0 cover rects/overlays and vertical-rl blocks pass writingMode=vertical-rl to renderUnicodeBlock', 6, async () => {
+      ['preserve:true blocks paint 0 cover rects/overlays and vertical-rl blocks pass writingMode=vertical-rl to renderUnicodeBlock', 5, async () => {
         const d = await PDFDocument.create();
         const f = await d.embedFont(StandardFonts.Helvetica);
         const p = d.addPage([595, 842]);
@@ -4298,8 +4638,8 @@ async function evalExport(diagnostics) {
     return { worst, pair };
   };
 
-  cases.push(await runCase('export.hidden-and-roundtrip-parity', 'Hidden-block preservation, slack-obstacle respect & pdf.js overlay/spread roundtrip parity', 24, [
-    ['hidden:true blocks paint 0 cover rects, 0 text ops & 0 PNG plates in both overlay and spread modes', 6, async () => {
+  cases.push(await runCase('export.hidden-and-roundtrip-parity', 'Hidden-block preservation, slack-obstacle respect & pdf.js overlay/spread roundtrip parity', 20, [
+    ['hidden:true blocks paint 0 cover rects, 0 text ops & 0 PNG plates in both overlay and spread modes', 5, async () => {
       const d = await PDFDocument.create();
       const f = await d.embedFont(StandardFonts.Helvetica);
       const p = d.addPage([595, 842]);
@@ -4326,7 +4666,7 @@ async function evalExport(diagnostics) {
         detail: ok ? '' : `plates=${plateCalls} ov=(fills=${ovOps.fillCount},text=${ovOps.textOps},img=${ovOps.imageDoOps}) sp=(fills=${spOps.fillCount},text=${spOps.textOps},img=${spOps.imageDoOps})`,
       };
     }],
-    ['hidden:true stays in computeSafeSlack obstacle list so prose above never expands cover rect onto hidden region', 6, async () => {
+    ['hidden:true stays in computeSafeSlack obstacle list so prose above never expands cover rect onto hidden region', 5, async () => {
       const withHidden = await exportPdf(rtFx.bytes, rtFx.tightObstaclePageMap, { mode: 'overlay' });
       const unobstructed = await exportPdf(rtFx.bytes, rtFx.unobstructedPageMap, { mode: 'overlay' });
       const opsObs = await extractPdfPageOps(withHidden, 0);
@@ -4352,7 +4692,7 @@ async function evalExport(diagnostics) {
       }
       return { pass: bad.length === 0, detail: bad.join('; ') };
     }],
-    ['pdf.js getTextContent() overlay roundtrip recovers translated Latin + .ttf Unicode & untouched preserve/hidden with 0 box overlaps', 6, async () => {
+    ['pdf.js getTextContent() overlay roundtrip recovers translated Latin + .ttf Unicode & untouched preserve/hidden with 0 box overlaps', 5, async () => {
       const ovBytes = await exportPdf(rtFx.bytes, rtFx.pageMap, {
         mode: 'overlay',
         customFontBytes: rtFx.synthTtf,
@@ -4381,7 +4721,7 @@ async function evalExport(diagnostics) {
       }
       return { pass: bad.length === 0, detail: bad.slice(0, 4).join('; ') };
     }],
-    ['pdf.js getTextContent() spread roundtrip preserves original left half & translated/untouched right half with 0 box overlaps', 6, async () => {
+    ['pdf.js getTextContent() spread roundtrip preserves original left half & translated/untouched right half with 0 box overlaps', 5, async () => {
       const spBytes = await exportPdf(rtFx.bytes, rtFx.pageMap, {
         mode: 'spread',
         customFontBytes: rtFx.synthTtf,
@@ -4421,11 +4761,120 @@ async function evalExport(diagnostics) {
     }],
   ]));
 
+  // 5.11 Phase 8B: Exported label font-substitution margin & narrow-box right-edge safety (12 pts)
+  const lblSafetyFx = await buildPhase8LabelSafetyFixture();
+  const loadPdfJsViewportItems = async (pdfBytes) => {
+    const pdfjsLib = await import('../vendor/pdf.js');
+    pdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(resolve(REPO_ROOT, 'vendor/pdf.worker.js')).href;
+    const task = pdfjsLib.getDocument({
+      data: new Uint8Array(pdfBytes).slice(),
+      verbosity: 0,
+      disableFontFace: true,
+      useSystemFonts: false,
+    });
+    try {
+      const pdf = await task.promise;
+      const p1 = await pdf.getPage(1);
+      const vp = p1.getViewport({ scale: 1 });
+      const tc = await p1.getTextContent();
+      const items = tc.items
+        .filter((it) => typeof it.str === 'string' && it.str.trim().length > 0)
+        .map((it) => {
+          const tx = mulTransform(vp.transform, it.transform || [10, 0, 0, 10, 0, 0]);
+          const h = it.height > 0 ? it.height : (Math.hypot(tx[2], tx[3]) || 10);
+          const w = it.width > 0 ? it.width : 0;
+          return { str: it.str, x: tx[4], y: tx[5] - h, w, h };
+        });
+      return { width: vp.width, height: vp.height, items };
+    } finally {
+      await task.destroy().catch(() => {});
+    }
+  };
+  const extractLastTzScale = (rawStream) => {
+    const matches = [...String(rawStream || '').matchAll(/([\d.]+)\s+Tz\b/g)];
+    if (!matches.length) return 1;
+    const pct = Number(matches.at(-1)[1]);
+    return Number.isFinite(pct) && pct > 0 ? pct / 100 : 1;
+  };
+  const refFontDoc = await PDFDocument.create();
+  const refHelvBold = await refFontDoc.embedFont(StandardFonts.HelveticaBold);
+
+  cases.push(await runCase('export.label-substitution-safety', 'Wide Helvetica-Bold label >=6% substitution margin & narrow label right-edge containment (overlay & spread)', 12, [
+    ['wide Helvetica-Bold label (80+ chars) reserves >=6% system-font substitution margin (tw <= (w - 4) * 0.94) in overlay and spread', 6, async () => {
+      const blk = lblSafetyFx.wideLabelBlock;
+      const sanitized = winAnsi(blk.tr).replace(/\s+/g, ' ').trim();
+      const maxAllowedW = (blk.box.w - 4) * 0.94;
+      const bad = [];
+      for (const mode of ['overlay', 'spread']) {
+        const out = await exportPdf(lblSafetyFx.uprightBytes, lblSafetyFx.widePageMap, { mode });
+        const ops = await extractPdfPageOps(out, 0);
+        const emittedSize = ops.fontSizes[0] || 0;
+        const tzScale = extractLastTzScale(ops.raw);
+        const afmW = emittedSize > 0 ? refHelvBold.widthOfTextAtSize(sanitized, emittedSize) * tzScale : Infinity;
+        if (!(emittedSize > 0) || afmW > maxAllowedW + 0.05) {
+          bad.push(`${mode}: afmW=${afmW.toFixed(2)}pt > 0.94*(w-4)=${maxAllowedW.toFixed(2)}pt (sz=${emittedSize},tz=${tzScale})`);
+        }
+        const parsed = await loadPdfJsViewportItems(out);
+        const ox = mode === 'spread' ? lblSafetyFx.pageW : 0;
+        const hits = parsed.items.filter((it) => it.x >= ox - 1);
+        if (!hits.length) {
+          bad.push(`${mode}: pdf.js recovered 0 label text items`);
+        } else {
+          const minX = Math.min(...hits.map((it) => it.x));
+          const maxX = Math.max(...hits.map((it) => it.x + it.w));
+          const renderedW = maxX - minX;
+          if (renderedW > maxAllowedW + 0.5) {
+            bad.push(`${mode}: pdf.js renderedW=${renderedW.toFixed(2)}pt > ${maxAllowedW.toFixed(2)}pt`);
+          }
+          if (maxX > ox + blk.box.x + blk.box.w - 1.5) {
+            bad.push(`${mode}: rightEdge=${maxX.toFixed(2)} > boxRight-1.5=${(ox + blk.box.x + blk.box.w - 1.5).toFixed(2)}`);
+          }
+        }
+      }
+      return { pass: bad.length === 0, detail: bad.join('; ') };
+    }],
+    ['narrow label (w=45pt, 15+ chars) never exceeds box.x + box.w in overlay or spread (upright & /Rotate 180)', 6, async () => {
+      const blk = lblSafetyFx.narrowLabelBlock;
+      const sanitized = winAnsi(blk.tr).replace(/\s+/g, ' ').trim();
+      const bad = [];
+      const variants = [
+        ['upright-overlay', lblSafetyFx.uprightBytes, 'overlay', 0],
+        ['upright-spread', lblSafetyFx.uprightBytes, 'spread', lblSafetyFx.pageW],
+        ['rot180-overlay', lblSafetyFx.rot180Bytes, 'overlay', 0],
+        ['rot180-spread', lblSafetyFx.rot180Bytes, 'spread', 595],
+      ];
+      for (const [label, srcBytes, mode, ox] of variants) {
+        const out = await exportPdf(srcBytes, lblSafetyFx.narrowPageMap, { mode });
+        const ops = await extractPdfPageOps(out, 0);
+        const emittedSize = ops.fontSizes[0] || 0;
+        const tzScale = extractLastTzScale(ops.raw);
+        const afmW = emittedSize > 0 ? refHelvBold.widthOfTextAtSize(sanitized, emittedSize) * tzScale : Infinity;
+        if (!(emittedSize > 0) || afmW > blk.box.w - 0.5) {
+          bad.push(`${label}: afmW=${afmW.toFixed(2)}pt > box.w=${blk.box.w}pt (sz=${emittedSize},tz=${tzScale})`);
+        }
+        const parsed = await loadPdfJsViewportItems(out);
+        const hits = parsed.items.filter((it) => it.x >= ox - 2);
+        if (!hits.length) {
+          bad.push(`${label}: pdf.js recovered 0 narrow label items`);
+        } else {
+          const minX = Math.min(...hits.map((it) => it.x));
+          const maxX = Math.max(...hits.map((it) => it.x + it.w));
+          const boxLeft = ox + blk.box.x;
+          const boxRight = ox + blk.box.x + blk.box.w;
+          if (minX < boxLeft - 0.5 || maxX > boxRight + 0.25) {
+            bad.push(`${label}: [${minX.toFixed(2)}..${maxX.toFixed(2)}] exceeded [${boxLeft}..${boxRight}] (ov=${(maxX - boxRight).toFixed(2)}pt)`);
+          }
+        }
+      }
+      return { pass: bad.length === 0, detail: bad.join('; ') };
+    }],
+  ]));
+
   return cases;
 }
 
 // ============================================================================
-// Category 6: Content-Addressed Identity, State Machine & Page Cache (110 pts)
+// Category 6: Content-Addressed Identity, State Machine & Page Cache (102 pts)
 // ============================================================================
 
 async function evalState() {
@@ -4452,8 +4901,8 @@ async function evalState() {
 
   const freezeStep = (st, ev) => transition(Object.freeze({ ...st }), ev);
 
-  // 6.1 Content-addressed docId hashing (27 pts)
-  cases.push(await runCase('state.content-addressed-doc-id', 'Content-addressed SHA-256 docId over length + head/mid/tail slices', 22, [
+  // 6.1 Content-addressed docId hashing (20 pts)
+  cases.push(await runCase('state.content-addressed-doc-id', 'Content-addressed SHA-256 docId over length + head/mid/tail slices', 20, [
     ['computeDocId returns sync deterministic 64-char hex SHA-256 across Uint8Array, ArrayBuffer, subviews & empty input', 7, () => {
       if (typeof computeDocId !== 'function') return { pass: false, detail: missingStateMsg };
       const buf = new Uint8Array(4096);
@@ -4481,7 +4930,7 @@ async function evalState() {
         detail: ok ? '' : `id1=${String(id1).slice(0, 20)} match=${id1 === id2 && id2 === id3} emptyMatch=${empty1 === empty2}`,
       };
     }],
-    ['computeDocId incorporates byteLength so equal-content different-size buffers never collide', 7, () => {
+    ['computeDocId incorporates byteLength so equal-content different-size buffers never collide', 6, () => {
       if (typeof computeDocId !== 'function') return { pass: false, detail: missingStateMsg };
       const a = computeDocId(new Uint8Array(65536));
       const b = computeDocId(new Uint8Array(65537));
@@ -4489,7 +4938,7 @@ async function evalState() {
       const ok = HEX64_RE.test(a) && HEX64_RE.test(b) && HEX64_RE.test(c) && a !== b && b !== c && a !== c;
       return { pass: ok, detail: ok ? '' : `collision across lengths: a=${a.slice(0, 12)} b=${b.slice(0, 12)} c=${c.slice(0, 12)}` };
     }],
-    ['computeDocId detects single-byte edits across head, centered middle & tail 16KB slices of large buffers', 8, () => {
+    ['computeDocId detects single-byte edits across head, centered middle & tail 16KB slices of large buffers', 7, () => {
       if (typeof computeDocId !== 'function') return { pass: false, detail: missingStateMsg };
       const len = 131072; // 128 KB (> 3 * 16 KB)
       const baseBytes = new Uint8Array(len);
@@ -4518,8 +4967,8 @@ async function evalState() {
     }],
   ]));
 
-  // 6.2 Core reader state lifecycle, clamping & mutual-exclusion guards (28 pts)
-  cases.push(await runCase('state.reader-transitions-and-guards', 'Pure reader state transitions, clamping & batch/export exclusion guards', 24, [
+  // 6.2 Core reader state lifecycle, clamping & mutual-exclusion guards (22 pts)
+  cases.push(await runCase('state.reader-transitions-and-guards', 'Pure reader state transitions, clamping & batch/export exclusion guards', 22, [
     ['createReaderState returns exact initial shape and pure guards match initial & loaded states', 6, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function' ||
         typeof canLoadDoc !== 'function' || typeof canStartExport !== 'function' ||
@@ -4568,7 +5017,7 @@ async function evalState() {
         detail: ok ? '' : `sHigh=(p=${sHigh.currentPage},seq=${sHigh.navSeq},tr=${sHigh.translating},pf=${sHigh.prefetchingPage}) sLow=(p=${sLow.currentPage})`,
       };
     }],
-    ['batchRunning and exporting enforce strict mutual exclusion and block LOAD_DOC', 6, () => {
+    ['batchRunning and exporting enforce strict mutual exclusion and block LOAD_DOC', 5, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function' ||
         typeof canLoadDoc !== 'function' || typeof canStartExport !== 'function' || typeof canStartBatch !== 'function') {
         return { pass: false, detail: missingStateMsg };
@@ -4600,7 +5049,7 @@ async function evalState() {
         afterFinishExport.exporting === false && canStartBatch(afterFinishExport) && canStartExport(afterFinishExport);
       return { pass: ok, detail: ok ? '' : 'batch/export mutual exclusion or LOAD_DOC block failed' };
     }],
-    ['CANCEL_ACTIVE and INVALIDATE_TRANSLATIONS bump navSeq, clear translate/prefetch & bump pageVersion', 6, () => {
+    ['CANCEL_ACTIVE and INVALIDATE_TRANSLATIONS bump navSeq, clear translate/prefetch & bump pageVersion', 5, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -4627,8 +5076,8 @@ async function evalState() {
     }],
   ]));
 
-  // 6.3 Stale navSeq & race-condition resistance (26 pts)
-  cases.push(await runCase('state.stale-nav-and-race-resistance', 'Stale navSeq rejection & adversarial interleaved event invariants', 21, [
+  // 6.3 Stale navSeq & race-condition resistance (19 pts)
+  cases.push(await runCase('state.stale-nav-and-race-resistance', 'Stale navSeq rejection & adversarial interleaved event invariants', 19, [
     ['stale navSeq START_TRANSLATE and FINISH_TRANSLATE events are strictly ignored', 7, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
@@ -4652,7 +5101,7 @@ async function evalState() {
         detail: ok ? '' : `staleStart=${afterStaleStart.translating} validStart=${afterValidStart.translating} staleFin=${afterStaleFinish.translating} validFin=${afterValidFinish.translating}`,
       };
     }],
-    ['stale navSeq START_PREFETCH is ignored and FINISH_PREFETCH clears prefetch state cleanly', 7, () => {
+    ['stale navSeq START_PREFETCH is ignored and FINISH_PREFETCH clears prefetch state cleanly', 6, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -4675,7 +5124,7 @@ async function evalState() {
         detail: ok ? '' : `staleStart=${afterStalePrefetch.prefetchingPage} validStart=${afterValidPrefetch.prefetchingPage} staleFin=${afterStaleFinish.prefetchingPage} validFin=${afterValidFinish.prefetchingPage}`,
       };
     }],
-    ['unknown events and adversarial 24-step interleaved trace preserve all safety invariants', 7, () => {
+    ['unknown events and adversarial 24-step interleaved trace preserve all safety invariants', 6, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
         return { pass: false, detail: missingStateMsg };
       }
@@ -4732,9 +5181,9 @@ async function evalState() {
     }],
   ]));
 
-  // 6.4 Frontier: Bounded LRU page cache with active-page pinning & eviction telemetry (23 pts)
-  cases.push(await runCase('state.bounded-lru-page-cache', 'Bounded LRU page cache (500-page stream, touch-on-get, pin/unpin & stats)', 23, [
-    ['500-page batch & reading simulation enforces size() <= 24 at every step with exact evictions & stats()', 7, () => {
+  // 6.4 Frontier: Bounded LRU page cache with active-page pinning & eviction telemetry (21 pts)
+  cases.push(await runCase('state.bounded-lru-page-cache', 'Bounded LRU page cache (500-page stream, touch-on-get, pin/unpin & stats)', 21, [
+    ['500-page batch & reading simulation enforces size() <= 24 at every step with exact evictions & stats()', 6, () => {
       if (typeof createPageCache !== 'function') return { pass: false, detail: missingCacheMsg };
       const evicted = [];
       const cache = createPageCache(24, { onEvict: (k, v) => evicted.push([k, v]) });
@@ -4791,7 +5240,7 @@ async function evalState() {
         detail: ok ? '' : `post-revisit has477=${cache.has(477)} has478=${cache.has(478)} lastEvict=${evicted[476]?.[0]} stats=${JSON.stringify(st2)}`,
       };
     }],
-    ['LRU touch-on-get and update-in-place preserve exact recency order without spurious evictions', 6, () => {
+    ['LRU touch-on-get and update-in-place preserve exact recency order without spurious evictions', 5, () => {
       if (typeof createPageCache !== 'function') return { pass: false, detail: missingCacheMsg };
       const evicted = [];
       const cache = createPageCache(4, { onEvict: (k, v) => evicted.push([k, v]) });
@@ -5482,12 +5931,12 @@ export async function runScoreboard() {
   const tStart = performance.now();
 
   const categories = [
-    await runCategory('layout', 'Layout & Typography Fidelity', 230, evalLayout, diagnostics),
+    await runCategory('layout', 'Layout & Typography Fidelity', 246, evalLayout, diagnostics),
     await runCategory('color', 'Color & Contrast Safety', 120, evalColor, diagnostics),
     await runCategory('prompt', 'Prompt, Glossary & Output Sanitizer', 115, evalPrompt, diagnostics),
-    await runCategory('concurrency', 'Concurrency, Timeouts & OCR Queue', 145, evalConcurrency, diagnostics),
+    await runCategory('concurrency', 'Concurrency, Timeouts & OCR Queue', 137, evalConcurrency, diagnostics),
     await runCategory('export', 'Lossless PDF Export Quality & Efficiency', 195, evalExport, diagnostics),
-    await runCategory('state', 'Content-Addressed ID, State & Page Cache', 110, evalState, diagnostics),
+    await runCategory('state', 'Content-Addressed ID, State & Page Cache', 102, evalState, diagnostics),
     await runCategory('hygiene', 'Static / CSP / Deploy Hygiene', 85, evalHygiene, diagnostics),
   ];
 

@@ -924,6 +924,115 @@ async function makeGlossaryMinerBookPdf() {
   return doc.save();
 }
 
+// 22a: Anonymized real-document arXiv + exported-book regressions (wrap-cliff fitText,
+// 1.15x booktabs table + O(1) obstacle, MultiHead display eq, 12/10/9pt distinct tiers,
+// narrow 45pt label & wide 85-char Helvetica-Bold label substitution safety).
+const ARXIV_REG_WIDE_LABEL_TR =
+  'Comprehensive technical architecture overview covering every single validation module'; // 85 chars
+const ARXIV_REG_NARROW_LABEL_TR = 'FLEXIBILITY GUIDE'; // 17 chars in ~45pt box
+
+async function makeArxivRealDocRegressionPdf() {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const p = doc.addPage([612, 792]);
+  const ink = rgb(0.1, 0.1, 0.12);
+
+  // 1) Wide bold uppercase header bar (h=22 >= 22 -> standalone label, box.w ~ 355pt)
+  p.drawRectangle({ x: 54, y: 734, width: 504, height: 38, color: rgb(0.14, 0.12, 0.18) });
+  p.drawText('SYNTHESE TECHNIQUE COMPLETE', { x: 112, y: 744, size: 22, font: bold, color: rgb(0.98, 0.98, 0.98) });
+
+  // 2) Distinct born-digital typographic hierarchy: 12pt section heading + 10pt body prose (pitch=13 -> lh=1.30)
+  p.drawText('1 Introduction aux architectures modernes', { x: 54, y: 696, size: 12, font: bold, color: ink });
+  const bodyLines = [
+    'Les architectures modernes de calcul optimisent le traitement',
+    'parallèle des séquences longues sur chaque couche matricielle',
+    'afin de garantir une convergence rapide et reproductible.',
+  ];
+  bodyLines.forEach((line, i) => {
+    p.drawText(line, { x: 54, y: 672 - i * 13, size: 10, font, color: ink });
+  });
+
+  // 3) Tight-width 0-slack prose blocks tuned to exact box.w = 140pt & 129pt (h = 28pt, lh = 1.30)
+  // to deterministically trigger fitText .toFixed(2) wrap-cliff rounding (8.968->8.97px & 8.136->8.14px).
+  const drawExactWidthTwoLine = (x, y, targetBoxW, l1a, l1b, l2) => {
+    const rawW = targetBoxW - 4; // clusterHorizontalLines adds padX=2 on both sides
+    const w1b = font.widthOfTextAtSize(l1b, 10);
+    p.drawText(l1a, { x, y, size: 10, font, color: ink });
+    p.drawText(l1b, { x: x + rawW - w1b, y, size: 10, font, color: ink });
+    p.drawText(l2, { x, y: y - 13, size: 10, font, color: ink });
+  };
+  drawExactWidthTwoLine(54, 616, 140, 'Chaque bloc compact', 'ajuste', 'sa taille dans le cadre.');
+  // Directly below (tight gap -> computeSafeSlack = 0; short translation fits at full 10pt)
+  p.drawText('Ligne de butée gauche fixe.', { x: 54, y: 586, size: 10, font, color: ink });
+
+  drawExactWidthTwoLine(248, 616, 129, 'Le calcul borne', 'marge', 'précise et stable.');
+  p.drawText('Ligne de butée droite fixe.', { x: 248, y: 586, size: 10, font, color: ink });
+
+  // 4) Multi-function centered display equation (must preserve: 0 DOM overlays, 0 cover rects)
+  p.drawText('MultiHead(Q, K, V) = Concat(head1, ..., headh)W', { x: 176, y: 536, size: 10, font, color: ink });
+  p.drawText('where headi = Attention(QWi, KWi, VWi)', { x: 196, y: 521, size: 10, font, color: ink });
+
+  // 5) Tight 1.15x 3-column booktabs table (size=10, row pitch = 11.5pt) with an O(1) cell
+  p.drawRectangle({ x: 64, y: 452, width: 430, height: 0.8, color: ink });
+  p.drawRectangle({ x: 64, y: 434, width: 430, height: 0.5, color: ink });
+  p.drawRectangle({ x: 64, y: 392, width: 430, height: 0.8, color: ink });
+
+  const tableRows = [
+    { y: 438, f: bold, cells: [[64, 'Type de couche'], [216, 'Complexité'], [360, 'Opérations séq.']] },
+    { y: 426.5, f: font, cells: [[64, 'Auto-attention'], [216, 'Quadratique'], [360, 'O(1)']] },
+    { y: 415.0, f: font, cells: [[64, 'Récurrente'], [216, 'Linéaire'], [360, 'Séquentielle']] },
+    { y: 403.5, f: font, cells: [[64, 'Convolutive'], [216, 'Locale'], [360, 'Constante']] },
+  ];
+  for (const row of tableRows) {
+    for (const [cx, text] of row.cells) {
+      p.drawText(text, { x: cx, y: row.y, size: 10, font: row.f, color: ink });
+    }
+  }
+
+  // 6) Narrow ~45pt uppercase label (box.w ~ 45pt; 17-char translation tests 5pt floor overflow)
+  p.drawText('SOUPLESSE', { x: 54, y: 210, size: 6.8, font: bold, color: ink });
+
+  // 7) 9pt bottom footnote (must stay distinctly smaller than 10pt body prose in born-digital mode)
+  p.drawText('1. Note méthodologique sur la hiérarchie typographique des titres et des notes.', {
+    x: 54, y: 120, size: 9, font, color: ink,
+  });
+  p.drawText('Les tailles natives doivent rester nettement séparées entre titre, corps et note.', {
+    x: 54, y: 108, size: 9, font, color: ink,
+  });
+
+  return doc.save();
+}
+
+// 22b: 35-page synthetic PDF where pages 1..30 hold no recurring terms and pages 32 & 34 (> 30)
+// contain recurring valid terms ("POSITION BASSE", "VARIANTE 1") plus OCR noise ("@mphora",
+// "8O EXERCICES") and recurring quiz fragments ("a) très dur ?").
+async function makeGlossaryOver30BookPdf() {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const ink = rgb(0.1, 0.1, 0.12);
+
+  for (let pageNo = 1; pageNo <= 35; pageNo++) {
+    const p = doc.addPage([612, 792]);
+    if (pageNo === 32 || pageNo === 34) {
+      p.drawRectangle({ x: 54, y: 716, width: 504, height: 36, color: rgb(0.12, 0.16, 0.22) });
+      p.drawText('POSITION BASSE', { x: 245, y: 729, size: 13, font: bold, color: rgb(0.97, 0.97, 0.97) });
+      p.drawText('VARIANTE 1', { x: 54, y: 650, size: 12, font: bold, color: ink });
+      p.drawText('@mphora', { x: 54, y: 585, size: 14, font: bold, color: ink });
+      p.drawText('8O EXERCICES', { x: 54, y: 520, size: 13, font: bold, color: ink });
+      p.drawText('a) très dur ?', { x: 54, y: 460, size: 11, font, color: ink });
+      p.drawText(`Page ${pageNo} : effectuez chaque mouvement lentement en gardant le dos bien droit`, {
+        x: 54, y: 360, size: 11, font, color: ink,
+      });
+      p.drawText(`et en contrôlant votre respiration durant toute la séance numéro ${pageNo}.`, {
+        x: 54, y: 344, size: 11, font, color: ink,
+      });
+    }
+  }
+  return doc.save();
+}
+
 const BATCH_MARKER_RE = /<<<(\d+)>>>\s*([\s\S]*?)(?=(?:\r?\n)*<<<\d+>>>|$)/g;
 
 function makeBatchAwareMock(translateSingle, { onBatch = null, onSingle = null } = {}) {
@@ -1057,6 +1166,57 @@ async function extractPdfFilledRects(pdfBytes, pageIndex = 0) {
   return rects;
 }
 
+async function extractPdfOverlayTextRuns(pdfBytes, pageIndex = 0) {
+  const doc = await PDFDocument.load(pdfBytes);
+  const page = doc.getPage(pageIndex);
+  const contents = page.node.Contents();
+  if (!contents) return [];
+  const refs = contents instanceof PDFArray ? contents.asArray() : [contents];
+  // Overlay runs live in streams appended after stream 0 (original page content)
+  const targetRefs = refs.length > 1 ? refs.slice(1) : refs;
+  const helvBold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const runs = [];
+  for (const ref of targetRefs) {
+    const stream = doc.context.lookup(ref);
+    if (!(stream instanceof PDFRawStream)) continue;
+    const hasFilter = !!stream.dict.lookup(PDFName.of('Filter'));
+    const data = hasFilter ? inflateSync(stream.contents) : stream.contents;
+    const raw = Buffer.from(data).toString('latin1');
+    let curFont = '';
+    let curSize = 0;
+    let curX = 0;
+    let curY = 0;
+    let curScaleX = 1;
+    let curTz = 100;
+    for (const lineRaw of raw.split(/\r?\n/)) {
+      const line = lineRaw.trim();
+      let m;
+      if ((m = line.match(/^\/(\S+)\s+(-?[\d.eE+-]+)\s+Tf$/))) {
+        curFont = m[1];
+        curSize = Number(m[2]);
+      } else if ((m = line.match(/^(-?[\d.eE+-]+)\s+Tz$/))) {
+        curTz = Number(m[1]);
+      } else if ((m = line.match(/^(-?[\d.eE+-]+)\s+(-?[\d.eE+-]+)\s+(-?[\d.eE+-]+)\s+(-?[\d.eE+-]+)\s+(-?[\d.eE+-]+)\s+(-?[\d.eE+-]+)\s+Tm$/))) {
+        curScaleX = Number(m[1]) || 1;
+        curX = Number(m[5]);
+        curY = Number(m[6]);
+      } else if ((m = line.match(/^(-?[\d.eE+-]+)\s+(-?[\d.eE+-]+)\s+Td$/))) {
+        curX += Number(m[1]);
+        curY += Number(m[2]);
+      } else if ((m = line.match(/^<([0-9a-fA-F]+)>\s+Tj$/))) {
+        let str = '';
+        for (let i = 0; i + 1 < m[1].length; i += 2) {
+          str += String.fromCharCode(parseInt(m[1].slice(i, i + 2), 16));
+        }
+        const rawTw = curSize > 0 ? helvBold.widthOfTextAtSize(str, curSize) : 0;
+        const effectiveTw = rawTw * Math.abs(curScaleX) * (curTz / 100);
+        runs.push({ str, x: curX, y: curY, size: curSize, font: curFont, tz: curTz, scaleX: curScaleX, helvBoldTw: effectiveTw });
+      }
+    }
+  }
+  return runs;
+}
+
 let cachedPdfjsLib = null;
 async function extractPdfTextWithPdfJs(pdfBytes, pageNumber = 1) {
   if (!cachedPdfjsLib) {
@@ -1111,6 +1271,8 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     '/fixtures/vector-nonlatin.pdf': await makeVectorNonLatinSourcePdf(),
     '/fixtures/export-parity.pdf': await makeExportParityPdf(),
     '/fixtures/glossary-miner.pdf': await makeGlossaryMinerBookPdf(),
+    '/fixtures/arxiv-regression.pdf': await makeArxivRealDocRegressionPdf(),
+    '/fixtures/glossary-over30.pdf': await makeGlossaryOver30BookPdf(),
     '/fixtures/scan.pdf': null,
     '/fixtures/scan-with-stamp.pdf': null,
     '/fixtures/scan-invisible-ocr.pdf': null,
@@ -3110,6 +3272,289 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.equal(afterThirdClick.split(/\r?\n/).filter((l) => normNfd(l.split('=')[0]) === 'position basse').length, 1, 'first suggestion must still appear exactly once');
 
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+    });
+
+    // --- 22. Phase 8B Real-Document arXiv + Exported-Book Regressions ---
+    await t.test('22. real-document arXiv & exported-book regressions (fitText wrap-cliff, 1.15x table + O(1) obstacle, MultiHead preserve, 12/10/9pt tiers, label substitution safety, >30p glossary & OCR noise filter)', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      const failures = [];
+
+      // Part 1: /fixtures/arxiv-regression.pdf
+      mockTranslate = makeBatchAwareMock((seg) => {
+        const s = String(seg || '').trim();
+        if (/SYNTHESE TECHNIQUE COMPLETE/i.test(s)) return ARXIV_REG_WIDE_LABEL_TR;
+        if (/^SOUPLESSE$/i.test(s)) return ARXIV_REG_NARROW_LABEL_TR;
+        if (s.includes('1 Introduction aux architectures')) return '1 Introduction to Modern Architectures';
+        if (s.includes('Les architectures modernes')) return 'Modern computing architectures optimize parallel processing of long sequences across every matrix layer for fast convergence.';
+        if (s.includes('Chaque bloc compact')) return 'Every compact layout box precisely calibrates its rendered font size to fit strictly inside the frame without overflowing.';
+        if (s.includes('Ligne de butée gauche')) return 'Left stop line.';
+        if (s.includes('Le calcul borne')) return 'Every compact layout box precisely calibrates its rendered font size to fit strictly inside the frame without overflowing.';
+        if (s.includes('Ligne de butée droite')) return 'Right stop line.';
+        if (/^Type de couche$/i.test(s)) return 'Layer Type';
+        if (/^Complexit[eé]$/i.test(s)) return 'Complexity';
+        if (/^Op[eé]rations\s+s[eé]q\.?$/i.test(s)) return 'Sequential Operations Required Here';
+        if (/^Auto-attention$/i.test(s)) return 'Self-Attention';
+        if (/^Quadratique$/i.test(s)) return 'Quadratic';
+        if (/^R[eé]currente$/i.test(s)) return 'Recurrent';
+        if (/^Lin[eé]aire$/i.test(s)) return 'Linear';
+        if (/^S[eé]quentielle$/i.test(s)) return 'Sequential';
+        if (/^Convolutive$/i.test(s)) return 'Convolutional';
+        if (/^Locale$/i.test(s)) return 'Local';
+        if (/^Constante$/i.test(s)) return 'Constant';
+        if (s.includes('Note méthodologique')) return '1. Methodological note on native typographic hierarchy across headings, body prose, and bottom footnotes.';
+        return `[EN] ${s}`;
+      });
+
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await clearIdb();
+      await navigateAndWait(
+        `${base}/?pdf=/fixtures/arxiv-regression.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+        `document.getElementById('docTitle')?.textContent === 'arxiv-regression.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+      );
+      await evalJs(installExportSpy);
+
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled && !document.getElementById('btnExport').disabled`);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      // Collect DOM blocks with underlying block geometry + computed sizes
+      const collectRichDom = () => evalJs(`(() => {
+        const c = document.getElementById('page').getBoundingClientRect();
+        return [...document.querySelectorAll('#overlay .blk')].map((el, idx) => {
+          const r = el.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          const b = el._block || {};
+          return {
+            idx,
+            id: el.dataset.blockId || String(idx),
+            cls: el.className,
+            kind: b.kind || '',
+            box: b.box || null,
+            src: b.text || el.title || '',
+            text: el.textContent || '',
+            visible: r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden',
+            left: r.left,
+            right: r.right,
+            top: r.top,
+            bottom: r.bottom,
+            width: r.width,
+            height: r.height,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+            scrollWidth: el.scrollWidth,
+            clientWidth: el.clientWidth,
+            fontSize: cs.fontSize,
+            fontSizePx: parseFloat(cs.fontSize) || 0,
+            backgroundColor: cs.backgroundColor,
+            backgroundImage: cs.backgroundImage,
+            color: cs.color,
+            canvasW: c.width,
+          };
+        }).filter((b) => b.visible);
+      })()`);
+
+      const domBlocks = await collectRichDom();
+
+      // 1a) Check DOM visual invariants across default fit-width AND a wrap-cliff sweep of tight zoom scales
+      const visDefault = checkDomVisualInvariants(domBlocks);
+      if (visDefault.overlaps.length > 0) failures.push(`arxiv-regression DOM overlaps: ${JSON.stringify(visDefault.overlaps)}`);
+      if (visDefault.overflows.length > 0) failures.push(`arxiv-regression DOM overflows: ${JSON.stringify(visDefault.overflows)}`);
+      if (visDefault.lowContrast.length > 0) failures.push(`arxiv-regression DOM WCAG failures: ${JSON.stringify(visDefault.lowContrast)}`);
+
+      // Sweep realistic zoom widths (>= 100%) to deterministically exercise fitText .toFixed(2) wrap-cliff rounding on prose
+      for (const zVal of ['1', '1.25', '1.5']) {
+        await evalJs(`(() => {
+          const z = document.getElementById('zoomSel');
+          z.value = ${JSON.stringify(zVal)};
+          z.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        const swept = await collectRichDom();
+        const visSweep = checkDomVisualInvariants(swept);
+        if (visSweep.overflows.length > 0) {
+          failures.push(`fitText wrap-cliff DOM overflow at zoom=${zVal}: ${JSON.stringify(visSweep.overflows)}`);
+          break;
+        }
+      }
+      // Restore fit-width zoom
+      await evalJs(`(() => {
+        const z = document.getElementById('zoomSel');
+        z.value = 'fit-width';
+        z.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+      // 1b) MultiHead display equation MUST be preserved (0 DOM overlays, 0 API tokens)
+      if (domBlocks.some((b) => /MultiHead|Concat|where\s+headi/i.test(b.src))) {
+        failures.push(`MultiHead display equation must be preserved (0 DOM overlays), found: ${JSON.stringify(domBlocks.filter((b) => /MultiHead|Concat|where\s+headi/i.test(b.src)).map((b) => b.src))}`);
+      }
+      const allPromptText22 = apiCalls.map((c) => (c.messages || []).map((m) => m.content || '').join('\n')).join('\n');
+      if (/MultiHead|Concat\s*\(/i.test(allPromptText22)) {
+        failures.push('MultiHead display equation must spend 0 API tokens');
+      }
+
+      // 1c) Tight 1.15x 3-col booktabs table: per-cell separation (not merged column prose, not promoted to label)
+      const findCell = (re) => domBlocks.find((b) => re.test(`${b.src} ${b.text}`));
+      const selfAttnBlk = findCell(/Auto-attention|Self-Attention/i);
+      const recurrentBlk = findCell(/R[eé]currente|Recurrent/i);
+      const convBlk = findCell(/Convolutive|Convolutional/i);
+      if (!selfAttnBlk || !recurrentBlk || !convBlk) {
+        failures.push(`1.15x booktabs table cells missing in DOM: selfAttn=${Boolean(selfAttnBlk)} recurrent=${Boolean(recurrentBlk)} conv=${Boolean(convBlk)}`);
+      } else {
+        if (selfAttnBlk.id === recurrentBlk.id || recurrentBlk.id === convBlk.id || selfAttnBlk.id === convBlk.id) {
+          failures.push(`1.15x booktabs table rows merged into one column block (ids: ${selfAttnBlk.id}, ${recurrentBlk.id}, ${convBlk.id})`);
+        }
+        for (const [name, blk] of [['Self-Attention', selfAttnBlk], ['Recurrent', recurrentBlk], ['Convolutional', convBlk]]) {
+          if (blk.kind === 'label') failures.push(`1.15x table cell "${name}" must not be promoted to label`);
+        }
+      }
+
+      // 1d) Distinct born-digital typographic hierarchy: 12pt heading > 10pt body > 9pt footnote
+      const headBlk = domBlocks.find((b) => b.src.includes('1 Introduction aux architectures'));
+      const bodyBlk = domBlocks.find((b) => b.src.includes('Les architectures modernes'));
+      const footBlk = domBlocks.find((b) => b.src.includes('Note méthodologique'));
+      if (!headBlk || !bodyBlk || !footBlk) {
+        failures.push(`missing hierarchy blocks: head=${Boolean(headBlk)} body=${Boolean(bodyBlk)} foot=${Boolean(footBlk)}`);
+      } else {
+        if (!(headBlk.fontSizePx >= bodyBlk.fontSizePx * 1.10)) {
+          failures.push(`12pt born-digital heading (${headBlk.fontSizePx}px) must stay distinctly larger than 10pt body (${bodyBlk.fontSizePx}px)`);
+        }
+        if (!(bodyBlk.fontSizePx >= footBlk.fontSizePx * 1.05)) {
+          failures.push(`10pt born-digital body (${bodyBlk.fontSizePx}px) must stay distinctly larger than 9pt footnote (${footBlk.fontSizePx}px)`);
+        }
+      }
+
+      // 1e) Export PDF and audit: O(1) obstacle protection, MultiHead 0 covers, and label substitution safety!
+      await evalJs(`document.getElementById('btnExport').click()`);
+      await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`);
+      const expBytes22 = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
+
+      const intersectsRect = (a, b) =>
+        Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) > 1 &&
+        Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 1;
+
+      const allRects22 = await extractPdfFilledRects(expBytes22, 0);
+      // Exclude original 0.5-0.8pt booktabs rules and the full-width top dark background bar (w=504, y=734)
+      const overlayCovers22 = allRects22.filter((r) => r.h > 2 && !(r.w > 495 && r.y > 725));
+
+      // O(1) cell PDF bottom-left box: drawn at x=360, y=426.5, size=10 -> [360, 424.5, 19, 9.5]
+      const o1Box = { x: 360, y: 424.5, w: 19, h: 9.5 };
+      const o1Hits = overlayCovers22.filter((r) => intersectsRect(r, o1Box));
+      if (o1Hits.length > 0) {
+        failures.push(`cover rect above O(1) table cell must NOT intersect O(1) (${JSON.stringify(o1Box)}), hits: ${JSON.stringify(o1Hits)}`);
+      }
+
+      // MultiHead equation PDF bottom-left box: drawn at y=536 & y=521 -> [172, 518, 250, 28]
+      const mhBox = { x: 172, y: 518, w: 250, h: 28 };
+      const mhHits = overlayCovers22.filter((r) => intersectsRect(r, mhBox));
+      if (mhHits.length > 0) {
+        failures.push(`MultiHead display equation must have 0 cover rects, hits: ${JSON.stringify(mhHits)}`);
+      }
+
+      // Verify O(1) and MultiHead are still intact in pdf.js getTextContent()
+      const expText22 = await extractPdfTextWithPdfJs(expBytes22, 1);
+      if (!expText22.rawJoined.replace(/\s+/g, '').includes('O(1)')) {
+        failures.push(`exported PDF must preserve untouched O(1) cell text, got "${expText22.text}"`);
+      }
+      if (!expText22.rawJoined.replace(/\s+/g, '').includes('MultiHead')) {
+        failures.push(`exported PDF must preserve untouched MultiHead equation text, got "${expText22.text}"`);
+      }
+
+      // Audit exported wide 85-char label & narrow 45pt label: tw <= (w - 4) * 0.94 AND x + tw <= box.x + box.w
+      const drawnRuns22 = await extractPdfOverlayTextRuns(expBytes22, 0);
+      const wideLabelDom = domBlocks.find((b) => b.src.includes('SYNTHESE TECHNIQUE'));
+      const narrowLabelDom = domBlocks.find((b) => /^SOUPLESSE$/i.test(b.src.trim()));
+      if (!wideLabelDom?.box || wideLabelDom.kind !== 'label') {
+        failures.push(`wide header must extract as kind="label", got ${JSON.stringify(wideLabelDom)}`);
+      } else {
+        const wideRun = drawnRuns22.find((r) => r.str.includes('Comprehensive technical'));
+        if (!wideRun) {
+          failures.push(`wide 85-char label run missing in exported PDF stream (runs=${drawnRuns22.length})`);
+        } else {
+          const maxSafeW = (wideLabelDom.box.w - 4) * 0.94;
+          const rightEdge = wideRun.x + wideRun.helvBoldTw;
+          const boxRight = wideLabelDom.box.x + wideLabelDom.box.w;
+          if (wideRun.helvBoldTw > maxSafeW + 0.05) {
+            failures.push(`wide 85-char Helvetica-Bold label width (${wideRun.helvBoldTw.toFixed(2)}pt at ${wideRun.size}pt) exceeds 94% substitution-safe budget (${maxSafeW.toFixed(2)}pt for box.w=${wideLabelDom.box.w.toFixed(2)}pt)`);
+          }
+          if (rightEdge > boxRight + 0.05) {
+            failures.push(`wide label right edge (${rightEdge.toFixed(2)}pt) overflows box.x+box.w (${boxRight.toFixed(2)}pt)`);
+          }
+        }
+      }
+      if (!narrowLabelDom?.box || narrowLabelDom.kind !== 'label') {
+        failures.push(`narrow 45pt label must extract as kind="label", got ${JSON.stringify(narrowLabelDom)}`);
+      } else {
+        const narrowRun = drawnRuns22.find((r) => r.str.includes('FLEXIBILITY GUIDE'));
+        if (!narrowRun) {
+          failures.push(`narrow 45pt label run missing in exported PDF stream`);
+        } else {
+          const maxSafeW = (narrowLabelDom.box.w - 4) * 0.94;
+          const rightEdge = narrowRun.x + narrowRun.helvBoldTw;
+          const boxRight = narrowLabelDom.box.x + narrowLabelDom.box.w;
+          if (narrowRun.helvBoldTw > maxSafeW + 0.05) {
+            failures.push(`narrow 45pt label width (${narrowRun.helvBoldTw.toFixed(2)}pt at ${narrowRun.size}pt) exceeds 94% substitution-safe budget (${maxSafeW.toFixed(2)}pt for box.w=${narrowLabelDom.box.w.toFixed(2)}pt)`);
+          }
+          if (rightEdge > boxRight + 0.05) {
+            failures.push(`narrow 45pt label right edge (${rightEdge.toFixed(2)}pt) overflows box.x+box.w (${boxRight.toFixed(2)}pt)`);
+          }
+        }
+      }
+
+      // Part 2: #btnSuggestGlossary Cached Pages > 30 + OCR Noise Filtering (/fixtures/glossary-over30.pdf)
+      mockTranslate = defaultMockTranslate;
+      await clearIdb();
+      await navigateAndWait(
+        `${base}/?pdf=/fixtures/glossary-over30.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+        `document.getElementById('docTitle')?.textContent === 'glossary-over30.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 35') && !document.getElementById('btnTranslate').disabled`
+      );
+
+      // Jump to & translate pages 32 and 34 (> 30) so they are cached in pageState & IndexedDB
+      for (const pn of [32, 34]) {
+        await evalJs(`(() => {
+          const inp = document.getElementById('pageInput');
+          inp.value = String(${pn});
+          inp.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await waitFor(`document.getElementById('status')?.textContent.includes('Page ${pn} / 35') && !document.getElementById('btnTranslate').disabled`);
+        await evalJs(`document.getElementById('btnTranslate').click()`);
+        await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
+      }
+
+      // Open Settings drawer and run #btnSuggestGlossary
+      await evalJs(`document.getElementById('btnSettings').click()`);
+      await waitFor(`document.getElementById('drawer')?.hidden === false`);
+      await evalJs(`document.getElementById('btnSuggestGlossary').click()`);
+      await waitFor(`!document.getElementById('btnSuggestGlossary').disabled && document.getElementById('glossarySuggestions')?.hidden === false`, 20000);
+
+      const over30Chips = await evalJs(`(() => {
+        const box = document.getElementById('glossarySuggestions');
+        return [...box.querySelectorAll('button, [role="button"], .chip')].map((el) => ({
+          term: el.dataset.term || '',
+          text: (el.textContent || '').trim(),
+        }));
+      })()`);
+      const normOver30 = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9@)]+/g, ' ').trim();
+      const rawChipTerms = over30Chips.map((c) => (c.term || c.text.replace(/\s*[([×x]\s*\d+\s*[\])]?\s*$/i, '').replace(/^\+\s*/, '').trim()));
+      const normChipTerms = rawChipTerms.map(normOver30);
+
+      if (!normChipTerms.some((n) => n === 'position basse')) {
+        failures.push(`#btnSuggestGlossary must surface recurring "POSITION BASSE" from cached pages 32 & 34 (> 30), got ${JSON.stringify(over30Chips)}`);
+      }
+      if (!normChipTerms.some((n) => n === 'variante 1')) {
+        failures.push(`#btnSuggestGlossary must preserve valid numbered term "VARIANTE 1" from pages > 30, got ${JSON.stringify(over30Chips)}`);
+      }
+      for (const badTerm of ['@mphora', '8O EXERCICES', 'a) très dur ?']) {
+        const badNorm = normOver30(badTerm);
+        if (rawChipTerms.some((t) => normOver30(t) === badNorm || t.toLowerCase().includes(badTerm.toLowerCase().slice(0, 6)))) {
+          failures.push(`#btnSuggestGlossary must exclude noisy OCR/quiz candidate "${badTerm}", got ${JSON.stringify(over30Chips)}`);
+        }
+      }
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `Phase 8B real-document E2E regressions:\n- ${failures.join('\n- ')}`);
     });
   } finally {
     if (ws) ws.close();
