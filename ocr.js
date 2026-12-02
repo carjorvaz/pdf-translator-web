@@ -6,11 +6,12 @@ export const OCR_MODEL_CACHE_NAME = 'paddleocr-cache-v1';
 export const HERON_MODEL_CACHE_NAME = 'layout-model-cache-v1';
 export const HERON_MODEL_BASE_URL = 'https://huggingface.co/docling-project/docling-layout-heron-onnx/resolve/main';
 export const ORT_CDN_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.webgpu.min.mjs';
-const ORT_WASM_PATHS = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
+export const ORT_WASM_PATHS = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
 const MAX_OCR_QUEUE = 4096;
 const MAX_HERON_QUERIES = 4096;
 const MAX_HERON_CLASSES = 256;
 const MAX_STREAM_CHUNKS = 1048576;
+const MAX_LAYOUT_WORKER_PENDING = 4096;
 
 export const HERON_LABELS = Object.freeze([
   'Caption',
@@ -1037,7 +1038,7 @@ function normalizeOrtType(raw) {
   return s;
 }
 
-function detectSessionInputSpec(session) {
+export function detectSessionInputSpec(session) {
   const inputNames = Array.isArray(session?.inputNames) ? session.inputNames : [];
   const inputName = inputNames.includes('pixel_values')
     ? 'pixel_values'
@@ -1061,12 +1062,12 @@ function detectSessionInputSpec(session) {
   return { inputName, inputType: normalizeOrtType(rawType), inputNames };
 }
 
-function isInputDtypeError(err) {
+export function isInputDtypeError(err) {
   const msg = String(err?.message || err || '');
   return /unexpected input data type|input data type|expected.*(?:uint8|float32|float)|invalid.*data\s*type|tensor.*(?:uint8|float32)/i.test(msg);
 }
 
-function selectHeronOutputs(outputs, session) {
+export function selectHeronOutputs(outputs, session) {
   if (!outputs || typeof outputs !== 'object') {
     return { kind: 'none' };
   }
@@ -1133,7 +1134,7 @@ function selectHeronOutputs(outputs, session) {
   return { kind: 'none' };
 }
 
-function canReuseCachedLayoutEngine(state, { modelBaseUrl, backend, forceReload }) {
+export function canReuseCachedLayoutEngine(state, { modelBaseUrl, backend, forceReload } = {}) {
   if (shouldReuseLayoutEngine(state, { modelBaseUrl, backend, forceReload })) {
     return true;
   }
@@ -1149,6 +1150,155 @@ function canReuseCachedLayoutEngine(state, { modelBaseUrl, backend, forceReload 
     return true;
   }
   return false;
+}
+
+export async function runHeronSession(engine, rgba, imgW, imgH, pageW, pageH, opts = {}) {
+  invariant(Boolean(engine && engine.session && engine.ort), 'runHeronSession requires initialized engine');
+  invariant(
+    Number.isFinite(pageW) && Number.isFinite(pageH) && pageW > 0 && pageH > 0,
+    `runHeronSession invalid page dimensions: ${pageW}x${pageH}`
+  );
+  invariant(
+    Number.isInteger(imgW) && imgW >= 1 && Number.isInteger(imgH) && imgH >= 1,
+    `runHeronSession invalid image dimensions: ${imgW}x${imgH}`
+  );
+  invariant(Boolean(rgba && typeof rgba.length === 'number') && rgba.length >= imgW * imgH * 4, 'runHeronSession invalid RGBA buffer');
+
+  const signal = opts.signal || null;
+  const scoreThreshold = Number.isFinite(opts.scoreThreshold) ? opts.scoreThreshold : 0.35;
+  const iouThreshold = Number.isFinite(opts.iouThreshold) ? opts.iouThreshold : 0.55;
+  const crossClassIouThreshold = opts.crossClassIouThreshold === false || opts.crossClassIouThreshold === null
+    ? opts.crossClassIouThreshold
+    : (Number.isFinite(opts.crossClassIouThreshold) ? opts.crossClassIouThreshold : undefined);
+  const classAware = Boolean(opts.classAware);
+  const maxDetections = opts.maxDetections;
+  const onWebgpuFallback = typeof opts.onWebgpuFallback === 'function' ? opts.onWebgpuFallback : null;
+
+  const origTargetW = Math.max(1, Math.round(imgW));
+  const origTargetH = Math.max(1, Math.round(imgH));
+  let activeEngine = engine;
+
+  const runWithEngine = async (eng) => {
+    const spec = detectSessionInputSpec(eng.session);
+    const wantsUint8 = spec.inputType === 'uint8' || (
+      spec.inputType === null && (
+        eng.preproc?.do_rescale === false ||
+        (spec.inputName === 'images' && spec.inputNames.includes('orig_target_sizes') && eng.preproc?.do_rescale !== true)
+      )
+    );
+    const primaryDtype = wantsUint8 ? 'uint8' : 'float32';
+    const altDtype = wantsUint8 ? 'float32' : 'uint8';
+    const hasOrigTargetSizes = spec.inputNames.includes('orig_target_sizes') && typeof BigInt64Array === 'function';
+
+    const runOnce = async (dtype) => {
+      const prepOpts = {
+        size: eng.preproc?.size,
+        dtype,
+        doRescale: dtype === 'uint8' ? false : (eng.preproc?.do_rescale !== false),
+        rescaleFactor: eng.preproc?.rescale_factor,
+        doNormalize: dtype === 'uint8' ? false : Boolean(eng.preproc?.do_normalize),
+        mean: eng.preproc?.image_mean,
+        std: eng.preproc?.image_std,
+      };
+      const prep = preprocessForLayout(rgba, imgW, imgH, prepOpts);
+      const feeds = {
+        [spec.inputName]: new eng.ort.Tensor(dtype, prep.tensor, prep.dims),
+      };
+      if (hasOrigTargetSizes) {
+        feeds.orig_target_sizes = new eng.ort.Tensor(
+          'int64',
+          BigInt64Array.from([BigInt(origTargetW), BigInt(origTargetH)]),
+          [1, 2]
+        );
+      }
+      let inSessionRun = false;
+      try {
+        inSessionRun = true;
+        const out = await eng.session.run(feeds);
+        inSessionRun = false;
+        return { out, prep, hasOrigTargetSizes };
+      } catch (err) {
+        if (inSessionRun) throw { __heronRunErr: true, err };
+        throw err;
+      }
+    };
+
+    try {
+      return await runOnce(primaryDtype);
+    } catch (wrapped) {
+      if (signal?.aborted) throw makeAbortError();
+      const err = wrapped?.__heronRunErr ? wrapped.err : wrapped;
+      if (wrapped?.__heronRunErr && isInputDtypeError(err)) {
+        return await runOnce(altDtype);
+      }
+      throw wrapped;
+    }
+  };
+
+  let runRes = null;
+  try {
+    try {
+      runRes = await runWithEngine(activeEngine);
+      if (activeEngine.modelBytes) activeEngine.modelBytes = null;
+    } catch (wrapped) {
+      if (signal?.aborted) throw makeAbortError();
+      const err = wrapped?.__heronRunErr ? wrapped.err : wrapped;
+      if (activeEngine.backend === 'webgpu' && wrapped?.__heronRunErr && onWebgpuFallback) {
+        activeEngine = await onWebgpuFallback(activeEngine);
+        if (signal?.aborted) throw makeAbortError();
+        try {
+          runRes = await runWithEngine(activeEngine);
+        } catch (retryWrapped) {
+          throw retryWrapped?.__heronRunErr ? retryWrapped.err : retryWrapped;
+        }
+      } else {
+        throw err;
+      }
+    }
+    if (signal?.aborted) throw makeAbortError();
+
+    const outputs = runRes.out;
+    const selected = selectHeronOutputs(outputs, activeEngine.session);
+    let regions = [];
+    if (selected.kind === 'postprocessed') {
+      const srcW = runRes.hasOrigTargetSizes ? origTargetW : runRes.prep.targetW;
+      const srcH = runRes.hasOrigTargetSizes ? origTargetH : runRes.prep.targetH;
+      regions = decodeHeronPostprocessedDetections(
+        selected.labels,
+        selected.boxes,
+        selected.scores,
+        pageW,
+        pageH,
+        {
+          id2label: activeEngine.config?.id2label,
+          srcW,
+          srcH,
+          scoreThreshold,
+          iouThreshold,
+          crossClassIouThreshold,
+          classAware,
+          maxDetections,
+        }
+      );
+    } else if (selected.kind === 'raw') {
+      regions = decodeHeronDetections(selected.logits, selected.predBoxes, pageW, pageH, {
+        id2label: activeEngine.config?.id2label,
+        scoreThreshold,
+        iouThreshold,
+        crossClassIouThreshold,
+        classAware,
+        maxDetections,
+      });
+    }
+    return { regions, backend: activeEngine.backend || 'wasm' };
+  } finally {
+    const outputs = runRes?.out;
+    if (outputs && typeof outputs === 'object') {
+      for (const key of Object.keys(outputs)) {
+        try { outputs[key]?.dispose?.(); } catch {}
+      }
+    }
+  }
 }
 
 async function getLayoutEngine(opts = {}) {
@@ -1257,6 +1407,11 @@ async function getLayoutEngine(opts = {}) {
         resolvedBackend = 'wasm';
       }
 
+      if (signal?.aborted) {
+        try { await session?.release?.(); } catch {}
+        throw makeAbortError();
+      }
+
       const state = {
         ort,
         session,
@@ -1333,6 +1488,586 @@ async function fallbackLayoutEngineToWasm(brokenEngine, opts = {}) {
   return reloaded;
 }
 
+function prepareTransferableRgba(rgba, imgW, imgH, { copyBuffer = false } = {}) {
+  invariant(Boolean(rgba && typeof rgba.length === 'number'), 'Layout worker requires RGBA pixel buffer');
+  invariant(
+    Number.isInteger(imgW) && imgW >= 1 && Number.isInteger(imgH) && imgH >= 1,
+    `Layout worker invalid image dimensions: ${imgW}x${imgH}`
+  );
+  const minBytes = imgW * imgH * 4;
+  invariant(rgba.length >= minBytes, `Layout worker RGBA buffer too short: ${rgba.length} < ${minBytes}`);
+
+  const isByteView = rgba instanceof Uint8ClampedArray || rgba instanceof Uint8Array;
+  const isRegularArrayBuffer = isByteView && rgba.buffer instanceof ArrayBuffer;
+  const isFullUnsharedSlice = isRegularArrayBuffer &&
+    rgba.byteOffset === 0 &&
+    rgba.byteLength === rgba.buffer.byteLength;
+
+  if (!copyBuffer && isFullUnsharedSlice) {
+    return { buffer: rgba.buffer, copied: false };
+  }
+
+  let copy;
+  if (isByteView) {
+    copy = new Uint8ClampedArray(rgba.byteLength);
+    copy.set(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength));
+  } else {
+    copy = new Uint8ClampedArray(rgba.length);
+    for (let i = 0; i < rgba.length; i++) copy[i] = rgba[i];
+  }
+  return { buffer: copy.buffer, copied: true };
+}
+
+function serializeLayoutWorkerOpts(opts) {
+  if (!opts || typeof opts !== 'object') return {};
+  const out = {};
+  if (typeof opts.modelBaseUrl === 'string' && opts.modelBaseUrl) out.modelBaseUrl = opts.modelBaseUrl;
+  if (typeof opts.backend === 'string' && opts.backend) out.backend = opts.backend;
+  if (opts.forceReload === true) out.forceReload = true;
+  if (Number.isFinite(opts.scoreThreshold)) out.scoreThreshold = opts.scoreThreshold;
+  if (Number.isFinite(opts.iouThreshold)) out.iouThreshold = opts.iouThreshold;
+  if (opts.crossClassIouThreshold === false || opts.crossClassIouThreshold === null || Number.isFinite(opts.crossClassIouThreshold)) {
+    out.crossClassIouThreshold = opts.crossClassIouThreshold;
+  }
+  if (opts.classAware !== undefined) out.classAware = Boolean(opts.classAware);
+  if (Number.isInteger(opts.maxDetections) && opts.maxDetections > 0) out.maxDetections = opts.maxDetections;
+  return out;
+}
+
+function parseLayoutDetectArgs(arg0, arg1, arg2, arg3, arg4, arg5) {
+  if (ArrayBuffer.isView(arg0) || Array.isArray(arg0)) {
+    return {
+      sourceCanvas: null,
+      pixels: { data: arg0, width: arg1, height: arg2 },
+      pageW: arg3,
+      pageH: arg4,
+      options: arg5 && typeof arg5 === 'object' ? arg5 : {},
+    };
+  }
+  if (arg0 && typeof arg0 === 'object' && typeof arg1 === 'number' && typeof arg2 === 'number') {
+    return {
+      sourceCanvas: arg0,
+      pixels: getCanvasPixels(arg0),
+      pageW: arg1,
+      pageH: arg2,
+      options: arg3 && typeof arg3 === 'object' ? arg3 : {},
+    };
+  }
+  if (arg0 && typeof arg0 === 'object') {
+    const srcCanvas = arg0.canvas || null;
+    const rawData = arg0.rgba ?? arg0.data ?? null;
+    const w = arg0.imgW ?? arg0.width;
+    const h = arg0.imgH ?? arg0.height;
+    const pixels = rawData
+      ? { data: rawData, width: w, height: h }
+      : (srcCanvas ? getCanvasPixels(srcCanvas) : null);
+    const mergedOpts = arg0.opts && typeof arg0.opts === 'object'
+      ? { ...arg0, ...arg0.opts }
+      : arg0;
+    return {
+      sourceCanvas: srcCanvas,
+      pixels,
+      pageW: arg0.pageW,
+      pageH: arg0.pageH,
+      options: mergedOpts,
+    };
+  }
+  return {
+    sourceCanvas: null,
+    pixels: null,
+    pageW: arg1,
+    pageH: arg2,
+    options: arg3 && typeof arg3 === 'object' ? arg3 : {},
+  };
+}
+
+export function createLayoutWorkerClient({
+  WorkerCtor = null,
+  workerUrl = null,
+  maxPending = 256,
+  fallbackDetect = null,
+} = {}) {
+  const pendingCap = Number.isInteger(maxPending) && maxPending >= 1
+    ? Math.min(MAX_LAYOUT_WORKER_PENDING, maxPending)
+    : 256;
+  invariant(
+    Number.isInteger(pendingCap) && pendingCap >= 1 && pendingCap <= MAX_LAYOUT_WORKER_PENDING,
+    `Invalid layout worker maxPending: ${maxPending}`
+  );
+
+  let worker = null;
+  let workerReady = false;
+  let lastBackend = null;
+  let seq = 0;
+  let activeWorkerGen = 0;
+  const pending = new Map();
+
+  function resolveWorkerCtor() {
+    if (typeof WorkerCtor === 'function') return WorkerCtor;
+    if (typeof globalThis !== 'undefined' && typeof globalThis.Worker === 'function') {
+      return globalThis.Worker;
+    }
+    return null;
+  }
+
+  function detachAndKillWorker(w) {
+    if (!w) return;
+    try { w.onmessage = null; } catch {}
+    try { w.onerror = null; } catch {}
+    try { w.onmessageerror = null; } catch {}
+    try { if (typeof w.terminate === 'function') w.terminate(); } catch {}
+  }
+
+  function terminate(reason = 'Layout worker terminated') {
+    activeWorkerGen++;
+    workerReady = false;
+    lastBackend = null;
+    const oldWorker = worker;
+    worker = null;
+    detachAndKillWorker(oldWorker);
+    const toReject = [...pending.values()];
+    pending.clear();
+    invariant(worker === null && !workerReady && pending.size === 0, 'Layout worker terminate failed to clear state');
+    for (const entry of toReject) {
+      if (entry.settled) continue;
+      entry.settled = true;
+      entry.cleanup();
+      entry.reject(new Error(reason));
+    }
+  }
+
+  function handleWorkerCrash(gen, w, errMsg) {
+    if (gen !== activeWorkerGen || w !== worker) return;
+    const wasReady = workerReady;
+    const inflight = [...pending.values()];
+    activeWorkerGen++;
+    workerReady = false;
+    lastBackend = null;
+    worker = null;
+    pending.clear();
+    detachAndKillWorker(w);
+    invariant(worker === null && !workerReady && pending.size === 0, 'Layout worker crash handler failed to clear state');
+
+    const msg = typeof errMsg === 'string' && errMsg ? errMsg : 'Layout worker failed';
+    for (const entry of inflight) {
+      if (entry.settled) continue;
+      entry.settled = true;
+      entry.cleanup();
+      if (entry.kind === 'detect' && !wasReady && typeof entry.fallback === 'function') {
+        if (entry.signal?.aborted) {
+          entry.reject(makeAbortError());
+        } else {
+          Promise.resolve().then(() => entry.fallback(entry.fallbackArgs)).then(entry.resolve, entry.reject);
+        }
+      } else {
+        entry.reject(new Error(msg));
+      }
+    }
+  }
+
+  function attachWorkerHandlers(w, gen) {
+    w.onmessage = (e) => {
+      if (gen !== activeWorkerGen || w !== worker) return;
+      const d = e?.data;
+      if (!d || typeof d !== 'object') return;
+
+      if (d.type === 'ready') {
+        workerReady = true;
+        if (typeof d.backend === 'string' && d.backend) lastBackend = d.backend;
+        return;
+      }
+
+      if (d.type === 'fatal') {
+        handleWorkerCrash(gen, w, d.message || d.error || 'Layout worker fatal error');
+        return;
+      }
+
+      const entry = pending.get(d.id);
+      if (!entry || entry.settled) return;
+
+      if (d.type === 'pong') {
+        if (entry.kind !== 'ping') return;
+        workerReady = true;
+        pending.delete(d.id);
+        entry.settled = true;
+        entry.cleanup();
+        entry.resolve({ ok: true, id: d.id });
+        return;
+      }
+
+      if (d.type === 'status') {
+        if (entry.onStatus && typeof d.text === 'string') {
+          try { entry.onStatus(d.text); } catch {}
+        }
+        return;
+      }
+
+      if (d.type === 'progress') {
+        if (entry.onProgress) {
+          const loaded = Number(d.loaded) || 0;
+          const total = Number(d.total) || 0;
+          const pct = d.pct !== undefined && d.pct !== null
+            ? Number(d.pct)
+            : (total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : null);
+          try { entry.onProgress({ loaded, total, pct }); } catch {}
+        }
+        return;
+      }
+
+      if (d.type === 'result') {
+        if (entry.kind !== 'detect') return;
+        workerReady = true;
+        if (typeof d.backend === 'string' && d.backend) lastBackend = d.backend;
+        pending.delete(d.id);
+        entry.settled = true;
+        entry.cleanup();
+        entry.resolve(Array.isArray(d.regions) ? d.regions : []);
+        return;
+      }
+
+      if (d.type === 'error') {
+        pending.delete(d.id);
+        entry.settled = true;
+        entry.cleanup();
+        const err = new Error(typeof d.message === 'string' && d.message ? d.message : 'Layout worker error');
+        if (typeof d.name === 'string' && d.name) err.name = d.name;
+        entry.reject(err);
+      }
+    };
+
+    w.onerror = (ev) => {
+      handleWorkerCrash(gen, w, ev?.message || 'Layout worker error');
+    };
+
+    w.onmessageerror = () => {
+      handleWorkerCrash(gen, w, 'Layout worker message deserialization error');
+    };
+  }
+
+  function ensureWorker() {
+    if (worker) return { worker, gen: activeWorkerGen, error: null };
+    const Ctor = resolveWorkerCtor();
+    if (typeof Ctor !== 'function') {
+      return { worker: null, gen: activeWorkerGen, error: new Error('Worker API is not available') };
+    }
+    const url = workerUrl ?? new URL('./workers/layout.worker.js', import.meta.url);
+    let created;
+    try {
+      created = new Ctor(url, { type: 'module' });
+    } catch (err) {
+      return {
+        worker: null,
+        gen: activeWorkerGen,
+        error: err instanceof Error ? err : new Error(String(err)),
+      };
+    }
+    activeWorkerGen++;
+    const gen = activeWorkerGen;
+    worker = created;
+    workerReady = false;
+    lastBackend = null;
+    attachWorkerHandlers(created, gen);
+    return { worker: created, gen, error: null };
+  }
+
+  function ping(opts = {}) {
+    const signal = opts?.signal || null;
+    const timeoutMs = Number(opts?.timeoutMs) || 0;
+    if (signal?.aborted) return Promise.reject(makeAbortError());
+    if (pending.size >= pendingCap) {
+      return Promise.reject(new Error(`Layout worker pending capacity exceeded (${pendingCap})`));
+    }
+    const { worker: w, error: spawnErr } = ensureWorker();
+    if (spawnErr || !w) {
+      return Promise.reject(spawnErr || new Error('Layout worker is unavailable'));
+    }
+
+    return new Promise((resolve, reject) => {
+      const id = ++seq;
+      let timer = null;
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+      const entry = {
+        id,
+        kind: 'ping',
+        resolve,
+        reject,
+        onStatus: null,
+        onProgress: null,
+        signal,
+        cleanup,
+        fallback: null,
+        fallbackArgs: null,
+        settled: false,
+      };
+      const onAbort = () => {
+        if (entry.settled) return;
+        pending.delete(id);
+        entry.settled = true;
+        cleanup();
+        reject(makeAbortError());
+      };
+      if (signal && typeof signal.addEventListener === 'function') {
+        if (signal.aborted) {
+          entry.settled = true;
+          reject(makeAbortError());
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (entry.settled) return;
+          pending.delete(id);
+          entry.settled = true;
+          cleanup();
+          const err = new Error(`Layout worker ping timed out after ${timeoutMs}ms`);
+          err.name = 'TimeoutError';
+          reject(err);
+        }, timeoutMs);
+      }
+      pending.set(id, entry);
+      invariant(pending.size <= pendingCap, 'Layout worker pending map exceeded capacity');
+      try {
+        w.postMessage({ type: 'ping', id });
+      } catch (err) {
+        if (!entry.settled) {
+          pending.delete(id);
+          entry.settled = true;
+          cleanup();
+          reject(err);
+        }
+      }
+    });
+  }
+
+  function detect(arg0, arg1, arg2, arg3, arg4, arg5) {
+    const parsed = parseLayoutDetectArgs(arg0, arg1, arg2, arg3, arg4, arg5);
+    const { sourceCanvas, pixels, pageW, pageH, options } = parsed;
+    invariant(
+      Number.isFinite(pageW) && Number.isFinite(pageH) && pageW > 0 && pageH > 0,
+      `Layout worker detect invalid page dimensions: ${pageW}x${pageH}`
+    );
+
+    const signal = options.signal || null;
+    if (signal?.aborted) return Promise.reject(makeAbortError());
+
+    const onStatus = typeof options.onStatus === 'function' ? options.onStatus : null;
+    const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
+    const effFallback = typeof options.fallbackDetect === 'function' ? options.fallbackDetect : fallbackDetect;
+
+    invariant(Boolean(pixels), 'Layout worker detect requires a canvas or RGBA image buffer');
+
+    const fallbackArgs = {
+      canvas: sourceCanvas,
+      rgba: pixels.data,
+      imgW: pixels.width,
+      imgH: pixels.height,
+      pageW,
+      pageH,
+      opts: options,
+      signal,
+      onStatus,
+      onProgress,
+    };
+
+    const runFallback = (errIfUnavailable) => {
+      if (signal?.aborted) return Promise.reject(makeAbortError());
+      if (typeof effFallback === 'function') {
+        return Promise.resolve().then(() => effFallback(fallbackArgs));
+      }
+      return Promise.reject(errIfUnavailable);
+    };
+
+    if (options.useWorker === false) {
+      return runFallback(new Error('Layout worker disabled and no fallback detector provided'));
+    }
+
+    if (pending.size >= pendingCap) {
+      return Promise.reject(new Error(`Layout worker pending capacity exceeded (${pendingCap})`));
+    }
+
+    const { worker: w, gen, error: spawnErr } = ensureWorker();
+    if (spawnErr || !w) {
+      return runFallback(spawnErr || new Error('Layout worker is unavailable'));
+    }
+
+    const { buffer: transferBuf } = prepareTransferableRgba(pixels.data, pixels.width, pixels.height, {
+      copyBuffer: Boolean(options.copyBuffer),
+    });
+    const wireOpts = serializeLayoutWorkerOpts(options);
+
+    return new Promise((resolve, reject) => {
+      const id = ++seq;
+      const cleanup = () => {
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+      const entry = {
+        id,
+        kind: 'detect',
+        resolve,
+        reject,
+        onStatus,
+        onProgress,
+        signal,
+        cleanup,
+        fallback: effFallback,
+        fallbackArgs,
+        settled: false,
+      };
+      const onAbort = () => {
+        if (entry.settled) return;
+        pending.delete(id);
+        entry.settled = true;
+        cleanup();
+        if (worker === w && activeWorkerGen === gen) {
+          try { w.postMessage({ type: 'cancel', id }); } catch {}
+          terminate('Layout worker restarted after cancellation');
+        }
+        reject(makeAbortError());
+      };
+      if (signal && typeof signal.addEventListener === 'function') {
+        if (signal.aborted) {
+          entry.settled = true;
+          reject(makeAbortError());
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      pending.set(id, entry);
+      invariant(pending.size <= pendingCap, 'Layout worker pending map exceeded capacity');
+
+      const msg = {
+        type: 'detect',
+        id,
+        rgbaBuffer: transferBuf,
+        imgW: pixels.width,
+        imgH: pixels.height,
+        pageW,
+        pageH,
+        opts: wireOpts,
+      };
+      try {
+        w.postMessage(msg, [transferBuf]);
+      } catch (err) {
+        if (!entry.settled) {
+          pending.delete(id);
+          entry.settled = true;
+          cleanup();
+          const wasReady = workerReady;
+          if (!wasReady && typeof effFallback === 'function') {
+            if (worker === w && activeWorkerGen === gen) {
+              terminate('Layout worker postMessage failed before readiness');
+            }
+            runFallback(err).then(resolve, reject);
+          } else {
+            reject(err);
+          }
+        }
+      }
+    });
+  }
+
+  return {
+    detect,
+    ping,
+    terminate,
+    isReady: () => workerReady && Boolean(worker),
+    pendingCount: () => pending.size,
+    lastBackend: () => lastBackend,
+  };
+}
+
+async function detectLayoutRegionsInThread(canvas, pageW, pageH, options) {
+  const signal = options.signal;
+  if (signal?.aborted) throw makeAbortError();
+  const pixels = getCanvasPixels(canvas);
+  invariant(Boolean(pixels), 'detectLayoutRegions requires a canvas or RGBA image buffer');
+  const activeEngine = await getLayoutEngine(options);
+  if (signal?.aborted) throw makeAbortError();
+  const res = await runHeronSession(activeEngine, pixels.data, pixels.width, pixels.height, pageW, pageH, {
+    signal,
+    scoreThreshold: options.scoreThreshold,
+    iouThreshold: options.iouThreshold,
+    crossClassIouThreshold: options.crossClassIouThreshold,
+    classAware: options.classAware,
+    maxDetections: options.maxDetections,
+    onWebgpuFallback: (broken) => fallbackLayoutEngineToWasm(broken, options),
+  });
+  return res.regions;
+}
+
+let defaultLayoutWorkerClient = null;
+let customLayoutWorkerEntry = null;
+
+function runInThreadFallbackFromArgs(args) {
+  const target = args.canvas || { data: args.rgba, width: args.imgW, height: args.imgH };
+  return detectLayoutRegionsInThread(target, args.pageW, args.pageH, args.opts || {});
+}
+
+function getDefaultLayoutWorkerClient() {
+  if (!defaultLayoutWorkerClient) {
+    defaultLayoutWorkerClient = createLayoutWorkerClient({
+      fallbackDetect: runInThreadFallbackFromArgs,
+    });
+  }
+  return defaultLayoutWorkerClient;
+}
+
+function getCustomLayoutWorkerClient(WorkerCtor, workerUrl) {
+  const urlKey = workerUrl ? String(workerUrl) : '';
+  if (
+    customLayoutWorkerEntry &&
+    customLayoutWorkerEntry.WorkerCtor === WorkerCtor &&
+    customLayoutWorkerEntry.urlKey === urlKey
+  ) {
+    return customLayoutWorkerEntry.client;
+  }
+  if (customLayoutWorkerEntry) {
+    customLayoutWorkerEntry.client.terminate('Replaced custom layout worker');
+    customLayoutWorkerEntry = null;
+  }
+  const client = createLayoutWorkerClient({
+    WorkerCtor,
+    workerUrl,
+    fallbackDetect: runInThreadFallbackFromArgs,
+  });
+  customLayoutWorkerEntry = { WorkerCtor, urlKey, client };
+  return client;
+}
+
+export function isLayoutWorkerReady() {
+  return Boolean(
+    (defaultLayoutWorkerClient && defaultLayoutWorkerClient.isReady()) ||
+    (customLayoutWorkerEntry && customLayoutWorkerEntry.client.isReady())
+  );
+}
+
+export function terminateLayoutWorker(reason = 'Layout worker terminated') {
+  if (defaultLayoutWorkerClient) {
+    defaultLayoutWorkerClient.terminate(reason);
+  }
+  if (customLayoutWorkerEntry) {
+    customLayoutWorkerEntry.client.terminate(reason);
+    customLayoutWorkerEntry = null;
+  }
+  invariant(!isLayoutWorkerReady(), 'terminateLayoutWorker left worker ready');
+}
+
+export function pingLayoutWorker(opts = {}) {
+  return getDefaultLayoutWorkerClient().ping(opts);
+}
+
 export function detectLayoutRegions(canvas, pageW, pageH, opts = {}) {
   invariant(
     Number.isFinite(pageW) && Number.isFinite(pageH) && pageW > 0 && pageH > 0,
@@ -1353,9 +2088,9 @@ export function detectLayoutRegions(canvas, pageW, pageH, opts = {}) {
 
   return defaultOcrQueue.enqueue(async () => {
     if (signal?.aborted) throw makeAbortError();
-    const pixels = getCanvasPixels(canvas);
 
     if (typeof options.detector === 'function') {
+      const pixels = getCanvasPixels(canvas);
       const prep = pixels && options.skipPreprocess !== true
         ? preprocessForLayout(pixels.data, pixels.width, pixels.height, options.preprocessOpts || {})
         : null;
@@ -1407,133 +2142,24 @@ export function detectLayoutRegions(canvas, pageW, pageH, opts = {}) {
       return [];
     }
 
-    invariant(Boolean(pixels), 'detectLayoutRegions requires a canvas or RGBA image buffer');
-    let activeEngine = await getLayoutEngine(options);
-    if (signal?.aborted) throw makeAbortError();
-
-    const origTargetW = Math.max(1, Math.round(pixels.width));
-    const origTargetH = Math.max(1, Math.round(pixels.height));
-
-    const runWithEngine = async (eng) => {
-      const spec = detectSessionInputSpec(eng.session);
-      const wantsUint8 = spec.inputType === 'uint8' || (
-        spec.inputType === null && (
-          eng.preproc?.do_rescale === false ||
-          (spec.inputName === 'images' && spec.inputNames.includes('orig_target_sizes') && eng.preproc?.do_rescale !== true)
-        )
-      );
-      const primaryDtype = wantsUint8 ? 'uint8' : 'float32';
-      const altDtype = wantsUint8 ? 'float32' : 'uint8';
-      const hasOrigTargetSizes = spec.inputNames.includes('orig_target_sizes') && typeof BigInt64Array === 'function';
-
-      const runOnce = async (dtype) => {
-        const prepOpts = {
-          size: eng.preproc?.size,
-          dtype,
-          doRescale: dtype === 'uint8' ? false : (eng.preproc?.do_rescale !== false),
-          rescaleFactor: eng.preproc?.rescale_factor,
-          doNormalize: dtype === 'uint8' ? false : Boolean(eng.preproc?.do_normalize),
-          mean: eng.preproc?.image_mean,
-          std: eng.preproc?.image_std,
-        };
-        const prep = preprocessForLayout(pixels.data, pixels.width, pixels.height, prepOpts);
-        const feeds = {
-          [spec.inputName]: new eng.ort.Tensor(dtype, prep.tensor, prep.dims),
-        };
-        if (hasOrigTargetSizes) {
-          feeds.orig_target_sizes = new eng.ort.Tensor(
-            'int64',
-            BigInt64Array.from([BigInt(origTargetW), BigInt(origTargetH)]),
-            [1, 2]
-          );
-        }
-        let inSessionRun = false;
-        try {
-          inSessionRun = true;
-          const out = await eng.session.run(feeds);
-          inSessionRun = false;
-          return { out, prep, hasOrigTargetSizes };
-        } catch (err) {
-          if (inSessionRun) throw { __heronRunErr: true, err };
-          throw err;
-        }
-      };
-
-      try {
-        return await runOnce(primaryDtype);
-      } catch (wrapped) {
-        if (signal?.aborted) throw makeAbortError();
-        const err = wrapped?.__heronRunErr ? wrapped.err : wrapped;
-        if (wrapped?.__heronRunErr && isInputDtypeError(err)) {
-          return await runOnce(altDtype);
-        }
-        throw wrapped;
-      }
-    };
-
-    let runRes = null;
-    try {
-      try {
-        runRes = await runWithEngine(activeEngine);
-        if (activeEngine.modelBytes) activeEngine.modelBytes = null;
-      } catch (wrapped) {
-        if (signal?.aborted) throw makeAbortError();
-        const err = wrapped?.__heronRunErr ? wrapped.err : wrapped;
-        if (activeEngine.backend === 'webgpu' && wrapped?.__heronRunErr) {
-          activeEngine = await fallbackLayoutEngineToWasm(activeEngine, options);
-          if (signal?.aborted) throw makeAbortError();
-          try {
-            runRes = await runWithEngine(activeEngine);
-          } catch (retryWrapped) {
-            throw retryWrapped?.__heronRunErr ? retryWrapped.err : retryWrapped;
-          }
-        } else {
-          throw err;
-        }
-      }
-      if (signal?.aborted) throw makeAbortError();
-
-      const outputs = runRes.out;
-      const selected = selectHeronOutputs(outputs, activeEngine.session);
-      if (selected.kind === 'postprocessed') {
-        const srcW = runRes.hasOrigTargetSizes ? origTargetW : runRes.prep.targetW;
-        const srcH = runRes.hasOrigTargetSizes ? origTargetH : runRes.prep.targetH;
-        return decodeHeronPostprocessedDetections(
-          selected.labels,
-          selected.boxes,
-          selected.scores,
-          pageW,
-          pageH,
-          {
-            id2label: activeEngine.config?.id2label,
-            srcW,
-            srcH,
-            scoreThreshold,
-            iouThreshold,
-            crossClassIouThreshold,
-            classAware,
-            maxDetections,
-          }
-        );
-      }
-      if (selected.kind === 'raw') {
-        return decodeHeronDetections(selected.logits, selected.predBoxes, pageW, pageH, {
-          id2label: activeEngine.config?.id2label,
-          scoreThreshold,
-          iouThreshold,
-          crossClassIouThreshold,
-          classAware,
-          maxDetections,
-        });
-      }
-      return [];
-    } finally {
-      const outputs = runRes?.out;
-      if (outputs && typeof outputs === 'object') {
-        for (const key of Object.keys(outputs)) {
-          try { outputs[key]?.dispose?.(); } catch {}
-        }
-      }
+    if (options.workerClient && typeof options.workerClient.detect === 'function') {
+      return await options.workerClient.detect(canvas, pageW, pageH, options);
     }
+
+    const hasExplicitWorkerCtor = typeof options.WorkerCtor === 'function';
+    const hasCustomInThreadHooks = Boolean(options.fetchImpl || options.openCache || options.cacheStorage);
+    const shouldUseWorker = options.useWorker !== false && (
+      hasExplicitWorkerCtor ||
+      (typeof Worker === 'function' && !hasCustomInThreadHooks)
+    );
+
+    if (shouldUseWorker) {
+      const client = hasExplicitWorkerCtor
+        ? getCustomLayoutWorkerClient(options.WorkerCtor, options.workerUrl || null)
+        : getDefaultLayoutWorkerClient();
+      return await client.detect(canvas, pageW, pageH, options);
+    }
+
+    return await detectLayoutRegionsInThread(canvas, pageW, pageH, options);
   }, { priority, signal });
 }
