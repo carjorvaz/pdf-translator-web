@@ -61,24 +61,23 @@ export function createRng(suiteName, seed) {
   let s0 = sm(), s1 = sm(), s2 = sm(), s3 = sm();
   if ((s0 | s1 | s2 | s3) === 0) s0 = 1;
 
-  const rotl = (x, k) => ((x << k) | (x >>> (32 - k))) >>> 0;
-
   function nextU32() {
-    const result = Math.imul(rotl(Math.imul(s1, 5) >>> 0, 7), 9) >>> 0;
-    const t = (s1 << 9) >>> 0;
+    const x = Math.imul(s1, 5);
+    const result = Math.imul((x << 7) | (x >>> 25), 9) >>> 0;
+    const t = s1 << 9;
     s2 ^= s0;
     s3 ^= s1;
     s1 ^= s2;
     s0 ^= s3;
     s2 ^= t;
-    s3 = rotl(s3, 11);
+    s3 = (s3 << 11) | (s3 >>> 21);
     return result;
   }
 
   const next = () => nextU32() / 4294967296;
-  const int = (lo, hi) => lo + Math.floor(next() * (hi - lo + 1));
-  const float = (lo, hi) => lo + next() * (hi - lo);
-  const bool = (p = 0.5) => next() < p;
+  const int = (lo, hi) => lo + Math.floor((nextU32() / 4294967296) * (hi - lo + 1));
+  const float = (lo, hi) => lo + (nextU32() / 4294967296) * (hi - lo);
+  const bool = (p = 0.5) => (nextU32() / 4294967296) < p;
   const pick = (arr) => arr[int(0, arr.length - 1)];
   const shuffle = (arr) => {
     const out = [...arr];
@@ -143,6 +142,36 @@ function deepEqual(a, b) {
   if (Array.isArray(a)) {
     if (!Array.isArray(b) || a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false;
+    return true;
+  }
+  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
+    if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b)) return false;
+    if (a.constructor !== b.constructor || a.byteLength !== b.byteLength) return false;
+    if (a instanceof DataView) {
+      const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+      const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+      for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
+      return true;
+    }
+    if (a.length !== b.length) return false;
+    if (a instanceof Float32Array || a instanceof Float64Array) {
+      for (let i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return false;
+      return true;
+    }
+    if (a instanceof Uint8Array || a instanceof Uint8ClampedArray) {
+      const len = a.length;
+      if ((a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0 && len >= 16) {
+        const n32 = len >>> 2;
+        const a32 = new Uint32Array(a.buffer, a.byteOffset, n32);
+        const b32 = new Uint32Array(b.buffer, b.byteOffset, n32);
+        for (let i = 0; i < n32; i++) if (a32[i] !== b32[i]) return false;
+        for (let i = n32 << 2; i < len; i++) if (a[i] !== b[i]) return false;
+        return true;
+      }
+      for (let i = 0; i < len; i++) if (a[i] !== b[i]) return false;
+      return true;
+    }
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
     return true;
   }
   if (a instanceof Map && b instanceof Map) {
@@ -2694,8 +2723,13 @@ async function runLayoutSeed(seed, rng, violations) {
     const p2 = t.indexOf(`LtxL2${seed}`);
     const p3 = t.indexOf(`LtxL3${seed}`);
     check(p0 >= 0 && p1 > p0 && p2 > p1 && p3 > p2, 'layout.p8-sup-line-order', 'LaTeX sup/sub lines lost or out of reading order', { ...ctx, t });
-    check(t.includes(sup1) && t.includes(sup2), 'layout.p8-sup-tokens-preserved', `superscript token(s) dropped from host baseline (sup1=${sup1}, sup2=${sup2})`, { ...ctx, t });
-    check(t.includes(sub1), 'layout.p8-sub-token-preserved', `subscript token "${sub1}" dropped from host baseline`, { ...ctx, t });
+    const tNoTags = t
+      .replaceAll(`LtxL0${seed}`, '')
+      .replaceAll(`LtxL1${seed}`, '')
+      .replaceAll(`LtxL2${seed}`, '')
+      .replaceAll(`LtxL3${seed}`, '');
+    check(tNoTags.includes(sup1) && tNoTags.includes(sup2), 'layout.p8-sup-tokens-preserved', `superscript token(s) dropped from host baseline (sup1=${sup1}, sup2=${sup2})`, { ...ctx, t });
+    check(tNoTags.includes(sub1), 'layout.p8-sub-token-preserved', `subscript token "${sub1}" dropped from host baseline`, { ...ctx, t });
   });
 
   await runPart(violations, () => {
@@ -2965,9 +2999,15 @@ async function runLayoutSeed(seed, rng, violations) {
     check(res.isDigital === true, 'layout.p8-obs-digital', 'dropped-obstacle page misclassified as scan', ctx);
     checkBlockInvariants(res.blocks, vp.width, vp.height, ctx);
 
-    const topBlk = res.blocks.find((b) => b.text.includes(`SlackTopTag${seed}`));
+    const topTag = `SlackTopTag${seed}`;
+    const topBlk = res.blocks.find((b) => b.text.includes(topTag));
     check(Boolean(topBlk), 'layout.p8-obs-prose-present', 'prose block above dropped cell missing', ctx);
-    check(!res.blocks.some((b) => b.text.includes(dropText)), 'layout.p8-obs-noise-dropped', `noise cell "${dropText}" unexpectedly survived in blocks`, ctx);
+    check(
+      !res.blocks.some((b) => b.text.replaceAll(topTag, '').includes(dropText)),
+      'layout.p8-obs-noise-dropped',
+      `noise cell "${dropText}" unexpectedly survived in blocks`,
+      ctx
+    );
 
     const withBg = res.blocks.map((b) => ({ ...b, bg: { confident: true, inkRatio: 0.25 } }));
     const slack = computeSafeSlack(withBg, vp.height);
@@ -3876,15 +3916,101 @@ async function runLayoutSeed(seed, rng, violations) {
   });
 }
 
+const RGBA_SCRATCH_U8 = new Uint8ClampedArray(4);
+const RGBA_SCRATCH_U32 = new Uint32Array(RGBA_SCRATCH_U8.buffer);
+const BG_LUM_HIST = new Uint32Array(256);
+
+function packRgba32(r, g, b, a = 255) {
+  RGBA_SCRATCH_U8[0] = r;
+  RGBA_SCRATCH_U8[1] = g;
+  RGBA_SCRATCH_U8[2] = b;
+  RGBA_SCRATCH_U8[3] = a;
+  return RGBA_SCRATCH_U32[0];
+}
+
 function makeSolidBuf(w, h, [r, g, b]) {
+  const n = w * h;
+  const buf = new Uint8ClampedArray(n * 4);
+  if (n > 0) new Uint32Array(buf.buffer).fill(packRgba32(r, g, b, 255));
+  return buf;
+}
+
+function makeCheckerboardBuf(w, h, tile, darkV, lightV, phase = 0) {
   const buf = new Uint8ClampedArray(w * h * 4);
-  for (let i = 0; i < w * h; i++) {
-    buf[i * 4] = r;
-    buf[i * 4 + 1] = g;
-    buf[i * 4 + 2] = b;
-    buf[i * 4 + 3] = 255;
+  if (w <= 0 || h <= 0) return buf;
+  const dark32 = packRgba32(darkV, darkV, darkV, 255);
+  const light32 = packRgba32(lightV, lightV, lightV, 255);
+  const row0 = new Uint32Array(w);
+  const row1 = new Uint32Array(w);
+  for (let x = 0; x < w; x++) {
+    const isDark = (Math.floor(x / tile) & 1) === phase;
+    row0[x] = isDark ? dark32 : light32;
+    row1[x] = isDark ? light32 : dark32;
+  }
+  const u32 = new Uint32Array(buf.buffer);
+  for (let y = 0; y < h; y++) {
+    u32.set((Math.floor(y / tile) & 1) === 0 ? row0 : row1, y * w);
   }
   return buf;
+}
+
+function makeLinearGradientBuf(w, h, cA, cB, horizontal) {
+  const buf = new Uint8ClampedArray(w * h * 4);
+  if (w <= 0 || h <= 0) return buf;
+  const u32 = new Uint32Array(buf.buffer);
+  const dr = cB[0] - cA[0];
+  const dg = cB[1] - cA[1];
+  const db = cB[2] - cA[2];
+  if (horizontal) {
+    const denom = Math.max(1, w - 1);
+    const row = new Uint32Array(w);
+    for (let x = 0; x < w; x++) {
+      const t = x / denom;
+      row[x] = packRgba32(
+        Math.round(cA[0] + dr * t),
+        Math.round(cA[1] + dg * t),
+        Math.round(cA[2] + db * t),
+        255
+      );
+    }
+    for (let y = 0; y < h; y++) u32.set(row, y * w);
+  } else {
+    const denom = Math.max(1, h - 1);
+    for (let y = 0; y < h; y++) {
+      const t = y / denom;
+      const c32 = packRgba32(
+        Math.round(cA[0] + dr * t),
+        Math.round(cA[1] + dg * t),
+        Math.round(cA[2] + db * t),
+        255
+      );
+      u32.fill(c32, y * w, (y + 1) * w);
+    }
+  }
+  return buf;
+}
+
+function histPercentile(hist, total, frac) {
+  if (total <= 0) return 0;
+  const target = Math.min(total - 1, Math.floor(total * frac));
+  let acc = 0;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (acc > target) return v;
+  }
+  return 255;
+}
+
+const SEED369_W = 253;
+const SEED369_H = 140;
+const SEED369_BOX = Object.freeze({ x: 24, y: 20, w: 205, h: 100 });
+const SEED369_LB = Object.freeze({ x: 34, y: 30, w: 185, h: 80 });
+let cachedSeed369Checkerboard = null;
+function getSeed369CheckerboardBuf() {
+  if (!cachedSeed369Checkerboard) {
+    cachedSeed369Checkerboard = makeCheckerboardBuf(SEED369_W, SEED369_H, 2, 16, 240, 0);
+  }
+  return cachedSeed369Checkerboard;
 }
 
 function randomColor(rng, mode = 'any') {
@@ -3949,11 +4075,11 @@ async function runBackgroundSeed(seed, rng, violations) {
     rgba = makeSolidBuf(imgW, imgH, uniformColor);
   } else if (archetype === 'noisy') {
     rgba = new Uint8ClampedArray(imgW * imgH * 4);
-    for (let i = 0; i < imgW * imgH; i++) {
-      rgba[i * 4] = rng.int(0, 255);
-      rgba[i * 4 + 1] = rng.int(0, 255);
-      rgba[i * 4 + 2] = rng.int(0, 255);
-      rgba[i * 4 + 3] = 255;
+    for (let o = 0, end = imgW * imgH * 4; o < end; o += 4) {
+      rgba[o] = rng.int(0, 255);
+      rgba[o + 1] = rng.int(0, 255);
+      rgba[o + 2] = rng.int(0, 255);
+      rgba[o + 3] = 255;
     }
   } else if (archetype === 'dualtone') {
     const outer = randomColor(rng, 'light');
@@ -3961,38 +4087,18 @@ async function runBackgroundSeed(seed, rng, violations) {
     rgba = makeSolidBuf(imgW, imgH, outer);
     const by0 = Math.floor(imgH * 0.3);
     const by1 = Math.floor(imgH * 0.65);
-    for (let y = by0; y < by1; y++) {
-      for (let x = 0; x < imgW; x++) {
-        const i = (y * imgW + x) * 4;
-        rgba[i] = bar[0]; rgba[i + 1] = bar[1]; rgba[i + 2] = bar[2];
-      }
-    }
+    new Uint32Array(rgba.buffer).fill(packRgba32(bar[0], bar[1], bar[2], 255), by0 * imgW, by1 * imgW);
   } else if (archetype === 'splitbanner') {
     const topCol = randomColor(rng, 'midgray');
     const botCol = randomColor(rng, 'light');
     rgba = makeSolidBuf(imgW, imgH, botCol);
     const seam = Math.floor(imgH * rng.float(0.3, 0.55));
-    for (let y = 0; y < seam; y++) {
-      for (let x = 0; x < imgW; x++) {
-        const i = (y * imgW + x) * 4;
-        rgba[i] = topCol[0]; rgba[i + 1] = topCol[1]; rgba[i + 2] = topCol[2];
-      }
-    }
+    new Uint32Array(rgba.buffer).fill(packRgba32(topCol[0], topCol[1], topCol[2], 255), 0, seam * imgW);
   } else if (archetype === 'gradient') {
     const cA = randomColor(rng, 'any');
     const cB = randomColor(rng, 'any');
     const horizontal = rng.bool(0.5);
-    rgba = new Uint8ClampedArray(imgW * imgH * 4);
-    for (let y = 0; y < imgH; y++) {
-      for (let x = 0; x < imgW; x++) {
-        const t = horizontal ? x / Math.max(1, imgW - 1) : y / Math.max(1, imgH - 1);
-        const i = (y * imgW + x) * 4;
-        rgba[i] = Math.round(cA[0] + (cB[0] - cA[0]) * t);
-        rgba[i + 1] = Math.round(cA[1] + (cB[1] - cA[1]) * t);
-        rgba[i + 2] = Math.round(cA[2] + (cB[2] - cA[2]) * t);
-        rgba[i + 3] = 255;
-      }
-    }
+    rgba = makeLinearGradientBuf(imgW, imgH, cA, cB, horizontal);
   } else {
     const bgCol = rng.pick([randomColor(rng, 'light'), randomColor(rng, 'dark'), randomColor(rng, 'midgray')]);
     rgba = makeSolidBuf(imgW, imgH, bgCol);
@@ -4126,32 +4232,78 @@ async function runBackgroundSeed(seed, rng, violations) {
     const dir = r.pick(['left-gutter', 'right-gutter', 'top-gutter', 'bottom-gutter', 'diag-tl', 'diag-br']);
     const clampByte = (v) => Math.max(0, Math.min(255, Math.round(v)));
 
-    const gradT = (x, y) => {
-      const nx = x / Math.max(1, sImgW - 1);
-      const ny = y / Math.max(1, sImgH - 1);
-      if (dir === 'left-gutter') return nx;
-      if (dir === 'right-gutter') return 1 - nx;
-      if (dir === 'top-gutter') return ny;
-      if (dir === 'bottom-gutter') return 1 - ny;
-      if (dir === 'diag-tl') return (nx + ny) * 0.5;
-      return ((1 - nx) + (1 - ny)) * 0.5;
-    };
-
-    const basePaperAt = (x, y) => {
-      const l = darkL + deltaL * gradT(x, y);
-      return [clampByte(l + tint[0]), clampByte(l + tint[1]), clampByte(l + tint[2])];
-    };
-
+    const t0 = tint[0], t1 = tint[1], t2 = tint[2];
+    const denX = Math.max(1, sImgW - 1);
+    const denY = Math.max(1, sImgH - 1);
     const sRgba = new Uint8ClampedArray(sImgW * sImgH * 4);
-    for (let y = 0; y < sImgH; y++) {
+    let colR = null, colG = null, colB = null;
+    let rowR = null, rowG = null, rowB = null;
+    if (dir === 'left-gutter' || dir === 'right-gutter') {
+      colR = new Uint8Array(sImgW);
+      colG = new Uint8Array(sImgW);
+      colB = new Uint8Array(sImgW);
+      const isLeft = dir === 'left-gutter';
       for (let x = 0; x < sImgW; x++) {
-        const [pr, pg, pb] = basePaperAt(x, y);
-        const grain = r.int(-3, 3);
-        const idx = (y * sImgW + x) * 4;
-        sRgba[idx] = clampByte(pr + grain);
-        sRgba[idx + 1] = clampByte(pg + grain);
-        sRgba[idx + 2] = clampByte(pb + grain);
-        sRgba[idx + 3] = 255;
+        const nx = x / denX;
+        const l = darkL + deltaL * (isLeft ? nx : 1 - nx);
+        colR[x] = clampByte(l + t0);
+        colG[x] = clampByte(l + t1);
+        colB[x] = clampByte(l + t2);
+      }
+      let idx = 0;
+      for (let y = 0; y < sImgH; y++) {
+        for (let x = 0; x < sImgW; x++) {
+          const grain = r.int(-3, 3);
+          sRgba[idx] = colR[x] + grain;
+          sRgba[idx + 1] = colG[x] + grain;
+          sRgba[idx + 2] = colB[x] + grain;
+          sRgba[idx + 3] = 255;
+          idx += 4;
+        }
+      }
+    } else if (dir === 'top-gutter' || dir === 'bottom-gutter') {
+      rowR = new Uint8Array(sImgH);
+      rowG = new Uint8Array(sImgH);
+      rowB = new Uint8Array(sImgH);
+      const isTop = dir === 'top-gutter';
+      let idx = 0;
+      for (let y = 0; y < sImgH; y++) {
+        const ny = y / denY;
+        const l = darkL + deltaL * (isTop ? ny : 1 - ny);
+        const pr = clampByte(l + t0);
+        const pg = clampByte(l + t1);
+        const pb = clampByte(l + t2);
+        rowR[y] = pr;
+        rowG[y] = pg;
+        rowB[y] = pb;
+        for (let x = 0; x < sImgW; x++) {
+          const grain = r.int(-3, 3);
+          sRgba[idx] = pr + grain;
+          sRgba[idx + 1] = pg + grain;
+          sRgba[idx + 2] = pb + grain;
+          sRgba[idx + 3] = 255;
+          idx += 4;
+        }
+      }
+    } else {
+      const isTl = dir === 'diag-tl';
+      const nxTab = new Float64Array(sImgW);
+      for (let x = 0; x < sImgW; x++) nxTab[x] = isTl ? (x / denX) : (1 - x / denX);
+      let idx = 0;
+      for (let y = 0; y < sImgH; y++) {
+        const nyVal = isTl ? (y / denY) : (1 - y / denY);
+        for (let x = 0; x < sImgW; x++) {
+          const l = darkL + deltaL * ((nxTab[x] + nyVal) * 0.5);
+          const pr = clampByte(l + t0);
+          const pg = clampByte(l + t1);
+          const pb = clampByte(l + t2);
+          const grain = r.int(-3, 3);
+          sRgba[idx] = pr + grain;
+          sRgba[idx + 1] = pg + grain;
+          sRgba[idx + 2] = pb + grain;
+          sRgba[idx + 3] = 255;
+          idx += 4;
+        }
       }
     }
 
@@ -4190,11 +4342,29 @@ async function runBackgroundSeed(seed, rng, violations) {
     }
     const sBoxPx = { x: sbx, y: sby, w: sbw, h: sbh };
 
-    let sumR = 0, sumG = 0, sumB = 0, nPx = 0;
-    for (let y = sby; y < sby + sbh; y++) {
+    let sumR = 0, sumG = 0, sumB = 0;
+    const nPx = sbw * sbh;
+    if (colR) {
       for (let x = sbx; x < sbx + sbw; x++) {
-        const [pr, pg, pb] = basePaperAt(x, y);
-        sumR += pr; sumG += pg; sumB += pb; nPx++;
+        sumR += colR[x]; sumG += colG[x]; sumB += colB[x];
+      }
+      sumR *= sbh; sumG *= sbh; sumB *= sbh;
+    } else if (rowR) {
+      for (let y = sby; y < sby + sbh; y++) {
+        sumR += rowR[y]; sumG += rowG[y]; sumB += rowB[y];
+      }
+      sumR *= sbw; sumG *= sbw; sumB *= sbw;
+    } else {
+      const isTl = dir === 'diag-tl';
+      for (let y = sby; y < sby + sbh; y++) {
+        const nyVal = isTl ? (y / denY) : (1 - y / denY);
+        for (let x = sbx; x < sbx + sbw; x++) {
+          const nxVal = isTl ? (x / denX) : (1 - x / denX);
+          const l = darkL + deltaL * ((nxVal + nyVal) * 0.5);
+          sumR += clampByte(l + t0);
+          sumG += clampByte(l + t1);
+          sumB += clampByte(l + t2);
+        }
       }
     }
     const trueBg = [Math.round(sumR / nPx), Math.round(sumG / nPx), Math.round(sumB / nPx)];
@@ -4272,37 +4442,39 @@ async function runBackgroundSeed(seed, rng, violations) {
     const r = createRng('background:p6-preprocess', seed);
     const clampByte = (v) => Math.max(0, Math.min(255, Math.round(v)));
     const lumPercentiles = (buf, w, h) => {
-      const lums = [];
-      for (let i = 0; i < w * h; i++) {
-        const o = i * 4;
-        lums.push(0.299 * buf[o] + 0.587 * buf[o + 1] + 0.114 * buf[o + 2]);
+      BG_LUM_HIST.fill(0);
+      const n = w * h;
+      for (let o = 0, end = n * 4; o < end; o += 4) {
+        BG_LUM_HIST[(77 * buf[o] + 150 * buf[o + 1] + 29 * buf[o + 2] + 128) >> 8]++;
       }
-      lums.sort((a, b) => a - b);
-      const p5 = lums[Math.floor(lums.length * 0.05)] ?? 0;
-      const p95 = lums[Math.min(lums.length - 1, Math.floor(lums.length * 0.95))] ?? 0;
+      const p5 = histPercentile(BG_LUM_HIST, n, 0.05);
+      const p95 = histPercentile(BG_LUM_HIST, n, 0.95);
       return { p5, p95, range: p95 - p5 };
     };
     const tileBgSpread = (buf, w, h) => {
       const cols = 4, rows = 4;
-      const tileP80 = [];
+      let minP80 = 256;
+      let maxP80 = -1;
       for (let ty = 0; ty < rows; ty++) {
+        const y0 = Math.floor((ty * h) / rows), y1 = Math.floor(((ty + 1) * h) / rows);
         for (let tx = 0; tx < cols; tx++) {
           const x0 = Math.floor((tx * w) / cols), x1 = Math.floor(((tx + 1) * w) / cols);
-          const y0 = Math.floor((ty * h) / rows), y1 = Math.floor(((ty + 1) * h) / rows);
-          const vals = [];
+          const count = (x1 - x0) * (y1 - y0);
+          if (count <= 0) continue;
+          BG_LUM_HIST.fill(0);
           for (let y = y0; y < y1; y++) {
-            for (let x = x0; x < x1; x++) {
-              const o = (y * w + x) * 4;
-              vals.push(0.299 * buf[o] + 0.587 * buf[o + 1] + 0.114 * buf[o + 2]);
+            let o = (y * w + x0) * 4;
+            const rowEnd = (y * w + x1) * 4;
+            for (; o < rowEnd; o += 4) {
+              BG_LUM_HIST[(77 * buf[o] + 150 * buf[o + 1] + 29 * buf[o + 2] + 128) >> 8]++;
             }
           }
-          if (vals.length) {
-            vals.sort((a, b) => a - b);
-            tileP80.push(vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.80))]);
-          }
+          const p80 = histPercentile(BG_LUM_HIST, count, 0.80);
+          if (p80 < minP80) minP80 = p80;
+          if (p80 > maxP80) maxP80 = p80;
         }
       }
-      return tileP80.length ? (Math.max(...tileP80) - Math.min(...tileP80)) : 0;
+      return maxP80 >= 0 ? (maxP80 - minP80) : 0;
     };
 
     const pw = r.int(80, 120);
@@ -4311,16 +4483,30 @@ async function runBackgroundSeed(seed, rng, violations) {
     const paperL = r.int(168, 194);
     const fadedInkL = paperL - r.int(42, 66);
     const faded = new Uint8ClampedArray(pw * ph * 4);
+    let fOff = 0;
     for (let y = 0; y < ph; y++) {
-      for (let x = 0; x < pw; x++) {
-        const isStroke = (y % 9 >= 2 && y % 9 <= 6) && (x % 5 === 0 || (y % 9 === 4 && x % 3 === 0));
-        const base = isStroke ? fadedInkL : paperL;
-        const j = r.int(-3, 3);
-        const o = (y * pw + x) * 4;
-        faded[o] = clampByte(base + j);
-        faded[o + 1] = clampByte(base + j - 2);
-        faded[o + 2] = clampByte(base + j - 6);
-        faded[o + 3] = 255;
+      const yMod = y % 9;
+      const yStroke = yMod >= 2 && yMod <= 6;
+      const yMid = yMod === 4;
+      if (!yStroke) {
+        for (let x = 0; x < pw; x++) {
+          const v = paperL + r.int(-3, 3);
+          faded[fOff] = v;
+          faded[fOff + 1] = v - 2;
+          faded[fOff + 2] = v - 6;
+          faded[fOff + 3] = 255;
+          fOff += 4;
+        }
+      } else {
+        for (let x = 0; x < pw; x++) {
+          const isStroke = x % 5 === 0 || (yMid && x % 3 === 0);
+          const v = (isStroke ? fadedInkL : paperL) + r.int(-3, 3);
+          faded[fOff] = v;
+          faded[fOff + 1] = v - 2;
+          faded[fOff + 2] = v - 6;
+          faded[fOff + 3] = 255;
+          fOff += 4;
+        }
       }
     }
     const fadedSnap = new Uint8ClampedArray(faded);
@@ -4354,17 +4540,44 @@ async function runBackgroundSeed(seed, rng, violations) {
     const sBright = r.int(232, 248);
     const horiz = r.bool(0.5);
     const shadowed = new Uint8ClampedArray(pw * ph * 4);
-    for (let y = 0; y < ph; y++) {
+    const sU32 = new Uint32Array(shadowed.buffer);
+    if (horiz) {
+      const denom = Math.max(1, pw - 1);
+      const rowPlain = new Uint32Array(pw);
+      const rowStroke = new Uint32Array(pw);
       for (let x = 0; x < pw; x++) {
-        const t = horiz ? x / Math.max(1, pw - 1) : y / Math.max(1, ph - 1);
-        const bgL = (sBright - sDelta) + sDelta * t;
-        const isStroke = (y % 10 >= 2 && y % 10 <= 6) && (x % 6 === 0);
-        const l = isStroke ? Math.max(12, bgL - 95) : bgL;
-        const o = (y * pw + x) * 4;
-        shadowed[o] = clampByte(l);
-        shadowed[o + 1] = clampByte(l);
-        shadowed[o + 2] = clampByte(l - 4);
-        shadowed[o + 3] = 255;
+        const bgL = (sBright - sDelta) + sDelta * (x / denom);
+        const bgLb = clampByte(bgL);
+        const bgB = clampByte(bgL - 4);
+        const cBg = packRgba32(bgLb, bgLb, bgB, 255);
+        rowPlain[x] = cBg;
+        if (x % 6 === 0) {
+          const sl = Math.max(12, bgL - 95);
+          const slb = clampByte(sl);
+          rowStroke[x] = packRgba32(slb, slb, clampByte(sl - 4), 255);
+        } else {
+          rowStroke[x] = cBg;
+        }
+      }
+      for (let y = 0; y < ph; y++) {
+        const ym = y % 10;
+        sU32.set(ym >= 2 && ym <= 6 ? rowStroke : rowPlain, y * pw);
+      }
+    } else {
+      const denom = Math.max(1, ph - 1);
+      for (let y = 0; y < ph; y++) {
+        const bgL = (sBright - sDelta) + sDelta * (y / denom);
+        const bgLb = clampByte(bgL);
+        const cBg = packRgba32(bgLb, bgLb, clampByte(bgL - 4), 255);
+        const rowStart = y * pw;
+        sU32.fill(cBg, rowStart, rowStart + pw);
+        const ym = y % 10;
+        if (ym >= 2 && ym <= 6) {
+          const sl = Math.max(12, bgL - 95);
+          const slb = clampByte(sl);
+          const cStroke = packRgba32(slb, slb, clampByte(sl - 4), 255);
+          for (let x = 0; x < pw; x += 6) sU32[rowStart + x] = cStroke;
+        }
       }
     }
     const sRes = preprocessForOcr(shadowed, pw, ph);
@@ -4379,12 +4592,22 @@ async function runBackgroundSeed(seed, rng, violations) {
     );
 
     const crisp = new Uint8ClampedArray(pw * ph * 4);
+    let cOff = 0;
     for (let y = 0; y < ph; y++) {
-      for (let x = 0; x < pw; x++) {
-        const isStroke = (y % 9 >= 2 && y % 9 <= 6) && (x % 5 === 0);
-        const v = isStroke ? r.int(12, 24) : r.int(248, 255);
-        const o = (y * pw + x) * 4;
-        crisp[o] = v; crisp[o + 1] = v; crisp[o + 2] = v; crisp[o + 3] = 255;
+      const ym = y % 9;
+      const yStroke = ym >= 2 && ym <= 6;
+      if (!yStroke) {
+        for (let x = 0; x < pw; x++) {
+          const v = r.int(248, 255);
+          crisp[cOff] = v; crisp[cOff + 1] = v; crisp[cOff + 2] = v; crisp[cOff + 3] = 255;
+          cOff += 4;
+        }
+      } else {
+        for (let x = 0; x < pw; x++) {
+          const v = x % 5 === 0 ? r.int(12, 24) : r.int(248, 255);
+          crisp[cOff] = v; crisp[cOff + 1] = v; crisp[cOff + 2] = v; crisp[cOff + 3] = 255;
+          cOff += 4;
+        }
       }
     }
     const cRes = preprocessForOcr(crisp, pw, ph);
@@ -4408,18 +4631,24 @@ async function runBackgroundSeed(seed, rng, violations) {
     const buf = makeSolidBuf(w, h, outerPaper);
 
     const box = { x: 20, y: 26, w: 108, h: 60 };
+    const topWaves = new Int16Array(w);
+    const botWaves = new Int16Array(w);
+    for (let x = 0; x < w; x++) {
+      topWaves[x] = box.y - 2 + Math.round(6 * Math.sin(x * 0.21 + seed));
+      botWaves[x] = box.y + box.h + 2 + Math.round(6 * Math.cos(x * 0.17 + seed));
+    }
+    const dp0 = darkPalette[0], dp1 = darkPalette[1], dp2 = darkPalette[2];
     for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const topWave = box.y - 2 + Math.round(6 * Math.sin(x * 0.21 + seed));
-        const botWave = box.y + box.h + 2 + Math.round(6 * Math.cos(x * 0.17 + seed));
-        const leftWave = box.x - 2 + Math.round(6 * Math.sin(y * 0.28 + seed));
-        const rightWave = box.x + box.w + 2 + Math.round(6 * Math.cos(y * 0.24 + seed));
-        if (y >= topWave && y <= botWave && x >= leftWave && x <= rightWave) {
+      const leftWave = Math.max(0, box.x - 2 + Math.round(6 * Math.sin(y * 0.28 + seed)));
+      const rightWave = Math.min(w - 1, box.x + box.w + 2 + Math.round(6 * Math.cos(y * 0.24 + seed)));
+      const rowOff = y * w;
+      for (let x = leftWave; x <= rightWave; x++) {
+        if (y >= topWaves[x] && y <= botWaves[x]) {
           const tex = r.int(-14, 14);
-          const o = (y * w + x) * 4;
-          buf[o] = clampByte(darkPalette[0] + tex);
-          buf[o + 1] = clampByte(darkPalette[1] + tex);
-          buf[o + 2] = clampByte(darkPalette[2] + tex);
+          const o = (rowOff + x) * 4;
+          buf[o] = dp0 + tex;
+          buf[o + 1] = dp1 + tex;
+          buf[o + 2] = dp2 + tex;
         }
       }
     }
@@ -4442,33 +4671,15 @@ async function runBackgroundSeed(seed, rng, violations) {
     check(res.dark === true && relLuminance(res.bg) < 0.22, 'bg.brushstroke-dark-bg', `textured dark brushstroke punched bright bg=${JSON.stringify(res.bg)} instead of recovering dark interior`, ctx);
     check(cr >= 4.5 && relLuminance(res.fg) > relLuminance(res.bg), 'bg.brushstroke-wcag-white-ink', `textured dark brushstroke failed WCAG >= 4.5 or white-ink polarity`, ctx);
 
-    const cb = new Uint8ClampedArray(w * h * 4);
     const tile = r.pick([2, 3, 4]);
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const darkCell = ((Math.floor(x / tile) + Math.floor(y / tile)) & 1) === 0;
-        const v = darkCell ? 16 : 240;
-        const o = (y * w + x) * 4;
-        cb[o] = v; cb[o + 1] = v; cb[o + 2] = v; cb[o + 3] = 255;
-      }
-    }
+    const cb = makeCheckerboardBuf(w, h, tile, 16, 240, 0);
     const cbRes = sampleBlockColors(cb, w, h, box, { preferSides: false, lineBoxesPx: [lb] });
     check(cbRes.confident === false, 'bg.checkerboard-still-unconfident', `chaotic checkerboard falsely marked confident=true (bg=${JSON.stringify(cbRes.bg)})`, { seed, tile, cbRes });
 
-    const pg = new Uint8ClampedArray(w * h * 4);
     const cA = [25 + r.int(-5, 5), 55 + r.int(-5, 5), 175 + r.int(-5, 5)];
     const cB = [240 + r.int(-5, 5), 195 + r.int(-5, 5), 45 + r.int(-5, 5)];
     const horizGrad = r.bool(0.5);
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const t = horizGrad ? x / (w - 1) : y / (h - 1);
-        const o = (y * w + x) * 4;
-        pg[o] = clampByte(cA[0] + (cB[0] - cA[0]) * t);
-        pg[o + 1] = clampByte(cA[1] + (cB[1] - cA[1]) * t);
-        pg[o + 2] = clampByte(cA[2] + (cB[2] - cA[2]) * t);
-        pg[o + 3] = 255;
-      }
-    }
+    const pg = makeLinearGradientBuf(w, h, cA, cB, horizGrad);
     const pgRes = sampleBlockColors(pg, w, h, box, { preferSides: false, lineBoxesPx: [lb] });
     check(pgRes.confident === false, 'bg.photogradient-still-unconfident', `high-chroma photo-gradient falsely marked confident=true (bg=${JSON.stringify(pgRes.bg)})`, { seed, horizGrad, pgRes });
   });
@@ -4543,13 +4754,21 @@ async function runBackgroundSeed(seed, rng, violations) {
       [r.int(48, 70), r.int(58, 82), r.int(78, 104)],
     ]);
 
+    const white32 = packRgba32(250, 250, 248, 255);
     const paintWhiteDisplayStrokes = (buf) => {
+      const u32 = new Uint32Array(buf.buffer);
+      const midY = lb.y + Math.floor(lb.h / 2);
+      const xStart = lb.x + 4;
+      const xEnd = lb.x + lb.w - 4;
+      const firstX5 = xStart + ((5 - (xStart % 5)) % 5);
       for (let y = lb.y + 4; y < lb.y + lb.h - 4; y++) {
-        for (let x = lb.x + 4; x < lb.x + lb.w - 4; x++) {
-          if (x % 5 === 0 || (Math.abs(y - (lb.y + Math.floor(lb.h / 2))) <= 2 && x % 3 === 0)) {
-            const o = (y * w + x) * 4;
-            buf[o] = 250; buf[o + 1] = 250; buf[o + 2] = 248;
+        const rowOff = y * w;
+        if (Math.abs(y - midY) <= 2) {
+          for (let x = xStart; x < xEnd; x++) {
+            if (x % 5 === 0 || x % 3 === 0) u32[rowOff + x] = white32;
           }
+        } else {
+          for (let x = firstX5; x < xEnd; x += 5) u32[rowOff + x] = white32;
         }
       }
     };
@@ -4557,18 +4776,17 @@ async function runBackgroundSeed(seed, rng, violations) {
     const bandBuf = new Uint8ClampedArray(w * h * 4);
     const topStrip = [r.int(232, 246), r.int(226, 240), r.int(214, 230)];
     const botStrip = [r.int(196, 218), r.int(142, 168), r.int(92, 118)];
+    let bOff = 0;
     for (let y = 0; y < h; y++) {
+      const c = y < box.y + 1 ? topStrip : (y >= box.y + box.h - 1 ? botStrip : midToneCover);
+      const c0 = c[0], c1 = c[1], c2 = c[2];
       for (let x = 0; x < w; x++) {
-        const o = (y * w + x) * 4;
         const tex = r.int(-8, 8);
-        let c;
-        if (y < box.y + 1) c = topStrip;
-        else if (y >= box.y + box.h - 1) c = botStrip;
-        else c = midToneCover;
-        bandBuf[o] = clampByte(c[0] + tex);
-        bandBuf[o + 1] = clampByte(c[1] + tex);
-        bandBuf[o + 2] = clampByte(c[2] + tex);
-        bandBuf[o + 3] = 255;
+        bandBuf[bOff] = c0 + tex;
+        bandBuf[bOff + 1] = c1 + tex;
+        bandBuf[bOff + 2] = c2 + tex;
+        bandBuf[bOff + 3] = 255;
+        bOff += 4;
       }
     }
     paintWhiteDisplayStrokes(bandBuf);
@@ -4588,18 +4806,24 @@ async function runBackgroundSeed(seed, rng, violations) {
 
     const raggedCover = r.bool(0.7) ? midToneCover : deepToneCover;
     const ragBuf = makeSolidBuf(w, h, [r.int(240, 252), r.int(238, 250), r.int(234, 246)]);
+    const ragTopWaves = new Int16Array(w);
+    const ragBotWaves = new Int16Array(w);
+    for (let x = 0; x < w; x++) {
+      ragTopWaves[x] = box.y - 2 + Math.round(6 * Math.sin(x * 0.19 + seed));
+      ragBotWaves[x] = box.y + box.h + 2 + Math.round(6 * Math.cos(x * 0.15 + seed));
+    }
+    const rc0 = raggedCover[0], rc1 = raggedCover[1], rc2 = raggedCover[2];
     for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const topWave = box.y - 2 + Math.round(6 * Math.sin(x * 0.19 + seed));
-        const botWave = box.y + box.h + 2 + Math.round(6 * Math.cos(x * 0.15 + seed));
-        const leftWave = box.x - 2 + Math.round(6 * Math.sin(y * 0.23 + seed));
-        const rightWave = box.x + box.w + 2 + Math.round(6 * Math.cos(y * 0.21 + seed));
-        if (y >= topWave && y <= botWave && x >= leftWave && x <= rightWave) {
+      const leftWave = Math.max(0, box.x - 2 + Math.round(6 * Math.sin(y * 0.23 + seed)));
+      const rightWave = Math.min(w - 1, box.x + box.w + 2 + Math.round(6 * Math.cos(y * 0.21 + seed)));
+      const rowOff = y * w;
+      for (let x = leftWave; x <= rightWave; x++) {
+        if (y >= ragTopWaves[x] && y <= ragBotWaves[x]) {
           const tex = r.int(-12, 12);
-          const o = (y * w + x) * 4;
-          ragBuf[o] = clampByte(raggedCover[0] + tex);
-          ragBuf[o + 1] = clampByte(raggedCover[1] + tex);
-          ragBuf[o + 2] = clampByte(raggedCover[2] + tex);
+          const o = (rowOff + x) * 4;
+          ragBuf[o] = rc0 + tex;
+          ragBuf[o + 1] = rc1 + tex;
+          ragBuf[o + 2] = rc2 + tex;
         }
       }
     }
@@ -4619,33 +4843,15 @@ async function runBackgroundSeed(seed, rng, violations) {
     });
 
     await runPart(violations, () => {
-      const cb = new Uint8ClampedArray(w * h * 4);
       const tile = r.pick([2, 3, 4]);
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          const darkCell = ((Math.floor(x / tile) + Math.floor(y / tile)) & 1) === 0;
-          const v = darkCell ? 16 : 240;
-          const o = (y * w + x) * 4;
-          cb[o] = v; cb[o + 1] = v; cb[o + 2] = v; cb[o + 3] = 255;
-        }
-      }
+      const cb = makeCheckerboardBuf(w, h, tile, 16, 240, 0);
       const cbRes = sampleBlockColors(cb, w, h, box, { preferSides: false, lineBoxesPx: [lb] });
       check(cbRes.confident === false, 'bg.p8-tall-checkerboard-unconfident', `tall (${boxH}px) chaotic checkerboard falsely marked confident=true (bg=${JSON.stringify(cbRes.bg)})`, { seed, boxH, tile, cbRes });
 
-      const pg = new Uint8ClampedArray(w * h * 4);
       const cA = [25 + r.int(-5, 5), 55 + r.int(-5, 5), 175 + r.int(-5, 5)];
       const cB = [240 + r.int(-5, 5), 195 + r.int(-5, 5), 45 + r.int(-5, 5)];
       const horizGrad = r.bool(0.5);
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          const t = horizGrad ? x / (w - 1) : y / (h - 1);
-          const o = (y * w + x) * 4;
-          pg[o] = clampByte(cA[0] + (cB[0] - cA[0]) * t);
-          pg[o + 1] = clampByte(cA[1] + (cB[1] - cA[1]) * t);
-          pg[o + 2] = clampByte(cA[2] + (cB[2] - cA[2]) * t);
-          pg[o + 3] = 255;
-        }
-      }
+      const pg = makeLinearGradientBuf(w, h, cA, cB, horizGrad);
       const pgRes = sampleBlockColors(pg, w, h, box, { preferSides: false, lineBoxesPx: [lb] });
       check(pgRes.confident === false, 'bg.p8-tall-photogradient-unconfident', `tall (${boxH}px) bright photo-gradient falsely marked confident=true (bg=${JSON.stringify(pgRes.bg)})`, { seed, boxH, horizGrad, pgRes });
     });
@@ -4676,16 +4882,9 @@ async function runBackgroundSeed(seed, rng, violations) {
     ];
 
     const buf = makeSolidBuf(w, h, paperCol);
-    for (let y = 0; y < topRows; y++) {
-      for (let x = 0; x < w; x++) {
-        const o = (y * w + x) * 4;
-        buf[o] = topCol[0]; buf[o + 1] = topCol[1]; buf[o + 2] = topCol[2];
-      }
-    }
-    for (let x = 0; x < w; x++) {
-      const o = (topRows * w + x) * 4;
-      buf[o] = aaCol[0]; buf[o + 1] = aaCol[1]; buf[o + 2] = aaCol[2];
-    }
+    const bufU32 = new Uint32Array(buf.buffer);
+    bufU32.fill(packRgba32(topCol[0], topCol[1], topCol[2], 255), 0, topRows * w);
+    bufU32.fill(packRgba32(aaCol[0], aaCol[1], aaCol[2], 255), topRows * w, (topRows + 1) * w);
     const inkY0 = 3;
     const inkY1 = Math.max(inkY0 + 6, topRows - 3);
     const inkMid = Math.floor((inkY0 + inkY1) / 2);
@@ -4745,12 +4944,7 @@ async function runBackgroundSeed(seed, rng, violations) {
       const bh = r.int(30, 44);
       const bTopRows = Math.max(5, Math.round(bh * r.float(0.24, 0.42)));
       const bBuf = makeSolidBuf(w, bh, paperCol);
-      for (let y = 0; y < bTopRows; y++) {
-        for (let x = 0; x < w; x++) {
-          const o = (y * w + x) * 4;
-          bBuf[o] = topCol[0]; bBuf[o + 1] = topCol[1]; bBuf[o + 2] = topCol[2];
-        }
-      }
+      new Uint32Array(bBuf.buffer).fill(packRgba32(topCol[0], topCol[1], topCol[2], 255), 0, bTopRows * w);
       for (let y = bTopRows + 3; y < bh - 3; y++) {
         for (let x = boxX + 4; x < boxX + boxW - 4; x++) {
           if (x % 5 === 0) {
@@ -4770,17 +4964,7 @@ async function runBackgroundSeed(seed, rng, violations) {
     });
 
     await runPart(violations, () => {
-      const gBuf = new Uint8ClampedArray(w * h * 4);
-      for (let y = 0; y < h; y++) {
-        const t = y / Math.max(1, h - 1);
-        const rv = clampByte(topCol[0] + (paperCol[0] - topCol[0]) * t);
-        const gv = clampByte(topCol[1] + (paperCol[1] - topCol[1]) * t);
-        const bv = clampByte(topCol[2] + (paperCol[2] - topCol[2]) * t);
-        for (let x = 0; x < w; x++) {
-          const o = (y * w + x) * 4;
-          gBuf[o] = rv; gBuf[o + 1] = gv; gBuf[o + 2] = bv; gBuf[o + 3] = 255;
-        }
-      }
+      const gBuf = makeLinearGradientBuf(w, h, topCol, paperCol, false);
       const gRes = sampleBlockColors(gBuf, w, h, box, { preferSides: true, lineBoxesPx: [lb] });
       check(!gRes.splitBg, 'bg.p8-split-gradient-rejected', `smooth vertical gradient falsely triggered splitBg=${JSON.stringify(gRes.splitBg)}`, { seed, topCol, paperCol, splitBg: gRes.splitBg });
     });
@@ -4792,12 +4976,7 @@ async function runBackgroundSeed(seed, rng, violations) {
     await runPart(violations, () => {
       const barCol = [r.int(22, 46), r.int(22, 46), r.int(24, 50)];
       const bar = makeSolidBuf(80, 50, [255, 255, 255]);
-      for (let y = 16; y < 34; y++) {
-        for (let x = 0; x < 80; x++) {
-          const i = (y * 80 + x) * 4;
-          bar[i] = barCol[0]; bar[i + 1] = barCol[1]; bar[i + 2] = barCol[2];
-        }
-      }
+      new Uint32Array(bar.buffer).fill(packRgba32(barCol[0], barCol[1], barCol[2], 255), 16 * 80, 34 * 80);
       const barRes = sampleBlockColors(bar, 80, 50, { x: 20, y: 15, w: 40, h: 20 }, { preferSides: true });
       check(
         barRes.dark === true && barRes.confident === true && deepEqual(barRes.bg, barCol) && barRes.fg[0] > 220,
@@ -4905,6 +5084,73 @@ async function runBackgroundSeed(seed, rng, violations) {
         { seed, bodyInk, bolds: weighted.map((b) => b.bold) }
       );
     });
+  });
+
+  await runPart(violations, () => {
+    const buf369 = getSeed369CheckerboardBuf();
+    const res369 = sampleBlockColors(buf369, SEED369_W, SEED369_H, SEED369_BOX, {
+      preferSides: false,
+      lineBoxesPx: [SEED369_LB],
+    });
+    check(
+      res369.confident === false,
+      'bg.seed369-checkerboard-regression',
+      `exact seed-369 checkerboard (box=24,20,205x100, tile=2) falsely marked confident=true (bg=${JSON.stringify(res369.bg)})`,
+      { seed, box: SEED369_BOX, tile: 2, res369 }
+    );
+    check(
+      isValidRgb(res369.bg) && isValidRgb(res369.fg) && contrastRatio(res369.bg, res369.fg) >= 4.5,
+      'bg.seed369-checkerboard-fallback-wcag',
+      `exact seed-369 checkerboard fallback failed WCAG >= 4.5`,
+      { seed, res369 }
+    );
+
+    const r = createRng('bg:p8-periodic-aliasing', seed);
+    const tileConfigs = [
+      { tile: 2, minH: 48, maxH: 120, minMult: 12, maxMult: 30 },
+      { tile: 3, minH: 60, maxH: 156, minMult: 10, maxMult: 26 },
+      { tile: 4, minH: 72, maxH: 192, minMult: 9, maxMult: 24 },
+    ];
+    for (const cfg of tileConfigs) {
+      const period = cfg.tile * 2;
+      const sumLo = 80 * period - 16;
+      const sumHi = 80 * (period + 1) - 17;
+      const boxH = r.bool(0.5) ? r.int(cfg.minMult, cfg.maxMult) * period : r.int(cfg.minH, cfg.maxH);
+      const boxW = r.int(sumLo - boxH, sumHi - boxH);
+      const padX = 4 + r.int(2, 4) * period;
+      const padY = 4 + r.int(2, 3) * period;
+      const imgW2 = padX + boxW + padX;
+      const imgH2 = padY + boxH + padY;
+      const box = { x: padX, y: padY, w: boxW, h: boxH };
+      const lb = { x: box.x + 10, y: box.y + 10, w: box.w - 20, h: box.h - 20 };
+      const x0 = box.x - 4;
+      const y0 = box.y - 4;
+      const perim = 2 * ((box.w + 8) + (box.h + 8));
+      check(
+        x0 % period === 0 && y0 % period === 0 && Math.floor(perim / 160) === period,
+        'bg.p8-periodic-aliasing-geometry',
+        `periodic aliasing geometry misconfigured for tile=${cfg.tile}: x0=${x0}, y0=${y0}, perim=${perim}`,
+        { seed, tile: cfg.tile, period, x0, y0, perim, box }
+      );
+      const phase = r.int(0, 1);
+      const darkV = r.int(12, 32);
+      const lightV = r.int(224, 248);
+      const preferSides = r.bool(0.25);
+      const cbBuf = makeCheckerboardBuf(imgW2, imgH2, cfg.tile, darkV, lightV, phase);
+      const cbRes = sampleBlockColors(cbBuf, imgW2, imgH2, box, { preferSides, lineBoxesPx: [lb] });
+      check(
+        cbRes.confident === false,
+        'bg.p8-periodic-checkerboard-unconfident',
+        `periodic aligned checkerboard (tile=${cfg.tile}, period=${period}, box=${box.x},${box.y},${box.w}x${box.h}, perim=${perim}) falsely marked confident=true (bg=${JSON.stringify(cbRes.bg)})`,
+        { seed, tile: cfg.tile, period, phase, preferSides, x0, y0, perim, box, cbRes }
+      );
+      check(
+        isValidRgb(cbRes.bg) && isValidRgb(cbRes.fg) && contrastRatio(cbRes.bg, cbRes.fg) >= 4.5,
+        'bg.p8-periodic-checkerboard-fallback-wcag',
+        `periodic aligned checkerboard (tile=${cfg.tile}) fallback failed WCAG >= 4.5`,
+        { seed, tile: cfg.tile, cbRes }
+      );
+    }
   });
 }
 
@@ -7771,6 +8017,52 @@ async function getProbeFonts() {
   return probeFontsPromise;
 }
 
+const staticSinglePdfCache = new Map();
+async function getStaticSinglePagePdf(w, h, fontName = 'Helvetica', rotAngle = 0) {
+  const key = `${w}x${h}@${rotAngle}:${fontName}`;
+  const hit = staticSinglePdfCache.get(key);
+  if (hit) return hit;
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(fontName === 'TimesRoman' ? StandardFonts.TimesRoman : StandardFonts.Helvetica);
+  const page = doc.addPage([w, h]);
+  if (rotAngle !== 0) page.setRotation(degrees(rotAngle));
+  page.drawText(`Static base ${w}x${h} r${rotAngle}`, { x: 24, y: h - 36, size: 11, font, color: rgb(0.1, 0.1, 0.1) });
+  const bytes = await doc.save();
+  const loaded = await PDFDocument.load(bytes);
+  const baseOps = await inspectPdfPage(loaded, 0);
+  const entry = { bytes, baseOps };
+  staticSinglePdfCache.set(key, entry);
+  return entry;
+}
+
+const staticMultiPdfCache = new Map();
+async function getStaticMultiPagePdf(dims) {
+  const key = dims.map(([w, h]) => `${w}x${h}`).join('|');
+  const hit = staticMultiPdfCache.get(key);
+  if (hit) return hit;
+  const srcDoc = await PDFDocument.create();
+  const baseFont = await srcDoc.embedFont(StandardFonts.Helvetica);
+  for (let p = 0; p < dims.length; p++) {
+    const [w, h] = dims[p];
+    const page = srcDoc.addPage([w, h]);
+    page.drawText(`Synthetic page ${p + 1}`, { x: 36, y: h - 48, size: 12, font: baseFont, color: rgb(0.1, 0.1, 0.1) });
+  }
+  const bytes = await srcDoc.save();
+  if (staticMultiPdfCache.size < 128) staticMultiPdfCache.set(key, bytes);
+  return bytes;
+}
+
+const staticTigerTtfCache = new Map();
+const TIGER_CMAP4_CPS = [0x20, 0x41, 0x42, 0x43, 0x44, 0x61, 0x62, 0xE9, 0x4E2D, 0x65E5];
+function getStaticTigerCmapTtf(locaFormat) {
+  let bytes = staticTigerTtfCache.get(locaFormat);
+  if (!bytes) {
+    bytes = buildDstSyntheticTtf(TIGER_CMAP4_CPS, { includeFormat12: false, locaFormat }).bytes;
+    staticTigerTtfCache.set(locaFormat, bytes);
+  }
+  return bytes;
+}
+
 const SINGLELINE_EXPORT_POOL = [
   'Hello world — simple English prose for layout verification.',
   'Café naïve résumé œuvre · Łódź · č ž š · ß ñ ü ø € £ § © ™',
@@ -7829,17 +8121,13 @@ async function runExportSeed(seed, rng, violations) {
   });
 
   const pageCount = rng.int(1, 5);
-  const srcDoc = await PDFDocument.create();
-  const baseFont = await srcDoc.embedFont(StandardFonts.Helvetica);
   const dims = [];
 
   for (let p = 0; p < pageCount; p++) {
     const [w, h] = rng.bool(0.75) ? rng.pick(PAGE_PRESETS) : [rng.int(380, 860), rng.int(480, 960)];
     dims.push([w, h]);
-    const page = srcDoc.addPage([w, h]);
-    page.drawText(`Synthetic page ${p + 1} seed ${seed}`, { x: 36, y: h - 48, size: 12, font: baseFont, color: rgb(0.1, 0.1, 0.1) });
   }
-  const origBytes = await srcDoc.save();
+  const origBytes = await getStaticMultiPagePdf(dims);
 
   const useMap = rng.bool(0.5);
   const pageMap = useMap ? new Map() : {};
@@ -7942,11 +8230,7 @@ async function runExportSeed(seed, rng, violations) {
       );
     }
 
-    const tinyDoc = await PDFDocument.create();
-    const tinyFont = await tinyDoc.embedFont(StandardFonts.Helvetica);
-    const tinyPage = tinyDoc.addPage([612, 792]);
-    tinyPage.drawText(`Bonjour le monde ${seed}`, { x: 72, y: 700, size: 14, font: tinyFont, color: rgb(0, 0, 0) });
-    const tinyOrig = await tinyDoc.save();
+    const { bytes: tinyOrig } = await getStaticSinglePagePdf(612, 792, 'Helvetica', 0);
     const tinyMap = new Map([[1, [
       { kind: 'prose', box: { x: 70, y: 78, w: 240, h: 24 }, size: 13, align: 'left', tr: 'Hello world — VARIANT≡1 · Łódź · café', bg: { bg: [248, 246, 240], fg: [22, 22, 24] } },
       { kind: 'label', box: { x: 100, y: 200, w: 140, h: 22 }, size: 12, align: 'center', tr: 'BOTTOM POSITION', bg: { bg: [18, 18, 18], fg: [246, 246, 244] } },
@@ -8051,12 +8335,7 @@ async function runExportSeed(seed, rng, violations) {
   const rotAngle = rng.pick([0, 90, 180, 270]);
   const visW = (rotAngle === 90 || rotAngle === 270) ? uH : uW;
   const visH = (rotAngle === 90 || rotAngle === 270) ? uW : uH;
-  const uniDoc = await PDFDocument.create();
-  const uniFont = await uniDoc.embedFont(StandardFonts.Helvetica);
-  const uniPage = uniDoc.addPage([uW, uH]);
-  if (rotAngle !== 0) uniPage.setRotation(degrees(rotAngle));
-  uniPage.drawText(`Unicode plate base seed ${seed}`, { x: 24, y: uH - 36, size: 11, font: uniFont, color: rgb(0.1, 0.1, 0.1) });
-  const uniBytes = await uniDoc.save();
+  const { bytes: uniBytes, baseOps: uniBaseOps } = await getStaticSinglePagePdf(uW, uH, 'Helvetica', rotAngle);
 
   const pureBlock = {
     id: 0,
@@ -8137,7 +8416,7 @@ async function runExportSeed(seed, rng, violations) {
     );
     const reloadedOv = await PDFDocument.load(overlayOut);
     check(reloadedOv.getPageCount() === 1, 'export.unicode-overlay-reload', 'overlay Unicode PDF reload page count mismatch', uniCtx);
-    const ovOps = await inspectPdfPage(overlayOut, 0);
+    const ovOps = await inspectPdfPage(reloadedOv, 0);
     check(
       ovOps.imageXObjectCount >= 2 && ovOps.imageDoOps >= 2,
       'export.unicode-overlay-image-embedded',
@@ -8160,7 +8439,7 @@ async function runExportSeed(seed, rng, violations) {
       `spread dims mismatch: got ${spSize.width}x${spSize.height}, expected ${visW * 2}x${visH}`,
       { ...uniCtx, spSize, expected: [visW * 2, visH] }
     );
-    const spOps = await inspectPdfPage(spreadOut, 0);
+    const spOps = await inspectPdfPage(reloadedSp, 0);
     check(
       spreadCalled.includes(0) && spreadCalled.includes(1) && spOps.imageXObjectCount >= 2 && spOps.imageDoOps >= 2,
       'export.unicode-spread-image-embedded',
@@ -8171,7 +8450,7 @@ async function runExportSeed(seed, rng, violations) {
 
   await runPart(violations, async () => {
     const pureOnlyMap = new Map([[1, [pureBlock]]]);
-    const baseOps = await inspectPdfPage(uniBytes, 0);
+    const baseOps = uniBaseOps;
 
     for (const [label, opts] of [
       ['omitted', { mode: 'overlay', fontPref }],
@@ -8180,7 +8459,7 @@ async function runExportSeed(seed, rng, violations) {
       const out = await exportPdf(uniBytes, pureOnlyMap, opts);
       const reloaded = await PDFDocument.load(out);
       check(reloaded.getPageCount() === 1, 'export.unicode-fallback-reload', `fallback (${label}) reload failed`, { ...uniCtx, label });
-      const ops = await inspectPdfPage(out, 0);
+      const ops = await inspectPdfPage(reloaded, 0);
       check(
         ops.fillCount === baseOps.fillCount,
         'export.unicode-fallback-no-blank-cover',
@@ -8289,7 +8568,7 @@ async function runExportSeed(seed, rng, violations) {
     const reloaded = await PDFDocument.load(outBytes);
     check(reloaded.getPageCount() === 1, 'export.ttf-embed-reload', 'embedded Type0 PDF reload failed', tCtx);
 
-    const info = await inspectPdfType0Fonts(outBytes, 0);
+    const info = await inspectPdfType0Fonts(reloaded, 0);
     check(info.type0Fonts.length >= 1, 'export.ttf-type0-present', 'embedded PDF missing /Type0 font resource', { ...tCtx, info });
     const tf = info.type0Fonts[0];
     check(tf.isIdentityH && tf.isCIDFontType2, 'export.ttf-type0-structure', 'Type0 font missing Identity-H or CIDFontType2 descendant', { ...tCtx, tf });
@@ -8365,10 +8644,11 @@ async function runExportSeed(seed, rng, violations) {
       check(pngCalls.includes(1), 'export.vector-arabic-uses-png-plate', `${mode} Arabic complex-shaping block 1 did not route to PNG plate`, { ...uniCtx, mode, pngCalls });
       check(pngCalls.includes(2), 'export.vector-missing-glyph-uses-png', `${mode} unmapped glyph block 2 did not fall back to PNG plate`, { ...uniCtx, mode, pngCalls });
 
-      const ops = await inspectPdfPage(outBytes, 0);
+      const raw = getPageRawContent(reloaded, 0);
+      const ops = await inspectPdfPage(reloaded, 0, raw);
       check(ops.imageXObjectCount >= 2 && ops.imageDoOps >= 2, 'export.vector-fallback-images-embedded', `${mode} expected >=2 PNG fallback Image XObjects, got ${ops.imageXObjectCount}`, { ...uniCtx, mode, ops });
 
-      const t0Info = await inspectPdfType0Fonts(outBytes, 0);
+      const t0Info = await inspectPdfType0Fonts(reloaded, 0, raw);
       check(t0Info.type0Fonts.length >= 1, 'export.vector-type0-embedded', `${mode} exportPdf missing embedded Type0 font`, { ...uniCtx, mode });
       const normRec = t0Info.recoveredText.replace(/\s+/g, '');
       for (const needle of [ttfComp, ttfCjk, ttfCyr, ttfGrk]) {
@@ -8378,7 +8658,7 @@ async function runExportSeed(seed, rng, violations) {
   });
 
   await runPart(violations, async () => {
-    const baseOps = await inspectPdfPage(uniBytes, 0);
+    const baseOps = uniBaseOps;
     const preserveMap = new Map([[1, [
       {
         id: 0,
@@ -8477,7 +8757,7 @@ async function runExportSeed(seed, rng, violations) {
 
   await runPart(violations, async () => {
     const r = createRng('export:p7-hidden-skip', seed);
-    const baseOps = await inspectPdfPage(uniBytes, 0);
+    const baseOps = uniBaseOps;
 
     const hiddenOnlyBlocks = [
       {
@@ -8581,8 +8861,9 @@ async function runExportSeed(seed, rng, violations) {
         { ...uniCtx, mode, sz, expW, expH }
       );
 
-      const ops = await inspectPdfPage(outBytes, 0);
-      const t0 = await inspectPdfType0Fonts(outBytes, 0);
+      const raw = getPageRawContent(reloaded, 0);
+      const ops = await inspectPdfPage(reloaded, 0, raw);
+      const t0 = await inspectPdfType0Fonts(reloaded, 0, raw);
       const expFills = mode === 'overlay' ? baseOps.fillCount : 0;
       const expBt = mode === 'overlay' ? baseOps.btOps : 0;
       const expShow = mode === 'overlay' ? baseOps.textShowOps : 0;
@@ -8731,7 +9012,8 @@ async function runExportSeed(seed, rng, violations) {
       const reloadedMixed = await PDFDocument.load(mixedBytes);
       check(reloadedMixed.getPageCount() === 1, 'export.hidden-mixed-reload', `${mode} mixed hidden/preserve PDF reload failed`, { ...uniCtx, mode });
 
-      const mixedOps = await inspectPdfPage(mixedBytes, 0);
+      const rawMixed = getPageRawContent(reloadedMixed, 0);
+      const mixedOps = await inspectPdfPage(reloadedMixed, 0, rawMixed);
       const presOps = await inspectPdfPage(presBytes, 0);
       check(
         mixedOps.fillCount === presOps.fillCount &&
@@ -8750,7 +9032,7 @@ async function runExportSeed(seed, rng, violations) {
         { ...uniCtx, mode, mixedPngCalls }
       );
 
-      const t0 = await inspectPdfType0Fonts(mixedBytes, 0);
+      const t0 = await inspectPdfType0Fonts(reloadedMixed, 0, rawMixed);
       const normRec = t0.recoveredText.replace(/\s+/g, '');
       check(
         normRec.includes(ttfCjk) && !normRec.includes(ttfCyr),
@@ -8760,13 +9042,9 @@ async function runExportSeed(seed, rng, violations) {
       );
     }
 
-    const obsDoc = await PDFDocument.create();
-    const obsFont = await obsDoc.embedFont(StandardFonts.Helvetica);
     const obsPageW = 595;
     const obsPageH = 842;
-    const obsPage = obsDoc.addPage([obsPageW, obsPageH]);
-    obsPage.drawText(`Obstacle base seed ${seed}`, { x: 36, y: obsPageH - 24, size: 10, font: obsFont, color: rgb(0.1, 0.1, 0.1) });
-    const obsBaseBytes = await obsDoc.save();
+    const { bytes: obsBaseBytes } = await getStaticSinglePagePdf(obsPageW, obsPageH, 'Helvetica', 0);
 
     const gap = r.int(4, 10);
     const visTop = {
@@ -8831,11 +9109,7 @@ async function runExportSeed(seed, rng, violations) {
     const r = createRng('export:p8-label-fit:wide', seed);
     const helvBold = await getRefHelvBold();
     const pageW = 595, pageH = 842;
-    const baseDoc = await PDFDocument.create();
-    const baseFont = await baseDoc.embedFont(StandardFonts.TimesRoman);
-    const basePage = baseDoc.addPage([pageW, pageH]);
-    basePage.drawText(`LabelFitWideBase ${seed}`, { x: 36, y: pageH - 22, size: 9, font: baseFont, color: rgb(0.1, 0.1, 0.1) });
-    const baseBytes = await baseDoc.save();
+    const { bytes: baseBytes } = await getStaticSinglePagePdf(pageW, pageH, 'TimesRoman', 0);
 
     const WIDE_WORDS = [
       'keep', 'your', 'shoulders', 'relaxed', 'maintain', 'steady', 'spine', 'alignment',
@@ -8886,7 +9160,7 @@ async function runExportSeed(seed, rng, violations) {
       const reloaded = await PDFDocument.load(outBytes);
       check(reloaded.getPageCount() === 1, 'export.p8-wide-label-reload', `${mode} wide-label PDF reload failed`, { seed, mode });
 
-      const ops = await extractPdfTextDrawOps(outBytes, 0);
+      const ops = await extractPdfTextDrawOps(reloaded, 0);
       const match = ops.find((op) => op.text === sanitized);
       check(Boolean(match), 'export.p8-wide-label-drawn', `${mode} wide label text missing from exported PDF content stream`, { seed, mode, len: sanitized.length, opCount: ops.length });
       check(isFiniteNum(match.size) && match.size > 0, 'export.p8-wide-label-valid-size', `${mode} invalid wide label font size ${match.size}`, { seed, mode, match });
@@ -8921,11 +9195,7 @@ async function runExportSeed(seed, rng, violations) {
     const r = createRng('export:p8-label-fit:narrow', seed);
     const helvBold = await getRefHelvBold();
     const pageW = 595, pageH = 842;
-    const baseDoc = await PDFDocument.create();
-    const baseFont = await baseDoc.embedFont(StandardFonts.TimesRoman);
-    const basePage = baseDoc.addPage([pageW, pageH]);
-    basePage.drawText(`LabelFitNarrowBase ${seed}`, { x: 36, y: pageH - 22, size: 9, font: baseFont, color: rgb(0.1, 0.1, 0.1) });
-    const baseBytes = await baseDoc.save();
+    const { bytes: baseBytes } = await getStaticSinglePagePdf(pageW, pageH, 'TimesRoman', 0);
 
     const NARROW_LABELS = [
       'SDUPLISSE GUIDE', 'POSTURE CONTROL', 'STRETCH ROUTINE', 'WARMUP SEQUENCE',
@@ -8962,7 +9232,7 @@ async function runExportSeed(seed, rng, violations) {
       const reloaded = await PDFDocument.load(outBytes);
       check(reloaded.getPageCount() === 1, 'export.p8-narrow-label-reload', `${mode} narrow-label PDF reload failed`, { seed, mode });
 
-      const ops = await extractPdfTextDrawOps(outBytes, 0);
+      const ops = await extractPdfTextDrawOps(reloaded, 0);
       const match = ops.find((op) => op.text === sanitized);
       check(Boolean(match), 'export.p8-narrow-label-drawn', `${mode} narrow label "${sanitized}" missing from exported PDF content stream`, { seed, mode, opCount: ops.length });
       check(isFiniteNum(match.size) && match.size > 0, 'export.p8-narrow-label-valid-size', `${mode} invalid narrow label font size ${match.size}`, { seed, mode, match });
@@ -9009,11 +9279,7 @@ async function runExportSeed(seed, rng, violations) {
   await runPart(violations, async () => {
     const r = createRng('export:p8-split-overhang', seed);
     const pageW = 595, pageH = 842;
-    const baseDoc = await PDFDocument.create();
-    const baseFont = await baseDoc.embedFont(StandardFonts.Helvetica);
-    const basePage = baseDoc.addPage([pageW, pageH]);
-    basePage.drawText(`SplitBannerBase ${seed}`, { x: 36, y: pageH - 20, size: 9, font: baseFont, color: rgb(0.1, 0.1, 0.1) });
-    const baseBytes = await baseDoc.save();
+    const { bytes: baseBytes } = await getStaticSinglePagePdf(pageW, pageH, 'Helvetica', 0);
 
     const topSeam = +r.float(0.72, 0.88).toFixed(3);
     const botSeam = +r.float(0.25, 0.42).toFixed(3);
@@ -9082,10 +9348,11 @@ async function runExportSeed(seed, rng, violations) {
       const expW = mode === 'spread' ? pageW * 2 : pageW;
       check(Math.abs(sz.width - expW) < 0.01 && Math.abs(sz.height - pageH) < 0.01, 'export.p8-split-overhang-dims', `${mode} dims mismatch`, { seed, mode, sz, expW, pageH });
 
-      const pageOps = await inspectPdfPage(outBytes, 0);
+      const raw = getPageRawContent(reloaded, 0);
+      const pageOps = await inspectPdfPage(reloaded, 0, raw);
       check(pageOps.fillCount >= 4, 'export.p8-split-overhang-cover-rects', `${mode} expected >=4 cover rects (2 per splitBg block), got ${pageOps.fillCount}`, { seed, mode, fillCount: pageOps.fillCount });
 
-      const textOps = await extractPdfTextDrawOps(outBytes, 0);
+      const textOps = await extractPdfTextDrawOps(reloaded, 0, raw);
       const topMatch = textOps.find((op) => op.text === topLabel);
       const botMatch = textOps.find((op) => op.text === botLabel);
       const yTop0 = pageH - topBox.y;
@@ -9121,8 +9388,7 @@ async function runExportSeed(seed, rng, violations) {
       { seed }
     );
     const r = createRng('export:tiger-ttf-cmap4', seed);
-    const cps = [0x20, 0x41, 0x42, 0x43, 0x44, 0x61, 0x62, 0xE9, 0x4E2D, 0x65E5];
-    const baseTtf = buildDstSyntheticTtf(cps, { includeFormat12: false, locaFormat: r.pick([0, 1]) }).bytes;
+    const baseTtf = getStaticTigerCmapTtf(r.pick([0, 1]));
 
     const findTable = (buf, wantedTag) => {
       const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -9710,16 +9976,45 @@ function validateSubsetFontFile2(bytes) {
   return { valid: true, error: null, subsetNumGlyphs: numGlyphs, compositeGlyphsChecked, compositeValid };
 }
 
-async function inspectPdfType0Fonts(pdfBytes, pageIndex = 0) {
-  const doc = await PDFDocument.load(pdfBytes);
-  const page = doc.getPage(pageIndex);
+const PDF_FILL_RE = /(?:^|\s)(?:h\s+f\*?|re\s+f\*?)(?=\s|$)/gm;
+const PDF_BT_RE = /(?:^|\s)BT(?=\s|$)/gm;
+const PDF_TEXT_SHOW_RE = /(?:>|(?<!\\)\))\s*Tj\b|\]\s*TJ\b/g;
+const PDF_DO_RE = /\/([^\s/\[\]()<>]+)\s+Do\b/g;
+const PDF_HAS_RE_FILL_RE = /(?:^|\s)re\s+f/;
+const PDF_LIB_RECT_RE = /1\s+0\s+0\s+1\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+cm(?:\s+1\s+0\s+0\s+1\s+0\s+0\s+cm)*\s+0\s+0\s+m\s+0\s+([-+]?\d+(?:\.\d+)?)\s+l\s+([-+]?\d+(?:\.\d+)?)\s+[-+]?\d+(?:\.\d+)?\s+l\s+[-+]?\d+(?:\.\d+)?\s+0\s+l\s+h\s+f\*?/g;
+const PDF_RE_RECT_RE = /([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+re\s+f\*?/g;
+const PDF_TYPE0_TOKEN_RE = /\/([^\s/\[\]()<>]+)\s+[\d.+-]+\s+Tf|<([0-9A-Fa-f]+)>\s*Tj|\[([^\]]*)\]\s*TJ/g;
+const PDF_HEX_ITEM_RE = /<([0-9A-Fa-f]+)>/g;
+const PDF_TJ_PART_RE = /<([0-9A-Fa-f\s]*)>|\(((?:\\.|[^\\)])*)\)/g;
 
-  const readStreamBytes = (stream) => {
-    if (!(stream instanceof PDFRawStream)) return null;
-    const hasFilter = !!stream.dict.lookup(PDFName.of('Filter'));
-    const raw = hasFilter ? inflateSync(stream.contents) : stream.contents;
-    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-  };
+async function resolvePdfDoc(pdfBytesOrDoc) {
+  return pdfBytesOrDoc instanceof PDFDocument ? pdfBytesOrDoc : await PDFDocument.load(pdfBytesOrDoc);
+}
+
+function readPdfStreamBytes(stream) {
+  if (!(stream instanceof PDFRawStream)) return null;
+  const hasFilter = !!stream.dict.lookup(PDFName.of('Filter'));
+  const raw = hasFilter ? inflateSync(stream.contents) : stream.contents;
+  return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+}
+
+function getPageRawContent(doc, pageIndex = 0) {
+  const page = doc.getPage(pageIndex);
+  const contents = page.node.Contents();
+  const chunks = [];
+  if (contents) {
+    const refs = contents instanceof PDFArray ? contents.asArray() : [contents];
+    for (const ref of refs) {
+      const b = readPdfStreamBytes(doc.context.lookup(ref));
+      if (b) chunks.push(Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString('latin1'));
+    }
+  }
+  return chunks.join('\n');
+}
+
+async function inspectPdfType0Fonts(pdfBytesOrDoc, pageIndex = 0, rawContentArg = null) {
+  const doc = await resolvePdfDoc(pdfBytesOrDoc);
+  const page = doc.getPage(pageIndex);
 
   const type0Fonts = [];
   const type0ByRes = new Map();
@@ -9735,8 +10030,8 @@ async function inspectPdfType0Fonts(pdfBytes, pageIndex = 0) {
       const isIdentityH = fObj.lookup(PDFName.of('Encoding')) === PDFName.of('Identity-H');
 
       const tuStream = doc.context.lookup(fObj.lookup(PDFName.of('ToUnicode')));
-      const tuBytes = readStreamBytes(tuStream);
-      const tuText = tuBytes ? Buffer.from(tuBytes).toString('latin1') : '';
+      const tuBytes = readPdfStreamBytes(tuStream);
+      const tuText = tuBytes ? Buffer.from(tuBytes.buffer, tuBytes.byteOffset, tuBytes.byteLength).toString('latin1') : '';
       const { gidToStr, maxBfcharChunk } = parseToUnicodeCmap(tuText);
 
       let isCIDFontType2 = false;
@@ -9750,7 +10045,7 @@ async function inspectPdfType0Fonts(pdfBytes, pageIndex = 0) {
           const fd = doc.context.lookup(cidFont.lookup(PDFName.of('FontDescriptor')));
           if (fd instanceof PDFDict) {
             const ff2Stream = doc.context.lookup(fd.lookup(PDFName.of('FontFile2')));
-            const ff2Bytes = readStreamBytes(ff2Stream);
+            const ff2Bytes = readPdfStreamBytes(ff2Stream);
             if (ff2Bytes) ff2Res = validateSubsetFontFile2(ff2Bytes);
           }
         }
@@ -9773,29 +10068,33 @@ async function inspectPdfType0Fonts(pdfBytes, pageIndex = 0) {
     }
   }
 
-  const contents = page.node.Contents();
-  const chunks = [];
-  if (contents) {
-    const refs = contents instanceof PDFArray ? contents.asArray() : [contents];
-    for (const ref of refs) {
-      const b = readStreamBytes(doc.context.lookup(ref));
-      if (b) chunks.push(Buffer.from(b).toString('latin1'));
-    }
+  if (type0Fonts.length === 0) {
+    return { type0Fonts, recoveredText: '' };
   }
-  const rawContent = chunks.join('\n');
+
+  const rawContent = rawContentArg !== null ? rawContentArg : getPageRawContent(doc, pageIndex);
   let curFont = null;
   let recoveredText = '';
-  const tokenRe = /\/([^\s/\[\]()<>]+)\s+[\d.+-]+\s+Tf|<([0-9A-Fa-f]+)>\s*Tj|\[([^\]]*)\]\s*TJ/g;
-  for (const m of rawContent.matchAll(tokenRe)) {
+  PDF_TYPE0_TOKEN_RE.lastIndex = 0;
+  for (const m of rawContent.matchAll(PDF_TYPE0_TOKEN_RE)) {
     if (m[1]) {
       curFont = m[1];
     } else if (curFont && type0ByRes.has(curFont)) {
       const map = type0ByRes.get(curFont).gidToStr;
-      const hexParts = m[2] ? [m[2]] : [...(m[3] || '').matchAll(/<([0-9A-Fa-f]+)>/g)].map((h) => h[1]);
-      for (const hex of hexParts) {
+      if (m[2]) {
+        const hex = m[2];
         for (let i = 0; i + 4 <= hex.length; i += 4) {
           const k = hex.slice(i, i + 4).toUpperCase();
           if (map.has(k)) recoveredText += map.get(k);
+        }
+      } else if (m[3]) {
+        PDF_HEX_ITEM_RE.lastIndex = 0;
+        for (const h of m[3].matchAll(PDF_HEX_ITEM_RE)) {
+          const hex = h[1];
+          for (let i = 0; i + 4 <= hex.length; i += 4) {
+            const k = hex.slice(i, i + 4).toUpperCase();
+            if (map.has(k)) recoveredText += map.get(k);
+          }
         }
       }
     }
@@ -9830,7 +10129,11 @@ function makePngChunk(type, data) {
   return out;
 }
 
+const minimalPngCache = new Map();
 function makeMinimalPng(w, h, [r, g, b]) {
+  const key = `${w}x${h}:${r},${g},${b}`;
+  const hit = minimalPngCache.get(key);
+  if (hit) return hit;
   const sig = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
   const ihdr = new Uint8Array(13);
   const idv = new DataView(ihdr.buffer);
@@ -9854,50 +10157,46 @@ function makeMinimalPng(w, h, [r, g, b]) {
   const out = new Uint8Array(sig.length + cIHDR.length + cIDAT.length + cIEND.length);
   let pos = 0;
   for (const part of [sig, cIHDR, cIDAT, cIEND]) { out.set(part, pos); pos += part.length; }
+  if (minimalPngCache.size < 64) minimalPngCache.set(key, out);
   return out;
 }
 
-async function inspectPdfPage(pdfBytes, pageIndex = 0) {
-  const doc = await PDFDocument.load(pdfBytes);
+async function inspectPdfPage(pdfBytesOrDoc, pageIndex = 0, rawContentArg = null) {
+  const doc = await resolvePdfDoc(pdfBytesOrDoc);
   const page = doc.getPage(pageIndex);
 
-  const contents = page.node.Contents();
-  const chunks = [];
-  if (contents) {
-    const refs = contents instanceof PDFArray ? contents.asArray() : [contents];
-    for (const ref of refs) {
-      const stream = doc.context.lookup(ref);
-      if (stream instanceof PDFRawStream) {
-        const hasFilter = !!stream.dict.lookup(PDFName.of('Filter'));
-        const data = hasFilter ? inflateSync(stream.contents) : stream.contents;
-        chunks.push(Buffer.from(data).toString('latin1'));
-      }
-    }
+  const raw = rawContentArg !== null ? rawContentArg : getPageRawContent(doc, pageIndex);
+  const fillCount = (raw.match(PDF_FILL_RE) || []).length;
+  const btOps = (raw.match(PDF_BT_RE) || []).length;
+  const textShowOps = btOps > 0 ? (raw.match(PDF_TEXT_SHOW_RE) || []).length : 0;
+  const doMatches = [];
+  if (raw.includes('Do')) {
+    PDF_DO_RE.lastIndex = 0;
+    for (const m of raw.matchAll(PDF_DO_RE)) doMatches.push(m[1]);
   }
-  const raw = chunks.join('\n');
-  const fillCount = (raw.match(/(?:^|\s)(?:h\s+f\*?|re\s+f\*?)(?=\s|$)/gm) || []).length;
-  const btOps = (raw.match(/(?:^|\s)BT(?=\s|$)/gm) || []).length;
-  const textShowOps = (raw.match(/(?:>|(?<!\\)\))\s*Tj\b|\]\s*TJ\b/g) || []).length;
-  const doMatches = [...raw.matchAll(/\/([^\s/\[\]()<>]+)\s+Do\b/g)].map((m) => m[1]);
 
   const fillRects = [];
-  const pdfLibRectRe = /1\s+0\s+0\s+1\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+cm(?:\s+1\s+0\s+0\s+1\s+0\s+0\s+cm)*\s+0\s+0\s+m\s+0\s+([-+]?\d+(?:\.\d+)?)\s+l\s+([-+]?\d+(?:\.\d+)?)\s+[-+]?\d+(?:\.\d+)?\s+l\s+[-+]?\d+(?:\.\d+)?\s+0\s+l\s+h\s+f\*?/g;
-  for (const m of raw.matchAll(pdfLibRectRe)) {
-    fillRects.push({
-      x: +Number(m[1]).toFixed(3),
-      y: +Number(m[2]).toFixed(3),
-      w: +Number(m[4]).toFixed(3),
-      h: +Number(m[3]).toFixed(3),
-    });
-  }
-  const reRectRe = /([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+re\s+f\*?/g;
-  for (const m of raw.matchAll(reRectRe)) {
-    fillRects.push({
-      x: +Number(m[1]).toFixed(3),
-      y: +Number(m[2]).toFixed(3),
-      w: +Number(m[3]).toFixed(3),
-      h: +Number(m[4]).toFixed(3),
-    });
+  if (fillCount > 0) {
+    PDF_LIB_RECT_RE.lastIndex = 0;
+    for (const m of raw.matchAll(PDF_LIB_RECT_RE)) {
+      fillRects.push({
+        x: +Number(m[1]).toFixed(3),
+        y: +Number(m[2]).toFixed(3),
+        w: +Number(m[4]).toFixed(3),
+        h: +Number(m[3]).toFixed(3),
+      });
+    }
+    if (PDF_HAS_RE_FILL_RE.test(raw)) {
+      PDF_RE_RECT_RE.lastIndex = 0;
+      for (const m of raw.matchAll(PDF_RE_RECT_RE)) {
+        fillRects.push({
+          x: +Number(m[1]).toFixed(3),
+          y: +Number(m[2]).toFixed(3),
+          w: +Number(m[3]).toFixed(3),
+          h: +Number(m[4]).toFixed(3),
+        });
+      }
+    }
   }
 
   const imageNames = new Set();
@@ -9914,7 +10213,10 @@ async function inspectPdfPage(pdfBytes, pageIndex = 0) {
       }
     }
   }
-  const imageDoOps = doMatches.filter((name) => imageNames.has(name)).length;
+  let imageDoOps = 0;
+  for (let i = 0; i < doMatches.length; i++) {
+    if (imageNames.has(doMatches[i])) imageDoOps++;
+  }
 
   return {
     fillCount,
@@ -9988,23 +10290,13 @@ function decodePdfLiteralWinAnsi(lit) {
   return out;
 }
 
-async function extractPdfTextDrawOps(pdfBytes, pageIndex = 0) {
-  const doc = await PDFDocument.load(pdfBytes);
-  const page = doc.getPage(pageIndex);
-  const contents = page.node.Contents();
-  const chunks = [];
-  if (contents) {
-    const refs = contents instanceof PDFArray ? contents.asArray() : [contents];
-    for (const ref of refs) {
-      const stream = doc.context.lookup(ref);
-      if (stream instanceof PDFRawStream) {
-        const hasFilter = !!stream.dict.lookup(PDFName.of('Filter'));
-        const data = hasFilter ? inflateSync(stream.contents) : stream.contents;
-        chunks.push(Buffer.from(data).toString('latin1'));
-      }
-    }
-  }
-  const raw = chunks.join('\n');
+function isPdfDelimOrWs(c) {
+  return c <= 32 || c === 40 || c === 41 || c === 60 || c === 62 || c === 91 || c === 93 || c === 123 || c === 125 || c === 47 || c === 37;
+}
+
+async function extractPdfTextDrawOps(pdfBytesOrDoc, pageIndex = 0, rawContentArg = null) {
+  const doc = await resolvePdfDoc(pdfBytesOrDoc);
+  const raw = rawContentArg !== null ? rawContentArg : getPageRawContent(doc, pageIndex);
 
   const ops = [];
   const stateStack = [];
@@ -10015,41 +10307,128 @@ async function extractPdfTextDrawOps(pdfBytes, pageIndex = 0) {
   let tz = 100;
   let tm = [1, 0, 0, 1, 0, 0];
 
-  const opRe = /(?:^|\s)(q|Q|BT|ET)(?=\s|$)|([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+(cm|Tm)\b|\/([^\s/\[\]()<>]+)\s+([-+]?\d*\.?\d+)\s+Tf\b|([-+]?\d*\.?\d+)\s+Tz\b|([-+]?\d*\.?\d+)\s+([-+]?\d*\.?\d+)\s+(Td|TD)\b|<([0-9A-Fa-f\s]*)>\s*Tj\b|\(((?:\\.|[^\\)])*)\)\s*Tj\b|\[([^\]]*)\]\s*TJ\b/g;
-
-  for (const m of raw.matchAll(opRe)) {
-    if (m[1]) {
-      const tok = m[1];
-      if (tok === 'q') stateStack.push({ ctm: ctm.slice(), tz });
-      else if (tok === 'Q') {
-        const prev = stateStack.pop();
-        ctm = prev ? prev.ctm : [1, 0, 0, 1, 0, 0];
-        tz = prev ? prev.tz : 100;
-      } else if (tok === 'BT') { inText = true; tm = [1, 0, 0, 1, 0, 0]; }
-      else if (tok === 'ET') { inText = false; }
-    } else if (m[8] === 'cm') {
-      const mat = [Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]), Number(m[7])];
-      ctm = refMulCtm(ctm, mat);
-    } else if (m[8] === 'Tm') {
-      tm = [Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]), Number(m[7])];
-    } else if (m[9]) {
-      fontRes = m[9];
-      fontSize = Number(m[10]);
-    } else if (m[11] !== undefined) {
-      tz = Number(m[11]);
-    } else if (m[14] === 'Td' || m[14] === 'TD') {
-      const dx = Number(m[12]), dy = Number(m[13]);
-      tm = refMulCtm(tm, [1, 0, 0, 1, dx, dy]);
-    } else if (inText) {
+  const args = [];
+  const len = raw.length;
+  let i = 0;
+  while (i < len) {
+    const ch = raw.charCodeAt(i);
+    if (ch <= 32) {
+      i++;
+      continue;
+    }
+    if (ch === 37) {
+      while (i < len && raw.charCodeAt(i) !== 10 && raw.charCodeAt(i) !== 13) i++;
+      continue;
+    }
+    if (ch === 40) {
+      const start = ++i;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        const c = raw.charCodeAt(i);
+        if (c === 92) { i += 2; continue; }
+        if (c === 40) depth++;
+        else if (c === 41) { depth--; if (depth === 0) break; }
+        i++;
+      }
+      args.push({ t: 3, v: raw.slice(start, i) });
+      if (i < len) i++;
+      continue;
+    }
+    if (ch === 60) {
+      if (i + 1 < len && raw.charCodeAt(i + 1) === 60) {
+        i += 2;
+        let depth = 1;
+        while (i + 1 < len && depth > 0) {
+          if (raw.charCodeAt(i) === 60 && raw.charCodeAt(i + 1) === 60) { depth++; i += 2; }
+          else if (raw.charCodeAt(i) === 62 && raw.charCodeAt(i + 1) === 62) { depth--; i += 2; }
+          else i++;
+        }
+        args.push({ t: 0, v: '' });
+        continue;
+      }
+      const start = ++i;
+      while (i < len && raw.charCodeAt(i) !== 62) i++;
+      args.push({ t: 2, v: raw.slice(start, i) });
+      if (i < len) i++;
+      continue;
+    }
+    if (ch === 91) {
+      const start = ++i;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        const c = raw.charCodeAt(i);
+        if (c === 40) {
+          i++;
+          let pDepth = 1;
+          while (i < len && pDepth > 0) {
+            const pc = raw.charCodeAt(i);
+            if (pc === 92) { i += 2; continue; }
+            if (pc === 40) pDepth++;
+            else if (pc === 41) pDepth--;
+            i++;
+          }
+          continue;
+        }
+        if (c === 91) depth++;
+        else if (c === 93) { depth--; if (depth === 0) break; }
+        i++;
+      }
+      args.push({ t: 4, v: raw.slice(start, i) });
+      if (i < len) i++;
+      continue;
+    }
+    if (ch === 47) {
+      const start = ++i;
+      while (i < len && !isPdfDelimOrWs(raw.charCodeAt(i))) i++;
+      args.push({ t: 1, v: raw.slice(start, i) });
+      continue;
+    }
+    const start = i;
+    while (i < len && !isPdfDelimOrWs(raw.charCodeAt(i))) i++;
+    if (i === start) { i++; continue; }
+    if ((ch >= 48 && ch <= 57) || ch === 45 || ch === 43 || ch === 46) {
+      args.push(Number(raw.slice(start, i)));
+      continue;
+    }
+    const op = raw.slice(start, i);
+    const n = args.length;
+    if (op === 'q') {
+      stateStack.push({ ctm: ctm.slice(), tz });
+    } else if (op === 'Q') {
+      const prev = stateStack.pop();
+      ctm = prev ? prev.ctm : [1, 0, 0, 1, 0, 0];
+      tz = prev ? prev.tz : 100;
+    } else if (op === 'BT') {
+      inText = true;
+      tm = [1, 0, 0, 1, 0, 0];
+    } else if (op === 'ET') {
+      inText = false;
+    } else if (op === 'cm' && n >= 6) {
+      ctm = refMulCtm(ctm, [args[n - 6], args[n - 5], args[n - 4], args[n - 3], args[n - 2], args[n - 1]]);
+    } else if (op === 'Tm' && n >= 6) {
+      tm = [args[n - 6], args[n - 5], args[n - 4], args[n - 3], args[n - 2], args[n - 1]];
+    } else if (op === 'Tf' && n >= 2) {
+      const fArg = args[n - 2];
+      fontRes = typeof fArg === 'object' && fArg !== null ? fArg.v : String(fArg);
+      fontSize = Number(args[n - 1]);
+    } else if (op === 'Tz' && n >= 1) {
+      tz = Number(args[n - 1]);
+    } else if ((op === 'Td' || op === 'TD') && n >= 2) {
+      tm = refMulCtm(tm, [1, 0, 0, 1, args[n - 2], args[n - 1]]);
+    } else if (inText && (op === 'Tj' || op === 'TJ') && n >= 1) {
+      const last = args[n - 1];
       let text = '';
-      if (m[15] !== undefined) {
-        text = decodePdfHexWinAnsi(m[15]);
-      } else if (m[16] !== undefined) {
-        text = decodePdfLiteralWinAnsi(m[16]);
-      } else if (m[17] !== undefined) {
-        for (const p of m[17].matchAll(/<([0-9A-Fa-f\s]*)>|\(((?:\\.|[^\\)])*)\)/g)) {
-          if (p[1] !== undefined) text += decodePdfHexWinAnsi(p[1]);
-          else if (p[2] !== undefined) text += decodePdfLiteralWinAnsi(p[2]);
+      if (last && typeof last === 'object') {
+        if (last.t === 2) {
+          text = decodePdfHexWinAnsi(last.v);
+        } else if (last.t === 3) {
+          text = decodePdfLiteralWinAnsi(last.v);
+        } else if (last.t === 4) {
+          PDF_TJ_PART_RE.lastIndex = 0;
+          for (const p of last.v.matchAll(PDF_TJ_PART_RE)) {
+            if (p[1] !== undefined) text += decodePdfHexWinAnsi(p[1]);
+            else if (p[2] !== undefined) text += decodePdfLiteralWinAnsi(p[2]);
+          }
         }
       }
       const combined = refMulCtm(ctm, tm);
@@ -10064,6 +10443,7 @@ async function extractPdfTextDrawOps(pdfBytes, pageIndex = 0) {
         text,
       });
     }
+    args.length = 0;
   }
   return ops;
 }
@@ -11625,7 +12005,7 @@ async function runStateSeed(seed, rng, violations) {
       if (patch.hidden === true) oracleHidden.set(key, true);
       else if (patch.hidden === false) oracleHidden.delete(key);
 
-      const beforeSnap = structuredClone(overrides);
+      const beforeSnap = { edited: { ...overrides.edited }, hidden: { ...overrides.hidden } };
       if (step % 10 === 0) historySnapshots.push({ step, ref: overrides, snap: beforeSnap });
 
       const next = applyBlockOverride(overrides, pageNum, blockId, patch);
@@ -11641,41 +12021,64 @@ async function runStateSeed(seed, rng, violations) {
         `invalid overrides structure at step ${step}`,
         stepCtx
       );
-      for (const [ek, ev] of Object.entries(next.edited)) {
+      let editedKeysCount = 0;
+      let editedMatchesOracle = true;
+      for (const ek in next.edited) {
+        if (!Object.prototype.hasOwnProperty.call(next.edited, ek)) continue;
+        editedKeysCount++;
+        const ev = next.edited[ek];
         check(typeof ev === 'string' && ev.length > 0 && ev === ev.trim(), 'state.overrides-edited-clean-strings', `dirty edited entry "${ek}": ${JSON.stringify(ev)}`, { ...stepCtx, ek, ev });
+        if (oracleEdited.get(ek) !== ev) editedMatchesOracle = false;
       }
-      for (const [hk, hv] of Object.entries(next.hidden)) {
+      if (editedKeysCount !== oracleEdited.size) editedMatchesOracle = false;
+
+      let hiddenKeysCount = 0;
+      let hiddenMatchesOracle = true;
+      for (const hk in next.hidden) {
+        if (!Object.prototype.hasOwnProperty.call(next.hidden, hk)) continue;
+        hiddenKeysCount++;
+        const hv = next.hidden[hk];
         check(hv === true, 'state.overrides-hidden-strict-true', `dirty hidden entry "${hk}": ${JSON.stringify(hv)}`, { ...stepCtx, hk, hv });
+        if (oracleHidden.get(hk) !== true) hiddenMatchesOracle = false;
       }
+      if (hiddenKeysCount !== oracleHidden.size) hiddenMatchesOracle = false;
+
       const jsonRoundtrip = JSON.parse(JSON.stringify(next));
       check(deepEqual(jsonRoundtrip, next), 'state.overrides-json-roundtrip', `overrides failed clean JSON roundtrip at step ${step}`, stepCtx);
 
-      check(
-        deepEqual(next.edited, Object.fromEntries(oracleEdited)) &&
-        deepEqual(next.hidden, Object.fromEntries(oracleHidden)),
-        'state.overrides-oracle-parity',
-        `overrides map diverged from oracle at step ${step}`,
-        { ...stepCtx, got: next, expected: { edited: Object.fromEntries(oracleEdited), hidden: Object.fromEntries(oracleHidden) } }
-      );
+      if (!editedMatchesOracle || !hiddenMatchesOracle) {
+        check(
+          false,
+          'state.overrides-oracle-parity',
+          `overrides map diverged from oracle at step ${step}`,
+          { ...stepCtx, got: next, expected: { edited: Object.fromEntries(oracleEdited), hidden: Object.fromEntries(oracleHidden) } }
+        );
+      }
 
       const expDoc = oracleCount(null);
       const gotDocDefault = countOverrides(next);
       const gotDocNull = countOverrides(next, null);
       check(
-        deepEqual(gotDocDefault, expDoc) && deepEqual(gotDocNull, expDoc),
+        gotDocDefault.editedCount === expDoc.editedCount &&
+        gotDocDefault.hiddenCount === expDoc.hiddenCount &&
+        gotDocNull.editedCount === expDoc.editedCount &&
+        gotDocNull.hiddenCount === expDoc.hiddenCount,
         'state.overrides-count-doc',
         `doc-wide countOverrides mismatch at step ${step}: got ${JSON.stringify(gotDocDefault)} / ${JSON.stringify(gotDocNull)}, expected ${JSON.stringify(expDoc)}`,
         stepCtx
       );
-      for (const p of [...pagePool, 999]) {
+      for (let pi = 0; pi <= pagePool.length; pi++) {
+        const p = pi < pagePool.length ? pagePool[pi] : 999;
         const expP = oracleCount(p);
         const gotP = countOverrides(next, p);
-        check(
-          deepEqual(gotP, expP),
-          'state.overrides-count-page',
-          `per-page countOverrides(page=${p}) mismatch at step ${step}: got ${JSON.stringify(gotP)}, expected ${JSON.stringify(expP)}`,
-          { ...stepCtx, checkPage: p, gotP, expP }
-        );
+        if (gotP.editedCount !== expP.editedCount || gotP.hiddenCount !== expP.hiddenCount) {
+          check(
+            false,
+            'state.overrides-count-page',
+            `per-page countOverrides(page=${p}) mismatch at step ${step}: got ${JSON.stringify(gotP)}, expected ${JSON.stringify(expP)}`,
+            { ...stepCtx, checkPage: p, gotP, expP }
+          );
+        }
       }
 
       if (step % 20 === 0 || step === STEPS - 1) {

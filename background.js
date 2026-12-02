@@ -24,6 +24,56 @@ const LIGHT_INK = [250, 250, 248];
 const PURE_BLACK = [0, 0, 0];
 const PURE_WHITE = [255, 255, 255];
 
+const MAX_BUF_CAP = 1 << 21;
+const PACK_SHIFT_MUL = 16777216;
+
+const SRGB_LUT = new Float64Array(256);
+for (let i = 0; i < 256; i++) {
+  const v = i / 255;
+  SRGB_LUT[i] = v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+}
+
+const HIST_R = new Uint32Array(256);
+const HIST_G = new Uint32Array(256);
+const HIST_B = new Uint32Array(256);
+const HIST_D = new Uint32Array(256);
+
+const OCR_GLOBAL_HIST = new Uint32Array(256);
+const OCR_TILE_HISTS = new Uint32Array(36 * 256);
+const OCR_TILE_COUNTS = new Uint32Array(36);
+const OCR_TILE_BG = new Float32Array(36);
+const OCR_STRETCH_LUT = new Uint8Array(256);
+let ocrTxBuf = new Int32Array(2048);
+let ocrIx0Buf = new Int32Array(2048);
+let ocrFxBuf = new Float64Array(2048);
+
+let ringRgbBuf = new Uint32Array(2048);
+let ringXBuf = new Int32Array(2048);
+let ringYBuf = new Int32Array(2048);
+let ringSideBuf = new Uint8Array(2048);
+
+let sideRgbBuf = new Uint32Array(2048);
+let coverRgbBuf = new Uint32Array(4096);
+
+let fgRgbBuf = new Uint32Array(4096);
+let fgDistBuf = new Uint8Array(4096);
+
+let planeUBuf = new Float64Array(2048);
+let planeVBuf = new Float64Array(2048);
+let planeResBuf = new Float64Array(2048);
+
+let interiorKeyBuf = new Float64Array(4096);
+let interiorSliceBuf = new Uint32Array(4096);
+
+const ROW_SAMPLE_R = new Uint8Array(32);
+const ROW_SAMPLE_G = new Uint8Array(32);
+const ROW_SAMPLE_B = new Uint8Array(32);
+const BANNER_Y = new Int32Array(128);
+const BANNER_R = new Uint8Array(128);
+const BANNER_G = new Uint8Array(128);
+const BANNER_B = new Uint8Array(128);
+const BANNER_TMP = new Uint8Array(128);
+
 function invariant(cond, msg) {
   if (!cond) throw new Error(`background invariant failed: ${msg}`);
 }
@@ -35,53 +85,308 @@ function isValidRgb(c) {
     Number.isFinite(c[2]) && c[2] >= 0 && c[2] <= 255;
 }
 
-function medianRgb(samples) {
-  const r = [], g = [], b = [];
-  for (const s of samples) { r.push(s[0]); g.push(s[1]); b.push(s[2]); }
-  r.sort((a, b) => a - b);
-  g.sort((a, b) => a - b);
-  b.sort((a, b) => a - b);
-  const mid = samples.length >> 1;
-  return [r[mid], g[mid], b[mid]];
+function nextCap(cur, needed) {
+  let cap = cur > 0 ? cur : 256;
+  for (let i = 0; i < 24 && cap < needed; i++) cap *= 2;
+  invariant(cap >= needed && cap <= MAX_BUF_CAP, `buffer capacity overflow: ${needed}`);
+  return cap;
+}
+
+function ensureOcrWidthCap(needed) {
+  if (needed <= ocrTxBuf.length) return;
+  const cap = nextCap(ocrTxBuf.length, needed);
+  ocrTxBuf = new Int32Array(cap);
+  ocrIx0Buf = new Int32Array(cap);
+  ocrFxBuf = new Float64Array(cap);
+}
+
+function ensureRingCap(needed) {
+  if (needed <= ringRgbBuf.length) return;
+  const cap = nextCap(ringRgbBuf.length, needed);
+  ringRgbBuf = new Uint32Array(cap);
+  ringXBuf = new Int32Array(cap);
+  ringYBuf = new Int32Array(cap);
+  ringSideBuf = new Uint8Array(cap);
+}
+
+function ensureSideCap(needed) {
+  if (needed <= sideRgbBuf.length) return;
+  sideRgbBuf = new Uint32Array(nextCap(sideRgbBuf.length, needed));
+}
+
+function ensureCoverCap(len, needed) {
+  if (needed <= coverRgbBuf.length) return;
+  const next = new Uint32Array(nextCap(coverRgbBuf.length, needed));
+  if (len > 0) next.set(coverRgbBuf.subarray(0, len));
+  coverRgbBuf = next;
+}
+
+function ensureFgCap(len, needed) {
+  if (needed <= fgRgbBuf.length) return;
+  const cap = nextCap(fgRgbBuf.length, needed);
+  const nextRgb = new Uint32Array(cap);
+  const nextDist = new Uint8Array(cap);
+  if (len > 0) {
+    nextRgb.set(fgRgbBuf.subarray(0, len));
+    nextDist.set(fgDistBuf.subarray(0, len));
+  }
+  fgRgbBuf = nextRgb;
+  fgDistBuf = nextDist;
+}
+
+function ensurePlaneCap(needed) {
+  if (needed <= planeUBuf.length) return;
+  const cap = nextCap(planeUBuf.length, needed);
+  planeUBuf = new Float64Array(cap);
+  planeVBuf = new Float64Array(cap);
+  planeResBuf = new Float64Array(cap);
+}
+
+function ensureInteriorKeyCap(len, needed) {
+  if (needed <= interiorKeyBuf.length) return;
+  const next = new Float64Array(nextCap(interiorKeyBuf.length, needed));
+  if (len > 0) next.set(interiorKeyBuf.subarray(0, len));
+  interiorKeyBuf = next;
+}
+
+function ensureInteriorSliceCap(needed) {
+  if (needed <= interiorSliceBuf.length) return;
+  interiorSliceBuf = new Uint32Array(nextCap(interiorSliceBuf.length, needed));
+}
+
+function oddStep(raw) {
+  const s = raw < 1 ? 1 : raw;
+  const out = s > 1 && (s & 1) === 0 ? s + 1 : s;
+  invariant(out >= 1 && (out === 1 || (out & 1) === 1), `invalid sampling step: ${out}`);
+  return out;
+}
+
+function gcdInt(a, b) {
+  let x = a;
+  let y = b;
+  for (let i = 0; i < 32 && y !== 0; i++) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function coprimeStride(step) {
+  if (step <= 1) return 0;
+  if (step === 3) return 2;
+  const target = Math.max(2, Math.min(step - 2, Math.round(step * 0.6180339887498949)));
+  for (let d = 0; d < step; d++) {
+    const hi = target + d;
+    if (hi < step - 1 && gcdInt(hi, step) === 1) return hi;
+    const lo = target - d;
+    if (lo >= 2 && gcdInt(lo, step) === 1) return lo;
+  }
+  return 2;
+}
+
+function staggerOffset(idx, step, stride) {
+  if (step <= 1) return 0;
+  return (((idx % step) * stride + Math.floor(idx / step)) % step);
+}
+
+function histAtRank(hist, target) {
+  let acc = 0;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (acc >= target) return v;
+  }
+  return 255;
+}
+
+function selectNthF64(arr, n, k) {
+  let lo = 0;
+  let hi = n - 1;
+  for (let iter = 0; iter < 128 && lo < hi; iter++) {
+    if (hi - lo <= 16) {
+      for (let i = lo + 1; i <= hi; i++) {
+        const key = arr[i];
+        let j = i - 1;
+        for (; j >= lo && arr[j] > key; j--) arr[j + 1] = arr[j];
+        arr[j + 1] = key;
+      }
+      return arr[k];
+    }
+    const mid = (lo + hi) >> 1;
+    let a = arr[lo], b = arr[mid], c = arr[hi];
+    if (b < a) { const t = a; a = b; b = t; }
+    if (c < a) { const t = a; a = c; c = t; }
+    if (c < b) { const t = b; b = c; c = t; }
+    arr[lo] = a; arr[mid] = b; arr[hi] = c;
+    const pivot = b;
+    let i = lo;
+    let j = hi;
+    for (let s = 0; s <= hi - lo + 2; s++) {
+      for (; i <= hi && arr[i] < pivot; i++) {}
+      for (; j >= lo && arr[j] > pivot; j--) {}
+      if (i >= j) break;
+      const t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+      i++;
+      j--;
+    }
+    if (k <= j) hi = j;
+    else lo = j + 1;
+  }
+  if (lo < hi) arr.subarray(lo, hi + 1).sort();
+  return arr[k];
+}
+
+function smallMedianByte(arr, len) {
+  if (len <= 1) return len === 1 ? arr[0] : 0;
+  const first = arr[0];
+  let same = true;
+  for (let i = 1; i < len; i++) {
+    if (arr[i] !== first) {
+      same = false;
+      break;
+    }
+  }
+  if (same) return first;
+  for (let i = 1; i < len; i++) {
+    const key = arr[i];
+    let j = i - 1;
+    for (; j >= 0 && arr[j] > key; j--) {
+      arr[j + 1] = arr[j];
+    }
+    arr[j + 1] = key;
+  }
+  return arr[len >> 1];
+}
+
+function sliceMedianByte(src, start, end) {
+  const len = end - start;
+  invariant(len > 0 && len <= BANNER_TMP.length, `invalid sliceMedianByte len: ${len}`);
+  const first = src[start];
+  let same = true;
+  for (let i = 0; i < len; i++) {
+    const v = src[start + i];
+    BANNER_TMP[i] = v;
+    if (v !== first) same = false;
+  }
+  if (same) return first;
+  if (len <= 32) {
+    for (let i = 1; i < len; i++) {
+      const key = BANNER_TMP[i];
+      let j = i - 1;
+      for (; j >= 0 && BANNER_TMP[j] > key; j--) {
+        BANNER_TMP[j + 1] = BANNER_TMP[j];
+      }
+      BANNER_TMP[j + 1] = key;
+    }
+    return BANNER_TMP[len >> 1];
+  }
+  HIST_R.fill(0);
+  for (let i = 0; i < len; i++) HIST_R[BANNER_TMP[i]]++;
+  return histAtRank(HIST_R, (len >> 1) + 1);
 }
 
 function colorDist(a, b) {
-  return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
+  const dr = a[0] > b[0] ? a[0] - b[0] : b[0] - a[0];
+  const dg = a[1] > b[1] ? a[1] - b[1] : b[1] - a[1];
+  const db = a[2] > b[2] ? a[2] - b[2] : b[2] - a[2];
+  return dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+}
+
+function colorDist3(r1, g1, b1, r2, g2, b2) {
+  const dr = r1 > r2 ? r1 - r2 : r2 - r1;
+  const dg = g1 > g2 ? g1 - g2 : g2 - g1;
+  const db = b1 > b2 ? b1 - b2 : b2 - b1;
+  return dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
 }
 
 function clampByte(v) {
-  return Math.max(0, Math.min(255, Math.round(v)));
+  const r = Math.round(v);
+  return r < 0 ? 0 : (r > 255 ? 255 : r);
 }
 
 function rgbChroma(r, g, b) {
-  return Math.max(r, g, b) - Math.min(r, g, b);
+  const hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
+  const lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
+  return hi - lo;
 }
 
 function rgbLum(r, g, b) {
   return 0.299 * r + 0.587 * g + 0.114 * b;
 }
 
-function evalPlaneRgb(plane, x, y) {
-  const u = (x + 0.5 - plane.cx) / plane.hw;
-  const v = (y + 0.5 - plane.cy) / plane.hh;
-  return [
-    clampByte(plane.r[0] + plane.r[1] * u + plane.r[2] * v),
-    clampByte(plane.g[0] + plane.g[1] * u + plane.g[2] * v),
-    clampByte(plane.b[0] + plane.b[1] * u + plane.b[2] * v),
-  ];
+function solveRgbPlane(n, su, sv, suu, suv, svv, sr, sru, srv, sg, sgu, sgv, sb, sbu, sbv) {
+  if (n < 6) return null;
+  const invN = 1 / n;
+  const mu = su * invN;
+  const mv = sv * invN;
+  const muu = suu * invN;
+  const muv = suv * invN;
+  const mvv = svv * invN;
+  const mr = sr * invN;
+  const mru = sru * invN;
+  const mrv = srv * invN;
+  const mg = sg * invN;
+  const mgu = sgu * invN;
+  const mgv = sgv * invN;
+  const mb = sb * invN;
+  const mbu = sbu * invN;
+  const mbv = sbv * invN;
+
+  const c00 = muu * mvv - muv * muv;
+  const c01 = -(mu * mvv - muv * mv);
+  const c02 = mu * muv - muu * mv;
+  const c11 = mvv - mv * mv;
+  const c12 = -(muv - mu * mv);
+  const c22 = muu - mu * mu;
+  const det = c00 + mu * c01 + mv * c02;
+  if (!Number.isFinite(det) || Math.abs(det) < 0.02) return null;
+
+  const invDet = 1 / det;
+  return {
+    r: [
+      (c00 * mr + c01 * mru + c02 * mrv) * invDet,
+      (c01 * mr + c11 * mru + c12 * mrv) * invDet,
+      (c02 * mr + c12 * mru + c22 * mrv) * invDet,
+    ],
+    g: [
+      (c00 * mg + c01 * mgu + c02 * mgv) * invDet,
+      (c01 * mg + c11 * mgu + c12 * mgv) * invDet,
+      (c02 * mg + c12 * mgu + c22 * mgv) * invDet,
+    ],
+    b: [
+      (c00 * mb + c01 * mbu + c02 * mbv) * invDet,
+      (c01 * mb + c11 * mbu + c12 * mbv) * invDet,
+      (c02 * mb + c12 * mbu + c22 * mbv) * invDet,
+    ],
+  };
 }
 
-function fitRgbPlane(pts) {
-  const n = pts.length;
-  if (n < 6) return null;
+function evalShadowPlanePacked(rgbBuf, xBuf, yBuf, sideBuf, n, left, top, right, bottom) {
+  if (n < PLANE_MIN_SAMPLES) return null;
+  const w = right - left;
+  const h = bottom - top;
+  if (w < 12 && h < 12) return null;
+
+  ensurePlaneCap(n);
+  const cx = (left + right) * 0.5;
+  const cy = (top + bottom) * 0.5;
+  const hw = Math.max(1, w * 0.5);
+  const hh = Math.max(1, h * 0.5);
+
   let su = 0, sv = 0, suu = 0, suv = 0, svv = 0;
   let sr = 0, sru = 0, srv = 0;
   let sg = 0, sgu = 0, sgv = 0;
   let sb = 0, sbu = 0, sbv = 0;
 
   for (let i = 0; i < n; i++) {
-    const p = pts[i];
-    const r = p[0], g = p[1], b = p[2], u = p[3], v = p[4];
+    const u = (xBuf[i] + 0.5 - cx) / hw;
+    const v = (yBuf[i] + 0.5 - cy) / hh;
+    planeUBuf[i] = u;
+    planeVBuf[i] = v;
+    const c = rgbBuf[i];
+    const r = (c >>> 16) & 255;
+    const g = (c >>> 8) & 255;
+    const b = c & 255;
     su += u; sv += v;
     suu += u * u; suv += u * v; svv += v * v;
     sr += r; sru += r * u; srv += r * v;
@@ -89,133 +394,118 @@ function fitRgbPlane(pts) {
     sb += b; sbu += b * u; sbv += b * v;
   }
 
-  const invN = 1 / n;
-  su *= invN; sv *= invN;
-  suu *= invN; suv *= invN; svv *= invN;
-  sr *= invN; sru *= invN; srv *= invN;
-  sg *= invN; sgu *= invN; sgv *= invN;
-  sb *= invN; sbu *= invN; sbv *= invN;
-
-  const c00 = suu * svv - suv * suv;
-  const c01 = -(su * svv - suv * sv);
-  const c02 = su * suv - suu * sv;
-  const c11 = svv - sv * sv;
-  const c12 = -(suv - su * sv);
-  const c22 = suu - su * su;
-  const det = c00 + su * c01 + sv * c02;
-  if (!Number.isFinite(det) || Math.abs(det) < 0.02) return null;
-
-  const invDet = 1 / det;
-  const solve = (y0, y1, y2) => [
-    (c00 * y0 + c01 * y1 + c02 * y2) * invDet,
-    (c01 * y0 + c11 * y1 + c12 * y2) * invDet,
-    (c02 * y0 + c12 * y1 + c22 * y2) * invDet,
-  ];
-  return {
-    r: solve(sr, sru, srv),
-    g: solve(sg, sgu, sgv),
-    b: solve(sb, sbu, sbv),
-  };
-}
-
-function evalShadowPlane(ringSamples, left, top, right, bottom) {
-  if (ringSamples.length < PLANE_MIN_SAMPLES) return null;
-  const w = right - left;
-  const h = bottom - top;
-  if (w < 12 && h < 12) return null;
-
-  const cx = (left + right) * 0.5;
-  const cy = (top + bottom) * 0.5;
-  const hw = Math.max(1, w * 0.5);
-  const hh = Math.max(1, h * 0.5);
-
-  const pts = ringSamples.map((s) => [
-    s[0], s[1], s[2],
-    (s[3] + 0.5 - cx) / hw,
-    (s[4] + 0.5 - cy) / hh,
-    s[5],
-  ]);
-
-  let plane = fitRgbPlane(pts);
+  let plane = solveRgbPlane(n, su, sv, suu, suv, svv, sr, sru, srv, sg, sgu, sgv, sb, sbu, sbv);
   if (!plane) return null;
 
-  const dRs = [], dGs = [], dBs = [];
-  for (let i = 0; i < pts.length; i++) {
-    const p = pts[i];
-    const u = p[3], v = p[4];
-    dRs.push(p[0] - (plane.r[0] + plane.r[1] * u + plane.r[2] * v));
-    dGs.push(p[1] - (plane.g[0] + plane.g[1] * u + plane.g[2] * v));
-    dBs.push(p[2] - (plane.b[0] + plane.b[1] * u + plane.b[2] * v));
-  }
-  dRs.sort((a, b) => a - b);
-  dGs.sort((a, b) => a - b);
-  dBs.sort((a, b) => a - b);
-  const mid = pts.length >> 1;
-  plane.r[0] += dRs[mid];
-  plane.g[0] += dGs[mid];
-  plane.b[0] += dBs[mid];
+  const mid = n >> 1;
+  let pr0 = plane.r[0], pr1 = plane.r[1], pr2 = plane.r[2];
+  let pg0 = plane.g[0], pg1 = plane.g[1], pg2 = plane.g[2];
+  let pb0 = plane.b[0], pb1 = plane.b[1], pb2 = plane.b[2];
 
-  const minInliers = Math.max(PLANE_MIN_SAMPLES, pts.length * PLANE_MIN_INLIER_RATIO);
+  for (let i = 0; i < n; i++) {
+    planeResBuf[i] = ((rgbBuf[i] >>> 16) & 255) - (pr0 + pr1 * planeUBuf[i] + pr2 * planeVBuf[i]);
+  }
+  pr0 += selectNthF64(planeResBuf, n, mid);
+
+  for (let i = 0; i < n; i++) {
+    planeResBuf[i] = ((rgbBuf[i] >>> 8) & 255) - (pg0 + pg1 * planeUBuf[i] + pg2 * planeVBuf[i]);
+  }
+  pg0 += selectNthF64(planeResBuf, n, mid);
+
+  for (let i = 0; i < n; i++) {
+    planeResBuf[i] = (rgbBuf[i] & 255) - (pb0 + pb1 * planeUBuf[i] + pb2 * planeVBuf[i]);
+  }
+  pb0 += selectNthF64(planeResBuf, n, mid);
+
+  const minInliers = Math.max(PLANE_MIN_SAMPLES, n * PLANE_MIN_INLIER_RATIO);
   for (let pass = 0; pass < 2; pass++) {
-    const inliers = [];
-    for (let i = 0; i < pts.length; i++) {
-      const p = pts[i];
-      const u = p[3], v = p[4];
-      const dr = Math.abs(p[0] - (plane.r[0] + plane.r[1] * u + plane.r[2] * v));
-      const dg = Math.abs(p[1] - (plane.g[0] + plane.g[1] * u + plane.g[2] * v));
-      const db = Math.abs(p[2] - (plane.b[0] + plane.b[1] * u + plane.b[2] * v));
-      if (Math.max(dr, dg, db) <= PLANE_INLIER_DIST) inliers.push(p);
+    let inlierCount = 0;
+    su = 0; sv = 0; suu = 0; suv = 0; svv = 0;
+    sr = 0; sru = 0; srv = 0;
+    sg = 0; sgu = 0; sgv = 0;
+    sb = 0; sbu = 0; sbv = 0;
+    for (let i = 0; i < n; i++) {
+      const u = planeUBuf[i];
+      const v = planeVBuf[i];
+      const c = rgbBuf[i];
+      const r = (c >>> 16) & 255;
+      const g = (c >>> 8) & 255;
+      const b = c & 255;
+      let dr = r - (pr0 + pr1 * u + pr2 * v); if (dr < 0) dr = -dr;
+      let dg = g - (pg0 + pg1 * u + pg2 * v); if (dg < 0) dg = -dg;
+      let db = b - (pb0 + pb1 * u + pb2 * v); if (db < 0) db = -db;
+      const dev = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+      if (dev <= PLANE_INLIER_DIST) {
+        inlierCount++;
+        su += u; sv += v;
+        suu += u * u; suv += u * v; svv += v * v;
+        sr += r; sru += r * u; srv += r * v;
+        sg += g; sgu += g * u; sgv += g * v;
+        sb += b; sbu += b * u; sbv += b * v;
+      }
     }
-    if (inliers.length < minInliers) return null;
-    const refit = fitRgbPlane(inliers);
+    if (inlierCount < minInliers) return null;
+    const refit = solveRgbPlane(inlierCount, su, sv, suu, suv, svv, sr, sru, srv, sg, sgu, sgv, sb, sbu, sbv);
     if (!refit) return null;
     plane = refit;
+    pr0 = plane.r[0]; pr1 = plane.r[1]; pr2 = plane.r[2];
+    pg0 = plane.g[0]; pg1 = plane.g[1]; pg2 = plane.g[2];
+    pb0 = plane.b[0]; pb1 = plane.b[1]; pb2 = plane.b[2];
   }
 
-  const allDevs = [];
-  const inlierChromas = [];
+  let allCount = 0, allLe = 0, chromaLe = 0;
   let hTotal = 0, vTotal = 0;
-  const hDevs = [], vDevs = [];
+  let hCount = 0, hLe = 0;
+  let vCount = 0, vLe = 0;
 
-  for (let i = 0; i < pts.length; i++) {
-    const p = pts[i];
-    const u = p[3], v = p[4];
-    const dr = Math.abs(p[0] - (plane.r[0] + plane.r[1] * u + plane.r[2] * v));
-    const dg = Math.abs(p[1] - (plane.g[0] + plane.g[1] * u + plane.g[2] * v));
-    const db = Math.abs(p[2] - (plane.b[0] + plane.b[1] * u + plane.b[2] * v));
-    const dev = Math.max(dr, dg, db);
-    const isH = p[5] < 2;
+  for (let i = 0; i < n; i++) {
+    const u = planeUBuf[i];
+    const v = planeVBuf[i];
+    const c = rgbBuf[i];
+    const r = (c >>> 16) & 255;
+    const g = (c >>> 8) & 255;
+    const b = c & 255;
+    let dr = r - (pr0 + pr1 * u + pr2 * v); if (dr < 0) dr = -dr;
+    let dg = g - (pg0 + pg1 * u + pg2 * v); if (dg < 0) dg = -dg;
+    let db = b - (pb0 + pb1 * u + pb2 * v); if (db < 0) db = -db;
+    const dev = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+    const isH = sideBuf[i] < 2;
     if (isH) hTotal++; else vTotal++;
     if (dev <= PLANE_INLIER_DIST) {
-      allDevs.push(dev);
-      inlierChromas.push(rgbChroma(p[0], p[1], p[2]));
-      if (isH) hDevs.push(dev); else vDevs.push(dev);
+      allCount++;
+      if (dev <= PLANE_MAX_P90) allLe++;
+      const hiC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+      const loC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+      if (hiC - loC <= PLANE_MAX_INLIER_CHROMA_P90) chromaLe++;
+      if (isH) {
+        hCount++;
+        if (dev <= PLANE_STRIP_MAX_P90) hLe++;
+      } else {
+        vCount++;
+        if (dev <= PLANE_STRIP_MAX_P90) vLe++;
+      }
     }
   }
 
-  if (allDevs.length < minInliers) return null;
-  allDevs.sort((a, b) => a - b);
-  if (allDevs[Math.floor((allDevs.length - 1) * 0.9)] > PLANE_MAX_P90) return null;
+  if (allCount < minInliers) return null;
+  if (allLe < Math.floor((allCount - 1) * 0.9) + 1) return null;
 
   if (hTotal >= MIN_SAMPLES) {
-    if (hDevs.length < hTotal * PLANE_STRIP_MIN_INLIER_RATIO) return null;
-    hDevs.sort((a, b) => a - b);
-    if (hDevs[Math.floor((hDevs.length - 1) * 0.9)] > PLANE_STRIP_MAX_P90) return null;
+    if (hCount < hTotal * PLANE_STRIP_MIN_INLIER_RATIO) return null;
+    if (hLe < Math.floor((hCount - 1) * 0.9) + 1) return null;
   }
   if (vTotal >= MIN_SAMPLES) {
-    if (vDevs.length < vTotal * PLANE_STRIP_MIN_INLIER_RATIO) return null;
-    vDevs.sort((a, b) => a - b);
-    if (vDevs[Math.floor((vDevs.length - 1) * 0.9)] > PLANE_STRIP_MAX_P90) return null;
+    if (vCount < vTotal * PLANE_STRIP_MIN_INLIER_RATIO) return null;
+    if (vLe < Math.floor((vCount - 1) * 0.9) + 1) return null;
   }
 
-  inlierChromas.sort((a, b) => a - b);
-  if (inlierChromas[Math.floor((inlierChromas.length - 1) * 0.9)] > PLANE_MAX_INLIER_CHROMA_P90) return null;
+  if (chromaLe < Math.floor((allCount - 1) * 0.9) + 1) return null;
 
-  const driftU = 2 * (Math.max(plane.r[1], plane.g[1], plane.b[1]) - Math.min(plane.r[1], plane.g[1], plane.b[1]));
-  const driftV = 2 * (Math.max(plane.r[2], plane.g[2], plane.b[2]) - Math.min(plane.r[2], plane.g[2], plane.b[2]));
+  const driftU = 2 * (Math.max(pr1, pg1, pb1) - Math.min(pr1, pg1, pb1));
+  const driftV = 2 * (Math.max(pr2, pg2, pb2) - Math.min(pr2, pg2, pb2));
   if (driftU > PLANE_MAX_CHROMA_DRIFT || driftV > PLANE_MAX_CHROMA_DRIFT) return null;
 
-  const centerRgb = [clampByte(plane.r[0]), clampByte(plane.g[0]), clampByte(plane.b[0])];
+  const centerRgb = [clampByte(pr0), clampByte(pg0), clampByte(pb0)];
   const centerLum = rgbLum(centerRgb[0], centerRgb[1], centerRgb[2]);
   if (centerLum < PLANE_MIN_CENTER_LUM || rgbChroma(centerRgb[0], centerRgb[1], centerRgb[2]) > PLANE_MAX_CORNER_CHROMA) {
     return null;
@@ -223,31 +513,33 @@ function evalShadowPlane(ringSamples, left, top, right, bottom) {
 
   let minCornerLum = Infinity;
   let maxCornerLum = -Infinity;
-  for (const su of [-1, 1]) {
-    for (const sv of [-1, 1]) {
-      const cr = plane.r[0] + plane.r[1] * su + plane.r[2] * sv;
-      const cg = plane.g[0] + plane.g[1] * su + plane.g[2] * sv;
-      const cb = plane.b[0] + plane.b[1] * su + plane.b[2] * sv;
-      const clum = rgbLum(cr, cg, cb);
-      if (clum < minCornerLum) minCornerLum = clum;
-      if (clum > maxCornerLum) maxCornerLum = clum;
-      if (rgbChroma(cr, cg, cb) > PLANE_MAX_CORNER_CHROMA) return null;
-    }
+  for (let ci = 0; ci < 4; ci++) {
+    const suSign = (ci & 1) === 0 ? -1 : 1;
+    const svSign = (ci & 2) === 0 ? -1 : 1;
+    const cr = pr0 + pr1 * suSign + pr2 * svSign;
+    const cg = pg0 + pg1 * suSign + pg2 * svSign;
+    const cb = pb0 + pb1 * suSign + pb2 * svSign;
+    const clum = rgbLum(cr, cg, cb);
+    if (clum < minCornerLum) minCornerLum = clum;
+    if (clum > maxCornerLum) maxCornerLum = clum;
+    if (rgbChroma(cr, cg, cb) > PLANE_MAX_CORNER_CHROMA) return null;
   }
   const spanLum = maxCornerLum - minCornerLum;
   if (minCornerLum < PLANE_MIN_CORNER_LUM || spanLum < PLANE_MIN_SPAN_LUM || spanLum > PLANE_MAX_SPAN_LUM) {
     return null;
   }
 
-  return { bg: centerRgb, cx, cy, hw, hh, r: plane.r, g: plane.g, b: plane.b };
+  return { bg: centerRgb, cx, cy, hw, hh, r: [pr0, pr1, pr2], g: [pg0, pg1, pg2], b: [pb0, pb1, pb2] };
+}
+
+function linChannel(c) {
+  if ((c | 0) === c && c >= 0 && c <= 255) return SRGB_LUT[c];
+  const v = Math.max(0, Math.min(255, c)) / 255;
+  return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
 }
 
 export function relLuminance([r, g, b]) {
-  const lin = (c) => {
-    const v = Math.max(0, Math.min(255, c)) / 255;
-    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
-  };
-  const lum = Math.min(1, Math.max(0, 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)));
+  const lum = Math.min(1, Math.max(0, 0.2126 * linChannel(r) + 0.7152 * linChannel(g) + 0.0722 * linChannel(b)));
   invariant(Number.isFinite(lum) && lum >= 0 && lum <= 1, `relLuminance out of [0, 1]: ${lum}`);
   return lum;
 }
@@ -270,6 +562,7 @@ export function pickInk(bg) {
 }
 
 function nudgeToward(color, target, steps, testFn) {
+  invariant(steps >= 1 && steps <= 64, `nudgeToward steps out of bounds: ${steps}`);
   let cur = color;
   for (let i = 1; i <= steps; i++) {
     const t = i / steps;
@@ -320,15 +613,71 @@ function enforcePolarityAndContrast(bg, rawInk, { isLabel = false } = {}) {
   return { bg, fg, inverted: false };
 }
 
-function evalCluster(samples) {
-  if (samples.length < MIN_SAMPLES) return null;
-  const initial = medianRgb(samples);
-  const inliers = samples.filter((s) => colorDist(s, initial) <= INLIER_DIST);
-  if (inliers.length < samples.length * MIN_INLIER_RATIO) return null;
-  const med = medianRgb(inliers);
-  const devs = inliers.map((s) => colorDist(s, med)).sort((a, b) => a - b);
-  const p90 = devs[Math.floor((devs.length - 1) * 0.9)];
-  return p90 <= MAX_P90 ? med : null;
+function evalClusterPacked(packedRgb, n) {
+  if (n < MIN_SAMPLES) return null;
+  HIST_R.fill(0);
+  HIST_G.fill(0);
+  HIST_B.fill(0);
+  for (let i = 0; i < n; i++) {
+    const c = packedRgb[i];
+    HIST_R[(c >>> 16) & 255]++;
+    HIST_G[(c >>> 8) & 255]++;
+    HIST_B[c & 255]++;
+  }
+  const rank0 = (n >> 1) + 1;
+  const r0 = histAtRank(HIST_R, rank0);
+  const g0 = histAtRank(HIST_G, rank0);
+  const b0 = histAtRank(HIST_B, rank0);
+
+  HIST_R.fill(0);
+  HIST_G.fill(0);
+  HIST_B.fill(0);
+  let inlierCount = 0;
+  let leInitial = 0;
+  for (let i = 0; i < n; i++) {
+    const c = packedRgb[i];
+    const r = (c >>> 16) & 255;
+    const g = (c >>> 8) & 255;
+    const b = c & 255;
+    let dr = r - r0; if (dr < 0) dr = -dr;
+    let dg = g - g0; if (dg < 0) dg = -dg;
+    let db = b - b0; if (db < 0) db = -db;
+    const d = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+    if (d <= INLIER_DIST) {
+      inlierCount++;
+      if (d <= MAX_P90) leInitial++;
+      HIST_R[r]++;
+      HIST_G[g]++;
+      HIST_B[b]++;
+    }
+  }
+  if (inlierCount < n * MIN_INLIER_RATIO) return null;
+  const rank1 = (inlierCount >> 1) + 1;
+  const r1 = histAtRank(HIST_R, rank1);
+  const g1 = histAtRank(HIST_G, rank1);
+  const b1 = histAtRank(HIST_B, rank1);
+  const needP90 = Math.floor((inlierCount - 1) * 0.9) + 1;
+  if (r1 === r0 && g1 === g0 && b1 === b0) {
+    return leInitial >= needP90 ? [r1, g1, b1] : null;
+  }
+
+  let leFinal = 0;
+  for (let i = 0; i < n; i++) {
+    const c = packedRgb[i];
+    const r = (c >>> 16) & 255;
+    const g = (c >>> 8) & 255;
+    const b = c & 255;
+    let dr = r - r0; if (dr < 0) dr = -dr;
+    let dg = g - g0; if (dg < 0) dg = -dg;
+    let db = b - b0; if (db < 0) db = -db;
+    if (dr <= INLIER_DIST && dg <= INLIER_DIST && db <= INLIER_DIST) {
+      let dr1 = r - r1; if (dr1 < 0) dr1 = -dr1;
+      let dg1 = g - g1; if (dg1 < 0) dg1 = -dg1;
+      let db1 = b - b1; if (db1 < 0) db1 = -db1;
+      if (dr1 <= MAX_P90 && dg1 <= MAX_P90 && db1 <= MAX_P90) leFinal++;
+    }
+  }
+  return leFinal >= needP90 ? [r1, g1, b1] : null;
 }
 
 function detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) {
@@ -340,40 +689,60 @@ function detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) {
   const lx1 = Math.max(0, Math.min(imgW, left - 2));
   const rx0 = Math.max(0, Math.min(imgW, right + 2));
   const rx1 = Math.max(0, Math.min(imgW, right + 14));
-  const rowColors = [];
+  const rowCap = (lx1 - lx0) + (rx1 - rx0);
+  if (rowCap < 6) return null;
+  invariant(rowCap <= ROW_SAMPLE_R.length, `detectSplitBanner rowCap overflow: ${rowCap}`);
+
+  let n = 0;
   for (let y = yStart; y < yEnd; y++) {
-    const rowSamples = [];
+    const rowOff = y * imgW;
+    let rc = 0;
     for (let x = lx0; x < lx1; x++) {
-      const i = (y * imgW + x) * 4;
-      rowSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
+      const i = (rowOff + x) * 4;
+      ROW_SAMPLE_R[rc] = rgba[i];
+      ROW_SAMPLE_G[rc] = rgba[i + 1];
+      ROW_SAMPLE_B[rc] = rgba[i + 2];
+      rc++;
     }
     for (let x = rx0; x < rx1; x++) {
-      const i = (y * imgW + x) * 4;
-      rowSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
+      const i = (rowOff + x) * 4;
+      ROW_SAMPLE_R[rc] = rgba[i];
+      ROW_SAMPLE_G[rc] = rgba[i + 1];
+      ROW_SAMPLE_B[rc] = rgba[i + 2];
+      rc++;
     }
-    if (rowSamples.length >= 6) rowColors.push({ y, rgb: medianRgb(rowSamples) });
+    if (rc >= 6) {
+      BANNER_Y[n] = y;
+      BANNER_R[n] = smallMedianByte(ROW_SAMPLE_R, rc);
+      BANNER_G[n] = smallMedianByte(ROW_SAMPLE_G, rc);
+      BANNER_B[n] = smallMedianByte(ROW_SAMPLE_B, rc);
+      n++;
+    }
   }
-  const n = rowColors.length;
   if (n < 8) return null;
-  const topCol0 = medianRgb(rowColors.slice(0, 3).map((r) => r.rgb));
-  const botCol0 = medianRgb(rowColors.slice(-3).map((r) => r.rgb));
-  const delta0 = colorDist(topCol0, botCol0);
+
+  const topR0 = sliceMedianByte(BANNER_R, 0, 3);
+  const topG0 = sliceMedianByte(BANNER_G, 0, 3);
+  const topB0 = sliceMedianByte(BANNER_B, 0, 3);
+  const botR0 = sliceMedianByte(BANNER_R, n - 3, n);
+  const botG0 = sliceMedianByte(BANNER_G, n - 3, n);
+  const botB0 = sliceMedianByte(BANNER_B, n - 3, n);
+  const delta0 = colorDist3(topR0, topG0, topB0, botR0, botG0, botB0);
   if (delta0 < 42) return null;
 
   const tol0 = Math.min(26, Math.max(14, Math.round(delta0 * 0.22)));
   let topEnd = 0;
   while (topEnd < n) {
-    const rgb = rowColors[topEnd].rgb;
-    const dTop = colorDist(rgb, topCol0);
-    const dBot = colorDist(rgb, botCol0);
+    const dTop = colorDist3(BANNER_R[topEnd], BANNER_G[topEnd], BANNER_B[topEnd], topR0, topG0, topB0);
+    const dBot = colorDist3(BANNER_R[topEnd], BANNER_G[topEnd], BANNER_B[topEnd], botR0, botG0, botB0);
     if (dTop <= tol0 && dTop <= dBot) topEnd++;
     else break;
   }
   let botStart = n;
   while (botStart > topEnd) {
-    const rgb = rowColors[botStart - 1].rgb;
-    const dTop = colorDist(rgb, topCol0);
-    const dBot = colorDist(rgb, botCol0);
+    const idx = botStart - 1;
+    const dTop = colorDist3(BANNER_R[idx], BANNER_G[idx], BANNER_B[idx], topR0, topG0, topB0);
+    const dBot = colorDist3(BANNER_R[idx], BANNER_G[idx], BANNER_B[idx], botR0, botG0, botB0);
     if (dBot <= tol0 && dBot < dTop) botStart--;
     else break;
   }
@@ -384,59 +753,89 @@ function detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) {
   const ratio = seamPos / n;
   if (ratio < 0.08 || ratio > 0.92) return null;
 
-  const topCol = medianRgb(rowColors.slice(0, topEnd).map((r) => r.rgb));
-  const botCol = medianRgb(rowColors.slice(botStart).map((r) => r.rgb));
-  const delta = colorDist(topCol, botCol);
+  const topR = sliceMedianByte(BANNER_R, 0, topEnd);
+  const topG = sliceMedianByte(BANNER_G, 0, topEnd);
+  const topB = sliceMedianByte(BANNER_B, 0, topEnd);
+  const botR = sliceMedianByte(BANNER_R, botStart, n);
+  const botG = sliceMedianByte(BANNER_G, botStart, n);
+  const botB = sliceMedianByte(BANNER_B, botStart, n);
+  const delta = colorDist3(topR, topG, topB, botR, botG, botB);
   if (delta < 42) return null;
-  const tol = Math.min(26, Math.max(14, Math.round(delta * 0.22)));
-  const topOk = rowColors.slice(0, topEnd).every((r) => colorDist(r.rgb, topCol) <= tol);
-  const botOk = rowColors.slice(botStart).every((r) => colorDist(r.rgb, botCol) <= tol);
-  if (!topOk || !botOk) return null;
 
+  const tol = Math.min(26, Math.max(14, Math.round(delta * 0.22)));
+  for (let i = 0; i < topEnd; i++) {
+    if (colorDist3(BANNER_R[i], BANNER_G[i], BANNER_B[i], topR, topG, topB) > tol) return null;
+  }
+  for (let i = botStart; i < n; i++) {
+    if (colorDist3(BANNER_R[i], BANNER_G[i], BANNER_B[i], botR, botG, botB) > tol) return null;
+  }
+
+  const loR = (topR < botR ? topR : botR) - 24;
+  const hiR = (topR > botR ? topR : botR) + 24;
+  const loG = (topG < botG ? topG : botG) - 24;
+  const hiG = (topG > botG ? topG : botG) + 24;
+  const loB = (topB < botB ? topB : botB) - 24;
+  const hiB = (topB > botB ? topB : botB) + 24;
   for (let i = topEnd; i < botStart; i++) {
-    const rgb = rowColors[i].rgb;
-    for (let c = 0; c < 3; c++) {
-      const lo = Math.min(topCol[c], botCol[c]) - 24;
-      const hi = Math.max(topCol[c], botCol[c]) + 24;
-      if (rgb[c] < lo || rgb[c] > hi) return null;
+    if (
+      BANNER_R[i] < loR || BANNER_R[i] > hiR ||
+      BANNER_G[i] < loG || BANNER_G[i] > hiG ||
+      BANNER_B[i] < loB || BANNER_B[i] > hiB
+    ) {
+      return null;
     }
   }
 
-  const seamJump = colorDist(rowColors[topEnd - 1].rgb, rowColors[botStart].rgb);
-  const topDrift = colorDist(rowColors[0].rgb, rowColors[topEnd - 1].rgb);
-  const botDrift = colorDist(rowColors[botStart].rgb, rowColors[n - 1].rgb);
+  const seamJump = colorDist3(
+    BANNER_R[topEnd - 1], BANNER_G[topEnd - 1], BANNER_B[topEnd - 1],
+    BANNER_R[botStart], BANNER_G[botStart], BANNER_B[botStart]
+  );
+  const topDrift = colorDist3(
+    BANNER_R[0], BANNER_G[0], BANNER_B[0],
+    BANNER_R[topEnd - 1], BANNER_G[topEnd - 1], BANNER_B[topEnd - 1]
+  );
+  const botDrift = colorDist3(
+    BANNER_R[botStart], BANNER_G[botStart], BANNER_B[botStart],
+    BANNER_R[n - 1], BANNER_G[n - 1], BANNER_B[n - 1]
+  );
   if (seamJump < Math.max(30, delta * 0.60) || (topDrift + botDrift) > seamJump * 0.85) {
     return null;
   }
 
   const ix0 = Math.max(0, Math.min(imgW, left + (right - left >= 6 ? 1 : 0)));
   const ix1 = Math.max(ix0, Math.min(imgW, right - (right - left >= 6 ? 1 : 0)));
-  const measureRegionInk = (ry0, ry1, bgRgb) => {
+  const measureRegionInk = (ry0, ry1, br, bg, bb) => {
     if (ix1 <= ix0 || ry1 <= ry0) return { frac: 0, count: 0 };
     const area = (ix1 - ix0) * (ry1 - ry0);
-    const step = Math.max(1, Math.floor(Math.sqrt(area / 1200)));
+    const step = oddStep(Math.floor(Math.sqrt(area / 1200)));
+    const stride = coprimeStride(step);
+    const rLo = br - 36, rHi = br + 36;
+    const gLo = bg - 36, gHi = bg + 36;
+    const bLo = bb - 36, bHi = bb + 36;
     let total = 0;
     let ink = 0;
     for (let y = ry0, row = 0; y < ry1; y += step, row++) {
-      const xOff = step > 1 ? (row % step) : 0;
+      const xOff = staggerOffset(row, step, stride);
+      const rowOff = y * imgW;
       for (let x = ix0 + xOff; x < ix1; x += step) {
-        const o = (y * imgW + x) * 4;
+        const o = (rowOff + x) * 4;
+        const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
         total++;
-        if (colorDist([rgba[o], rgba[o + 1], rgba[o + 2]], bgRgb) >= 36) ink++;
+        if (r <= rLo || r >= rHi || g <= gLo || g >= gHi || b <= bLo || b >= bHi) ink++;
       }
     }
     return { frac: total > 0 ? ink / total : 0, count: ink };
   };
 
-  const topY0 = rowColors[0].y;
-  const topY1 = rowColors[topEnd - 1].y + 1;
+  const topY0 = BANNER_Y[0];
+  const topY1 = BANNER_Y[topEnd - 1] + 1;
   const topMargin = topY1 - topY0 >= 8 ? 2 : (topY1 - topY0 >= 3 ? 1 : 0);
-  const botY0 = rowColors[botStart].y;
-  const botY1 = rowColors[n - 1].y + 1;
+  const botY0 = BANNER_Y[botStart];
+  const botY1 = BANNER_Y[n - 1] + 1;
   const botMargin = botY1 - botY0 >= 8 ? 2 : (botY1 - botY0 >= 3 ? 1 : 0);
 
-  const topInk = measureRegionInk(topY0, topY1 - topMargin, topCol);
-  const botInk = measureRegionInk(botY0 + botMargin, botY1, botCol);
+  const topInk = measureRegionInk(topY0, topY1 - topMargin, topR, topG, topB);
+  const botInk = measureRegionInk(botY0 + botMargin, botY1, botR, botG, botB);
   const hasTopInk = topInk.frac >= 0.015 && topInk.count >= 6;
   const hasBotInk = botInk.frac >= 0.015 && botInk.count >= 6;
   let textRegion;
@@ -450,7 +849,7 @@ function detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) {
     textRegion = ratio > 0.55 ? 'top' : 'bottom';
   }
 
-  const res = { top: topCol, bottom: botCol, seamRatio: +ratio.toFixed(3), textRegion };
+  const res = { top: [topR, topG, topB], bottom: [botR, botG, botB], seamRatio: +ratio.toFixed(3), textRegion };
   invariant(
     isValidRgb(res.top) && isValidRgb(res.bottom) &&
     (res.textRegion === 'top' || res.textRegion === 'bottom') &&
@@ -460,15 +859,73 @@ function detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) {
   return res;
 }
 
+function topKMedianRgb(rgbBuf, distBuf, n, k) {
+  const count = k > n ? n : k;
+  invariant(count >= 1 && count <= n, `invalid topK count ${count} for n=${n}`);
+  let above = 0;
+  let cutoff = 24;
+  for (let d = 255; d >= 24; d--) {
+    const c = HIST_D[d];
+    if (c === 0) continue;
+    if (above + c >= count) {
+      cutoff = d;
+      break;
+    }
+    above += c;
+  }
+  let rem = count - above;
+  let taken = 0;
+  HIST_R.fill(0);
+  HIST_G.fill(0);
+  HIST_B.fill(0);
+  for (let i = 0; i < n; i++) {
+    const di = distBuf[i];
+    if (di > cutoff || (di === cutoff && rem > 0)) {
+      if (di === cutoff) rem--;
+      const px = rgbBuf[i];
+      HIST_R[(px >>> 16) & 255]++;
+      HIST_G[(px >>> 8) & 255]++;
+      HIST_B[px & 255]++;
+      taken++;
+      if (taken === count) break;
+    }
+  }
+  const rank = (count >> 1) + 1;
+  return [histAtRank(HIST_R, rank), histAtRank(HIST_G, rank), histAtRank(HIST_B, rank)];
+}
+
 export function sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, { isLabel = false, bgPlane = null } = {}) {
   if (!lineBoxesPx?.length || !rgba || typeof rgba.length !== 'number' || imgW <= 0 || imgH <= 0 || rgba.length < imgW * imgH * 4) {
     return { bg, fg: pickInk(bg), bold: false, inverted: false, inkRatio: 0 };
   }
-  const allFg = [];
+
+  HIST_D.fill(0);
+  let fgLen = 0;
   let total = 0;
   let strongCount = 0;
 
-  for (const lb of lineBoxesPx) {
+  const bgR = bg[0], bgG = bg[1], bgB = bg[2];
+  const rLo = bgR - 24, rHi = bgR + 24;
+  const gLo = bgG - 24, gHi = bgG + 24;
+  const bLo = bgB - 24, bHi = bgB + 24;
+
+  const hasPlane = Boolean(bgPlane);
+  const pcx = hasPlane ? bgPlane.cx : 0;
+  const pcy = hasPlane ? bgPlane.cy : 0;
+  const phw = hasPlane ? bgPlane.hw : 1;
+  const phh = hasPlane ? bgPlane.hh : 1;
+  const pr0 = hasPlane ? bgPlane.r[0] : 0;
+  const pr1 = hasPlane ? bgPlane.r[1] : 0;
+  const pr2 = hasPlane ? bgPlane.r[2] : 0;
+  const pg0 = hasPlane ? bgPlane.g[0] : 0;
+  const pg1 = hasPlane ? bgPlane.g[1] : 0;
+  const pg2 = hasPlane ? bgPlane.g[2] : 0;
+  const pb0 = hasPlane ? bgPlane.b[0] : 0;
+  const pb1 = hasPlane ? bgPlane.b[1] : 0;
+  const pb2 = hasPlane ? bgPlane.b[2] : 0;
+
+  for (let bi = 0; bi < lineBoxesPx.length; bi++) {
+    const lb = lineBoxesPx[bi];
     const trimY = lb.h * 0.14;
     const x0 = Math.max(0, Math.min(imgW, Math.floor(lb.x)));
     const y0 = Math.max(0, Math.min(imgH, Math.floor(lb.y + trimY)));
@@ -476,34 +933,86 @@ export function sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, { isLabel 
     const y1 = Math.max(0, Math.min(imgH, Math.ceil(lb.y + lb.h - trimY)));
     if (x1 <= x0 || y1 <= y0) continue;
     const area = (x1 - x0) * (y1 - y0);
-    const step = Math.max(1, Math.floor(Math.sqrt(area / 2400)));
-    for (let y = y0, row = 0; y < y1; y += step, row++) {
-      const xOff = step > 1 ? (row % step) : 0;
-      for (let x = x0 + xOff; x < x1; x += step) {
-        const i = (y * imgW + x) * 4;
-        const px = [rgba[i], rgba[i + 1], rgba[i + 2]];
-        const refBg = bgPlane ? evalPlaneRgb(bgPlane, x, y) : bg;
-        const d = colorDist(px, refBg);
-        total++;
-        if (d >= 36) {
-          strongCount++;
-          allFg.push({ px, d });
-        } else if (d >= 24) {
-          allFg.push({ px, d });
+    const step = oddStep(Math.floor(Math.sqrt(area / 2400)));
+    const stride = coprimeStride(step);
+    const maxRows = Math.floor((y1 - y0 - 1) / step) + 1;
+    const maxCols = Math.floor((x1 - x0 - 1) / step) + 1;
+    ensureFgCap(fgLen, fgLen + maxRows * maxCols);
+
+    const step4 = step << 2;
+    if (hasPlane) {
+      const invHw = 1 / phw;
+      const rStep = pr1 * step * invHw;
+      const gStep = pg1 * step * invHw;
+      const bStep = pb1 * step * invHw;
+      for (let y = y0, row = 0; y < y1; y += step, row++) {
+        const xOff = staggerOffset(row, step, stride);
+        const xStart = x0 + xOff;
+        if (xStart >= x1) continue;
+        const rowOff = y * imgW;
+        const v = (y + 0.5 - pcy) / phh;
+        const u0 = (xStart + 0.5 - pcx) * invHw;
+        let rVal = pr0 + pr1 * u0 + pr2 * v;
+        let gVal = pg0 + pg1 * u0 + pg2 * v;
+        let bVal = pb0 + pb1 * u0 + pb2 * v;
+        const oEnd = (rowOff + x1) << 2;
+        for (let o = (rowOff + xStart) << 2; o < oEnd; o += step4) {
+          const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
+          let refR = Math.round(rVal);
+          if (refR < 0) refR = 0; else if (refR > 255) refR = 255;
+          let refG = Math.round(gVal);
+          if (refG < 0) refG = 0; else if (refG > 255) refG = 255;
+          let refB = Math.round(bVal);
+          if (refB < 0) refB = 0; else if (refB > 255) refB = 255;
+          rVal += rStep;
+          gVal += gStep;
+          bVal += bStep;
+          let dr = r - refR; if (dr < 0) dr = -dr;
+          let dg = g - refG; if (dg < 0) dg = -dg;
+          let db = b - refB; if (db < 0) db = -db;
+          const d = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+          total++;
+          if (d >= 24) {
+            if (d >= 36) strongCount++;
+            fgRgbBuf[fgLen] = (r << 16) | (g << 8) | b;
+            fgDistBuf[fgLen] = d;
+            fgLen++;
+            HIST_D[d]++;
+          }
+        }
+      }
+    } else {
+      for (let y = y0, row = 0; y < y1; y += step, row++) {
+        const xOff = staggerOffset(row, step, stride);
+        const xStart = x0 + xOff;
+        if (xStart >= x1) continue;
+        const rowOff = y * imgW;
+        const oEnd = (rowOff + x1) << 2;
+        for (let o = (rowOff + xStart) << 2; o < oEnd; o += step4) {
+          const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
+          total++;
+          if (r <= rLo || r >= rHi || g <= gLo || g >= gHi || b <= bLo || b >= bHi) {
+            let dr = r - bgR; if (dr < 0) dr = -dr;
+            let dg = g - bgG; if (dg < 0) dg = -dg;
+            let db = b - bgB; if (db < 0) db = -db;
+            const d = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+            if (d >= 36) strongCount++;
+            fgRgbBuf[fgLen] = (r << 16) | (g << 8) | b;
+            fgDistBuf[fgLen] = d;
+            fgLen++;
+            HIST_D[d]++;
+          }
         }
       }
     }
   }
 
   const inkRatio = total > 0 ? strongCount / total : 0;
-  if (allFg.length < 6) return { bg, fg: pickInk(bg), bold: false, inverted: false, inkRatio };
+  if (fgLen < 6) return { bg, fg: pickInk(bg), bold: false, inverted: false, inkRatio };
 
-  allFg.sort((a, b) => b.d - a.d);
-  const core18 = allFg.slice(0, Math.max(6, Math.ceil(allFg.length * 0.18))).map((o) => o.px);
-  let rawInk = medianRgb(core18);
+  let rawInk = topKMedianRgb(fgRgbBuf, fgDistBuf, fgLen, Math.max(6, Math.ceil(fgLen * 0.18)));
   if (relLuminance(bg) > 0.75 && rgbChroma(rawInk[0], rawInk[1], rawInk[2]) <= 20) {
-    const core8 = allFg.slice(0, Math.max(6, Math.ceil(allFg.length * 0.08))).map((o) => o.px);
-    const deepInk = medianRgb(core8);
+    const deepInk = topKMedianRgb(fgRgbBuf, fgDistBuf, fgLen, Math.max(6, Math.ceil(fgLen * 0.08)));
     if (rgbChroma(deepInk[0], deepInk[1], deepInk[2]) <= 20 && rgbLum(deepInk[0], deepInk[1], deepInk[2]) < rgbLum(rawInk[0], rawInk[1], rawInk[2])) {
       rawInk = deepInk;
     }
@@ -521,8 +1030,9 @@ export function sampleInkAndWeight(rgba, imgW, imgH, bg, lineBoxesPx, { isLabel 
 
 function detectInteriorBgCandidates(rgba, imgW, imgH, lineBoxesPx, outerBg) {
   if (!rgba || typeof rgba.length !== 'number' || imgW <= 0 || imgH <= 0 || rgba.length < imgW * imgH * 4) return [];
-  const pixels = [];
-  for (const lb of lineBoxesPx) {
+  let n = 0;
+  for (let bi = 0; bi < lineBoxesPx.length; bi++) {
+    const lb = lineBoxesPx[bi];
     const trimY = lb.h * 0.14;
     const x0 = Math.max(0, Math.min(imgW, Math.floor(lb.x)));
     const y0 = Math.max(0, Math.min(imgH, Math.floor(lb.y + trimY)));
@@ -530,42 +1040,62 @@ function detectInteriorBgCandidates(rgba, imgW, imgH, lineBoxesPx, outerBg) {
     const y1 = Math.max(0, Math.min(imgH, Math.ceil(lb.y + lb.h - trimY)));
     if (x1 <= x0 || y1 <= y0) continue;
     const area = (x1 - x0) * (y1 - y0);
-    const step = Math.max(1, Math.floor(Math.sqrt(area / 2400)));
+    const step = oddStep(Math.floor(Math.sqrt(area / 2400)));
+    const stride = coprimeStride(step);
+    const maxRows = Math.floor((y1 - y0 - 1) / step) + 1;
+    const maxCols = Math.floor((x1 - x0 - 1) / step) + 1;
+    ensureInteriorKeyCap(n, n + maxRows * maxCols);
     for (let y = y0, row = 0; y < y1; y += step, row++) {
-      const xOff = step > 1 ? (row % step) : 0;
+      const xOff = staggerOffset(row, step, stride);
+      const rowOff = y * imgW;
       for (let x = x0 + xOff; x < x1; x += step) {
-        const i = (y * imgW + x) * 4;
-        const px = [rgba[i], rgba[i + 1], rgba[i + 2]];
-        const lum = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
-        pixels.push({ px, lum });
+        const i = (rowOff + x) * 4;
+        const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+        const lumInt = 299 * r + 587 * g + 114 * b;
+        interiorKeyBuf[n++] = lumInt * PACK_SHIFT_MUL + ((r << 16) | (g << 8) | b);
       }
     }
   }
-  if (pixels.length < MIN_SAMPLES * 2) return [];
-  pixels.sort((a, b) => a.lum - b.lum);
-  const n = pixels.length;
-  const slices = [
-    pixels.slice(Math.floor(n * 0.52), Math.ceil(n * 0.90)),
-    pixels.slice(Math.floor(n * 0.10), Math.ceil(n * 0.48)),
-    pixels.slice(Math.floor(n * 0.30), Math.ceil(n * 0.70)),
-  ];
+  if (n < MIN_SAMPLES * 2) return [];
+  interiorKeyBuf.subarray(0, n).sort();
+
+  const starts = [Math.floor(n * 0.52), Math.floor(n * 0.10), Math.floor(n * 0.30)];
+  const ends = [Math.ceil(n * 0.90), Math.ceil(n * 0.48), Math.ceil(n * 0.70)];
   const candidates = [];
-  for (const slice of slices) {
-    const col = evalCluster(slice.map((p) => p.px));
+  for (let si = 0; si < 3; si++) {
+    const s0 = starts[si];
+    const s1 = ends[si];
+    const len = s1 - s0;
+    if (len < MIN_SAMPLES) continue;
+    ensureInteriorSliceCap(len);
+    for (let i = 0; i < len; i++) {
+      interiorSliceBuf[i] = (interiorKeyBuf[s0 + i] % PACK_SHIFT_MUL) >>> 0;
+    }
+    const col = evalClusterPacked(interiorSliceBuf, len);
     if (!col || colorDist(col, outerBg) < 24) continue;
-    if (candidates.some((c) => colorDist(c, col) <= 10)) continue;
-    candidates.push(col);
+    let dup = false;
+    for (let ci = 0; ci < candidates.length; ci++) {
+      if (colorDist(candidates[ci], col) <= 10) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) candidates.push(col);
   }
   return candidates;
 }
 
 function recoverTexturedDarkInteriorBg(rgba, imgW, imgH, lineBoxesPx) {
   if (!lineBoxesPx?.length || !rgba || typeof rgba.length !== 'number' || imgW <= 0 || imgH <= 0 || rgba.length < imgW * imgH * 4) return null;
-  const coverPx = [];
+  HIST_R.fill(0);
+  HIST_G.fill(0);
+  HIST_B.fill(0);
+  let coverLen = 0;
   let lightInkCount = 0;
   let total = 0;
 
-  for (const lb of lineBoxesPx) {
+  for (let bi = 0; bi < lineBoxesPx.length; bi++) {
+    const lb = lineBoxesPx[bi];
     const trimY = lb.h * 0.12;
     const x0 = Math.max(0, Math.min(imgW, Math.floor(lb.x)));
     const y0 = Math.max(0, Math.min(imgH, Math.floor(lb.y + trimY)));
@@ -573,46 +1103,107 @@ function recoverTexturedDarkInteriorBg(rgba, imgW, imgH, lineBoxesPx) {
     const y1 = Math.max(0, Math.min(imgH, Math.ceil(lb.y + lb.h - trimY)));
     if (x1 <= x0 || y1 <= y0) continue;
     const area = (x1 - x0) * (y1 - y0);
-    let step = Math.max(1, Math.floor(Math.sqrt(area / 2400)));
-    if (step > 1 && (step & 1) === 0) step++;
+    const step = oddStep(Math.floor(Math.sqrt(area / 2400)));
+    const stride = coprimeStride(step);
+    const maxRows = Math.floor((y1 - y0 - 1) / step) + 1;
+    const maxCols = Math.floor((x1 - x0 - 1) / step) + 1;
+    ensureCoverCap(coverLen, coverLen + maxRows * maxCols);
+
+    const step4 = step << 2;
     for (let y = y0, row = 0; y < y1; y += step, row++) {
-      const xOff = step > 1 ? (row % step) : 0;
-      for (let x = x0 + xOff; x < x1; x += step) {
-        const i = (y * imgW + x) * 4;
-        const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
-        const lum = rgbLum(r, g, b);
-        const chroma = rgbChroma(r, g, b);
+      const xOff = staggerOffset(row, step, stride);
+      const xStart = x0 + xOff;
+      if (xStart >= x1) continue;
+      const rowOff = y * imgW;
+      const oEnd = (rowOff + x1) << 2;
+      for (let o = (rowOff + xStart) << 2; o < oEnd; o += step4) {
+        const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
+        const lum1000 = 299 * r + 587 * g + 114 * b;
         total++;
-        if (lum < 160) {
-          coverPx.push([r, g, b]);
-        } else if (lum >= 200 && chroma <= 45) {
-          lightInkCount++;
+        if (lum1000 < 160000) {
+          coverRgbBuf[coverLen++] = (r << 16) | (g << 8) | b;
+          HIST_R[r]++;
+          HIST_G[g]++;
+          HIST_B[b]++;
+        } else if (lum1000 >= 200000) {
+          const hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
+          const lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
+          if (hi - lo <= 45) lightInkCount++;
         }
       }
     }
   }
 
-  if (total < MIN_SAMPLES * 2 || coverPx.length < MIN_SAMPLES) return null;
-  const coverFrac = coverPx.length / total;
+  if (total < MIN_SAMPLES * 2 || coverLen < MIN_SAMPLES) return null;
+  const coverFrac = coverLen / total;
   const lightFrac = lightInkCount / total;
   if (coverFrac < 0.54 || lightFrac < 0.03 || lightFrac > 0.45) return null;
   if (coverFrac - lightFrac < 0.12) return null;
   if (coverFrac + lightFrac < 0.72) return null;
 
-  const med = medianRgb(coverPx);
-  const inliers = coverPx.filter((p) => colorDist(p, med) <= 56);
-  if (inliers.length < coverPx.length * 0.72) return null;
-  const refined = medianRgb(inliers);
-  const refinedLum = rgbLum(refined[0], refined[1], refined[2]);
+  const rank0 = (coverLen >> 1) + 1;
+  const r0 = histAtRank(HIST_R, rank0);
+  const g0 = histAtRank(HIST_G, rank0);
+  const b0 = histAtRank(HIST_B, rank0);
+
+  HIST_R.fill(0);
+  HIST_G.fill(0);
+  HIST_B.fill(0);
+  const r0Lo = r0 - 56, r0Hi = r0 + 56;
+  const g0Lo = g0 - 56, g0Hi = g0 + 56;
+  const b0Lo = b0 - 56, b0Hi = b0 + 56;
+  let inlierCount = 0;
+  for (let i = 0; i < coverLen; i++) {
+    const c = coverRgbBuf[i];
+    const r = (c >>> 16) & 255;
+    const g = (c >>> 8) & 255;
+    const b = c & 255;
+    if (r >= r0Lo && r <= r0Hi && g >= g0Lo && g <= g0Hi && b >= b0Lo && b <= b0Hi) {
+      inlierCount++;
+      HIST_R[r]++;
+      HIST_G[g]++;
+      HIST_B[b]++;
+    }
+  }
+  if (inlierCount < coverLen * 0.72) return null;
+
+  const rank1 = (inlierCount >> 1) + 1;
+  const r1 = histAtRank(HIST_R, rank1);
+  const g1 = histAtRank(HIST_G, rank1);
+  const b1 = histAtRank(HIST_B, rank1);
+  const refined = [r1, g1, b1];
+  const refinedLum = rgbLum(r1, g1, b1);
   const refinedRel = relLuminance(refined);
   if (refinedLum < 95 && refinedRel < 0.18) return refined;
 
   if (refinedLum <= 145 && refinedRel < 0.34) {
-    const tightInliers = coverPx.filter((p) => colorDist(p, refined) <= 42);
-    if (tightInliers.length < coverPx.length * 0.72) return null;
-    const devs = tightInliers.map((p) => colorDist(p, refined)).sort((a, b) => a - b);
-    const p90 = devs[Math.floor((devs.length - 1) * 0.9)];
-    if (p90 <= 32) return medianRgb(tightInliers);
+    HIST_R.fill(0);
+    HIST_G.fill(0);
+    HIST_B.fill(0);
+    let tightCount = 0;
+    let le32 = 0;
+    for (let i = 0; i < coverLen; i++) {
+      const c = coverRgbBuf[i];
+      const r = (c >>> 16) & 255;
+      const g = (c >>> 8) & 255;
+      const b = c & 255;
+      let dr = r - r1; if (dr < 0) dr = -dr;
+      let dg = g - g1; if (dg < 0) dg = -dg;
+      let db = b - b1; if (db < 0) db = -db;
+      const d = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+      if (d <= 42) {
+        tightCount++;
+        if (d <= 32) le32++;
+        HIST_R[r]++;
+        HIST_G[g]++;
+        HIST_B[b]++;
+      }
+    }
+    if (tightCount < coverLen * 0.72) return null;
+    if (le32 >= Math.floor((tightCount - 1) * 0.9) + 1) {
+      const rank2 = (tightCount >> 1) + 1;
+      return [histAtRank(HIST_R, rank2), histAtRank(HIST_G, rank2), histAtRank(HIST_B, rank2)];
+    }
   }
   return null;
 }
@@ -651,46 +1242,53 @@ export function preprocessForOcr(rgba, w, h, opts = {}) {
   const cols = Math.max(1, Math.min(width >= 48 ? 6 : 4, width));
   const rows = Math.max(1, Math.min(height >= 48 ? 6 : 4, height));
   const numTiles = cols * rows;
-  const globalHist = new Uint32Array(256);
-  const tileHists = new Uint32Array(numTiles * 256);
-  const tileCounts = new Uint32Array(numTiles);
-  let sampleCount = 0;
+  invariant(numTiles <= 36, `preprocessForOcr tile count overflow: ${numTiles}`);
+  ensureOcrWidthCap(width);
 
+  OCR_GLOBAL_HIST.fill(0);
+  OCR_TILE_HISTS.fill(0, 0, numTiles * 256);
+  OCR_TILE_COUNTS.fill(0, 0, numTiles);
+
+  for (let x = 0; x < width; x += step) {
+    const tx = Math.floor((x * cols) / width);
+    ocrTxBuf[x] = tx < cols ? tx : cols - 1;
+  }
+
+  let sampleCount = 0;
   for (let y = 0; y < height; y += step) {
-    const ty = Math.min(rows - 1, Math.floor((y * rows) / height));
+    const tyRaw = Math.floor((y * rows) / height);
+    const tyBase = (tyRaw < rows ? tyRaw : rows - 1) * cols;
     const rowOff = y * width;
     for (let x = 0; x < width; x += step) {
-      const tx = Math.min(cols - 1, Math.floor((x * cols) / width));
       const o = (rowOff + x) * 4;
-      const lum = clampByte(rgbLum(rgba[o], rgba[o + 1], rgba[o + 2]));
-      globalHist[lum]++;
-      const tIdx = ty * cols + tx;
-      tileHists[tIdx * 256 + lum]++;
-      tileCounts[tIdx]++;
+      const lum = Math.round(0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2]);
+      OCR_GLOBAL_HIST[lum]++;
+      const tIdx = tyBase + ocrTxBuf[x];
+      OCR_TILE_HISTS[(tIdx << 8) + lum]++;
+      OCR_TILE_COUNTS[tIdx]++;
       sampleCount++;
     }
   }
 
-  const p0 = percentileFromHist(globalHist, sampleCount, 0.002);
-  const p1 = percentileFromHist(globalHist, sampleCount, 0.01);
-  const p2 = percentileFromHist(globalHist, sampleCount, 0.02);
-  const p5 = percentileFromHist(globalHist, sampleCount, 0.05);
-  const p95 = percentileFromHist(globalHist, sampleCount, 0.95);
-  const p99 = percentileFromHist(globalHist, sampleCount, 0.995);
+  const p0 = percentileFromHist(OCR_GLOBAL_HIST, sampleCount, 0.002);
+  const p1 = percentileFromHist(OCR_GLOBAL_HIST, sampleCount, 0.01);
+  const p2 = percentileFromHist(OCR_GLOBAL_HIST, sampleCount, 0.02);
+  const p5 = percentileFromHist(OCR_GLOBAL_HIST, sampleCount, 0.05);
+  const p95 = percentileFromHist(OCR_GLOBAL_HIST, sampleCount, 0.95);
+  const p99 = percentileFromHist(OCR_GLOBAL_HIST, sampleCount, 0.995);
   const dynamicRange = p95 - p5;
 
-  const tileBg = new Float32Array(numTiles);
   let minTile = 255;
   let maxTile = 0;
   for (let t = 0; t < numTiles; t++) {
-    const cnt = tileCounts[t];
+    const cnt = OCR_TILE_COUNTS[t];
     if (cnt === 0) {
-      tileBg[t] = p95 || 240;
+      OCR_TILE_BG[t] = p95 || 240;
       continue;
     }
-    const sub = tileHists.subarray(t * 256, (t + 1) * 256);
+    const sub = OCR_TILE_HISTS.subarray(t << 8, (t + 1) << 8);
     const bgVal = percentileFromHist(sub, cnt, 0.85);
-    tileBg[t] = bgVal;
+    OCR_TILE_BG[t] = bgVal;
     if (bgVal < minTile) minTile = bgVal;
     if (bgVal > maxTile) maxTile = bgVal;
   }
@@ -718,54 +1316,79 @@ export function preprocessForOcr(rgba, w, h, opts = {}) {
     const targetBg = 248;
     const invW = cols / width;
     const invH = rows / height;
+    const maxIx = cols - 2;
+    for (let x = 0; x < width; x++) {
+      if (cols > 1) {
+        const u = (x + 0.5) * invW - 0.5;
+        let ix0 = Math.floor(u);
+        if (ix0 < 0) ix0 = 0; else if (ix0 > maxIx) ix0 = maxIx;
+        ocrIx0Buf[x] = ix0;
+        ocrFxBuf[x] = u - ix0;
+      } else {
+        ocrIx0Buf[x] = 0;
+        ocrFxBuf[x] = 0;
+      }
+    }
+
+    const maxIy = rows - 2;
     for (let y = 0; y < height; y++) {
-      const v = (y + 0.5) * invH - 0.5;
-      const iy0 = rows > 1 ? Math.max(0, Math.min(rows - 2, Math.floor(v))) : 0;
-      const iy1 = rows > 1 ? iy0 + 1 : 0;
-      const fy = rows > 1 ? (v - iy0) : 0;
+      let iy0 = 0;
+      let iy1 = 0;
+      let fy = 0;
+      if (rows > 1) {
+        const v = (y + 0.5) * invH - 0.5;
+        iy0 = Math.floor(v);
+        if (iy0 < 0) iy0 = 0; else if (iy0 > maxIy) iy0 = maxIy;
+        iy1 = iy0 + 1;
+        fy = v - iy0;
+      }
+      const r0Base = iy0 * cols;
+      const r1Base = iy1 * cols;
       const rowOff = y * width;
       for (let x = 0; x < width; x++) {
-        const u = (x + 0.5) * invW - 0.5;
-        const ix0 = cols > 1 ? Math.max(0, Math.min(cols - 2, Math.floor(u))) : 0;
+        const ix0 = ocrIx0Buf[x];
         const ix1 = cols > 1 ? ix0 + 1 : 0;
-        const fx = cols > 1 ? (u - ix0) : 0;
-        const b00 = tileBg[iy0 * cols + ix0];
-        const b10 = tileBg[iy0 * cols + ix1];
-        const b01 = tileBg[iy1 * cols + ix0];
-        const b11 = tileBg[iy1 * cols + ix1];
+        const fx = ocrFxBuf[x];
+        const b00 = OCR_TILE_BG[r0Base + ix0];
+        const b10 = OCR_TILE_BG[r0Base + ix1];
+        const b01 = OCR_TILE_BG[r1Base + ix0];
+        const b11 = OCR_TILE_BG[r1Base + ix1];
         const topB = b00 + (b10 - b00) * fx;
         const botB = b01 + (b11 - b01) * fx;
-        const localB = Math.max(32, Math.min(255, topB + (botB - topB) * fy));
-        const gain = Math.max(0.8, Math.min(3.5, targetBg / localB));
+        let localB = topB + (botB - topB) * fy;
+        if (localB < 32) localB = 32; else if (localB > 255) localB = 255;
+        let gain = targetBg / localB;
+        if (gain < 0.8) gain = 0.8; else if (gain > 3.5) gain = 3.5;
         const o = (rowOff + x) * 4;
-        out[o] = clampByte(rgba[o] * gain);
-        out[o + 1] = clampByte(rgba[o + 1] * gain);
-        out[o + 2] = clampByte(rgba[o + 2] * gain);
+        out[o] = Math.round(rgba[o] * gain);
+        out[o + 1] = Math.round(rgba[o + 1] * gain);
+        out[o + 2] = Math.round(rgba[o + 2] * gain);
         out[o + 3] = rgba[o + 3];
       }
     }
 
-    const midHist = new Uint32Array(256);
+    OCR_GLOBAL_HIST.fill(0);
     let midCount = 0;
     for (let y = 0; y < height; y += step) {
       const rowOff = y * width;
       for (let x = 0; x < width; x += step) {
         const o = (rowOff + x) * 4;
-        midHist[clampByte(rgbLum(out[o], out[o + 1], out[o + 2]))]++;
+        OCR_GLOBAL_HIST[Math.round(0.299 * out[o] + 0.587 * out[o + 1] + 0.114 * out[o + 2])]++;
         midCount++;
       }
     }
-    const m0 = percentileFromHist(midHist, midCount, 0.002);
-    const m2 = percentileFromHist(midHist, midCount, 0.02);
-    const m5 = percentileFromHist(midHist, midCount, 0.05);
-    const m95 = percentileFromHist(midHist, midCount, 0.95);
-    const m99 = percentileFromHist(midHist, midCount, 0.995);
+    const m0 = percentileFromHist(OCR_GLOBAL_HIST, midCount, 0.002);
+    const m2 = percentileFromHist(OCR_GLOBAL_HIST, midCount, 0.02);
+    const m5 = percentileFromHist(OCR_GLOBAL_HIST, midCount, 0.05);
+    const m95 = percentileFromHist(OCR_GLOBAL_HIST, midCount, 0.95);
+    const m99 = percentileFromHist(OCR_GLOBAL_HIST, midCount, 0.995);
     if ((m95 - m5) < 165 && (m99 - m0) >= 12 && (m95 - m2) >= 10) {
       const scale = Math.min(6.5, (248 - 16) / (m95 - m2));
+      for (let v = 0; v < 256; v++) OCR_STRETCH_LUT[v] = clampByte(16 + (v - m2) * scale);
       for (let o = 0; o < byteLen; o += 4) {
-        out[o] = clampByte(16 + (out[o] - m2) * scale);
-        out[o + 1] = clampByte(16 + (out[o + 1] - m2) * scale);
-        out[o + 2] = clampByte(16 + (out[o + 2] - m2) * scale);
+        out[o] = OCR_STRETCH_LUT[out[o]];
+        out[o + 1] = OCR_STRETCH_LUT[out[o + 1]];
+        out[o + 2] = OCR_STRETCH_LUT[out[o + 2]];
       }
     }
   } else {
@@ -773,10 +1396,11 @@ export function preprocessForOcr(rgba, w, h, opts = {}) {
     const hi = p95;
     const span = Math.max(10, hi - lo);
     const scale = Math.min(6.5, (248 - 16) / span);
+    for (let v = 0; v < 256; v++) OCR_STRETCH_LUT[v] = clampByte(16 + (v - lo) * scale);
     for (let o = 0; o < byteLen; o += 4) {
-      out[o] = clampByte(16 + (rgba[o] - lo) * scale);
-      out[o + 1] = clampByte(16 + (rgba[o + 1] - lo) * scale);
-      out[o + 2] = clampByte(16 + (rgba[o + 2] - lo) * scale);
+      out[o] = OCR_STRETCH_LUT[rgba[o]];
+      out[o + 1] = OCR_STRETCH_LUT[rgba[o + 1]];
+      out[o + 2] = OCR_STRETCH_LUT[rgba[o + 2]];
       out[o + 3] = rgba[o + 3];
     }
   }
@@ -797,68 +1421,102 @@ export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false
   const x0 = validImg ? Math.max(0, Math.min(imgW, left - RING_PX)) : 0;
   const x1 = validImg ? Math.max(0, Math.min(imgW, right + RING_PX)) : 0;
 
-  const midY0 = validImg ? Math.max(0, Math.min(imgH, Math.floor(top + (bottom - top) * 0.25))) : 0;
-  const midY1 = validImg ? Math.max(0, Math.min(imgH, Math.ceil(bottom - (bottom - top) * 0.25))) : 0;
-  const slx0 = validImg ? Math.max(0, Math.min(imgW, left - 8)) : 0;
-  const slx1 = validImg ? Math.max(0, Math.min(imgW, left - 1)) : 0;
-  const srx0 = validImg ? Math.max(0, Math.min(imgW, right + 1)) : 0;
-  const srx1 = validImg ? Math.max(0, Math.min(imgW, right + 8)) : 0;
-  const sideSamples = [];
-  for (let y = midY0; y < midY1; y++) {
-    for (let x = slx0; x < slx1; x++) {
-      const i = (y * imgW + x) * 4;
-      sideSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
-    }
-    for (let x = srx0; x < srx1; x++) {
-      const i = (y * imgW + x) * 4;
-      sideSamples.push([rgba[i], rgba[i + 1], rgba[i + 2]]);
-    }
-  }
-
   const clLeft = Math.max(x0, Math.min(x1, left));
   const clRight = Math.max(clLeft, Math.min(x1, right));
   const clTop = Math.max(y0, Math.min(y1, top));
   const clBottom = Math.max(clTop, Math.min(y1, bottom));
   const perim = 2 * ((x1 - x0) + (y1 - y0));
-  const step = Math.max(1, Math.floor(perim / 160));
-  const ringSamples = [];
-  for (let y = y0; y < clTop; y++) {
-    const xOff = step > 1 ? ((y - y0) % step) : 0;
+  const step = oddStep(Math.floor(perim / 160));
+  const stride = coprimeStride(step);
+
+  const hSpan = x1 > x0 ? Math.floor((x1 - x0 - 1) / step) + 1 : 0;
+  const vSpan = clBottom > clTop ? Math.floor((clBottom - clTop - 1) / step) + 1 : 0;
+  const maxRing = (clTop - y0 + (y1 - clBottom)) * hSpan + (clLeft - x0 + (x1 - clRight)) * vSpan;
+  ensureRingCap(maxRing);
+
+  let ringLen = 0;
+  for (let y = y0, row = 0; y < clTop; y++, row++) {
+    const xOff = staggerOffset(row, step, stride);
+    const rowOff = y * imgW;
     for (let x = x0 + xOff; x < x1; x += step) {
-      const i = (y * imgW + x) * 4;
-      ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2], x, y, 0]);
+      const i = (rowOff + x) * 4;
+      ringRgbBuf[ringLen] = (rgba[i] << 16) | (rgba[i + 1] << 8) | rgba[i + 2];
+      ringXBuf[ringLen] = x;
+      ringYBuf[ringLen] = y;
+      ringSideBuf[ringLen] = 0;
+      ringLen++;
     }
   }
-  for (let y = clBottom; y < y1; y++) {
-    const xOff = step > 1 ? ((y - clBottom) % step) : 0;
+  for (let y = clBottom, row = 4; y < y1; y++, row++) {
+    const xOff = staggerOffset(row, step, stride);
+    const rowOff = y * imgW;
     for (let x = x0 + xOff; x < x1; x += step) {
-      const i = (y * imgW + x) * 4;
-      ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2], x, y, 1]);
+      const i = (rowOff + x) * 4;
+      ringRgbBuf[ringLen] = (rgba[i] << 16) | (rgba[i + 1] << 8) | rgba[i + 2];
+      ringXBuf[ringLen] = x;
+      ringYBuf[ringLen] = y;
+      ringSideBuf[ringLen] = 1;
+      ringLen++;
     }
   }
-  for (let x = x0; x < clLeft; x++) {
-    const yOff = step > 1 ? ((x - x0) % step) : 0;
+  for (let x = x0, col = 8; x < clLeft; x++, col++) {
+    const yOff = staggerOffset(col, step, stride);
     for (let y = clTop + yOff; y < clBottom; y += step) {
       const i = (y * imgW + x) * 4;
-      ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2], x, y, 2]);
+      ringRgbBuf[ringLen] = (rgba[i] << 16) | (rgba[i + 1] << 8) | rgba[i + 2];
+      ringXBuf[ringLen] = x;
+      ringYBuf[ringLen] = y;
+      ringSideBuf[ringLen] = 2;
+      ringLen++;
     }
   }
-  for (let x = clRight; x < x1; x++) {
-    const yOff = step > 1 ? ((x - clRight) % step) : 0;
+  for (let x = clRight, col = 12; x < x1; x++, col++) {
+    const yOff = staggerOffset(col, step, stride);
     for (let y = clTop + yOff; y < clBottom; y += step) {
       const i = (y * imgW + x) * 4;
-      ringSamples.push([rgba[i], rgba[i + 1], rgba[i + 2], x, y, 3]);
+      ringRgbBuf[ringLen] = (rgba[i] << 16) | (rgba[i + 1] << 8) | rgba[i + 2];
+      ringXBuf[ringLen] = x;
+      ringYBuf[ringLen] = y;
+      ringSideBuf[ringLen] = 3;
+      ringLen++;
     }
   }
 
-  const ringColor = evalCluster(ringSamples);
-  const sideColor = (preferSides || (!ringColor && (bottom - top) <= 46)) ? evalCluster(sideSamples) : null;
+  const ringColor = evalClusterPacked(ringRgbBuf, ringLen);
+
+  let sideColor = null;
+  if (validImg && (preferSides || (!ringColor && (bottom - top) <= 46))) {
+    const midY0 = Math.max(0, Math.min(imgH, Math.floor(top + (bottom - top) * 0.25)));
+    const midY1 = Math.max(0, Math.min(imgH, Math.ceil(bottom - (bottom - top) * 0.25)));
+    const slx0 = Math.max(0, Math.min(imgW, left - 8));
+    const slx1 = Math.max(0, Math.min(imgW, left - 1));
+    const srx0 = Math.max(0, Math.min(imgW, right + 1));
+    const srx1 = Math.max(0, Math.min(imgW, right + 8));
+    const maxSide = Math.max(0, midY1 - midY0) * (Math.max(0, slx1 - slx0) + Math.max(0, srx1 - srx0));
+    if (maxSide >= MIN_SAMPLES) {
+      ensureSideCap(maxSide);
+      let sideLen = 0;
+      for (let y = midY0; y < midY1; y++) {
+        const rowOff = y * imgW;
+        for (let x = slx0; x < slx1; x++) {
+          const i = (rowOff + x) * 4;
+          sideRgbBuf[sideLen++] = (rgba[i] << 16) | (rgba[i + 1] << 8) | rgba[i + 2];
+        }
+        for (let x = srx0; x < srx1; x++) {
+          const i = (rowOff + x) * 4;
+          sideRgbBuf[sideLen++] = (rgba[i] << 16) | (rgba[i + 1] << 8) | rgba[i + 2];
+        }
+      }
+      sideColor = evalClusterPacked(sideRgbBuf, sideLen);
+    }
+  }
+
   const allowSplit = preferSides || (!ringColor && lineBoxesPx?.length === 1 && (bottom - top) <= 56);
   const splitBg = allowSplit ? detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) : null;
   const matched = splitBg
     ? (splitBg.textRegion === 'top' ? splitBg.top : splitBg.bottom)
     : (preferSides ? (sideColor || ringColor) : (ringColor || sideColor));
-  const shadowPlane = !matched ? evalShadowPlane(ringSamples, left, top, right, bottom) : null;
+  const shadowPlane = !matched ? evalShadowPlanePacked(ringRgbBuf, ringXBuf, ringYBuf, ringSideBuf, ringLen, left, top, right, bottom) : null;
   const darkBrushBg = (!matched && !shadowPlane && lineBoxesPx?.length)
     ? recoverTexturedDarkInteriorBg(rgba, imgW, imgH, lineBoxesPx)
     : null;
