@@ -1312,6 +1312,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     '/fixtures/scan-with-stamp.pdf': null,
     '/fixtures/scan-invisible-ocr.pdf': null,
     '/fixtures/heron-scan.pdf': null,
+    '/fixtures/heron-postproc-scan.pdf': null,
   };
   const apiCalls = [];
   let failNextApi = false;
@@ -1523,6 +1524,27 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       return c.toDataURL('image/jpeg', 0.92).split(',')[1];
     })()`);
     fixtures['/fixtures/heron-scan.pdf'] = await makeScanPdfFromJpeg(Buffer.from(heronScanJpegB64, 'base64'));
+
+    const heronPostprocJpegB64 = await evalJs(`(() => {
+      const c = document.createElement('canvas');
+      c.width = 900; c.height = 1274;
+      const g = c.getContext('2d');
+      g.fillStyle = '#ffffff'; g.fillRect(0, 0, c.width, c.height);
+      g.fillStyle = '#141414'; g.font = 'bold 28px Helvetica, Arial, sans-serif'; g.textAlign = 'left'; g.textBaseline = 'middle';
+      g.fillText('CHAPITRE QUATRE', 60, 100);
+      g.font = '24px Georgia, serif';
+      g.fillText('Premier bloc editorial gauche', 60, 200);
+      g.fillText('continue sans aucune coupure', 60, 240);
+      g.fillText('second bloc editorial distinct', 60, 280);
+      g.fillText('protege par la barriere heron.', 60, 320);
+      g.fillStyle = '#eef3f8'; g.fillRect(520, 160, 340, 260);
+      g.strokeStyle = '#4a6b8a'; g.lineWidth = 3; g.strokeRect(520, 160, 340, 260);
+      g.fillStyle = '#141414'; g.font = 'bold 24px Helvetica, Arial, sans-serif';
+      g.fillText('DIAGRAM ALPHA', 560, 240);
+      g.fillText('CHART BETA', 560, 300);
+      return c.toDataURL('image/jpeg', 0.92).split(',')[1];
+    })()`);
+    fixtures['/fixtures/heron-postproc-scan.pdf'] = await makeScanPdfFromJpeg(Buffer.from(heronPostprocJpegB64, 'base64'));
 
     const installExportSpy = `(() => {
       window.__lastExportB64 = null;
@@ -4597,6 +4619,317 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
 
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
       assert.deepEqual(failures, [], `HarfBuzz complex-script vector PDF export E2E failures:\n- ${failures.join('\n- ')}`);
+    });
+
+    await t.test('27. lifecycle state machine: Cancel->Translate recovery, mid-flight mode-toggle cache isolation & busy-state config lock', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 0;
+      apiGate = null;
+      const failures = [];
+      let releasePageGate = null;
+      let releaseBatchGate = null;
+      mockTranslate = makeBatchAwareMock((seg) => `[EN] ${String(seg || '').trim()}`);
+
+      const readIdbPageKeys = () => evalJs(`new Promise((res) => {
+        const req = indexedDB.open('pdf-translator-v2');
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction('pages', 'readonly');
+          const g = tx.objectStore('pages').getAllKeys();
+          g.onsuccess = () => {
+            const keys = (g.result || []).map(String);
+            db.close();
+            res(keys);
+          };
+          g.onerror = () => { db.close(); res([]); };
+        };
+        req.onerror = () => res([]);
+      })`);
+
+      try {
+        await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+        await clearIdb();
+        await navigateAndWait(
+          `${base}/?pdf=/fixtures/glossary-miner.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+          `document.getElementById('docTitle')?.textContent === 'glossary-miner.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 3') && !document.getElementById('btnTranslate').disabled`
+        );
+
+        apiGate = new Promise((r) => { releasePageGate = r; });
+        apiDelayMs = 0;
+        await evalJs(`document.getElementById('btnTranslate').click()`);
+        await waitFor(`document.getElementById('activityBar')?.hidden === false && document.getElementById('btnCancelActive')?.hidden === false && window.__pdfTranslatorDiag?.getLifecycle?.()?.pageOp?.phase === 'translating'`, 10000);
+
+        await evalJs(`document.getElementById('btnCancelActive').click()`);
+        apiGate = null;
+        if (releasePageGate) { releasePageGate(); releasePageGate = null; }
+        await waitFor(`document.getElementById('activityBar')?.hidden === true && !document.getElementById('btnTranslate').disabled && window.__pdfTranslatorDiag?.getLifecycle?.()?.pageOp?.phase === 'idle'`, 10000);
+
+        const afterCancelLife = await evalJs(`window.__pdfTranslatorDiag?.getLifecycle?.()?.pageOp || null`);
+        if (afterCancelLife?.cancelScope !== 'page') {
+          failures.push(`clicking #btnCancelActive on single-page translate should set cancelScope='page', got ${JSON.stringify(afterCancelLife)}`);
+        }
+
+        apiDelayMs = 15;
+        await evalJs(`document.getElementById('btnTranslate').click()`);
+        await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`, 15000);
+        const recoveredBlocks = await collectOverlayBlocks();
+        const afterRecoverLife = await evalJs(`window.__pdfTranslatorDiag?.getLifecycle?.()?.pageOp || null`);
+        if (recoveredBlocks.length < 3 || !recoveredBlocks.every((b) => b.text.includes('[EN]'))) {
+          failures.push(`Bug 2A regression: single-page translate after Cancel failed to render translated blocks (count=${recoveredBlocks.length})`);
+        }
+        if (afterRecoverLife?.cancelScope !== 'none') {
+          failures.push(`Bug 2A regression: cancelScope did not reset to 'none' after recovery translate (${JSON.stringify(afterRecoverLife)})`);
+        }
+
+        apiGate = new Promise((r) => { releaseBatchGate = r; });
+        apiDelayMs = 0;
+        await evalJs(`document.getElementById('btnSettings').click()`);
+        await waitFor(`document.getElementById('drawer')?.hidden === false`, 5000);
+        await evalJs(`document.getElementById('btnBatch').click()`);
+        await waitFor(`document.getElementById('btnCancel')?.disabled === false && document.getElementById('activityBar')?.hidden === false`, 10000);
+
+        const busyControlIds = [
+          'srcLang', 'dstLang', 'providerSel', 'presetSel',
+          'chkForceOcr', 'chkDeepLayout', 'chkPreserveTech',
+          'glossaryText', 'btnClearGlossary', 'exportFontFile', 'exportMode',
+        ];
+        const busyState = await evalJs(`(() => {
+          const ids = ${JSON.stringify(busyControlIds)};
+          return {
+            cancelActiveHidden: Boolean(document.getElementById('btnCancelActive')?.hidden),
+            controls: ids.map((id) => ({ id, disabled: Boolean(document.getElementById(id)?.disabled) })),
+          };
+        })()`);
+        if (busyState.cancelActiveHidden) {
+          failures.push('#btnCancelActive must be visible during active batch run');
+        }
+        const unlockedWhileBusy = busyState.controls.filter((c) => !c.disabled).map((c) => c.id);
+        if (unlockedWhileBusy.length > 0) {
+          failures.push(`canMutateConfig failed to disable controls during batch: ${unlockedWhileBusy.join(', ')}`);
+        }
+
+        await evalJs(`document.getElementById('btnCancelActive').click()`);
+        apiGate = null;
+        if (releaseBatchGate) { releaseBatchGate(); releaseBatchGate = null; }
+        await waitFor(`document.getElementById('btnCancel')?.disabled === true && document.getElementById('activityBar')?.hidden === true && !document.getElementById('btnTranslate').disabled`, 15000);
+
+        const idleControls = await evalJs(`(${JSON.stringify(busyControlIds)}).map((id) => ({ id, disabled: Boolean(document.getElementById(id)?.disabled) }))`);
+        const stillLocked = idleControls.filter((c) => c.disabled).map((c) => c.id);
+        if (stillLocked.length > 0) {
+          failures.push(`config controls stayed disabled after batch cancel: ${stillLocked.join(', ')}`);
+        }
+        await evalJs(`document.getElementById('btnCloseDrawer').click()`);
+        await waitFor(`document.getElementById('drawer')?.hidden === true`, 5000);
+
+        await evalJs(`(() => {
+          const inp = document.getElementById('pageInput');
+          inp.value = '3';
+          inp.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await waitFor(`document.getElementById('status')?.textContent.includes('Page 3 / 3') && !document.getElementById('btnTranslate').disabled`, 10000);
+        apiDelayMs = 15;
+        await evalJs(`document.getElementById('btnTranslate').click()`);
+        await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`, 15000);
+        const p3Blocks = await collectOverlayBlocks();
+        if (p3Blocks.length < 3 || !p3Blocks.some((b) => b.text.includes('[EN]'))) {
+          failures.push(`single-page translate on page 3 failed after batch cancel (count=${p3Blocks.length})`);
+        }
+
+        await clearIdb();
+        await navigateAndWait(
+          `${base}/?pdf=/fixtures/heron-scan.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+          `document.getElementById('docTitle')?.textContent === 'heron-scan.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+        );
+        await evalJs(`(() => {
+          const chk = document.getElementById('chkDeepLayout');
+          chk.checked = true;
+          chk.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await waitFor(`window.__pdfTranslatorDiag?.getModeCacheKey?.().includes('dl1')`, 5000);
+
+        await evalJs(`(() => {
+          window.__midFlightDetectorEntered = false;
+          window.__midFlightRelease = null;
+          window.__midFlightHoldPromise = new Promise((r) => { window.__midFlightRelease = r; });
+          window.__pdfTranslatorDiag.layoutDetector = async () => {
+            window.__midFlightDetectorEntered = true;
+            await window.__midFlightHoldPromise;
+            return [
+              { label: 'Text', score: 0.96, x: 24, y: 112, w: 300, h: 61 },
+              { label: 'Text', score: 0.95, x: 24, y: 174, w: 300, h: 62 },
+              { label: 'Picture', score: 0.97, x: 336, y: 98, w: 242, h: 188 },
+            ];
+          };
+        })()`);
+
+        await evalJs(`document.getElementById('btnTranslate').click()`);
+        await waitFor(`window.__midFlightDetectorEntered === true`, 90000);
+
+        const modeBeforeToggle = await evalJs(`window.__pdfTranslatorDiag?.getModeCacheKey?.() || ''`);
+        if (!modeBeforeToggle.includes('dl1')) {
+          failures.push(`expected dl1 modeCacheKey before mid-flight toggle, got ${modeBeforeToggle}`);
+        }
+
+        await evalJs(`(() => {
+          const chk = document.getElementById('chkDeepLayout');
+          chk.checked = false;
+          chk.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await waitFor(`window.__pdfTranslatorDiag?.getModeCacheKey?.().includes('dl0')`, 5000);
+
+        await evalJs(`window.__midFlightRelease?.()`);
+        await waitFor(`!document.getElementById('btnTranslate').disabled && document.getElementById('activityBar')?.hidden === true`, 15000);
+        await new Promise((r) => setTimeout(r, 250));
+
+        const keysAfterAbortedToggle = await readIdbPageKeys();
+        if (keysAfterAbortedToggle.length !== 0) {
+          failures.push(`Bug 3A regression: invalidated mid-flight extraction wrote stale blocks into IDB pages: ${JSON.stringify(keysAfterAbortedToggle)}`);
+        }
+
+        await evalJs(`if (window.__pdfTranslatorDiag) window.__pdfTranslatorDiag.layoutDetector = null`);
+        await evalJs(`document.getElementById('btnTranslate').click()`);
+        await waitFor(`document.getElementById('status')?.textContent.includes('(OCR)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`, 90000);
+        const keysAfterCleanDl0 = await readIdbPageKeys();
+        if (keysAfterCleanDl0.length !== 1 || !keysAfterCleanDl0[0].includes('dl0') || keysAfterCleanDl0.some((k) => k.includes('dl1'))) {
+          failures.push(`expected clean dl0-only IDB page cache entry after mode toggle, got ${JSON.stringify(keysAfterCleanDl0)}`);
+        }
+        const dl0Blocks = await collectOverlayBlocks();
+        if (!dl0Blocks.some((b) => /diagram|alpha|chart|beta/i.test(`${b.src} ${b.text}`))) {
+          failures.push(`dl0 heuristic extraction appears poisoned by dl1 Picture drop: blocks=${JSON.stringify(dl0Blocks.map((b) => b.src))}`);
+        }
+      } finally {
+        apiGate = null;
+        if (releasePageGate) releasePageGate();
+        if (releaseBatchGate) releaseBatchGate();
+        mockTranslate = defaultMockTranslate;
+        await evalJs(`window.__midFlightRelease?.(); if (window.__pdfTranslatorDiag) window.__pdfTranslatorDiag.layoutDetector = null`).catch(() => {});
+      }
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `Lifecycle state machine E2E failures:\n- ${failures.join('\n- ')}`);
+    });
+
+    await t.test('28. post-processed Docling Heron output contract ({ labels, boxes, scores } + origTargetSizes + cross-class NMS)', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      apiGate = null;
+      const failures = [];
+      mockTranslate = makeBatchAwareMock((seg) => `[EN] ${String(seg || '').trim()}`);
+
+      const postprocUrl = `${base}/?pdf=/fixtures/heron-postproc-scan.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`;
+      try {
+        await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+        await clearIdb();
+        await navigateAndWait(
+          postprocUrl,
+          `document.getElementById('docTitle')?.textContent === 'heron-postproc-scan.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+        );
+
+        await evalJs(`(() => {
+          const chk = document.getElementById('chkDeepLayout');
+          chk.checked = true;
+          chk.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await waitFor(`window.__pdfTranslatorDiag?.getModeCacheKey?.().includes('dl1')`, 5000);
+
+        const directDecode = await evalJs(`(async () => {
+          const { detectLayoutRegions } = await import('/ocr.js');
+          const makePayload = () => ({
+            labels: new BigInt64Array([7n, 10n, 9n, 9n, 6n, 4n, 9n]),
+            boxes: new Float32Array([
+              40, 72, 460, 130,
+              42, 71, 458, 131,
+              40, 175, 480, 260,
+              40, 262, 480, 355,
+              510, 150, 872, 432,
+              -12.5, 1235, 918.5, 1292,
+              -18.0, -9.0, 35.0, 16.0,
+            ]),
+            scores: new Float32Array([0.92, 0.39, 0.96, 0.95, 0.98, 0.44, 0.14]),
+            origTargetSizes: [900, 1274],
+            id2label: {
+              '4': 'page_footer',
+              '6': 'picture',
+              '7': 'section_header',
+              '9': 'text',
+              '10': 'title',
+            },
+          });
+          const dummyCanvas = { data: new Uint8ClampedArray(16 * 16 * 4).fill(255), width: 16, height: 16 };
+          const regs = await detectLayoutRegions(dummyCanvas, 595, 842, { detector: makePayload, skipPreprocess: true });
+          window.__heronPostprocCalls = 0;
+          window.__pdfTranslatorDiag.layoutDetector = () => {
+            window.__heronPostprocCalls++;
+            return makePayload();
+          };
+          return regs;
+        })()`);
+
+        if (!Array.isArray(directDecode) || directDecode.length !== 5) {
+          failures.push(`expected 5 decoded regions after cross-class NMS & threshold drop, got ${JSON.stringify(directDecode)}`);
+        } else {
+          const titleCount = directDecode.filter((r) => r.label === 'Title').length;
+          const headerCount = directDecode.filter((r) => r.label === 'Section-header').length;
+          if (titleCount !== 0 || headerCount !== 1) {
+            failures.push(`overlapping section_header+title not cleanly deduplicated: headers=${headerCount} titles=${titleCount}`);
+          }
+          const pic = directDecode.find((r) => r.label === 'Picture');
+          const expPicX = 510 * (595 / 900);
+          const expPicY = 150 * (842 / 1274);
+          if (!pic || Math.abs(pic.x - expPicX) > 0.5 || Math.abs(pic.y - expPicY) > 0.5) {
+            failures.push(`origTargetSizes [w,h] scaling failed on Picture: got=${JSON.stringify(pic)} exp=[${expPicX.toFixed(1)},${expPicY.toFixed(1)}]`);
+          }
+          const foot = directDecode.find((r) => r.label === 'Page-footer');
+          if (!foot || foot.x !== 0 || foot.x + foot.w > 595.01 || foot.y + foot.h > 842.01) {
+            failures.push(`negative/OOB coordinates not clamped on Page-footer: ${JSON.stringify(foot)}`);
+          }
+        }
+
+        await evalJs(`document.getElementById('btnTranslate').click()`);
+        await waitFor(`document.getElementById('status')?.textContent.includes('(OCR)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`, 90000);
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+        const hookAudit = await evalJs(`({
+          calls: window.__heronPostprocCalls || 0,
+          heronNet: performance.getEntriesByType('resource').map((e) => e.name).filter((n) => /huggingface\\.co|docling-layout-heron|onnxruntime-web@1\\.22\\.0/i.test(n)),
+        })`);
+        if (hookAudit.calls < 1) {
+          failures.push(`post-processed layoutDetector hook was not invoked (calls=${hookAudit.calls})`);
+        }
+        if (hookAudit.heronNet.length > 0) {
+          failures.push(`offline post-processed layoutDetector hook leaked network calls: ${JSON.stringify(hookAudit.heronNet)}`);
+        }
+
+        const domBlocks = await collectOverlayBlocks();
+        const leakedPic = domBlocks.filter((b) => /diagram|alpha|chart|beta/i.test(`${b.src} ${b.text}`));
+        if (leakedPic.length > 0) {
+          failures.push(`Picture-region diagram text leaked under post-processed Heron contract: ${JSON.stringify(leakedPic.map((b) => b.src))}`);
+        }
+        const headers = domBlocks.filter((b) => /chapitre\s+quatre/i.test(b.src));
+        if (headers.length !== 1) {
+          failures.push(`expected exactly 1 deduplicated header block for CHAPITRE QUATRE, got ${headers.length} (${JSON.stringify(domBlocks.map((b) => b.src))})`);
+        }
+        const blk1 = domBlocks.find((b) => /premier\s+bloc|aucune\s+coupure/i.test(b.src));
+        const blk2 = domBlocks.find((b) => /second\s+bloc|barriere\s+heron/i.test(b.src));
+        if (!blk1 || !blk2) {
+          failures.push(`missing expected separated prose blocks: blk1=${Boolean(blk1)} blk2=${Boolean(blk2)} all=${JSON.stringify(domBlocks.map((b) => b.src))}`);
+        } else if (blk1.id === blk2.id || /second\s+bloc/i.test(blk1.src) || /premier\s+bloc/i.test(blk2.src) || /chapitre\s+quatre/i.test(blk1.src)) {
+          failures.push(`distinct post-processed Heron regions merged: blk1=${JSON.stringify(blk1.src)} blk2=${JSON.stringify(blk2.src)}`);
+        }
+
+        const vis = checkDomVisualInvariants(domBlocks);
+        if (vis.overlaps.length > 0) failures.push(`post-processed Heron DOM overlaps: ${JSON.stringify(vis.overlaps)}`);
+        if (vis.overflows.length > 0) failures.push(`post-processed Heron DOM overflows: ${JSON.stringify(vis.overflows)}`);
+        if (vis.lowContrast.length > 0) failures.push(`post-processed Heron WCAG failures: ${JSON.stringify(vis.lowContrast)}`);
+      } finally {
+        mockTranslate = defaultMockTranslate;
+        await evalJs(`if (window.__pdfTranslatorDiag) window.__pdfTranslatorDiag.layoutDetector = null`).catch(() => {});
+      }
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `Post-processed Docling Heron E2E failures:\n- ${failures.join('\n- ')}`);
     });
   } finally {
     if (ws) ws.close();
