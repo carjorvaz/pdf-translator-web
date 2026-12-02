@@ -13,6 +13,8 @@ import {
   TextRenderingMode, pushGraphicsState, popGraphicsState, setTextRenderingMode,
 } from '../vendor/pdf-lib.esm.min.js';
 import { contrastRatio } from '../background.js';
+import { encodeActualTextHex } from '../truetype.js';
+import { buildComplexShapedFixture } from '../eval/corpus.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -1009,6 +1011,63 @@ async function makeUiPolishOutlinePdf() {
   return doc.save();
 }
 
+async function makeComplexVectorSourcePdf() {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const p = doc.addPage([612, 792]);
+  const ink = rgb(0.1, 0.1, 0.12);
+  p.drawText('Bloc arabe mixte : numero de page et format numerique.', { x: 72, y: 700, size: 12, font, color: ink });
+  p.drawText('Bloc devanagari : rendu vectoriel avec diacritiques.', { x: 72, y: 610, size: 12, font, color: ink });
+  p.drawText('Bloc persan : gestion du liant sans chasse.', { x: 72, y: 520, size: 12, font, color: ink });
+  return doc.save();
+}
+
+async function inspectPdfComplexVector(pdfBytes, pageIndex = 0) {
+  const doc = await PDFDocument.load(pdfBytes);
+  let hasType0 = false;
+  for (const [, obj] of doc.context.enumerateIndirectObjects()) {
+    if (obj instanceof PDFDict) {
+      const subtype = obj.lookup(PDFName.of('Subtype'));
+      if (subtype === PDFName.of('Type0') || subtype === PDFName.of('CIDFontType2')) {
+        hasType0 = true;
+        break;
+      }
+    }
+  }
+  const page = doc.getPage(pageIndex);
+  const contents = page.node.Contents();
+  const chunks = [];
+  if (contents) {
+    const refs = contents instanceof PDFArray ? contents.asArray() : [contents];
+    for (const ref of refs) {
+      const stream = doc.context.lookup(ref);
+      if (stream instanceof PDFRawStream) {
+        const hasFilter = !!stream.dict.lookup(PDFName.of('Filter'));
+        const data = hasFilter ? inflateSync(stream.contents) : stream.contents;
+        chunks.push(Buffer.from(data).toString('latin1'));
+      }
+    }
+  }
+  const raw = chunks.join('\n');
+  let hasNotdefHex = false;
+  for (const arr of raw.match(/\[[^\]]*\]\s*TJ\b/g) || []) {
+    for (const h of arr.match(/<([0-9a-fA-F]+)>/g) || []) {
+      const inner = h.slice(1, -1);
+      for (let i = 0; i + 3 < inner.length; i += 4) {
+        if (inner.slice(i, i + 4) === '0000') hasNotdefHex = true;
+      }
+    }
+  }
+  return {
+    raw,
+    hasType0,
+    hasTj: /\]\s*TJ\b/.test(raw),
+    hasNonZeroTs: /(?:^|\s)[1-9][0-9.]*\s+Ts\b/.test(raw),
+    hasZeroTs: /(?:^|\s)0\s+Ts\b/.test(raw),
+    hasNotdefHex,
+  };
+}
+
 const BATCH_MARKER_RE = /<<<(\d+)>>>\s*([\s\S]*?)(?=(?:\r?\n)*<<<\d+>>>|$)/g;
 
 function makeBatchAwareMock(translateSingle, { onBatch = null, onSingle = null } = {}) {
@@ -1248,9 +1307,11 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     '/fixtures/arxiv-regression.pdf': await makeArxivRealDocRegressionPdf(),
     '/fixtures/glossary-over30.pdf': await makeGlossaryOver30BookPdf(),
     '/fixtures/ui-polish-outline.pdf': await makeUiPolishOutlinePdf(),
+    '/fixtures/complex-vector.pdf': await makeComplexVectorSourcePdf(),
     '/fixtures/scan.pdf': null,
     '/fixtures/scan-with-stamp.pdf': null,
     '/fixtures/scan-invisible-ocr.pdf': null,
+    '/fixtures/heron-scan.pdf': null,
   };
   const apiCalls = [];
   let failNextApi = false;
@@ -1443,6 +1504,25 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     fixtures['/fixtures/scan.pdf'] = await makeScanPdfFromJpeg(scanJpegBuf);
     fixtures['/fixtures/scan-with-stamp.pdf'] = await makeScanWithStampPdf(scanJpegBuf);
     fixtures['/fixtures/scan-invisible-ocr.pdf'] = await makeInvisibleOcrScanPdf(scanJpegBuf);
+
+    const heronScanJpegB64 = await evalJs(`(() => {
+      const c = document.createElement('canvas');
+      c.width = 900; c.height = 1274;
+      const g = c.getContext('2d');
+      g.fillStyle = '#ffffff'; g.fillRect(0, 0, c.width, c.height);
+      g.fillStyle = '#141414'; g.font = '24px Georgia, serif'; g.textAlign = 'left'; g.textBaseline = 'middle';
+      g.fillText('Premier bloc editorial gauche', 60, 200);
+      g.fillText('continue sans aucune coupure', 60, 240);
+      g.fillText('second bloc editorial distinct', 60, 280);
+      g.fillText('protege par la barriere heron.', 60, 320);
+      g.fillStyle = '#eef3f8'; g.fillRect(520, 160, 340, 260);
+      g.strokeStyle = '#4a6b8a'; g.lineWidth = 3; g.strokeRect(520, 160, 340, 260);
+      g.fillStyle = '#141414'; g.font = 'bold 24px Helvetica, Arial, sans-serif';
+      g.fillText('DIAGRAM ALPHA', 560, 240);
+      g.fillText('CHART BETA', 560, 300);
+      return c.toDataURL('image/jpeg', 0.92).split(',')[1];
+    })()`);
+    fixtures['/fixtures/heron-scan.pdf'] = await makeScanPdfFromJpeg(Buffer.from(heronScanJpegB64, 'base64'));
 
     const installExportSpy = `(() => {
       window.__lastExportB64 = null;
@@ -4170,6 +4250,353 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
 
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
       assert.deepEqual(failures, [], `Phase 10 session resume & search E2E regressions:\n- ${failures.join('\n- ')}`);
+    });
+
+    await t.test('25. opt-in Docling Heron Deep Scan Layout (#chkDeepLayout persistence, dl0<->dl1 cache key, offline layoutDetector Picture drop & prose barrier)', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      apiGate = null;
+      const failures = [];
+      mockTranslate = makeBatchAwareMock((seg) => `[EN] ${String(seg || '').trim()}`);
+
+      const heronUrl = `${base}/?pdf=/fixtures/heron-scan.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`;
+      try {
+        await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+        await clearIdb();
+        await navigateAndWait(
+          heronUrl,
+          `document.getElementById('docTitle')?.textContent === 'heron-scan.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+        );
+
+        const initial = await evalJs(`(() => {
+          const chk = document.getElementById('chkDeepLayout');
+          const diag = window.__pdfTranslatorDiag;
+          return {
+            exists: Boolean(chk && chk.type === 'checkbox'),
+            checked: Boolean(chk?.checked),
+            inDrawer: Boolean(chk?.closest('#drawer')),
+            diagDeep: typeof diag?.getDeepLayout === 'function' ? diag.getDeepLayout() : null,
+            modeKey: typeof diag?.getModeCacheKey === 'function' ? diag.getModeCacheKey() : '',
+          };
+        })()`);
+        if (!initial.exists || initial.checked !== false) {
+          failures.push(`#chkDeepLayout must exist and be unchecked by default, got ${JSON.stringify(initial)}`);
+        }
+        if (initial.diagDeep !== false) {
+          failures.push(`window.__pdfTranslatorDiag.getDeepLayout() must default to false, got ${JSON.stringify(initial)}`);
+        }
+        if (!initial.modeKey.includes('dl0') || initial.modeKey.includes('dl1')) {
+          failures.push(`initial modeCacheKey must include "dl0" (not "dl1"), got ${JSON.stringify(initial.modeKey)}`);
+        }
+
+        if (initial.inDrawer) {
+          await evalJs(`document.getElementById('btnSettings').click()`);
+          await waitFor(`document.getElementById('drawer')?.hidden === false`, 5000);
+        }
+        await evalJs(`(() => {
+          const chk = document.getElementById('chkDeepLayout');
+          chk.checked = true;
+          chk.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        if (initial.inDrawer) {
+          await evalJs(`document.getElementById('btnCloseDrawer').click()`);
+          await waitFor(`document.getElementById('drawer')?.hidden === true`, 5000);
+        }
+
+        const toggledOn = await evalJs(`({
+          checked: Boolean(document.getElementById('chkDeepLayout')?.checked),
+          diagDeep: window.__pdfTranslatorDiag?.getDeepLayout?.() ?? null,
+          modeKey: window.__pdfTranslatorDiag?.getModeCacheKey?.() || '',
+        })`);
+        if (toggledOn.checked !== true || toggledOn.diagDeep !== true || !toggledOn.modeKey.includes('dl1') || toggledOn.modeKey.includes('dl0')) {
+          failures.push(`toggling #chkDeepLayout ON must flip deepLayout=true and modeCacheKey to dl1, got ${JSON.stringify(toggledOn)}`);
+        }
+
+        const tPersist0 = Date.now();
+        let deepSaved = false;
+        while (Date.now() - tPersist0 < 8000) {
+          deepSaved = await evalJs(`new Promise((res) => {
+            const req = indexedDB.open('pdf-translator-v2');
+            req.onsuccess = () => {
+              const db = req.result;
+              const tx = db.transaction('docs', 'readonly');
+              const g = tx.objectStore('docs').getAll();
+              g.onsuccess = () => {
+                const all = g.result || [];
+                db.close();
+                res(all.some((m) => m && m.deepLayout === true));
+              };
+              g.onerror = () => { db.close(); res(false); };
+            };
+            req.onerror = () => res(false);
+          })`);
+          if (deepSaved) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        if (!deepSaved) {
+          failures.push('IndexedDB docs store did not persist deepLayout=true');
+        }
+
+        await navigateAndWait(
+          heronUrl,
+          `document.getElementById('docTitle')?.textContent === 'heron-scan.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+        );
+        const reloaded = await evalJs(`({
+          checked: Boolean(document.getElementById('chkDeepLayout')?.checked),
+          diagDeep: window.__pdfTranslatorDiag?.getDeepLayout?.() ?? null,
+          modeKey: window.__pdfTranslatorDiag?.getModeCacheKey?.() || '',
+        })`);
+        if (reloaded.checked !== true || reloaded.diagDeep !== true || !reloaded.modeKey.includes('dl1')) {
+          failures.push(`#chkDeepLayout must persist across reload with modeCacheKey dl1, got ${JSON.stringify(reloaded)}`);
+        }
+
+        await evalJs(`(() => {
+          window.__heronDetectorCalls = 0;
+          window.__pdfTranslatorDiag.layoutDetector = () => {
+            window.__heronDetectorCalls++;
+            return [
+              { label: 'Text', score: 0.96, x: 24, y: 112, w: 300, h: 61 },
+              { label: 'Text', score: 0.95, x: 24, y: 174, w: 300, h: 62 },
+              { label: 'Picture', score: 0.97, x: 336, y: 98, w: 242, h: 188 },
+            ];
+          };
+        })()`);
+
+        await evalJs(`document.getElementById('btnTranslate').click()`);
+        await waitFor(`document.getElementById('status')?.textContent.includes('(OCR)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`, 90000);
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+        const runAudit = await evalJs(`({
+          calls: window.__heronDetectorCalls || 0,
+          heronNet: performance.getEntriesByType('resource').map((e) => e.name).filter((n) => /huggingface\\.co|docling-layout-heron|onnxruntime-web@1\\.22\\.0/i.test(n)),
+        })`);
+        if (runAudit.calls < 1) {
+          failures.push(`offline window.__pdfTranslatorDiag.layoutDetector was never called (calls=${runAudit.calls})`);
+        }
+        if (runAudit.heronNet.length > 0) {
+          failures.push(`offline layoutDetector hook must bypass network downloads, saw ${JSON.stringify(runAudit.heronNet)}`);
+        }
+
+        const domBlocks = await collectOverlayBlocks();
+        const leakedPic = domBlocks.filter((b) => /diagram|alpha|chart|beta/i.test(`${b.src} ${b.text}`));
+        if (leakedPic.length > 0) {
+          failures.push(`Picture-region diagram text was not suppressed: ${JSON.stringify(leakedPic.map((b) => b.src))}`);
+        }
+        const blk1 = domBlocks.find((b) => /premier\s+bloc|aucune\s+coupure/i.test(b.src));
+        const blk2 = domBlocks.find((b) => /second\s+bloc|barriere\s+heron/i.test(b.src));
+        if (!blk1 || !blk2) {
+          failures.push(`missing expected separated prose blocks: blk1=${Boolean(blk1)} blk2=${Boolean(blk2)} all=${JSON.stringify(domBlocks.map((b) => b.src))}`);
+        } else if (blk1.id === blk2.id || /second\s+bloc/i.test(blk1.src) || /premier\s+bloc/i.test(blk2.src)) {
+          failures.push(`distinct Heron Text regions merged into one block: blk1=${JSON.stringify(blk1.src)} blk2=${JSON.stringify(blk2.src)}`);
+        }
+
+        const vis = checkDomVisualInvariants(domBlocks);
+        if (vis.overlaps.length > 0) failures.push(`Heron scan DOM overlaps: ${JSON.stringify(vis.overlaps)}`);
+        if (vis.overflows.length > 0) failures.push(`Heron scan DOM overflows: ${JSON.stringify(vis.overflows)}`);
+        if (vis.lowContrast.length > 0) failures.push(`Heron scan WCAG failures: ${JSON.stringify(vis.lowContrast)}`);
+
+        if (initial.inDrawer) {
+          await evalJs(`document.getElementById('btnSettings').click()`);
+          await waitFor(`document.getElementById('drawer')?.hidden === false`, 5000);
+        }
+        await evalJs(`(() => {
+          const chk = document.getElementById('chkDeepLayout');
+          chk.checked = false;
+          chk.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        if (initial.inDrawer) {
+          await evalJs(`document.getElementById('btnCloseDrawer').click()`);
+          await waitFor(`document.getElementById('drawer')?.hidden === true`, 5000);
+        }
+        const toggledOff = await evalJs(`({
+          diagDeep: window.__pdfTranslatorDiag?.getDeepLayout?.() ?? null,
+          modeKey: window.__pdfTranslatorDiag?.getModeCacheKey?.() || '',
+        })`);
+        if (toggledOff.diagDeep !== false || !toggledOff.modeKey.includes('dl0')) {
+          failures.push(`toggling #chkDeepLayout OFF must flip modeCacheKey back to dl0, got ${JSON.stringify(toggledOff)}`);
+        }
+      } finally {
+        mockTranslate = defaultMockTranslate;
+        await evalJs(`if (window.__pdfTranslatorDiag) window.__pdfTranslatorDiag.layoutDetector = null`).catch(() => {});
+      }
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `Heron Deep Scan Layout E2E failures:\n- ${failures.join('\n- ')}`);
+    });
+
+    await t.test('26. HarfBuzz complex-script vector PDF export (#exportFontFile + offline complexShaper -> Type0 subset, /ActualText, TJ/Ts & vendor/pdf.js round-trip)', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      apiGate = null;
+      const failures = [];
+      const complexFx = buildComplexShapedFixture();
+
+      mockTranslate = makeBatchAwareMock((seg) => {
+        const s = String(seg || '').trim();
+        if (s.includes('Bloc arabe')) return complexFx.arabicMixed;
+        if (s.includes('Bloc devanagari')) return complexFx.devanagariMatra;
+        if (s.includes('Bloc persan')) return complexFx.persianZwnj;
+        return complexFx.arabicMixed;
+      });
+
+      const ttfPath = path.join(userDataDir, 'complex-shaped.ttf');
+      fs.writeFileSync(ttfPath, complexFx.ttfBytes);
+      const shaperDataJson = JSON.stringify({
+        cpEntries: [...complexFx.cpToGid.entries()],
+        extraGids: complexFx.extraGids,
+        advWidths: complexFx.advWidths,
+        notdefCp: complexFx.notdefCp,
+      });
+
+      try {
+        await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+        await clearIdb();
+        await navigateAndWait(
+          `${base}/?pdf=/fixtures/complex-vector.pdf&source=fr&target=ar&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+          `document.getElementById('docTitle')?.textContent === 'complex-vector.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+        );
+        await evalJs(installExportSpy);
+
+        await evalJs(`document.getElementById('btnSettings').click()`);
+        await waitFor(`document.getElementById('drawer')?.hidden === false`, 5000);
+        const docNode26 = await cdp('DOM.getDocument');
+        const fontInput26 = await cdp('DOM.querySelector', { nodeId: docNode26.root.nodeId, selector: '#exportFontFile' });
+        assert.ok(fontInput26.nodeId > 0, '#exportFontFile input must exist for complex-script vector export');
+        await cdp('DOM.setFileInputFiles', { nodeId: fontInput26.nodeId, files: [ttfPath] });
+        await waitFor(`(document.getElementById('exportScriptNote')?.textContent || '').toLowerCase().includes('using selectable vector font')`, 10000);
+        await evalJs(`document.getElementById('btnCloseDrawer').click()`);
+        await waitFor(`document.getElementById('drawer')?.hidden === true`, 5000);
+
+        await evalJs(`(() => {
+          const cfg = ${shaperDataJson};
+          const cpToGid = new Map(cfg.cpEntries);
+          const extraGids = cfg.extraGids;
+          const advWidths = cfg.advWidths;
+          const notdefCp = cfg.notdefCp;
+          window.__complexShaperCalls = 0;
+          window.__pdfTranslatorDiag.complexShaper = {
+            shapeRun(_fontBytes, text, opts = {}) {
+              window.__complexShaperCalls++;
+              const direction = opts.direction || 'ltr';
+              const script = opts.script || 'Zyyy';
+              const str = String(text || '');
+              const items = [];
+              for (let pos = 0; pos < str.length;) {
+                const cp = str.codePointAt(pos);
+                const step = cp > 0xFFFF ? 2 : 1;
+                items.push({ cp, cluster: pos });
+                pos += step;
+              }
+              const out = [];
+              for (let i = 0; i < items.length; i++) {
+                const cur = items[i];
+                if (cur.cp === notdefCp) {
+                  out.push({ gid: 0, cluster: cur.cluster, xAdvance: 600, yAdvance: 0, xOffset: 0, yOffset: 0 });
+                  continue;
+                }
+                if (cur.cp === 0x200C || cur.cp === 0x200D) {
+                  out.push({ gid: 0, cluster: cur.cluster, xAdvance: 0, yAdvance: 0, xOffset: 0, yOffset: 0 });
+                  continue;
+                }
+                if (script === 'Arab' && cur.cp === 0x0644 && i + 1 < items.length && items[i + 1].cp === 0x0627) {
+                  out.push({ gid: extraGids.lamAlefLig, cluster: cur.cluster, xAdvance: 660, yAdvance: 0, xOffset: 0, yOffset: 0 });
+                  i++;
+                  continue;
+                }
+                if (script === 'Deva' && cur.cp === 0x0915 && i + 1 < items.length && items[i + 1].cp === 0x093F) {
+                  out.push({ gid: cpToGid.get(0x093F) || 0, cluster: cur.cluster, xAdvance: 340, yAdvance: 0, xOffset: 0, yOffset: 0 });
+                  out.push({ gid: cpToGid.get(0x0915) || 0, cluster: cur.cluster, xAdvance: 580, yAdvance: 0, xOffset: 0, yOffset: 0 });
+                  i++;
+                  continue;
+                }
+                if (script === 'Deva' && (cur.cp === 0x0902 || cur.cp === 0x0947)) {
+                  out.push({ gid: cpToGid.get(cur.cp) || 0, cluster: cur.cluster, xAdvance: 0, yAdvance: 0, xOffset: -120, yOffset: 140 });
+                  continue;
+                }
+                const gid = cpToGid.get(cur.cp) || 0;
+                const baseAdv = advWidths[gid] || 600;
+                const kernDelta = cur.cp === 0x0050 ? -40 : 0;
+                out.push({ gid, cluster: cur.cluster, xAdvance: baseAdv + kernDelta, yAdvance: 0, xOffset: 0, yOffset: 0 });
+              }
+              return direction === 'rtl' ? out.reverse() : out;
+            },
+          };
+        })()`);
+
+        await evalJs(`document.getElementById('btnTranslate').click()`);
+        await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled && !document.getElementById('btnExport').disabled`);
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+        const domBlocks = await collectOverlayBlocks();
+        if (domBlocks.length < 3) {
+          failures.push(`expected >= 3 complex-script DOM overlay blocks, got ${domBlocks.length}`);
+        }
+        const vis = checkDomVisualInvariants(domBlocks);
+        if (vis.overlaps.length > 0) failures.push(`complex-script DOM overlaps: ${JSON.stringify(vis.overlaps)}`);
+        if (vis.overflows.length > 0) failures.push(`complex-script DOM overflows: ${JSON.stringify(vis.overflows)}`);
+        if (vis.lowContrast.length > 0) failures.push(`complex-script DOM WCAG failures: ${JSON.stringify(vis.lowContrast)}`);
+
+        await evalJs(`document.getElementById('btnExport').click()`);
+        await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`, 30000);
+        const expBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
+
+        const shaperAudit = await evalJs(`({
+          calls: window.__complexShaperCalls || 0,
+          hbNet: performance.getEntriesByType('resource').map((e) => e.name).filter((n) => /harfbuzzjs/i.test(n)),
+        })`);
+        if (shaperAudit.calls < 1) {
+          failures.push(`offline window.__pdfTranslatorDiag.complexShaper was never invoked (calls=${shaperAudit.calls})`);
+        }
+        if (shaperAudit.hbNet.length > 0) {
+          failures.push(`offline complexShaper hook must bypass harfbuzzjs CDN load, saw ${JSON.stringify(shaperAudit.hbNet)}`);
+        }
+
+        const expDoc = await PDFDocument.load(expBytes);
+        if (expDoc.getPageCount() !== 1) failures.push(`exported complex PDF pageCount=${expDoc.getPageCount()} (expected 1)`);
+        const sz = expDoc.getPage(0).getSize();
+        if (Math.abs(sz.width - 612) > 0.5 || Math.abs(sz.height - 792) > 0.5) {
+          failures.push(`exported complex PDF size=${sz.width}x${sz.height} (expected 612x792)`);
+        }
+
+        const ops = await inspectPdfPageOps(expBytes, 0);
+        if (ops.imageXObjectCount !== 0 || ops.imageDoOps !== 0) {
+          failures.push(`shaped complex blocks fell back to PNG plates instead of vector Type0: ${JSON.stringify(ops)}`);
+        }
+
+        const vec = await inspectPdfComplexVector(expBytes, 0);
+        if (!vec.hasType0) failures.push('exported complex PDF missing embedded Type0/CIDFontType2 font');
+        if (!vec.hasTj) failures.push('exported complex PDF missing TJ adjusted text operator');
+        if (!vec.hasNonZeroTs || !vec.hasZeroTs) {
+          failures.push(`exported complex PDF missing GPOS Ts rise/reset (nonZero=${vec.hasNonZeroTs}, zero=${vec.hasZeroTs})`);
+        }
+        if (vec.hasNotdefHex) failures.push('exported complex PDF emitted <0000> .notdef tofu in TJ stream');
+
+        const upperRaw = vec.raw.toUpperCase();
+        for (const [label, sample] of [
+          ['arabicMixed', complexFx.arabicMixed],
+          ['devanagariMatra', complexFx.devanagariMatra],
+          ['persianZwnj', complexFx.persianZwnj],
+        ]) {
+          const hex = encodeActualTextHex(sample);
+          if (!upperRaw.includes(`/ACTUALTEXT <${hex}>`) && !upperRaw.includes(`/ACTUALTEXT<${hex}>`)) {
+            failures.push(`exported complex PDF missing /ActualText for ${label}`);
+          }
+        }
+
+        const extracted = await extractPdfTextWithPdfJs(expBytes, 1);
+        const normText = extracted.text.replace(/\s+/g, ' ');
+        if (!normText.includes(complexFx.arabicMixed)) {
+          failures.push(`vendor/pdf.js getTextContent() missed selectable "${complexFx.arabicMixed}", got "${normText}"`);
+        }
+      } finally {
+        mockTranslate = defaultMockTranslate;
+        await evalJs(`if (window.__pdfTranslatorDiag) window.__pdfTranslatorDiag.complexShaper = null`).catch(() => {});
+      }
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `HarfBuzz complex-script vector PDF export E2E failures:\n- ${failures.join('\n- ')}`);
     });
   } finally {
     if (ws) ws.close();

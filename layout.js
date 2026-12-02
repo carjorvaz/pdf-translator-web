@@ -1,5 +1,54 @@
 const MAX_MONO_PROMOTE_ITERS = 128;
 const MAX_READING_ORDER_DEPTH = 8;
+const MAX_LAYOUT_REGIONS = 2048;
+
+const LAYOUT_REGION_LABELS = Object.freeze([
+  'Caption',
+  'Footnote',
+  'Formula',
+  'List-item',
+  'Page-footer',
+  'Page-header',
+  'Picture',
+  'Section-header',
+  'Table',
+  'Text',
+  'Title',
+  'Document Index',
+  'Code',
+  'Checkbox-Selected',
+  'Checkbox-Unselected',
+  'Form',
+  'Key-Value Region',
+]);
+
+const LAYOUT_REGION_LABEL_MAP = new Map();
+for (const lbl of LAYOUT_REGION_LABELS) {
+  LAYOUT_REGION_LABEL_MAP.set(lbl.toLowerCase().replace(/[\s_-]+/g, ' ').trim(), lbl);
+}
+
+const LAYOUT_CHECKBOX_LABELS = new Set(['Checkbox-Selected', 'Checkbox-Unselected']);
+const LAYOUT_PROSE_LABELS = new Set([
+  'Title',
+  'Section-header',
+  'Text',
+  'List-item',
+  'Footnote',
+  'Caption',
+  'Page-header',
+  'Page-footer',
+  'Document Index',
+  'Form',
+  'Key-Value Region',
+]);
+const LAYOUT_SPECIAL_LABELS = new Set([
+  'Picture',
+  'Formula',
+  'Code',
+  'Table',
+  'Checkbox-Selected',
+  'Checkbox-Unselected',
+]);
 
 function invariant(cond, msg) {
   if (!cond) throw new Error(`layout invariant failed: ${msg}`);
@@ -1599,6 +1648,8 @@ function createLineCluster(l, standalone, tableMeta = null) {
     standalone,
     dark: tableMeta ? false : !!l.dark,
     techKind: tableMeta ? null : (l.techKind || null),
+    regionId: l.regionId ?? null,
+    regionLabel: l.regionLabel ?? null,
     medH: l.h,
     medGap: null,
     bx0,
@@ -1635,6 +1686,7 @@ function canAttachLineToBlock(b, l, ctx) {
   if (b.standalone || b.tableId != null) return false;
   if ((b.techKind || null) !== (l.techKind || null)) return false;
   if (Boolean(b.dark) !== Boolean(l.dark)) return false;
+  if ((b.regionId ?? null) !== (l.regionId ?? null)) return false;
 
   const last = b.lines.at(-1);
   const first = b.lines[0];
@@ -1858,6 +1910,7 @@ function materializeClusteredBlocks(blocks, pageW, pageH, { source, regionW, unr
       blk.preserve = true;
       blk.preserveReason = b.techKind;
     }
+    if (b.regionLabel) blk.regionLabel = b.regionLabel;
     if (b.tableId != null) blk._isTable = true;
     out.push(blk);
     rawBoxes.push({ x0, y0, x1, y1 });
@@ -2322,7 +2375,9 @@ function finalizePageLayout(horizLines, vertCols, pageW, pageH, opts) {
 
   const allBlocks = [];
   const allRawBoxes = [];
-  const allDroppedObstacles = [];
+  const allDroppedObstacles = Array.isArray(opts.extraObstacles) && opts.extraObstacles.length
+    ? [...opts.extraObstacles]
+    : [];
 
   if (spread) {
     const cutX = spread.cutX;
@@ -2904,9 +2959,9 @@ function matchDropCapLines(dc, lines, scale) {
   return { adj, dcY0, dcY1 };
 }
 
-function detectTableBands(lines, { source = 'pdf' } = {}) {
+function detectTableBands(lines, { source = 'pdf', startTableId = 0, inTableRegion = false } = {}) {
   const eligible = lines.filter((l) => !l.dark);
-  if (eligible.length < 4) return;
+  if (eligible.length < 4) return startTableId;
   const sorted = [...eligible].sort((a, b) => (a.by - b.by) || (a.x0 - b.x0));
   const rows = [];
   for (const l of sorted) {
@@ -2921,7 +2976,7 @@ function detectTableBands(lines, { source = 'pdf' } = {}) {
   }
   for (const r of rows) r.segs.sort((a, b) => a.x0 - b.x0);
 
-  let nextTableId = 0;
+  let nextTableId = startTableId;
   let i = 0;
   while (i < rows.length) {
     if (rows[i].segs.length < 2) { i++; continue; }
@@ -3007,7 +3062,9 @@ function detectTableBands(lines, { source = 'pdf' } = {}) {
         (hasHeaderRow || (medCellChars <= 24 && shortCellFrac >= 0.75));
       let pitchOk;
       if (source === 'ocr') {
-        if (cols.length >= 3 && run.length >= 3 && fillRatio >= 0.85 && !hasColCont) {
+        if (inTableRegion) {
+          pitchOk = minPitch >= cellH * 1.05 && medPitch >= cellH * 1.08;
+        } else if (cols.length >= 3 && run.length >= 3 && fillRatio >= 0.85 && !hasColCont) {
           pitchOk = minPitch >= cellH * 1.25 && medPitch >= cellH * 1.32;
         } else {
           pitchOk = !(hasColCont && cols.length === 2) && minPitch >= cellH * 1.35 && medPitch >= cellH * 1.45;
@@ -3022,8 +3079,9 @@ function detectTableBands(lines, { source = 'pdf' } = {}) {
             medPitch >= cellH * (cols.length >= 3 ? 1.56 : 1.62));
       }
 
+      const minFillRatio = inTableRegion ? 0.65 : 0.75;
       const isTable = distinctColsOk &&
-        fillRatio >= 0.75 &&
+        fillRatio >= minFillRatio &&
         sizeRatio <= 1.25 &&
         !hasHyphenWrap &&
         uniformPitch &&
@@ -3043,6 +3101,7 @@ function detectTableBands(lines, { source = 'pdf' } = {}) {
     }
     i = j + 1;
   }
+  return nextTableId;
 }
 
 function classifyDigitalSpans(textContent, viewport, scale) {
@@ -3572,7 +3631,305 @@ function hasAlignedCrossingSpan(rows, ri, r, gapX0, gapX1, spanX0, spanX1, refH)
   return false;
 }
 
-function joinOcrRowsToLines(rows, darkLines, pageW, pageH) {
+function normalizeLayoutRegionLabel(raw) {
+  if (typeof raw !== 'string') return null;
+  const key = raw.toLowerCase().replace(/[\s_-]+/g, ' ').trim();
+  return LAYOUT_REGION_LABEL_MAP.get(key) || null;
+}
+
+function layoutLabelRank(label) {
+  if (label === 'Formula' || label === 'Code') return 0;
+  if (label === 'Table') return 1;
+  if (label === 'Caption') return 2;
+  if (label === 'Title' || label === 'Section-header') return 3;
+  return 4;
+}
+
+function boxIoA(boxA, boxB) {
+  const area = (boxA.x1 - boxA.x0) * (boxA.y1 - boxA.y0);
+  if (!(area > 0)) return 0;
+  const ox = Math.min(boxA.x1, boxB.x1) - Math.max(boxA.x0, boxB.x0);
+  if (ox <= 0) return 0;
+  const oy = Math.min(boxA.y1, boxB.y1) - Math.max(boxA.y0, boxB.y0);
+  if (oy <= 0) return 0;
+  return (ox * oy) / area;
+}
+
+function sanitizeLayoutRegions(layoutRegions, { pageW = 0, pageH = 0, skew = null } = {}) {
+  if (!Array.isArray(layoutRegions) || layoutRegions.length === 0) return [];
+  const cap = Math.min(layoutRegions.length, MAX_LAYOUT_REGIONS);
+  const hasBounds = Number.isFinite(pageW) && Number.isFinite(pageH) && pageW > 0 && pageH > 0;
+  const hasSkew = Boolean(skew && skew.rad && Number.isFinite(skew.rad));
+  const cosD = hasSkew ? Math.cos(-skew.rad) : 1;
+  const sinD = hasSkew ? Math.sin(-skew.rad) : 0;
+  const deskewPagePt = hasSkew
+    ? (px, py) => {
+      const dx = px / skew.sx - skew.cx;
+      const dy = py / skew.sy - skew.cy;
+      return [
+        (skew.cx + dx * cosD - dy * sinD) * skew.sx,
+        (skew.cy + dx * sinD + dy * cosD) * skew.sy,
+      ];
+    }
+    : null;
+
+  const out = [];
+  for (let i = 0; i < cap; i++) {
+    const r = layoutRegions[i];
+    if (!r || typeof r !== 'object') continue;
+    const label = normalizeLayoutRegionLabel(r.label);
+    if (!label) continue;
+    const score = r.score === undefined ? 1 : Number(r.score);
+    if (!Number.isFinite(score) || score < 0) continue;
+    const rx = Number(r.x);
+    const ry = Number(r.y);
+    const rw = Number(r.w);
+    const rh = Number(r.h);
+    if (!Number.isFinite(rx) || !Number.isFinite(ry) || !Number.isFinite(rw) || !Number.isFinite(rh)) continue;
+    if (rw <= 0 || rh <= 0) continue;
+    let ox0 = rx;
+    let oy0 = ry;
+    let ox1 = rx + rw;
+    let oy1 = ry + rh;
+    if (hasBounds) {
+      ox0 = Math.max(0, Math.min(pageW, ox0));
+      oy0 = Math.max(0, Math.min(pageH, oy0));
+      ox1 = Math.max(0, Math.min(pageW, ox1));
+      oy1 = Math.max(0, Math.min(pageH, oy1));
+    }
+    const ow = ox1 - ox0;
+    const oh = oy1 - oy0;
+    if (!(ow > 1e-4 && oh > 1e-4)) continue;
+
+    let x0 = ox0;
+    let y0 = oy0;
+    let x1 = ox1;
+    let y1 = oy1;
+    if (deskewPagePt) {
+      const corners = [
+        deskewPagePt(ox0, oy0),
+        deskewPagePt(ox1, oy0),
+        deskewPagePt(ox1, oy1),
+        deskewPagePt(ox0, oy1),
+      ];
+      x0 = Math.min(corners[0][0], corners[1][0], corners[2][0], corners[3][0]);
+      x1 = Math.max(corners[0][0], corners[1][0], corners[2][0], corners[3][0]);
+      y0 = Math.min(corners[0][1], corners[1][1], corners[2][1], corners[3][1]);
+      y1 = Math.max(corners[0][1], corners[1][1], corners[2][1], corners[3][1]);
+    }
+    const area = (x1 - x0) * (y1 - y0);
+    if (!(area > 0) || !Number.isFinite(area)) continue;
+
+    out.push({
+      uid: out.length,
+      label,
+      score: Math.min(1, score),
+      x0,
+      y0,
+      x1,
+      y1,
+      area,
+      origBox: { x: ox0, y: oy0, w: ow, h: oh },
+    });
+  }
+  return out;
+}
+
+function pickBestContainingRegion(box, regions, minIoa) {
+  let best = null;
+  let bestIoa = 0;
+  for (let i = 0; i < regions.length; i++) {
+    const reg = regions[i];
+    const ioa = boxIoA(box, reg);
+    if (ioa < minIoa) continue;
+    if (!best) {
+      best = reg;
+      bestIoa = ioa;
+      continue;
+    }
+    const areaDiff = reg.area - best.area;
+    if (areaDiff < -1e-3) {
+      best = reg;
+      bestIoa = ioa;
+    } else if (Math.abs(areaDiff) <= 1e-3) {
+      const rankDiff = layoutLabelRank(reg.label) - layoutLabelRank(best.label);
+      if (
+        rankDiff < 0 ||
+        (rankDiff === 0 && (ioa > bestIoa + 1e-6 || (Math.abs(ioa - bestIoa) <= 1e-6 && (reg.score > best.score || (reg.score === best.score && reg.uid < best.uid)))))
+      ) {
+        best = reg;
+        bestIoa = ioa;
+      }
+    }
+  }
+  return best;
+}
+
+export function assignOcrLayoutRegions(lines, layoutRegions, opts = {}) {
+  if (!Array.isArray(lines) || lines.length === 0) {
+    return { lines: [], droppedObstacles: [] };
+  }
+  const preserveTechnical = opts?.preserveTechnical !== false;
+  const pictureMinScore = Number.isFinite(opts?.pictureMinScore) ? opts.pictureMinScore : 0.50;
+  const pictureIoaThreshold = Number.isFinite(opts?.pictureIoaThreshold) ? opts.pictureIoaThreshold : 0.65;
+  const regionIoaThreshold = Number.isFinite(opts?.regionIoaThreshold) ? opts.regionIoaThreshold : 0.50;
+  const pageW = Number.isFinite(opts?.pageW) && opts.pageW > 0 ? opts.pageW : 0;
+  const pageH = Number.isFinite(opts?.pageH) && opts.pageH > 0 ? opts.pageH : 0;
+  const skew = opts?.skew || null;
+
+  const regions = sanitizeLayoutRegions(layoutRegions, { pageW, pageH, skew });
+  if (!regions.length) {
+    return { lines: lines.map((l) => ({ ...l })), droppedObstacles: [] };
+  }
+
+  const pictureRegions = [];
+  const checkboxRegions = [];
+  const captionRegions = [];
+  const assignableRegions = [];
+  const droppedObstacles = [];
+
+  for (const reg of regions) {
+    if (reg.label === 'Picture') {
+      if (reg.score >= pictureMinScore) {
+        pictureRegions.push(reg);
+        droppedObstacles.push({ ...reg.origBox });
+      }
+    } else if (LAYOUT_CHECKBOX_LABELS.has(reg.label)) {
+      checkboxRegions.push(reg);
+      droppedObstacles.push({ ...reg.origBox });
+    } else {
+      if (reg.label === 'Caption') captionRegions.push(reg);
+      if (
+        reg.label === 'Formula' ||
+        reg.label === 'Code' ||
+        reg.label === 'Table' ||
+        LAYOUT_PROSE_LABELS.has(reg.label)
+      ) {
+        assignableRegions.push(reg);
+      }
+    }
+  }
+
+  const unrotateCenter = makeUnrotateCenter(skew);
+  const pushLineObstacle = (l) => {
+    let ox0 = l.x0;
+    let oy0 = l.y0;
+    let ox1 = l.x1;
+    let oy1 = l.y1;
+    if (unrotateCenter) {
+      const bw = ox1 - ox0;
+      const bh = oy1 - oy0;
+      const [ocx, ocy] = unrotateCenter((ox0 + ox1) / 2, (oy0 + oy1) / 2);
+      ox0 = ocx - bw / 2;
+      oy0 = ocy - bh / 2;
+      ox1 = ocx + bw / 2;
+      oy1 = ocy + bh / 2;
+    }
+    if (ox1 > ox0 && oy1 > oy0) {
+      const box = (pageW > 0 && pageH > 0)
+        ? clampBox({ x: ox0, y: oy0, w: ox1 - ox0, h: oy1 - oy0 }, pageW, pageH)
+        : { x: ox0, y: oy0, w: ox1 - ox0, h: oy1 - oy0 };
+      droppedObstacles.push(box);
+    }
+  };
+
+  const keptLines = [];
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    if (!raw || typeof raw !== 'object') continue;
+    const l = { ...raw };
+    if (
+      !Number.isFinite(l.x0) || !Number.isFinite(l.y0) ||
+      !Number.isFinite(l.x1) || !Number.isFinite(l.y1) ||
+      l.x1 <= l.x0 || l.y1 <= l.y0
+    ) {
+      continue;
+    }
+
+    if (checkboxRegions.length) {
+      const cbReg = pickBestContainingRegion(l, checkboxRegions, regionIoaThreshold);
+      if (cbReg) {
+        const cbIoa = boxIoA(l, cbReg);
+        const trimmed = String(l.text || '').trim();
+        if (cbIoa >= 0.65 || trimmed.length <= 4 || countLetters(trimmed) <= 1) {
+          pushLineObstacle(l);
+          continue;
+        }
+      }
+    }
+
+    if (pictureRegions.length && !l.dark) {
+      const picReg = pickBestContainingRegion(l, pictureRegions, pictureIoaThreshold);
+      if (picReg) {
+        const capReg = captionRegions.length
+          ? pickBestContainingRegion(l, captionRegions, regionIoaThreshold)
+          : null;
+        if (!capReg) {
+          continue;
+        }
+      }
+    }
+
+    const best = pickBestContainingRegion(l, assignableRegions, regionIoaThreshold);
+    if (best) {
+      l.regionId = best.uid;
+      l.regionLabel = best.label;
+      if (best.label === 'Formula') {
+        if (preserveTechnical) {
+          l.techKind = 'math';
+          l.standalone = false;
+        }
+      } else if (best.label === 'Code') {
+        if (preserveTechnical) {
+          l.techKind = 'code';
+          l.standalone = false;
+        }
+      } else if (best.label === 'Table') {
+        l.tableRegionId = best.uid;
+      }
+    } else {
+      l.regionId = null;
+      l.regionLabel = null;
+    }
+    keptLines.push(l);
+  }
+
+  return { lines: keptLines, droppedObstacles };
+}
+
+function classifyChunkLayoutRegion(chunk, regions, pictureMinScore) {
+  let best = null;
+  for (let i = 0; i < regions.length; i++) {
+    const reg = regions[i];
+    if (reg.label === 'Picture' && reg.score < pictureMinScore) continue;
+    const minIoa = reg.label === 'Picture' ? 0.65 : 0.50;
+    const ioa = boxIoA(chunk, reg);
+    if (ioa < minIoa) continue;
+    if (!best || reg.area < best.area - 1e-3) best = reg;
+  }
+  return best;
+}
+
+function joinOcrRowsToLines(rows, darkLines, pageW, pageH, layoutRegions = null, pictureMinScore = 0.50) {
+  const hasRegions = Array.isArray(layoutRegions) && layoutRegions.length > 0;
+  const chunkRegMap = hasRegions ? new Map() : null;
+  const getChunkReg = (ch) => {
+    if (!hasRegions) return null;
+    if (!chunkRegMap.has(ch)) {
+      chunkRegMap.set(ch, classifyChunkLayoutRegion(ch, layoutRegions, pictureMinScore));
+    }
+    return chunkRegMap.get(ch);
+  };
+  const blocksRegionJoin = (a, b) => {
+    if (!hasRegions) return false;
+    const ra = getChunkReg(a);
+    const rb = getChunkReg(b);
+    if (ra && rb && ra.uid !== rb.uid) return true;
+    if (ra && LAYOUT_SPECIAL_LABELS.has(ra.label) && rb?.uid !== ra.uid) return true;
+    if (rb && LAYOUT_SPECIAL_LABELS.has(rb.label) && ra?.uid !== rb.uid) return true;
+    return false;
+  };
+
   for (const r of rows) {
     r.chunks.sort((a, b) => (a.x0 - b.x0) || (a.x1 - b.x1) || a.text.localeCompare(b.text));
     r.candGaps = [];
@@ -3597,7 +3954,7 @@ function joinOcrRowsToLines(rows, darkLines, pageW, pageH) {
       const refH = Math.max(prev.h, cur.h);
       const gap = cur.x0 - prev.x1;
       const hardGap = Math.max(refH * 2.35, 24);
-      if (gap >= -refH * 0.35 && gap <= hardGap) runs.at(-1).push(cur);
+      if (gap >= -refH * 0.35 && gap <= hardGap && !blocksRegionJoin(prev, cur)) runs.at(-1).push(cur);
       else runs.push([cur]);
     }
     const groups = [];
@@ -3612,9 +3969,10 @@ function joinOcrRowsToLines(rows, darkLines, pageW, pageH) {
         const refH = Math.max(prev.h, cur.h);
         const gap = cur.x0 - prev.x1;
         const safeGap = Math.max(refH * 1.08, 8);
-        let join = gap >= -refH * 0.35 && gap <= safeGap;
+        let join = !blocksRegionJoin(prev, cur) && gap >= -refH * 0.35 && gap <= safeGap;
         if (
           !join &&
+          !blocksRegionJoin(prev, cur) &&
           gap > safeGap &&
           !OCR_CHOICE_START_RE.test(cur.text) &&
           !hasAlignedOcrGutter(rows, ri, r, prev.x1, cur.x0, refH)
@@ -3661,21 +4019,66 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
   if (!(canvasW > 0) || !(canvasH > 0) || !(pageW > 0) || !(pageH > 0)) return [];
   if (!Number.isFinite(canvasW) || !Number.isFinite(canvasH) || !Number.isFinite(pageW) || !Number.isFinite(pageH)) return [];
   const preserveTechnical = opts?.preserveTechnical !== false;
+  const rawLayoutRegions = Array.isArray(opts?.layoutRegions) && opts.layoutRegions.length > 0
+    ? opts.layoutRegions
+    : null;
+  const pictureMinScore = Number.isFinite(opts?.pictureMinScore) ? opts.pictureMinScore : 0.50;
 
   const parsed = parseOcrRawItems(rawItems, isDarkFn);
   if (!parsed.length) return [];
 
   const { darkLines, proseChunks, vertSpans, skew } = deskewAndPartitionOcrItems(parsed, canvasW, canvasH, pageW, pageH);
+  const sanitizedRegions = rawLayoutRegions
+    ? sanitizeLayoutRegions(rawLayoutRegions, { pageW, pageH, skew })
+    : null;
+  const hasLayoutRegions = Boolean(sanitizedRegions && sanitizedRegions.length > 0);
+
   const rows = bucketOcrChunksIntoRows(proseChunks);
   demoteMultiLineDarkStacks(darkLines, pageW);
-  const lines = joinOcrRowsToLines(rows, darkLines, pageW, pageH);
+  let lines = joinOcrRowsToLines(rows, darkLines, pageW, pageH, sanitizedRegions, pictureMinScore);
+
+  let extraObstacles = null;
+  if (hasLayoutRegions) {
+    const assigned = assignOcrLayoutRegions(lines, rawLayoutRegions, {
+      pageW,
+      pageH,
+      skew,
+      preserveTechnical,
+      pictureMinScore,
+      pictureIoaThreshold: opts?.pictureIoaThreshold,
+      regionIoaThreshold: opts?.regionIoaThreshold,
+    });
+    lines = assigned.lines;
+    extraObstacles = assigned.droppedObstacles;
+  }
 
   const vertCols = groupVerticalSpansToColumns(vertSpans);
-  detectTableBands(lines, { source: 'ocr' });
+  if (hasLayoutRegions) {
+    const byTableRegion = new Map();
+    const nonTableLines = [];
+    for (const l of lines) {
+      if (l.tableRegionId != null) {
+        let arr = byTableRegion.get(l.tableRegionId);
+        if (!arr) { arr = []; byTableRegion.set(l.tableRegionId, arr); }
+        arr.push(l);
+      } else {
+        nonTableLines.push(l);
+      }
+    }
+    let nextTableId = 0;
+    for (const arr of byTableRegion.values()) {
+      nextTableId = detectTableBands(arr, { source: 'ocr', startTableId: nextTableId, inTableRegion: true });
+    }
+    if (nonTableLines.length) {
+      detectTableBands(nonTableLines, { source: 'ocr', startTableId: nextTableId });
+    }
+  } else {
+    detectTableBands(lines, { source: 'ocr' });
+  }
 
   if (preserveTechnical) {
     for (const l of lines) {
-      if (l.dark || l.tableId != null) continue;
+      if (l.dark || l.tableId != null || l.techKind != null) continue;
       const tk = classifyTechnicalLine(l);
       if (tk) {
         l.techKind = tk;
@@ -3688,6 +4091,7 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
     source: 'ocr',
     maxGapFactor: 1.15,
     skew,
+    extraObstacles,
   });
   assertValidBlocks(blocks, pageW, pageH);
   return blocks;

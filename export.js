@@ -1,15 +1,22 @@
 import {
   PDFDocument, StandardFonts, ParseSpeeds, PDFHexString, degrees,
+  PDFOperator, PDFOperatorNames, PDFArray, PDFNumber, PDFName,
   pushGraphicsState, popGraphicsState, concatTransformationMatrix,
   setFillingRgbColor, rectangle, fill,
-  beginText, endText, setFontAndSize, setTextMatrix, showText,
+  beginText, endText, setFontAndSize, setTextMatrix, setTextRise, showText, endMarkedContent,
 } from './vendor/pdf-lib.esm.min.js';
 import * as layoutMod from './layout.js';
 import {
   isSupportedTrueType,
   parseTrueType,
+  needsComplexShaping,
   canUseVectorUnicodeFont,
   embedSubsetTrueType,
+  splitBidiRuns,
+  reorderBidiVisualRuns,
+  resolveBaseDirection,
+  encodeActualTextHex,
+  includeShapedGlyph,
 } from './truetype.js';
 
 const WINANSI_EXTRA = new Set([
@@ -513,10 +520,11 @@ const KINSOKU_NO_LINE_START = new Set([
 ]);
 const CJK_BREAKABLE_RE = /[\u3040-\u30FF\u3400-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]/;
 
-function sanitizeUnicodeForPdf(text) {
+export function sanitizeUnicodeForPdf(text, opts = {}) {
+  const stripRe = opts?.preserveJoiners ? /[\u00AD\u200B\uFEFF]/g : /[\u00AD\u200B\u200C\u200D\uFEFF]/g;
   return String(text || '')
     .replace(/\r\n/g, '\n')
-    .replace(/[\u00AD\u200B\u200C\u200D\uFEFF]/g, '')
+    .replace(stripRe, '')
     .replace(/[\t\r\n]+/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
@@ -744,10 +752,195 @@ function resolveWritingMode(block, targetLang = 'en') {
   return (h > w * 2.5 && w < Math.max(44, sz * 3.5)) ? 'vertical-rl' : 'horizontal-tb';
 }
 
-function createCustomFontSession(pdfDoc, customFontBytes) {
+const MAX_SHAPED_GLYPHS_PER_LINE = 16384;
+const MAX_SHAPED_CACHE = 4096;
+const WHITESPACE_OR_IGNORABLE_RE = /^[\s\u00AD\u200B\u200C\u200D\u200E\u200F\u061C\uFEFF]*$/;
+const RTL_CHAR_RE = /[\u0590-\u05FF\u0600-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
+const RTL_LANG_RE = /^(?:ar|he|iw|fa|ur|ps|sd|ug|yi|dv|ku)(?:$|[-_])/i;
+const NO_SPACE_COMPLEX_RE = /[\u0E00-\u0EFF\u1000-\u109F\u1780-\u17FF]/;
+
+function isRtlLangCode(lang) {
+  return RTL_LANG_RE.test(String(lang || '').trim());
+}
+
+function hasRtlChars(text) {
+  return RTL_CHAR_RE.test(String(text || ''));
+}
+
+function resolveShapeRunFn(shaper) {
+  if (typeof shaper === 'function') return shaper;
+  if (shaper && typeof shaper.shapeRun === 'function') {
+    return (fontBytes, text, opts) => shaper.shapeRun(fontBytes, text, opts);
+  }
+  return null;
+}
+
+function isViramaOrJoiner(cp) {
+  return (
+    cp === 0x200D ||
+    cp === 0x094D || cp === 0x09CD || cp === 0x0A4D || cp === 0x0ACD ||
+    cp === 0x0B4D || cp === 0x0BCD || cp === 0x0C4D || cp === 0x0CCD ||
+    cp === 0x0D4D || cp === 0x0DCA || cp === 0x1039 || cp === 0x17D2
+  );
+}
+
+function isClusterExtendCp(cp) {
+  if (cp === 0x200C || cp === 0x200D) return true;
+  if (cp >= 0x0300 && cp <= 0x036F) return true;
+  if ((cp >= 0x0591 && cp <= 0x05BD) || cp === 0x05BF || cp === 0x05C1 || cp === 0x05C2 || cp === 0x05C4 || cp === 0x05C5 || cp === 0x05C7) return true;
+  if ((cp >= 0x0610 && cp <= 0x061A) || (cp >= 0x064B && cp <= 0x065F) || cp === 0x0670 || (cp >= 0x06D6 && cp <= 0x06ED)) return true;
+  if (cp >= 0x0900 && cp <= 0x0903) return true;
+  if ((cp >= 0x093A && cp <= 0x094F) || (cp >= 0x0951 && cp <= 0x0957) || cp === 0x0962 || cp === 0x0963) return true;
+  if ((cp >= 0x0981 && cp <= 0x0983) || (cp >= 0x09BC && cp <= 0x09CD) || cp === 0x09D7) return true;
+  if ((cp >= 0x0B82 && cp <= 0x0B83) || (cp >= 0x0BBE && cp <= 0x0BCD) || cp === 0x0BD7) return true;
+  if (cp === 0x0E31 || (cp >= 0x0E34 && cp <= 0x0E3A) || (cp >= 0x0E47 && cp <= 0x0E4E)) return true;
+  return false;
+}
+
+function splitGraphemeClusters(word) {
+  const s = String(word || '');
+  const clusters = [];
+  let cur = '';
+  let prevCp = -1;
+  for (let pos = 0; pos < s.length;) {
+    const cp = s.codePointAt(pos);
+    const step = cp > 0xFFFF ? 2 : 1;
+    const ch = s.slice(pos, pos + step);
+    if (cur && (isClusterExtendCp(cp) || isViramaOrJoiner(prevCp))) {
+      cur += ch;
+    } else {
+      if (cur) clusters.push(cur);
+      cur = ch;
+    }
+    prevCp = cp;
+    pos += step;
+  }
+  if (cur) clusters.push(cur);
+  return clusters;
+}
+
+function validateAndAnnotateShapedRun(rawGlyphs, runText, direction, parsed) {
+  if (!Array.isArray(rawGlyphs) || rawGlyphs.length > MAX_SHAPED_GLYPHS_PER_LINE) return null;
+  if (rawGlyphs.length === 0) {
+    if (!WHITESPACE_OR_IGNORABLE_RE.test(runText)) return null;
+    return { glyphs: [], totalAdvUnits: 0 };
+  }
+
+  const numGlyphs = parsed.numGlyphs;
+  const textLen = runText.length;
+  const raw = new Array(rawGlyphs.length);
+  for (let i = 0; i < rawGlyphs.length; i++) {
+    const g = rawGlyphs[i];
+    if (!g || typeof g !== 'object') return null;
+    const gid = g.gid;
+    if (!Number.isInteger(gid) || gid < 0 || gid >= numGlyphs) return null;
+    const xAdvance = Number(g.xAdvance);
+    const yAdvance = g.yAdvance === undefined ? 0 : Number(g.yAdvance);
+    const xOffset = g.xOffset === undefined ? 0 : Number(g.xOffset);
+    const yOffset = g.yOffset === undefined ? 0 : Number(g.yOffset);
+    if (!Number.isFinite(xAdvance) || !Number.isFinite(yAdvance) || !Number.isFinite(xOffset) || !Number.isFinite(yOffset)) {
+      return null;
+    }
+    const cluster = Number.isInteger(g.cluster) ? Math.max(0, Math.min(textLen, g.cluster)) : 0;
+    raw[i] = { gid, cluster, xAdvance, yAdvance, xOffset, yOffset, skipGlyph: false, unicode: '' };
+  }
+
+  const groups = [];
+  for (let i = 0; i < raw.length;) {
+    const c = raw[i].cluster;
+    let j = i + 1;
+    while (j < raw.length && raw[j].cluster === c) j++;
+    groups.push({ cluster: c, startIdx: i, endIdx: j });
+    i = j;
+  }
+
+  const isRtl = direction === 'rtl';
+  for (let gi = 0; gi < groups.length; gi++) {
+    const grp = groups[gi];
+    let sliceStart = grp.cluster;
+    let sliceEnd = textLen;
+    if (groups.length === 1) {
+      sliceStart = 0;
+      sliceEnd = textLen;
+    } else if (isRtl) {
+      sliceEnd = gi === 0 ? textLen : groups[gi - 1].cluster;
+    } else {
+      sliceEnd = gi + 1 < groups.length ? groups[gi + 1].cluster : textLen;
+    }
+    if (sliceEnd < sliceStart) {
+      const tmp = sliceStart;
+      sliceStart = sliceEnd;
+      sliceEnd = tmp;
+    }
+    sliceStart = Math.max(0, Math.min(textLen, sliceStart));
+    sliceEnd = Math.max(sliceStart, Math.min(textLen, sliceEnd));
+    const clusterText = runText.slice(sliceStart, sliceEnd);
+
+    const active = [];
+    for (let k = grp.startIdx; k < grp.endIdx; k++) {
+      const item = raw[k];
+      if (item.gid === 0) {
+        if (!WHITESPACE_OR_IGNORABLE_RE.test(clusterText)) return null;
+        item.skipGlyph = true;
+      } else {
+        active.push(item);
+      }
+    }
+
+    if (active.length === 1) {
+      active[0].unicode = clusterText;
+    } else if (active.length > 1 && clusterText.length > 0) {
+      const cps = [];
+      for (let p = 0; p < clusterText.length;) {
+        const cp = clusterText.codePointAt(p);
+        cps.push(cp);
+        p += cp > 0xFFFF ? 2 : 1;
+      }
+      const usedCp = new Uint8Array(cps.length);
+      const matched = new Uint8Array(active.length);
+      for (let ai = 0; ai < active.length; ai++) {
+        const g = active[ai];
+        for (let ci = 0; ci < cps.length; ci++) {
+          if (usedCp[ci]) continue;
+          if (parsed.glyphForCodePoint(cps[ci]).id === g.gid) {
+            g.unicode = String.fromCodePoint(cps[ci]);
+            usedCp[ci] = 1;
+            matched[ai] = 1;
+            break;
+          }
+        }
+      }
+      let rem = '';
+      for (let ci = 0; ci < cps.length; ci++) {
+        if (!usedCp[ci]) rem += String.fromCodePoint(cps[ci]);
+      }
+      if (rem) {
+        let assigned = false;
+        for (let ai = 0; ai < active.length; ai++) {
+          if (!matched[ai]) {
+            active[ai].unicode = rem;
+            assigned = true;
+            break;
+          }
+        }
+        if (!assigned) active[0].unicode += rem;
+      }
+    }
+  }
+
+  let totalAdvUnits = 0;
+  for (let i = 0; i < raw.length; i++) totalAdvUnits += raw[i].xAdvance;
+  if (!Number.isFinite(totalAdvUnits) || totalAdvUnits < 0) return null;
+  return { glyphs: raw, totalAdvUnits };
+}
+
+function createCustomFontSession(pdfDoc, customFontBytes, shaper = null) {
   let checked = false;
   let parsed = null;
   let pdfFontPromise = null;
+  const shapeRunFn = resolveShapeRunFn(shaper);
+  const runCache = new Map();
+
   const ensureParsed = () => {
     if (checked) return parsed;
     checked = true;
@@ -761,10 +954,40 @@ function createCustomFontSession(pdfDoc, customFontBytes) {
     return parsed;
   };
   return {
+    getParsed() {
+      return ensureParsed();
+    },
+    hasShaper() {
+      return shapeRunFn !== null && ensureParsed() !== null;
+    },
     canEncode(text) {
       const p = ensureParsed();
       if (!p) return false;
       return canUseVectorUnicodeFont(p, text);
+    },
+    canShape(text) {
+      if (!shapeRunFn) return false;
+      const p = ensureParsed();
+      if (!p) return false;
+      return canUseVectorUnicodeFont(p, text, { hasShaper: true });
+    },
+    async shapeRun(text, { direction = 'ltr', script = 'Zyyy' } = {}) {
+      if (!shapeRunFn) return null;
+      const p = ensureParsed();
+      if (!p) return null;
+      const dir = direction === 'rtl' ? 'rtl' : 'ltr';
+      const scr = typeof script === 'string' && script ? script : 'Zyyy';
+      const key = `${dir}|${scr}|${text}`;
+      if (runCache.has(key)) return runCache.get(key);
+      let validated = null;
+      try {
+        const raw = await shapeRunFn(customFontBytes, text, { direction: dir, script: scr });
+        validated = validateAndAnnotateShapedRun(raw, text, dir, p);
+      } catch {
+        validated = null;
+      }
+      if (runCache.size < MAX_SHAPED_CACHE) runCache.set(key, validated);
+      return validated;
     },
     async getPdfFont() {
       const p = ensureParsed();
@@ -775,6 +998,331 @@ function createCustomFontSession(pdfDoc, customFontBytes) {
       return await pdfFontPromise;
     },
   };
+}
+
+async function shapeLogicalLine(lineText, baseDir, customFontSession) {
+  const text = String(lineText || '');
+  if (!text) return { text: '', visualRuns: [], totalAdvUnits: 0 };
+  const logicalRuns = splitBidiRuns(text, baseDir);
+  const visualRuns = reorderBidiVisualRuns(logicalRuns, baseDir);
+  const shapedVisualRuns = new Array(visualRuns.length);
+  let totalAdvUnits = 0;
+  let glyphCount = 0;
+  for (let i = 0; i < visualRuns.length; i++) {
+    const run = visualRuns[i];
+    const shaped = await customFontSession.shapeRun(run.text, {
+      direction: run.direction,
+      script: run.script,
+    });
+    if (!shaped) return null;
+    glyphCount += shaped.glyphs.length;
+    if (glyphCount > MAX_SHAPED_GLYPHS_PER_LINE) return null;
+    totalAdvUnits += shaped.totalAdvUnits;
+    shapedVisualRuns[i] = {
+      text: run.text,
+      direction: run.direction,
+      script: run.script,
+      glyphs: shaped.glyphs,
+      totalAdvUnits: shaped.totalAdvUnits,
+    };
+  }
+  if (!Number.isFinite(totalAdvUnits) || totalAdvUnits < 0) return null;
+  return { text, visualRuns: shapedVisualRuns, totalAdvUnits };
+}
+
+async function prepareShapedProse(cleanText, baseDir, customFontSession) {
+  const parsed = customFontSession.getParsed();
+  if (!parsed) return null;
+  const upem = parsed.unitsPerEm;
+  const words = cleanText ? cleanText.split(' ').filter(Boolean) : [];
+  const n = words.length;
+  const wordUnits = new Float64Array(n);
+  const isNoSpaceBreakable = new Uint8Array(n);
+
+  let spaceUnits = parsed.glyphForCodePoint(32)?.advanceWidth || Math.round(upem * 0.25);
+  const shapedSpace = await customFontSession.shapeRun(' ', { direction: baseDir, script: 'Zyyy' });
+  if (shapedSpace && shapedSpace.totalAdvUnits > 0) spaceUnits = shapedSpace.totalAdvUnits;
+
+  for (let i = 0; i < n; i++) {
+    const shapedWord = await shapeLogicalLine(words[i], baseDir, customFontSession);
+    if (!shapedWord) return null;
+    wordUnits[i] = shapedWord.totalAdvUnits;
+    if (NO_SPACE_COMPLEX_RE.test(words[i])) isNoSpaceBreakable[i] = 1;
+  }
+  return { words, wordUnits, spaceUnits, isNoSpaceBreakable, baseDir, upem };
+}
+
+function countShapedWrap(prep, size, maxW, firstIndent) {
+  const { wordUnits, spaceUnits, isNoSpaceBreakable, upem } = prep;
+  const n = wordUnits.length;
+  if (n === 0) return { lineCount: 0, overflowed: false };
+  const scale = size / upem;
+  const avail0 = Math.max(24, maxW - firstIndent);
+  let lineCount = 0;
+  let curW = 0;
+  let hasCur = false;
+  let overflowed = false;
+  for (let i = 0; i < n; i++) {
+    const ww = wordUnits[i];
+    const avail = lineCount === 0 ? avail0 : maxW;
+    const candW = hasCur ? (curW + spaceUnits + ww) : ww;
+    if (candW * scale <= avail) {
+      curW = candW;
+      hasCur = true;
+      continue;
+    }
+    if (hasCur) lineCount++;
+    const nextAvail = lineCount === 0 ? avail0 : maxW;
+    if (ww * scale > nextAvail) {
+      if (isNoSpaceBreakable[i]) {
+        const est = Math.max(1, Math.ceil((ww * scale) / nextAvail));
+        lineCount += est - 1;
+        curW = (ww / est);
+        hasCur = true;
+        continue;
+      }
+      overflowed = true;
+    }
+    curW = ww;
+    hasCur = true;
+  }
+  if (hasCur) lineCount++;
+  return { lineCount, overflowed };
+}
+
+async function splitLongShapedWord(word, baseDir, upem, size, maxW, customFontSession) {
+  const clusters = splitGraphemeClusters(word);
+  if (clusters.length <= 1) return [word];
+  const scale = size / upem;
+  const chunks = [];
+  let cur = '';
+  for (let i = 0; i < clusters.length; i++) {
+    const cand = cur + clusters[i];
+    const shaped = await shapeLogicalLine(cand, baseDir, customFontSession);
+    if (!shaped) return null;
+    if (cur && shaped.totalAdvUnits * scale > maxW) {
+      chunks.push(cur);
+      cur = clusters[i];
+    } else {
+      cur = cand;
+    }
+  }
+  if (cur) chunks.push(cur);
+  return chunks;
+}
+
+async function materializeShapedWrap(prep, size, maxW, firstIndent, breakWords, customFontSession) {
+  const { words, wordUnits, spaceUnits, isNoSpaceBreakable, baseDir, upem } = prep;
+  const n = words.length;
+  if (n === 0) return { lines: [], overflowed: false };
+  const scale = size / upem;
+  const avail0 = Math.max(24, maxW - firstIndent);
+  const rawLines = [];
+  let cur = '';
+  let curW = 0;
+  let overflowed = false;
+  for (let i = 0; i < n; i++) {
+    const w = words[i];
+    const ww = wordUnits[i];
+    const avail = rawLines.length === 0 ? avail0 : maxW;
+    const candW = cur ? (curW + spaceUnits + ww) : ww;
+    if (candW * scale <= avail) {
+      cur = cur ? `${cur} ${w}` : w;
+      curW = candW;
+      continue;
+    }
+    if (cur) rawLines.push(cur);
+    const nextAvail = rawLines.length === 0 ? avail0 : maxW;
+    if (ww * scale > nextAvail) {
+      if (breakWords || isNoSpaceBreakable[i]) {
+        const chunks = await splitLongShapedWord(w, baseDir, upem, size, nextAvail, customFontSession);
+        if (!chunks) return null;
+        for (let j = 0; j < chunks.length - 1; j++) rawLines.push(chunks[j]);
+        cur = chunks.length ? chunks[chunks.length - 1] : '';
+        if (cur) {
+          const tailShaped = await shapeLogicalLine(cur, baseDir, customFontSession);
+          if (!tailShaped) return null;
+          curW = tailShaped.totalAdvUnits;
+        } else {
+          curW = 0;
+        }
+        continue;
+      }
+      overflowed = true;
+    }
+    cur = w;
+    curW = ww;
+  }
+  if (cur) rawLines.push(cur);
+
+  const lines = new Array(rawLines.length);
+  for (let i = 0; i < rawLines.length; i++) {
+    const shapedLine = await shapeLogicalLine(rawLines[i], baseDir, customFontSession);
+    if (!shapedLine) return null;
+    lines[i] = shapedLine;
+  }
+  return { lines, overflowed };
+}
+
+async function fitShapedProseForPdf(b, maxH, cleanText, baseDir, customFontSession) {
+  const pad = 2;
+  const innerW = Math.max(12, (b.box?.w || 0) - pad * 2);
+  const lh = Math.max(1.1, Math.min(1.55, b.lineHeight || 1.24));
+  const indent = b.indent && b.indent > 0 && b.indent < innerW * 0.3 ? b.indent : 0;
+  const rawSize = Number.isFinite(b.size) && b.size > 0 ? b.size : 10.5;
+  const initSize = Math.max(MIN_PROSE_SIZE, Math.min(MAX_PROSE_SIZE, rawSize));
+  const prep = await prepareShapedProse(cleanText, baseDir, customFontSession);
+  if (!prep) return null;
+  const maxVert = maxH - pad + 1;
+
+  const size = binarySearchSteppedSize(initSize, MIN_PROSE_SIZE, 0.4, (sz) => {
+    const res = countShapedWrap(prep, sz, innerW, indent);
+    return !res.overflowed && res.lineCount * sz * lh <= maxVert;
+  });
+
+  let wrapped = await materializeShapedWrap(prep, size, innerW, indent, false, customFontSession);
+  if (!wrapped) return null;
+  if (wrapped.overflowed) {
+    wrapped = await materializeShapedWrap(prep, size, innerW, indent, true, customFontSession);
+    if (!wrapped) return null;
+  }
+  return {
+    size,
+    lines: wrapped.lines,
+    lh,
+    indent,
+    innerW,
+    pad,
+    prep,
+    baseDir,
+  };
+}
+
+function pushShapedLineOps(pdfDoc, ops, {
+  shapedLine,
+  x,
+  y,
+  boxW,
+  size,
+  fontKey,
+  curFontSize,
+  pdfFont,
+  parsed,
+}) {
+  const upem = parsed.unitsPerEm;
+  let effSize = size;
+  const maxFitW = Math.max(0.5, boxW * 0.995);
+  if (shapedLine.totalAdvUnits > 0 && shapedLine.totalAdvUnits * (effSize / upem) > maxFitW) {
+    effSize = Math.max(0.1, (maxFitW * upem) / shapedLine.totalAdvUnits);
+  }
+  invariant(
+    Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(effSize) && effSize > 0,
+    'Invalid shaped line placement parameters'
+  );
+
+  if (Math.abs(effSize - curFontSize) > 1e-4) {
+    ops.push(setFontAndSize(fontKey, effSize));
+    curFontSize = effSize;
+  }
+
+  const bdcDict = pdfDoc.context.obj({
+    ActualText: PDFHexString.of(encodeActualTextHex(shapedLine.text)),
+  });
+  ops.push(
+    setTextMatrix(1, 0, 0, 1, x, y),
+    PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [PDFName.of('Span'), bdcDict])
+  );
+
+  let curRise = 0;
+  let penYUnits = 0;
+  let adjCarry = 0;
+  let pendingHex = '';
+  let tjItems = [];
+  let emittedAdv1000 = 0;
+  let glyphCount = 0;
+
+  const flushHex = () => {
+    if (pendingHex) {
+      tjItems.push(PDFHexString.of(pendingHex));
+      pendingHex = '';
+    }
+  };
+
+  const flushTj = () => {
+    flushHex();
+    if (!tjItems.length) return;
+    const arr = PDFArray.withContext(pdfDoc.context);
+    for (let i = 0; i < tjItems.length; i++) arr.push(tjItems[i]);
+    ops.push(PDFOperator.of(PDFOperatorNames.ShowTextAdjusted, [arr]));
+    tjItems = [];
+  };
+
+  for (let ri = 0; ri < shapedLine.visualRuns.length; ri++) {
+    const run = shapedLine.visualRuns[ri];
+    const glyphs = run.glyphs;
+    for (let gi = 0; gi < glyphs.length; gi++) {
+      glyphCount++;
+      invariant(glyphCount <= MAX_SHAPED_GLYPHS_PER_LINE, 'Shaped line exceeded MAX_SHAPED_GLYPHS_PER_LINE');
+      const g = glyphs[gi];
+      const targetRisePt = +(((penYUnits + g.yOffset) * (effSize / upem)).toFixed(3));
+      if (Math.abs(targetRisePt - curRise) > 1e-4) {
+        flushTj();
+        ops.push(setTextRise(targetRisePt));
+        curRise = targetRisePt;
+      }
+      if (g.skipGlyph) {
+        if (g.xAdvance !== 0) {
+          const exactAdj = (-g.xAdvance * 1000) / upem + adjCarry;
+          const adj = Math.round(exactAdj);
+          adjCarry = exactAdj - adj;
+          if (adj !== 0) {
+            flushHex();
+            tjItems.push(PDFNumber.of(adj));
+            emittedAdv1000 -= adj;
+          }
+        }
+        penYUnits += g.yAdvance;
+        continue;
+      }
+      const reg = includeShapedGlyph(pdfFont, g.gid, g.unicode);
+      const hmtxAdv = reg.advanceWidth;
+      const hmtx1000 = (hmtxAdv * 1000) / upem;
+      if (g.xOffset !== 0) {
+        const exactPre = (-g.xOffset * 1000) / upem + adjCarry;
+        const preAdj = Math.round(exactPre);
+        adjCarry = exactPre - preAdj;
+        if (preAdj !== 0) {
+          flushHex();
+          tjItems.push(PDFNumber.of(preAdj));
+          emittedAdv1000 -= preAdj;
+        }
+      }
+      pendingHex += reg.hex;
+      emittedAdv1000 += hmtx1000;
+      const exactPost = ((hmtxAdv - g.xAdvance + g.xOffset) * 1000) / upem + adjCarry;
+      const postAdj = Math.round(exactPost);
+      adjCarry = exactPost - postAdj;
+      if (postAdj !== 0) {
+        flushHex();
+        tjItems.push(PDFNumber.of(postAdj));
+        emittedAdv1000 -= postAdj;
+      }
+      penYUnits += g.yAdvance;
+    }
+  }
+
+  flushTj();
+  if (Math.abs(curRise) > 1e-4) {
+    ops.push(setTextRise(0));
+  }
+  ops.push(endMarkedContent());
+
+  const emittedAdvPt = emittedAdv1000 * (effSize / 1000);
+  invariant(
+    Number.isFinite(emittedAdvPt) && emittedAdvPt <= boxW + 0.05,
+    `Shaped TJ advance ${emittedAdvPt} exceeded box width ${boxW}`
+  );
+  return curFontSize;
 }
 
 function clampByte(v, fb) {
@@ -979,10 +1527,21 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
 
   const latinBlocks = [];
   const vectorUnicodeBlocks = [];
+  const shapedUnicodeBlocks = [];
   const verticalWinAnsiBlocks = [];
   const unicodePlates = [];
   const cleanByBlock = new Map();
+  const shapedFittedById = new Map();
+  const shapedLayouts = new Map();
   let customPdfFont = null;
+
+  const getSplitBandHeight = (b, defaultH) => {
+    const split = b.bg?.splitBg;
+    if (!split) return defaultH;
+    const seamRatio = Math.max(0, Math.min(1, Number(split.seamRatio) || 0));
+    const textRegion = split.textRegion || 'bottom';
+    return Math.max(8, b.box.h * (textRegion === 'top' ? seamRatio : (1 - seamRatio)));
+  };
 
   const tryBuildUnicodePlate = async (b, boxW, boxH, writingMode) => {
     if (typeof renderUnicodeBlock !== 'function') return false;
@@ -1041,6 +1600,42 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
     }
 
     if (needsUnicodePlate(b.tr)) {
+      if (needsComplexShaping(b.tr)) {
+        if (customFontSession && customFontSession.canShape(b.tr)) {
+          const clean = sanitizeUnicodeForPdf(b.tr, { preserveJoiners: true });
+          if (clean.length > 0) {
+            const baseDir = (b.dir === 'rtl' || b.dir === 'ltr')
+              ? b.dir
+              : (isRtlLangCode(targetLang) && hasRtlChars(clean) ? 'rtl' : resolveBaseDirection(clean, 'auto'));
+            if (b.kind === 'label') {
+              const shapedLine = await shapeLogicalLine(clean, baseDir, customFontSession);
+              if (shapedLine) {
+                if (!customPdfFont) customPdfFont = await customFontSession.getPdfFont();
+                if (customPdfFont) {
+                  shapedLayouts.set(b.id, { kind: 'label', font: customPdfFont, shapedLine, baseDir });
+                  shapedUnicodeBlocks.push(b);
+                  continue;
+                }
+              }
+            } else {
+              const maxH = getSplitBandHeight(b, b.box.h + (getSlack().get(b.id) || 0));
+              const fit = await fitShapedProseForPdf(b, maxH, clean, baseDir, customFontSession);
+              if (fit && fit.lines.length > 0) {
+                if (!customPdfFont) customPdfFont = await customFontSession.getPdfFont();
+                if (customPdfFont) {
+                  shapedFittedById.set(b.id, fit.size);
+                  shapedLayouts.set(b.id, { kind: 'prose', font: customPdfFont, maxH, fit, coverH: b.box.h });
+                  shapedUnicodeBlocks.push(b);
+                  continue;
+                }
+              }
+            }
+          }
+        }
+        await tryBuildUnicodePlate(b, boxW, boxH, 'horizontal-tb');
+        continue;
+      }
+
       if (customFontSession && customFontSession.canEncode(b.tr)) {
         if (!customPdfFont) {
           customPdfFont = await customFontSession.getPdfFont();
@@ -1064,17 +1659,15 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
     }
   }
 
-  if (!latinBlocks.length && !vectorUnicodeBlocks.length && !verticalWinAnsiBlocks.length && !unicodePlates.length) {
+  if (
+    !latinBlocks.length &&
+    !vectorUnicodeBlocks.length &&
+    !shapedUnicodeBlocks.length &&
+    !verticalWinAnsiBlocks.length &&
+    !unicodePlates.length
+  ) {
     return;
   }
-
-  const getSplitBandHeight = (b, defaultH) => {
-    const split = b.bg?.splitBg;
-    if (!split) return defaultH;
-    const seamRatio = Math.max(0, Math.min(1, Number(split.seamRatio) || 0));
-    const textRegion = split.textRegion || 'bottom';
-    return Math.max(8, b.box.h * (textRegion === 'top' ? seamRatio : (1 - seamRatio)));
-  };
 
   const fittedById = new Map();
   const layouts = new Map();
@@ -1149,6 +1742,34 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
     }
   }
 
+  if (shapedFittedById.size > 0 && shapedUnicodeBlocks.length) {
+    const shapedCoord = layoutMod.coordinateTierSizes(shapedUnicodeBlocks, shapedFittedById, 0.82);
+    for (const b of shapedUnicodeBlocks) {
+      if (b.kind !== 'prose') continue;
+      const entry = shapedLayouts.get(b.id);
+      const target = shapedCoord.get(b.id);
+      if (entry && target !== undefined && Math.abs(target - entry.fit.size) > 0.05) {
+        const { pad, innerW, lh, indent, prep, baseDir } = entry.fit;
+        let wrapped = await materializeShapedWrap(prep, target, innerW, indent, false, customFontSession);
+        if (wrapped && wrapped.overflowed) {
+          wrapped = await materializeShapedWrap(prep, target, innerW, indent, true, customFontSession);
+        }
+        if (wrapped && wrapped.lines.length > 0) {
+          entry.fit = {
+            size: target,
+            lines: wrapped.lines,
+            lh,
+            indent,
+            innerW,
+            pad,
+            prep,
+            baseDir,
+          };
+        }
+      }
+    }
+  }
+
   const ops = [];
   const pageFontKeys = new Map();
   const getPageFontKey = (font) => {
@@ -1208,6 +1829,16 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
     let coverH = b.box.h;
     const entry = vectorLayouts.get(b.id);
     if (entry) {
+      const neededH = entry.fit.lines.length * entry.fit.size * entry.fit.lh + entry.fit.pad * 2;
+      if (neededH > b.box.h) coverH = Math.min(entry.maxH, neededH);
+      entry.coverH = coverH;
+    }
+    drawCover(b, coverH);
+  }
+  for (const b of shapedUnicodeBlocks) {
+    let coverH = b.box.h;
+    const entry = shapedLayouts.get(b.id);
+    if (entry && entry.kind === 'prose') {
       const neededH = entry.fit.lines.length * entry.fit.size * entry.fit.lh + entry.fit.pad * 2;
       if (neededH > b.box.h) coverH = Math.min(entry.maxH, neededH);
       entry.coverH = coverH;
@@ -1328,6 +1959,115 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
     if (b.kind === 'label' && !labelText) continue;
     drawHorizontalVectorBlock(b, vectorLayouts, customPdfFont, labelText);
   }
+  const parsedCustomFont = customFontSession ? customFontSession.getParsed() : null;
+  if (parsedCustomFont && shapedUnicodeBlocks.length) {
+    const upem = parsedCustomFont.unitsPerEm;
+    for (const b of shapedUnicodeBlocks) {
+      const entry = shapedLayouts.get(b.id);
+      if (!entry) continue;
+      const x = ox + b.box.x;
+      const w = b.box.w;
+      const h = b.box.h;
+      const yTop = oy + pageH - b.box.y;
+      const [fgR, fgG, fgB] = toRgb01(b.bg?.fg, [22, 22, 24]);
+
+      const split = b.bg?.splitBg;
+      const seamRatio = split ? Math.max(0, Math.min(1, Number(split.seamRatio) || 0)) : 0;
+      const textRegion = split ? (split.textRegion || 'bottom') : 'bottom';
+      const bandTopY = split && textRegion === 'bottom' ? (yTop - h * seamRatio) : yTop;
+      const bandH = split ? (textRegion === 'top' ? h * seamRatio : h * (1 - seamRatio)) : h;
+      const fontKey = getPageFontKey(entry.font);
+
+      if (entry.kind === 'label') {
+        const { shapedLine } = entry;
+        const availH = Math.max(6, bandH);
+        const minLabelSize = MIN_LABEL_SIZE;
+        const maxW = Math.max(4, (w - 4) * 0.94);
+        const rawSize = Number.isFinite(b.size) && b.size > 0 ? b.size : 10;
+        let size = Math.max(minLabelSize, Math.min(MAX_LABEL_SIZE, rawSize * 1.05, availH * 0.84));
+        const advUnits = shapedLine.totalAdvUnits;
+        const curW = advUnits * (size / upem);
+        if (curW > maxW && curW > 0) {
+          size = Math.max(minLabelSize, Math.floor((size * (maxW / curW)) * 100) / 100);
+          let iters = 0;
+          while (size > minLabelSize && advUnits * (size / upem) > maxW && iters < MAX_FIT_ITERS) {
+            size = Math.max(minLabelSize, +(size - 0.05).toFixed(2));
+            iters++;
+          }
+        }
+        const maxFitW = Math.max(0.5, w * 0.995);
+        const effSize = (advUnits > 0 && advUnits * (size / upem) > maxFitW)
+          ? Math.max(0.1, (maxFitW * upem) / advUnits)
+          : size;
+        const tw = advUnits * (effSize / upem);
+        const drawX = x + Math.max(0, Math.min(w - tw, (w - tw) / 2));
+        const drawY = bandTopY - bandH / 2 - effSize * 0.34;
+        ops.push(
+          pushGraphicsState(),
+          beginText(),
+          setFillingRgbColor(fgR, fgG, fgB),
+          setFontAndSize(fontKey, effSize)
+        );
+        pushShapedLineOps(pdfDoc, ops, {
+          shapedLine,
+          x: drawX,
+          y: drawY,
+          boxW: w,
+          size: effSize,
+          fontKey,
+          curFontSize: effSize,
+          pdfFont: entry.font,
+          parsed: parsedCustomFont,
+        });
+        ops.push(endText(), popGraphicsState());
+      } else {
+        const { font, fit, coverH } = entry;
+        const { size, lines, lh, indent, pad, baseDir } = fit;
+        if (!lines.length) continue;
+        const isRtl = baseDir === 'rtl';
+        const align = isRtl
+          ? (b.align === 'center' ? 'center' : 'right')
+          : (b.align === 'center' || b.align === 'right' ? b.align : 'left');
+        const proseH = split ? bandH : coverH;
+        let y = bandTopY - pad - size * 0.86;
+        const yFloor = bandTopY - proseH - 1;
+        let curFontSize = size;
+        ops.push(
+          pushGraphicsState(),
+          beginText(),
+          setFillingRgbColor(fgR, fgG, fgB),
+          setFontAndSize(fontKey, size)
+        );
+        const maxFitW = Math.max(0.5, w * 0.995);
+        for (let idx = 0; idx < lines.length; idx++) {
+          if (idx > 0 && y < yFloor) break;
+          const shapedLine = lines[idx];
+          const lineIndent = idx === 0 ? indent : 0;
+          const effLineSize = (shapedLine.totalAdvUnits > 0 && shapedLine.totalAdvUnits * (size / upem) > maxFitW)
+            ? Math.max(0.1, (maxFitW * upem) / shapedLine.totalAdvUnits)
+            : size;
+          const lw = shapedLine.totalAdvUnits * (effLineSize / upem);
+          let lx = x + pad + (isRtl ? 0 : lineIndent);
+          if (align === 'center') lx = x + Math.max(pad, (w - lw) / 2);
+          else if (align === 'right') lx = x + Math.max(pad, w - pad - (isRtl ? lineIndent : 0) - lw);
+          lx = Math.max(x, Math.min(x + Math.max(0, w - lw), lx));
+          curFontSize = pushShapedLineOps(pdfDoc, ops, {
+            shapedLine,
+            x: lx,
+            y,
+            boxW: w,
+            size: effLineSize,
+            fontKey,
+            curFontSize,
+            pdfFont: font,
+            parsed: parsedCustomFont,
+          });
+          y -= size * lh;
+        }
+        ops.push(endText(), popGraphicsState());
+      }
+    }
+  }
   for (const b of verticalWinAnsiBlocks) {
     const text = (cleanByBlock.get(b) ?? winAnsi(b.tr)).replace(/\s+/g, ' ').trim();
     if (!text) continue;
@@ -1443,17 +2183,18 @@ export async function exportPdf(originalBytes, pageMap, {
   pageCount = 0,
   renderUnicodeBlock = null,
   customFontBytes = null,
+  shaper = null,
   targetLang = 'en',
 } = {}) {
   try {
     const srcDoc = await PDFDocument.load(originalBytes, LOAD_OPTS);
     if (mode === 'spread') {
-      return await buildSpread(srcDoc, pageMap, title, fontPref, renderUnicodeBlock, customFontBytes, targetLang);
+      return await buildSpread(srcDoc, pageMap, title, fontPref, renderUnicodeBlock, customFontBytes, targetLang, shaper);
     }
 
     if (title) srcDoc.setTitle(winAnsi(title));
     const fonts = embedFontSet(srcDoc);
-    const customFontSession = createCustomFontSession(srcDoc, customFontBytes);
+    const customFontSession = createCustomFontSession(srcDoc, customFontBytes, shaper);
     const pages = srcDoc.getPages();
     for (let i = 0; i < pages.length; i++) {
       const blocks = getPageBlocksFor(pageMap, i + 1);
@@ -1485,6 +2226,7 @@ export async function exportPdf(originalBytes, pageMap, {
       renderFallbackPage,
       renderUnicodeBlock,
       customFontBytes,
+      shaper,
       targetLang,
     });
   }
@@ -1504,11 +2246,11 @@ function drawSpreadEmbeddedPage(page, ep, offsetX, angle) {
   }
 }
 
-async function buildSpread(srcDoc, pageMap, title, fontPref, renderUnicodeBlock = null, customFontBytes = null, targetLang = 'en') {
+async function buildSpread(srcDoc, pageMap, title, fontPref, renderUnicodeBlock = null, customFontBytes = null, targetLang = 'en', shaper = null) {
   const out = await PDFDocument.create();
   if (title) out.setTitle(winAnsi(title));
   const fonts = embedFontSet(out);
-  const customFontSession = createCustomFontSession(out, customFontBytes);
+  const customFontSession = createCustomFontSession(out, customFontBytes, shaper);
   const srcPages = srcDoc.getPages();
 
   const embedIndices = [];
@@ -1566,6 +2308,7 @@ async function exportJpegFallback(pageCount, pageMap, {
   renderFallbackPage,
   renderUnicodeBlock = null,
   customFontBytes = null,
+  shaper = null,
   targetLang = 'en',
 }) {
   invariant(Number.isInteger(pageCount) && pageCount > 0, 'Fallback export requires positive pageCount');
@@ -1573,7 +2316,7 @@ async function exportJpegFallback(pageCount, pageMap, {
   const out = await PDFDocument.create();
   if (title) out.setTitle(winAnsi(title));
   const fonts = embedFontSet(out);
-  const customFontSession = createCustomFontSession(out, customFontBytes);
+  const customFontSession = createCustomFontSession(out, customFontBytes, shaper);
   const isSpread = mode === 'spread';
 
   for (let n = 1; n <= pageCount; n++) {

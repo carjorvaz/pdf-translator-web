@@ -30,6 +30,7 @@ const {
 import * as exportMod from '../export.js';
 const { exportPdf, winAnsi } = exportMod;
 const truetypeMod = await import('../truetype.js').catch(() => null);
+const ocrMod = await import('../ocr.js').catch(() => null);
 
 import {
   VirtualClock, topLeftViewport, rotated90Viewport,
@@ -44,6 +45,7 @@ import {
   makeGlossaryMinerFixtures, buildExportRoundtripFixture,
   makePhase8ArxivFixtures, makePhase8RealBookOcrFixtures, makePhase8TallCoverColorFixture,
   makePhase8GlossaryOcrNoiseFixture, buildPhase8LabelSafetyFixture,
+  makeHeronDeepScanFixture, buildComplexShapedFixture,
 } from './corpus.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -772,8 +774,8 @@ async function evalLayout() {
     ];
   })()));
 
-  cases.push(await runCase('layout.realworld-archetypes', 'Real-world ugly PDF archetypes (3x4 tables, footnotes, drop-caps & 3.5-deg skewed OCR)', 16, [
-    ['3x4 digital table with narrow 14-18pt gaps keeps all 12 cells separate in strict row-major order', 4, () => {
+  cases.push(await runCase('layout.realworld-archetypes', 'Real-world ugly PDF archetypes (3x4 tables, footnotes, drop-caps & 3.5-deg skewed OCR)', 12, [
+    ['3x4 digital table with narrow 14-18pt gaps keeps all 12 cells separate in strict row-major order', 3, () => {
       const fx = makeTable3x4Fixture();
       const res = extractDigitalBlocks(fx.textContent, fx.viewport);
       if (!res.isDigital) return { pass: false, detail: 'table page misclassified as scan' };
@@ -809,7 +811,7 @@ async function evalLayout() {
         detail: maxOverlap <= 0.5 ? '' : `table cell boxes overlap by ${maxOverlap.toFixed(1)} pt^2`,
       };
     }],
-    ['dense 8.0pt & 8.5pt footnotes tightly below 11pt body column stay separate with smaller size', 4, () => {
+    ['dense 8.0pt & 8.5pt footnotes tightly below 11pt body column stay separate with smaller size', 3, () => {
       const fx = makeDenseFootnoteFixture();
       const failures = [];
       for (const [label, sub] of [['8.0pt', fx.tight8pt], ['8.5pt', fx.tight85pt]]) {
@@ -836,7 +838,7 @@ async function evalLayout() {
       }
       return { pass: failures.length === 0, detail: failures.join('; ') };
     }],
-    ['2-line and 3-line ornamental drop-caps merge cleanly into opening word with zero orphan 1-char block', 4, () => {
+    ['2-line and 3-line ornamental drop-caps merge cleanly into opening word with zero orphan 1-char block', 3, () => {
       const fx = makeDropCapFixture();
       const failures = [];
       for (const [label, sub] of [['2-line', fx.twoLine], ['3-line', fx.threeLine]]) {
@@ -863,7 +865,7 @@ async function evalLayout() {
       }
       return { pass: failures.length === 0, detail: failures.join('; ') };
     }],
-    ['3.5-degree skewed OCR scans (+3.5 deg chunked 2-para & -3.5 deg full-line) cluster intact without shattering', 4, () => {
+    ['3.5-degree skewed OCR scans (+3.5 deg chunked 2-para & -3.5 deg full-line) cluster intact without shattering', 3, () => {
       const fx = makeSkewedOcrScanFixture(3.5);
       const failures = [];
 
@@ -1014,7 +1016,7 @@ async function evalLayout() {
   const parseFontHints = layoutMod.parseFontHints;
   const classifyTechnicalLine = layoutMod.classifyTechnicalLine;
   const classifyTechnicalBlock = layoutMod.classifyTechnicalBlock;
-  cases.push(await runCase('layout.arxiv-math-and-code', 'arXiv technical paper mode (math & code detection + prose anti-false-positive guards)', 14, (() => {
+  cases.push(await runCase('layout.arxiv-math-and-code', 'arXiv technical paper mode (math & code detection + prose anti-false-positive guards)', 12, (() => {
     const arx = makeArxivTechnicalFixtures();
     return [
       ['parseFontHints classifies LaTeX math/mono fonts while ignoring isSymbolicFont on ordinary prose', 4, () => {
@@ -1036,7 +1038,7 @@ async function evalLayout() {
         if (hCmr.isMathFont || hCmr.family !== 'serif') bad.push(`CMR10 wrong: ${JSON.stringify(hCmr)}`);
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['display equations & monospace code listings are flagged preserve=true, kept separate from prose & act as slack obstacles', 5, () => {
+      ['display equations & monospace code listings are flagged preserve=true, kept separate from prose & act as slack obstacles', 4, () => {
         if (typeof classifyTechnicalLine !== 'function' || typeof classifyTechnicalBlock !== 'function') {
           return { pass: false, detail: 'classifyTechnicalLine/classifyTechnicalBlock not exported from layout.js' };
         }
@@ -1070,7 +1072,7 @@ async function evalLayout() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['anti-false-positive guards: Greek prose, Courier French prose & inline-math prose remain translatable (preserve!=true)', 5, () => {
+      ['anti-false-positive guards: Greek prose, Courier French prose & inline-math prose remain translatable (preserve!=true)', 4, () => {
         if (typeof classifyTechnicalLine !== 'function' || typeof classifyTechnicalBlock !== 'function') {
           return { pass: false, detail: 'classifyTechnicalLine/classifyTechnicalBlock not exported from layout.js' };
         }
@@ -1095,10 +1097,10 @@ async function evalLayout() {
 
   const isCjkVerticalText = layoutMod.isCjkVerticalText;
   const resolveOverlayWritingMode = layoutMod.resolveOverlayWritingMode;
-  cases.push(await runCase('layout.vertical-cjk-marginalia-spreads', 'Vertical CJK (4 encodings), upright marginalia vs watermarks & two-up spreads', 13, (() => {
+  cases.push(await runCase('layout.vertical-cjk-marginalia-spreads', 'Vertical CJK (4 encodings), upright marginalia vs watermarks & two-up spreads', 11, (() => {
     const cjk = makeVerticalCjkAndSpreadFixtures();
     return [
-      ['all 4 vertical CJK encodings extract writingMode=vertical-rl in right-to-left order while dropping rotated Latin watermarks', 5, () => {
+      ['all 4 vertical CJK encodings extract writingMode=vertical-rl in right-to-left order while dropping rotated Latin watermarks', 4, () => {
         if (typeof isCjkVerticalText !== 'function') {
           return { pass: false, detail: 'isCjkVerticalText not exported from layout.js' };
         }
@@ -1160,7 +1162,7 @@ async function evalLayout() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['landscape two-up spreads assign spreadHalf in LTR/vertical-rl order & resolveOverlayWritingMode chooses axis cleanly', 4, () => {
+      ['landscape two-up spreads assign spreadHalf in LTR/vertical-rl order & resolveOverlayWritingMode chooses axis cleanly', 3, () => {
         if (typeof resolveOverlayWritingMode !== 'function') {
           return { pass: false, detail: 'resolveOverlayWritingMode not exported from layout.js' };
         }
@@ -1192,7 +1194,7 @@ async function evalLayout() {
     ];
   })()));
 
-  cases.push(await runCase('layout.arxiv-latex-fidelity', 'Real-world LaTeX/arXiv fidelity (super/subscripts, tight booktabs tables, multi-fn equations, noise obstacles, font hints, digital tiers/align)', 24, (() => {
+  cases.push(await runCase('layout.arxiv-latex-fidelity', 'Real-world LaTeX/arXiv fidelity (super/subscripts, tight booktabs tables, multi-fn equations, noise obstacles, font hints, digital tiers/align)', 18, (() => {
     const arx8 = makePhase8ArxivFixtures();
     const maxPairOverlap = (blocks) => {
       let worst = 0;
@@ -1204,7 +1206,7 @@ async function evalLayout() {
       return worst;
     };
     return [
-      ['LaTeX prose with -3.6pt 0.7x superscripts (d^2, 10^-9), +2pt subscripts & -7.5pt surd stays 1 intact block with zero dropped tokens', 4, () => {
+      ['LaTeX prose with -3.6pt 0.7x superscripts (d^2, 10^-9), +2pt subscripts & -7.5pt surd stays 1 intact block with zero dropped tokens', 3, () => {
         const res = extractDigitalBlocks(arx8.inlineScriptsProse.textContent, arx8.inlineScriptsProse.viewport, { preserveTechnical: true });
         const bad = [];
         if (!res.isDigital) bad.push('misclassified as scan');
@@ -1222,7 +1224,7 @@ async function evalLayout() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['tight 1.15x 4-col booktabs table (with n^2/10^20 cells & 2-line headers) keeps per-cell separation, row-major order before heading & non-label kind', 4, () => {
+      ['tight 1.15x 4-col booktabs table (with n^2/10^20 cells & 2-line headers) keeps per-cell separation, row-major order before heading & non-label kind', 3, () => {
         const fx = arx8.tightBooktabsTable;
         const res = extractDigitalBlocks(fx.textContent, fx.viewport, { preserveTechnical: true });
         const bad = [];
@@ -1255,7 +1257,7 @@ async function evalLayout() {
         if (ov > 0.5) bad.push(`maxOverlap=${ov.toFixed(1)}`);
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['multi-function display equations & split exponents preserve while flush-left sentence-ending inline-math tail stays translatable', 4, () => {
+      ['multi-function display equations & split exponents preserve while flush-left sentence-ending inline-math tail stays translatable', 3, () => {
         const fx = arx8.equationsAndInlineTail;
         const res = extractDigitalBlocks(fx.textContent, fx.viewport, { preserveTechnical: true });
         const bad = [];
@@ -1279,7 +1281,7 @@ async function evalLayout() {
         else if (tailBlk.preserve === true) bad.push('flush-left inline-math tail warmup_steps=4000. falsely preserved');
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['isNoiseText-dropped cells (O(1), numeric 28.4) act as invisible computeSafeSlack obstacles with 0 cover expansion over them', 4, async () => {
+      ['isNoiseText-dropped cells (O(1), numeric 28.4) act as invisible computeSafeSlack obstacles with 0 cover expansion over them', 3, async () => {
         const fx = arx8.droppedNoiseObstacles;
         const res = extractDigitalBlocks(fx.textContent, fx.viewport);
         const bad = [];
@@ -1323,7 +1325,7 @@ async function evalLayout() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['parseFontHints classifies NimbusRomNo9L-{Regu,Medi,ReguItal}, CMR10, CMBX10, CMTI10 & CMBSY10 accurately under generic sans-serif', 4, () => {
+      ['parseFontHints classifies NimbusRomNo9L-{Regu,Medi,ReguItal}, CMR10, CMBX10, CMTI10 & CMBSY10 accurately under generic sans-serif', 3, () => {
         if (typeof parseFontHints !== 'function') {
           return { pass: false, detail: 'parseFontHints not exported from layout.js' };
         }
@@ -1336,7 +1338,7 @@ async function evalLayout() {
         }
         return { pass: bad.length === 0, detail: bad.slice(0, 4).join('; ') };
       }],
-      ['born-digital harmonizeTiers keeps 12pt headings, 10pt body & 9pt footnotes distinct and inferAlign rejects sub-4pt jitter as center', 4, () => {
+      ['born-digital harmonizeTiers keeps 12pt headings, 10pt body & 9pt footnotes distinct and inferAlign rejects sub-4pt jitter as center', 3, () => {
         const fx = arx8.digitalTiersAndAlign;
         const bad = [];
         const direct = harmonizeTiers(fx.directTierBlocks.map((b) => ({ ...b })));
@@ -1522,7 +1524,7 @@ async function evalLayout() {
     ];
   })()));
 
-  cases.push(await runCase('layout.narrow-ocr-zerogap-paragraphs', 'Narrow-column zero-gap OCR paragraph breaks, semicolon bullet separation & wrapped-line/abbreviation guards', 12, (() => {
+  cases.push(await runCase('layout.narrow-ocr-zerogap-paragraphs', 'Narrow-column zero-gap OCR paragraph breaks, semicolon bullet separation & wrapped-line/abbreviation guards', 10, (() => {
     const canvasW = 900, canvasH = 1274, pageW = 595, pageH = 842;
     const toCx = (pt) => pt * (canvasW / pageW);
     const toCy = (pt) => pt * (canvasH / pageH);
@@ -1566,7 +1568,7 @@ async function evalLayout() {
           detail: ok ? '' : `blocks=${blocks.length} ov=${ov.toFixed(1)} texts=${JSON.stringify(blocks.map((b) => b.text.slice(0, 32)))}`,
         };
       }],
-      ['semicolon-terminated OCR bullet items (omitted bullet glyph, zero gap, lowercase starts) separate cleanly', 4, () => {
+      ['semicolon-terminated OCR bullet items (omitted bullet glyph, zero gap, lowercase starts) separate cleanly', 3, () => {
         const raw = [
           mk('inspirez calmement lors de la descente', 87, 120, 297, 15.0),
           mk('sans cambrer le dos ;', 87, 138, 222, 15.0),
@@ -1587,7 +1589,7 @@ async function evalLayout() {
           detail: ok ? '' : `blocks=${blocks.length} ov=${ov.toFixed(1)} texts=${JSON.stringify(blocks.map((b) => b.text.slice(0, 32)))}`,
         };
       }],
-      ['anti-false-split guards keep wrapped mid-paragraph lines & Dr./M./p./cf. abbreviations unified', 4, () => {
+      ['anti-false-split guards keep wrapped mid-paragraph lines & Dr./M./p./cf. abbreviations unified', 3, () => {
         const bad = [];
         const wrappedRaw = [
           mk('Les exercices doivent être réalisés', 87, 120.0, 257, 16.5),
@@ -1610,6 +1612,196 @@ async function evalLayout() {
         const abbrevBlocks = groupOcrItems(abbrevRaw, canvasW, canvasH, pageW, pageH);
         if (abbrevBlocks.length !== 1 || abbrevBlocks[0].lines.length !== 6) {
           bad.push(`abbreviations split into ${abbrevBlocks.length} blocks`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+    ];
+  })()));
+
+  cases.push(await runCase('layout.heron-deep-scan-layout', 'Opt-in Docling Heron ONNX deep scan layout (preprocessForLayout, decodeHeronDetections & layoutRegions OCR clustering)', 16, (() => {
+    const fx = makeHeronDeepScanFixture();
+    const preprocessForLayout = backgroundMod.preprocessForLayout;
+    const decodeHeronDetections = ocrMod?.decodeHeronDetections;
+    const detectLayoutRegions = ocrMod?.detectLayoutRegions;
+    const normalizeHeronLabel = ocrMod?.normalizeHeronLabel;
+    const maxPairOverlap = (blocks) => {
+      let worst = 0;
+      for (let i = 0; i < blocks.length; i++) {
+        for (let j = i + 1; j < blocks.length; j++) {
+          worst = Math.max(worst, boxOverlapArea(blocks[i].box, blocks[j].box));
+        }
+      }
+      return worst;
+    };
+    const regionIou = (a, b) => {
+      const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+      const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+      if (ox <= 0 || oy <= 0) return 0;
+      const inter = ox * oy;
+      const union = a.w * a.h + b.w * b.h - inter;
+      return union > 0 ? inter / union : 0;
+    };
+    return [
+      ['preprocessForLayout resizes RGBA to NCHW Float32/Uint8 tensors with rescale, ImageNet normalize & non-mutation', 4, () => {
+        if (typeof preprocessForLayout !== 'function') {
+          return { pass: false, detail: 'preprocessForLayout not exported from background.js' };
+        }
+        const bad = [];
+        const snap = fx.rgba.slice();
+        const defOut = preprocessForLayout(fx.rgba, fx.imgW, fx.imgH);
+        if (fx.rgba.some((v, i) => v !== snap[i])) bad.push('mutated source rgba');
+        if (!(defOut.tensor instanceof Float32Array) || defOut.dims.join(',') !== '1,3,640,640' || defOut.tensor.length !== 3 * 640 * 640) {
+          bad.push(`default 640x640 tensor shape invalid (${defOut.dims?.join(',')})`);
+        }
+        const f64 = preprocessForLayout(fx.rgba, fx.imgW, fx.imgH, { targetW: 64, targetH: 64, doRescale: true });
+        let minV = Infinity;
+        let maxV = -Infinity;
+        for (let i = 0; i < f64.tensor.length; i++) {
+          const v = f64.tensor[i];
+          if (!Number.isFinite(v)) { bad.push('non-finite float32 value'); break; }
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+        }
+        if (!(minV >= 0 && maxV <= 1.0001)) bad.push(`float32 rescale out of [0,1]: [${minV}, ${maxV}]`);
+        const plane = 64 * 64;
+        const topIdx = 2 * 64 + 32;
+        if (Math.abs(f64.tensor[topIdx] - 24 / 255) > 0.03 || Math.abs(f64.tensor[plane * 2 + topIdx] - 52 / 255) > 0.03) {
+          bad.push(`top dark header channel mismatch: r=${f64.tensor[topIdx].toFixed(3)} b=${f64.tensor[plane * 2 + topIdx].toFixed(3)}`);
+        }
+        const u8 = preprocessForLayout(fx.rgba, fx.imgW, fx.imgH, { targetW: 64, targetH: 64, dtype: 'uint8', do_rescale: false });
+        if (!(u8.tensor instanceof Uint8Array) || u8.tensor.length !== 3 * 64 * 64 || Math.abs(u8.tensor[topIdx] - 24) > 3) {
+          bad.push(`uint8 tensor mismatch: type=${u8.tensor?.constructor?.name} topR=${u8.tensor?.[topIdx]}`);
+        }
+        const normOut = preprocessForLayout(fx.rgba, fx.imgW, fx.imgH, {
+          targetW: 32,
+          targetH: 32,
+          do_rescale: true,
+          do_normalize: true,
+          image_mean: [0.485, 0.456, 0.406],
+          image_std: [0.229, 0.224, 0.225],
+        });
+        const expTopR = (24 / 255 - 0.485) / 0.229;
+        if (Math.abs(normOut.tensor[1 * 32 + 16] - expTopR) > 0.08) {
+          bad.push(`ImageNet normalized value mismatch: got=${normOut.tensor[1 * 32 + 16].toFixed(3)} exp=${expTopR.toFixed(3)}`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['decodeHeronDetections enforces stable sigmoid (not softmax), NMS suppression, label normalization & clamping', 4, async () => {
+        if (typeof decodeHeronDetections !== 'function' || typeof detectLayoutRegions !== 'function' || typeof normalizeHeronLabel !== 'function') {
+          return { pass: false, detail: 'Heron exports missing from ocr.js' };
+        }
+        const bad = [];
+        if (normalizeHeronLabel('section_header') !== 'Section-header' || normalizeHeronLabel('page_footer') !== 'Page-footer' || normalizeHeronLabel('key_value_region') !== 'Key-Value Region') {
+          bad.push('normalizeHeronLabel failed canonical snake_case mapping');
+        }
+        const regs = decodeHeronDetections(fx.logits, fx.predBoxes, fx.pageW, fx.pageH, { id2label: fx.id2label });
+        if (regs.length !== 15) {
+          bad.push(`expected 15 surviving regions (17 queries - 1 NMS dup - 1 low score), got ${regs.length}`);
+        }
+        for (let i = 1; i < regs.length; i++) {
+          if (regs[i].score > regs[i - 1].score + 1e-9) {
+            bad.push(`detections not sorted descending at idx ${i}`);
+            break;
+          }
+        }
+        const pics = regs.filter((r) => r.label === 'Picture');
+        if (pics.length !== 2) {
+          bad.push(`NMS failed on duplicate Picture: expected 2 Pictures, got ${pics.length}`);
+        } else if (regionIou(pics[0], pics[1]) >= 0.55) {
+          bad.push(`remaining Pictures exceed NMS IoU bound: ${regionIou(pics[0], pics[1]).toFixed(2)}`);
+        }
+        const sigHit = regs.find((r) => r.label === 'Section-header');
+        if (!sigHit || Math.abs(sigHit.score - fx.sigmoidExpectedScore) > 1e-4) {
+          bad.push(`sigmoid discriminator failed (got ${sigHit?.score}, exp ${fx.sigmoidExpectedScore.toFixed(5)})`);
+        }
+        const foot = regs.find((r) => r.label === 'Page-footer');
+        if (!foot || foot.x < 0 || foot.y < 0 || foot.x + foot.w > fx.pageW + 1e-4 || foot.y + foot.h > fx.pageH + 1e-4) {
+          bad.push(`Page-footer out-of-bounds clamping failed: ${JSON.stringify(foot)}`);
+        }
+        const rawDetected = await detectLayoutRegions({ data: fx.rgba, width: fx.imgW, height: fx.imgH }, fx.pageW, fx.pageH, {
+          detector: () => ({ logits: fx.logits, predBoxes: fx.predBoxes, id2label: fx.id2label }),
+        });
+        if (rawDetected.length !== regs.length) {
+          bad.push(`detectLayoutRegions raw logits hook count mismatch: ${rawDetected.length} vs ${regs.length}`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['groupOcrItems({ layoutRegions }) drops Picture text + guards obstacle slack, preserves Formula/Code & keeps dark callout/Caption/Table', 4, () => {
+        if (typeof decodeHeronDetections !== 'function') {
+          return { pass: false, detail: 'decodeHeronDetections missing from ocr.js' };
+        }
+        const regs = decodeHeronDetections(fx.logits, fx.predBoxes, fx.pageW, fx.pageH, { id2label: fx.id2label });
+        const blocks = groupOcrItems(fx.ocrItems, fx.canvasW, fx.canvasH, fx.pageW, fx.pageH, fx.isDarkFn, {
+          layoutRegions: regs,
+          preserveTechnical: true,
+        });
+        const bad = [];
+        for (const banned of ['Diagram Axis', 'Sensor Node Beta', 'Chart Legend', 'Yes']) {
+          if (blocks.some((b) => b.text.includes(banned))) {
+            bad.push(`Picture/Checkbox noise leaked: "${banned}"`);
+          }
+        }
+        if (!blocks.some((b) => b.text.includes('FIGURE CALLOUT'))) bad.push('dark callout inside Picture was falsely dropped');
+        if (!blocks.some((b) => b.text.includes('Figure 1: Spectral response'))) bad.push('overlapping Caption inside Picture was falsely dropped');
+        const formBlk = blocks.find((b) => b.text.includes('L(theta)'));
+        if (!formBlk || formBlk.preserve !== true || formBlk.preserveReason !== 'math') {
+          bad.push(`Formula region not preserved: ${JSON.stringify(formBlk && { p: formBlk.preserve, r: formBlk.preserveReason })}`);
+        }
+        const codeBlk = blocks.find((b) => b.text.includes('emit_layout_barrier'));
+        if (!codeBlk || codeBlk.preserve !== true || codeBlk.preserveReason !== 'code') {
+          bad.push(`Code region not preserved: ${JSON.stringify(codeBlk && { p: codeBlk.preserve, r: codeBlk.preserveReason })}`);
+        }
+        const tableIndices = fx.tableCells.map((cell) => blocks.findIndex((b) => b.text === cell));
+        if (tableIndices.some((idx) => idx < 0)) {
+          bad.push(`Table region cells missing: ${fx.tableCells.filter((_, i) => tableIndices[i] < 0).join(',')}`);
+        } else {
+          for (let i = 1; i < tableIndices.length; i++) {
+            if (tableIndices[i] <= tableIndices[i - 1]) {
+              bad.push(`Table cells not in row-major order: [${tableIndices.join(',')}]`);
+              break;
+            }
+          }
+        }
+        const withBg = blocks.map((b) => ({ ...b, bg: { confident: true } }));
+        const slack = computeSafeSlack(withBg, fx.pageH);
+        const abovePic = withBg.find((b) => b.text.includes('Summary notes directly above'));
+        if (!abovePic) {
+          bad.push('prose block above lower Picture missing');
+        } else {
+          const bottomWithSlack = abovePic.box.y + abovePic.box.h + (slack.get(abovePic.id) || 0);
+          if (bottomWithSlack > fx.lowerPictureTopY - 1) {
+            bad.push(`slack expanded onto dropped Picture obstacle (${bottomWithSlack.toFixed(1)} > ${fx.lowerPictureTopY - 1})`);
+          }
+        }
+        const ov = maxPairOverlap(blocks);
+        if (ov > 0.5) bad.push(`pairwise block overlap=${ov.toFixed(1)} pt^2`);
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['groupOcrItems({ layoutRegions }) enforces hard cross-region merge barrier & bit-identical empty-regions parity', 4, () => {
+        if (typeof decodeHeronDetections !== 'function') {
+          return { pass: false, detail: 'decodeHeronDetections missing from ocr.js' };
+        }
+        const regs = decodeHeronDetections(fx.logits, fx.predBoxes, fx.pageW, fx.pageH, { id2label: fx.id2label });
+        const legacy = groupOcrItems(fx.ocrItems, fx.canvasW, fx.canvasH, fx.pageW, fx.pageH, fx.isDarkFn);
+        const withEmpty = groupOcrItems(fx.ocrItems, fx.canvasW, fx.canvasH, fx.pageW, fx.pageH, fx.isDarkFn, { layoutRegions: [] });
+        const withNull = groupOcrItems(fx.ocrItems, fx.canvasW, fx.canvasH, fx.pageW, fx.pageH, fx.isDarkFn, { layoutRegions: null });
+        const guided = groupOcrItems(fx.ocrItems, fx.canvasW, fx.canvasH, fx.pageW, fx.pageH, fx.isDarkFn, { layoutRegions: regs });
+        const bad = [];
+        const legacyMerged = legacy.some((b) => b.text.includes('Modern document engines') && b.text.includes('independent sidebar article'));
+        if (!legacyMerged) bad.push('control check: legacy heuristic did not merge zero-gap prose pair');
+        const p1 = guided.find((b) => b.text.includes('Modern document engines'));
+        const p2 = guided.find((b) => b.text.includes('independent sidebar article'));
+        if (!p1 || !p2 || p1.id === p2.id || p1.text.includes('independent sidebar') || p2.text.includes('Modern document')) {
+          bad.push(`vertical cross-region merge barrier failed (p1=${p1?.id}, p2=${p2?.id})`);
+        }
+        const kv1 = guided.find((b) => b.text.trim() === 'Author');
+        const kv2 = guided.find((b) => b.text.trim() === 'editorial desk');
+        if (!kv1 || !kv2 || kv1.id === kv2.id) {
+          bad.push(`horizontal cross-region merge barrier failed (kv1=${kv1?.text}, kv2=${kv2?.text})`);
+        }
+        const legJson = JSON.stringify(legacy);
+        if (JSON.stringify(withEmpty) !== legJson || JSON.stringify(withNull) !== legJson) {
+          bad.push('empty/null layoutRegions diverged from legacy groupOcrItems output');
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
@@ -4245,8 +4437,8 @@ async function evalExport(diagnostics) {
   ]));
 
   const needsUnicodePlate = exportMod.needsUnicodePlate;
-  cases.push(await runCase('export.unicode-plate-rendering', 'Non-Latin Unicode plate detection & PNG XObject export', 26, [
-    ['needsUnicodePlate distinguishes WinAnsi Latin from CJK, Arabic, Cyrillic, Greek, Hebrew, Devanagari & mixed text', 6, () => {
+  cases.push(await runCase('export.unicode-plate-rendering', 'Non-Latin Unicode plate detection & PNG XObject export', 20, [
+    ['needsUnicodePlate distinguishes WinAnsi Latin from CJK, Arabic, Cyrillic, Greek, Hebrew, Devanagari & mixed text', 5, () => {
       if (typeof needsUnicodePlate !== 'function') {
         return { pass: false, detail: 'needsUnicodePlate not exported from export.js' };
       }
@@ -4276,7 +4468,7 @@ async function evalExport(diagnostics) {
         detail: ok ? '' : `falsePos=${JSON.stringify(falsePos)} falseNeg=${JSON.stringify(falseNeg)}`,
       };
     }],
-    ['exportPdf embeds & draws PNG plates via renderUnicodeBlock in overlay mode (Image XObject + Do op)', 8, async () => {
+    ['exportPdf embeds & draws PNG plates via renderUnicodeBlock in overlay mode (Image XObject + Do op)', 6, async () => {
       if (typeof needsUnicodePlate !== 'function') {
         return { pass: false, detail: 'needsUnicodePlate not exported from export.js' };
       }
@@ -4317,7 +4509,7 @@ async function evalExport(diagnostics) {
         detail: ok ? '' : `called=[${calledSet}] badArgs=${badArgs} imgXObj=${ops.imageXObjectCount} imgDo=${ops.imageDoOps} textOps=${ops.textOps}`,
       };
     }],
-    ['exportPdf renders Unicode PNG plates cleanly in spread mode and on /Rotate 90 pages', 7, async () => {
+    ['exportPdf renders Unicode PNG plates cleanly in spread mode and on /Rotate 90 pages', 5, async () => {
       if (typeof needsUnicodePlate !== 'function') {
         return { pass: false, detail: 'needsUnicodePlate not exported from export.js' };
       }
@@ -4366,7 +4558,7 @@ async function evalExport(diagnostics) {
         detail: ok ? '' : `ov=(${ov0.imageDoOps},${ov1.imageDoOps}) sp=(${sp0.imageDoOps},${sp1.imageDoOps}) sp1Size=${sp1Size.width}x${sp1Size.height}`,
       };
     }],
-    ['renderUnicodeBlock returning null falls back non-destructively (0 Image XObjects & 0 blank cover rects)', 5, async () => {
+    ['renderUnicodeBlock returning null falls back non-destructively (0 Image XObjects & 0 blank cover rects)', 4, async () => {
       if (typeof needsUnicodePlate !== 'function') {
         return { pass: false, detail: 'needsUnicodePlate not exported from export.js' };
       }
@@ -4403,7 +4595,7 @@ async function evalExport(diagnostics) {
     }],
   ]));
 
-  cases.push(await runCase('export.truetype-vector-and-frontiers', 'Pure-JS TrueType subsetting, selectable Unicode PDF roundtrip, preserve & vertical-rl export', 35, (() => {
+  cases.push(await runCase('export.truetype-vector-and-frontiers', 'Pure-JS TrueType subsetting, selectable Unicode PDF roundtrip, preserve & vertical-rl export', 27, (() => {
     const jpLine = '日本語テスト：東京の図書館';
     const ruLine = 'Привет мир, проверка кириллицы';
     const elLine = 'Καλημέρα κόσμε, θεωρία';
@@ -4453,7 +4645,7 @@ async function evalExport(diagnostics) {
     };
 
     return [
-      ['truetype.js validates/rejects font formats, parses tables safely on non-zero Buffer byteOffset & classifies shaping', 8, () => {
+      ['truetype.js validates/rejects font formats, parses tables safely on non-zero Buffer byteOffset & classifies shaping', 6, () => {
         if (!truetypeMod) return { pass: false, detail: 'truetype.js module not present yet' };
         const {
           isSupportedTrueType, parseTrueType, createMiniFontkit,
@@ -4494,7 +4686,7 @@ async function evalExport(diagnostics) {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['embedSubsetTrueType subsets composite glyphs cleanly & chunks ToUnicode beginbfchar to <=100 entries per section', 8, async () => {
+      ['embedSubsetTrueType subsets composite glyphs cleanly & chunks ToUnicode beginbfchar to <=100 entries per section', 6, async () => {
         if (!truetypeMod?.embedSubsetTrueType) return { pass: false, detail: 'truetype.js embedSubsetTrueType missing' };
         const bad = [];
         const d1 = await PDFDocument.create();
@@ -4527,7 +4719,7 @@ async function evalExport(diagnostics) {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['exportPdf({ customFontBytes }) embeds selectable vector CJK, Cyrillic & Greek verified via pdf-lib + pdf.js getTextContent()', 8, async () => {
+      ['exportPdf({ customFontBytes }) embeds selectable vector CJK, Cyrillic & Greek verified via pdf-lib + pdf.js getTextContent()', 6, async () => {
         if (!truetypeMod?.embedSubsetTrueType) return { pass: false, detail: 'truetype.js not present yet' };
         const d = await PDFDocument.create();
         const f = await d.embedFont(StandardFonts.Helvetica);
@@ -4558,7 +4750,7 @@ async function evalExport(diagnostics) {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['Arabic/complex scripts & missing-glyph blocks fall back to renderUnicodeBlock PNG plates even when customFontBytes is provided', 6, async () => {
+      ['Arabic/complex scripts & missing-glyph blocks fall back to renderUnicodeBlock PNG plates even when customFontBytes is provided', 5, async () => {
         if (!truetypeMod?.embedSubsetTrueType) return { pass: false, detail: 'truetype.js not present yet' };
         const d = await PDFDocument.create();
         const f = await d.embedFont(StandardFonts.Helvetica);
@@ -4586,7 +4778,7 @@ async function evalExport(diagnostics) {
           detail: ok ? '' : `plateIds=[${sortedPlates}] imgDo=${ops.imageDoOps}`,
         };
       }],
-      ['preserve:true blocks paint 0 cover rects/overlays and vertical-rl blocks pass writingMode=vertical-rl to renderUnicodeBlock', 5, async () => {
+      ['preserve:true blocks paint 0 cover rects/overlays and vertical-rl blocks pass writingMode=vertical-rl to renderUnicodeBlock', 4, async () => {
         const d = await PDFDocument.create();
         const f = await d.embedFont(StandardFonts.Helvetica);
         const p = d.addPage([595, 842]);
@@ -4671,8 +4863,8 @@ async function evalExport(diagnostics) {
     return { worst, pair };
   };
 
-  cases.push(await runCase('export.hidden-and-roundtrip-parity', 'Hidden-block preservation, slack-obstacle respect & pdf.js overlay/spread roundtrip parity', 20, [
-    ['hidden:true blocks paint 0 cover rects, 0 text ops & 0 PNG plates in both overlay and spread modes', 5, async () => {
+  cases.push(await runCase('export.hidden-and-roundtrip-parity', 'Hidden-block preservation, slack-obstacle respect & pdf.js overlay/spread roundtrip parity', 16, [
+    ['hidden:true blocks paint 0 cover rects, 0 text ops & 0 PNG plates in both overlay and spread modes', 4, async () => {
       const d = await PDFDocument.create();
       const f = await d.embedFont(StandardFonts.Helvetica);
       const p = d.addPage([595, 842]);
@@ -4699,7 +4891,7 @@ async function evalExport(diagnostics) {
         detail: ok ? '' : `plates=${plateCalls} ov=(fills=${ovOps.fillCount},text=${ovOps.textOps},img=${ovOps.imageDoOps}) sp=(fills=${spOps.fillCount},text=${spOps.textOps},img=${spOps.imageDoOps})`,
       };
     }],
-    ['hidden:true stays in computeSafeSlack obstacle list so prose above never expands cover rect onto hidden region', 5, async () => {
+    ['hidden:true stays in computeSafeSlack obstacle list so prose above never expands cover rect onto hidden region', 4, async () => {
       const withHidden = await exportPdf(rtFx.bytes, rtFx.tightObstaclePageMap, { mode: 'overlay' });
       const unobstructed = await exportPdf(rtFx.bytes, rtFx.unobstructedPageMap, { mode: 'overlay' });
       const opsObs = await extractPdfPageOps(withHidden, 0);
@@ -4725,7 +4917,7 @@ async function evalExport(diagnostics) {
       }
       return { pass: bad.length === 0, detail: bad.join('; ') };
     }],
-    ['pdf.js getTextContent() overlay roundtrip recovers translated Latin + .ttf Unicode & untouched preserve/hidden with 0 box overlaps', 5, async () => {
+    ['pdf.js getTextContent() overlay roundtrip recovers translated Latin + .ttf Unicode & untouched preserve/hidden with 0 box overlaps', 4, async () => {
       const ovBytes = await exportPdf(rtFx.bytes, rtFx.pageMap, {
         mode: 'overlay',
         customFontBytes: rtFx.synthTtf,
@@ -4754,7 +4946,7 @@ async function evalExport(diagnostics) {
       }
       return { pass: bad.length === 0, detail: bad.slice(0, 4).join('; ') };
     }],
-    ['pdf.js getTextContent() spread roundtrip preserves original left half & translated/untouched right half with 0 box overlaps', 5, async () => {
+    ['pdf.js getTextContent() spread roundtrip preserves original left half & translated/untouched right half with 0 box overlaps', 4, async () => {
       const spBytes = await exportPdf(rtFx.bytes, rtFx.pageMap, {
         mode: 'spread',
         customFontBytes: rtFx.synthTtf,
@@ -4831,8 +5023,8 @@ async function evalExport(diagnostics) {
   const refFontDoc = await PDFDocument.create();
   const refHelvBold = await refFontDoc.embedFont(StandardFonts.HelveticaBold);
 
-  cases.push(await runCase('export.label-substitution-safety', 'Wide Helvetica-Bold label >=6% substitution margin & narrow label right-edge containment (overlay & spread)', 12, [
-    ['wide Helvetica-Bold label (80+ chars) reserves >=6% system-font substitution margin (tw <= (w - 4) * 0.94) in overlay and spread', 6, async () => {
+  cases.push(await runCase('export.label-substitution-safety', 'Wide Helvetica-Bold label >=6% substitution margin & narrow label right-edge containment (overlay & spread)', 10, [
+    ['wide Helvetica-Bold label (80+ chars) reserves >=6% system-font substitution margin (tw <= (w - 4) * 0.94) in overlay and spread', 5, async () => {
       const blk = lblSafetyFx.wideLabelBlock;
       const sanitized = winAnsi(blk.tr).replace(/\s+/g, ' ').trim();
       const maxAllowedW = (blk.box.w - 4) * 0.94;
@@ -4865,7 +5057,7 @@ async function evalExport(diagnostics) {
       }
       return { pass: bad.length === 0, detail: bad.join('; ') };
     }],
-    ['narrow label (w=45pt, 15+ chars) never exceeds box.x + box.w in overlay or spread (upright & /Rotate 180)', 6, async () => {
+    ['narrow label (w=45pt, 15+ chars) never exceeds box.x + box.w in overlay or spread (upright & /Rotate 180)', 5, async () => {
       const blk = lblSafetyFx.narrowLabelBlock;
       const sanitized = winAnsi(blk.tr).replace(/\s+/g, ' ').trim();
       const bad = [];
@@ -4901,6 +5093,243 @@ async function evalExport(diagnostics) {
       return { pass: bad.length === 0, detail: bad.join('; ') };
     }],
   ]));
+
+  cases.push(await runCase('export.harfbuzz-complex-vector-export', 'HarfBuzz complex-script shaped vector PDF export (BiDi UAX #9, Type0 + /ActualText + TJ/Ts, pdf.js roundtrip & .notdef fallback)', 20, (() => {
+    const cx = buildComplexShapedFixture();
+    const parseTrueType = truetypeMod?.parseTrueType;
+    const canUseVectorUnicodeFont = truetypeMod?.canUseVectorUnicodeFont;
+    const resolveBaseDirection = truetypeMod?.resolveBaseDirection;
+    const splitBidiRuns = truetypeMod?.splitBidiRuns;
+    const reorderBidiVisualRuns = truetypeMod?.reorderBidiVisualRuns;
+    const encodeActualTextHex = truetypeMod?.encodeActualTextHex;
+    const sanitizeUnicodeForPdf = exportMod?.sanitizeUnicodeForPdf;
+
+    const hasType0Font = async (pdfBytes) => {
+      const d = await PDFDocument.load(pdfBytes);
+      for (const [, obj] of d.context.enumerateIndirectObjects()) {
+        if (obj instanceof PDFDict) {
+          const subtype = obj.lookup(PDFName.of('Subtype'));
+          if (subtype === PDFName.of('Type0') || subtype === PDFName.of('CIDFontType2')) return true;
+        }
+      }
+      return false;
+    };
+
+    const extractToUnicodeCmaps = async (pdfBytes) => {
+      const d = await PDFDocument.load(pdfBytes);
+      const streams = [];
+      for (const [, obj] of d.context.enumerateIndirectObjects()) {
+        if (obj instanceof PDFRawStream) {
+          const hasFilter = !!obj.dict.lookup(PDFName.of('Filter'));
+          try {
+            const raw = hasFilter ? inflateSync(obj.contents) : obj.contents;
+            const txt = Buffer.from(raw).toString('latin1');
+            if (txt.includes('begincmap') && txt.includes('beginbfchar')) streams.push(txt);
+          } catch {}
+        }
+      }
+      return streams;
+    };
+
+    const hasNotdefGlyphHex = (rawStream) => {
+      const tjArrays = rawStream.match(/\[[^\]]*\]\s*TJ\b/g) || [];
+      for (const arr of tjArrays) {
+        const hexes = arr.match(/<([0-9a-fA-F]+)>/g) || [];
+        for (const h of hexes) {
+          const inner = h.slice(1, -1);
+          for (let i = 0; i + 3 < inner.length; i += 4) {
+            if (inner.slice(i, i + 4) === '0000') return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    let sharedOutBytes = null;
+    let sharedSpreadBytes = null;
+    let sharedOrigBytes = null;
+
+    return [
+      ['pure-JS BiDi UAX #9 (resolveBaseDirection, splitBidiRuns, reorderBidiVisualRuns, L4 mirroring & encodeActualTextHex)', 4, () => {
+        if (
+          typeof resolveBaseDirection !== 'function' ||
+          typeof splitBidiRuns !== 'function' ||
+          typeof reorderBidiVisualRuns !== 'function' ||
+          typeof encodeActualTextHex !== 'function'
+        ) {
+          return { pass: false, detail: 'BiDi/ActualText exports missing from truetype.js' };
+        }
+        const bad = [];
+        if (resolveBaseDirection(cx.arabicMixed) !== 'rtl') bad.push('arabicMixed baseDir!=rtl');
+        if (resolveBaseDirection('Page 42 of PDF') !== 'ltr') bad.push('Latin baseDir!=ltr');
+        const runs = splitBidiRuns(cx.arabicMixed, 'rtl');
+        const joined = runs.map((r) => r.text).join('');
+        if (joined !== cx.arabicMixed) bad.push(`splitBidiRuns lost chars: ${JSON.stringify(joined)}`);
+        const visual = reorderBidiVisualRuns(runs, 'rtl');
+        const visTexts = visual.map((r) => r.text);
+        const expVis = ['PDF', ' من ', '42', 'الصفحة '];
+        if (JSON.stringify(visTexts) !== JSON.stringify(expVis)) {
+          bad.push(`visual BiDi order mismatch: got=${JSON.stringify(visTexts)} exp=${JSON.stringify(expVis)}`);
+        }
+        const mirRuns = splitBidiRuns(cx.arabicMirror, 'rtl');
+        const mirroredJoined = mirRuns.map((r) => r.mirroredText).join('');
+        if (!mirroredJoined.includes(')') || mirroredJoined === cx.arabicMirror) {
+          bad.push(`L4 bracket mirroring failed: ${JSON.stringify(mirroredJoined)}`);
+        }
+        const zwnjHex = encodeActualTextHex(cx.persianZwnj);
+        if (!zwnjHex.startsWith('FEFF') || !zwnjHex.includes('200C')) {
+          bad.push(`encodeActualTextHex lost BOM or ZWNJ: ${zwnjHex}`);
+        }
+        const surrHex = encodeActualTextHex(cx.surrogateSample);
+        if (!surrHex.startsWith('FEFF') || !surrHex.includes('D83DDCD6')) {
+          bad.push(`encodeActualTextHex surrogate pair mismatch: ${surrHex}`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['canUseVectorUnicodeFont keeps unshaped false backward-compat & enables complex scripts with { hasShaper: true }', 4, () => {
+        if (typeof parseTrueType !== 'function' || typeof canUseVectorUnicodeFont !== 'function' || typeof sanitizeUnicodeForPdf !== 'function') {
+          return { pass: false, detail: 'truetype/export shaper helpers missing' };
+        }
+        const parsed = parseTrueType(cx.ttfBytes);
+        const bad = [];
+        if (canUseVectorUnicodeFont(parsed, cx.arabicMixed) !== false) bad.push('unshaped Arabic falsely returned true');
+        if (canUseVectorUnicodeFont(parsed, cx.devanagariMatra) !== false) bad.push('unshaped Devanagari falsely returned true');
+        if (canUseVectorUnicodeFont(parsed, cx.arabicMixed, { hasShaper: true }) !== true) bad.push('shaped Arabic rejected');
+        if (canUseVectorUnicodeFont(parsed, cx.devanagariMatra, { hasShaper: true }) !== true) bad.push('shaped Devanagari rejected');
+        if (canUseVectorUnicodeFont(parsed, cx.persianZwnj, { hasShaper: true }) !== true) bad.push('shaped Persian ZWNJ rejected');
+        if (canUseVectorUnicodeFont(parsed, 'مرحبا 未登録', { hasShaper: true }) !== false) bad.push('missing-glyph Arabic accepted');
+        if (!sanitizeUnicodeForPdf(cx.persianZwnj, { preserveJoiners: true }).includes('\u200C')) {
+          bad.push('sanitizeUnicodeForPdf({ preserveJoiners: true }) stripped ZWNJ');
+        }
+        if (sanitizeUnicodeForPdf(cx.persianZwnj).includes('\u200C')) {
+          bad.push('default sanitizeUnicodeForPdf failed to strip ZWNJ');
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['shaped exportPdf emits Type0 subset, /ActualText, TJ adjustments & GPOS Ts rise/reset for Arabic, Devanagari & Persian ZWNJ', 4, async () => {
+        if (typeof encodeActualTextHex !== 'function') {
+          return { pass: false, detail: 'encodeActualTextHex missing from truetype.js' };
+        }
+        const d = await PDFDocument.create();
+        const f = await d.embedFont(StandardFonts.Helvetica);
+        const p = d.addPage([595, 842]);
+        p.drawText('Complex script source page', { x: 40, y: 790, size: 11, font: f });
+        sharedOrigBytes = await d.save();
+
+        let plateCalls = 0;
+        const pm = new Map([[1, [
+          { id: 1, kind: 'prose', box: { x: 40, y: 70, w: 340, h: 42 }, size: 12, tr: cx.arabicMixed, bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true } },
+          { id: 2, kind: 'prose', box: { x: 40, y: 130, w: 340, h: 42 }, size: 12, tr: cx.arabicLigature, bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true } },
+          { id: 3, kind: 'prose', box: { x: 40, y: 190, w: 340, h: 42 }, size: 12, tr: cx.devanagariMatra, bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true } },
+          { id: 4, kind: 'prose', box: { x: 40, y: 250, w: 340, h: 42 }, size: 12, tr: cx.persianZwnj, bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true } },
+        ]]]);
+
+        sharedOutBytes = await exportPdf(sharedOrigBytes, pm, {
+          mode: 'overlay',
+          targetLang: 'ar',
+          customFontBytes: cx.ttfBytes,
+          shaper: cx.shaper,
+          renderUnicodeBlock: () => { plateCalls++; return makeSolidPng(8, 4, [245, 245, 245, 255]); },
+        });
+        sharedSpreadBytes = await exportPdf(sharedOrigBytes, pm, {
+          mode: 'spread',
+          targetLang: 'ar',
+          customFontBytes: cx.ttfBytes,
+          shaper: cx.shaper,
+          renderUnicodeBlock: () => { plateCalls++; return makeSolidPng(8, 4, [245, 245, 245, 255]); },
+        });
+
+        const ops = await extractPdfPageOps(sharedOutBytes, 0);
+        const type0Ok = await hasType0Font(sharedOutBytes);
+        const cmaps = await extractToUnicodeCmaps(sharedOutBytes);
+        const bad = [];
+        if (plateCalls !== 0 || ops.imageDoOps !== 0) bad.push(`unexpected PNG fallback plates: calls=${plateCalls} imgDo=${ops.imageDoOps}`);
+        if (!type0Ok) bad.push('missing embedded Type0/CIDFontType2 font');
+        if (!/\]\s*TJ\b/.test(ops.raw)) bad.push('missing TJ adjusted text operator');
+        if (!/(?:^|\s)[1-9][0-9.]*\s+Ts\b/.test(ops.raw) || !/(?:^|\s)0\s+Ts\b/.test(ops.raw)) {
+          bad.push('missing GPOS non-zero Ts rise and 0 Ts reset');
+        }
+        for (const [name, sample] of [
+          ['arabicMixed', cx.arabicMixed],
+          ['arabicLigature', cx.arabicLigature],
+          ['devanagariMatra', cx.devanagariMatra],
+          ['persianZwnj', cx.persianZwnj],
+        ]) {
+          const hex = encodeActualTextHex(sample);
+          if (!ops.raw.toUpperCase().includes(`/ACTUALTEXT <${hex}>`) && !ops.raw.toUpperCase().includes(`/ACTUALTEXT<${hex}>`)) {
+            bad.push(`missing /ActualText for ${name}`);
+          }
+        }
+        if (!cmaps.some((cm) => cm.toUpperCase().includes('<06440627>'))) {
+          bad.push('ToUnicode CMap missing multi-codepoint Lam-Alef ligature <06440627>');
+        }
+        if (hasNotdefGlyphHex(ops.raw)) bad.push('emitted <0000> .notdef tofu in TJ stream');
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['vendor/pdf.js getTextContent() round-trips shaped "الصفحة 42 من PDF" in both overlay and spread modes', 4, async () => {
+        if (!sharedOutBytes || !sharedSpreadBytes) {
+          return { pass: false, detail: 'shaped export bytes not produced' };
+        }
+        const ovParsed = await loadPdfJsPageItems(sharedOutBytes);
+        const spParsed = await loadPdfJsPageItems(sharedSpreadBytes);
+        const ovText = ovParsed.items.map((it) => it.str).join(' ').replace(/\s+/g, ' ');
+        const spLeftText = spParsed.items.filter((it) => it.x < 594).map((it) => it.str).join(' ');
+        const spRightText = spParsed.items.filter((it) => it.x >= 594).map((it) => it.str).join(' ').replace(/\s+/g, ' ');
+        const bad = [];
+        if (!ovText.includes(cx.arabicMixed)) {
+          bad.push(`overlay pdf.js roundtrip missed "${cx.arabicMixed}" (got "${ovText.slice(0, 120)}")`);
+        }
+        if (!spLeftText.includes('Complex script source page')) {
+          bad.push('spread left half missing original source text');
+        }
+        if (!spRightText.includes(cx.arabicMixed)) {
+          bad.push(`spread right half missed "${cx.arabicMixed}" (got "${spRightText.slice(0, 120)}")`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['shaper .notdef (gid=0) & throwing shaper fall back cleanly to 2x PNG plates with 0 <0000> tofu', 4, async () => {
+        if (!sharedOrigBytes) return { pass: false, detail: 'missing base PDF bytes' };
+        const plateIds = [];
+        const pmMixed = new Map([[1, [
+          { id: 1, kind: 'prose', box: { x: 40, y: 70, w: 340, h: 42 }, size: 12, tr: cx.arabicMixed, bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true } },
+          { id: 2, kind: 'prose', box: { x: 40, y: 130, w: 340, h: 42 }, size: 12, tr: cx.notdefText, bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true } },
+        ]]]);
+        const outNotdef = await exportPdf(sharedOrigBytes, pmMixed, {
+          mode: 'overlay',
+          targetLang: 'ar',
+          customFontBytes: cx.ttfBytes,
+          shaper: cx.shaper,
+          renderUnicodeBlock: (b) => { plateIds.push(b.id); return makeSolidPng(10, 6, [245, 245, 245, 255]); },
+        });
+        const opsNotdef = await extractPdfPageOps(outNotdef, 0);
+        const parsedNotdef = await loadPdfJsPageItems(outNotdef);
+        const txtNotdef = parsedNotdef.items.map((it) => it.str).join(' ').replace(/\s+/g, ' ');
+
+        let errPlates = 0;
+        const outThrow = await exportPdf(sharedOrigBytes, new Map([[1, [
+          { id: 9, kind: 'prose', box: { x: 40, y: 70, w: 340, h: 42 }, size: 12, tr: cx.arabicMixed, bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true } },
+        ]]]), {
+          mode: 'overlay',
+          targetLang: 'ar',
+          customFontBytes: cx.ttfBytes,
+          shaper: { shapeRun() { throw new Error('simulated shaper error'); } },
+          renderUnicodeBlock: () => { errPlates++; return null; },
+        });
+        const opsThrow = await extractPdfPageOps(outThrow, 0);
+
+        const bad = [];
+        if (plateIds.join(',') !== '2' || opsNotdef.imageDoOps !== 1) {
+          bad.push(`expected only .notdef block 2 as PNG plate: plateIds=[${plateIds.join(',')}] imgDo=${opsNotdef.imageDoOps}`);
+        }
+        if (hasNotdefGlyphHex(opsNotdef.raw)) bad.push('.notdef fallback leaked <0000> into TJ stream');
+        if (!txtNotdef.includes(cx.arabicMixed)) bad.push(`sibling shaped block lost during .notdef fallback: "${txtNotdef}"`);
+        if (errPlates !== 1 || opsThrow.fillCount !== 0 || opsThrow.imageDoOps !== 0) {
+          bad.push(`throwing shaper null-plate fallback leaked covers: plates=${errPlates} fills=${opsThrow.fillCount} imgDo=${opsThrow.imageDoOps}`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+    ];
+  })()));
 
   return cases;
 }

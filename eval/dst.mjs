@@ -3913,6 +3913,283 @@ async function runLayoutSeed(seed, rng, violations) {
         { seed, tocBlocks: tocBlocks.map((b) => ({ text: b.text, kind: b.kind, size: b.size })) }
       );
     });
+
+    await runPart(violations, () => {
+      const assignOcrLayoutRegions = layoutMod.assignOcrLayoutRegions;
+      check(
+        typeof assignOcrLayoutRegions === 'function',
+        'layout.heron-assign-exported',
+        'layout.js does not export assignOcrLayoutRegions',
+        { seed }
+      );
+
+      const hr = createRng('layout:heron-regions', seed);
+      const pageW = 595;
+      const pageH = 842;
+      const scale = hr.pick([1.5, 2]);
+      const canvasW = Math.round(pageW * scale);
+      const canvasH = Math.round(pageH * scale);
+      const jitter = () => hr.float(-1.2, 1.2);
+      const mkItem = (text, x, y, w, h, score = 0.97) => ({
+        text,
+        score,
+        x0: Math.round(x * scale),
+        y0: Math.round(y * scale),
+        x1: Math.round((x + w) * scale),
+        y1: Math.round((y + h) * scale),
+      });
+
+      const directRegions = [
+        { id: 0, label: 'Text', score: 0.92, x: 30, y: 30, w: 300, h: 160 },
+        { id: 1, label: hr.bool(0.5) ? 'section_header' : 'Section-header', score: 0.90, x: 40, y: 40, w: 180, h: 24 },
+        { id: 2, label: 'Picture', score: +hr.float(0.70, 0.98).toFixed(3), x: 40, y: 210, w: 220, h: 120 },
+        { id: 3, label: 'Caption', score: 0.91, x: 44, y: 304, w: 212, h: 24 },
+        { id: 4, label: 'Formula', score: 0.89, x: 40, y: 350, w: 220, h: 28 },
+        { id: 5, label: 'Code', score: 0.88, x: 40, y: 392, w: 220, h: 28 },
+        { id: 6, label: hr.bool(0.5) ? 'Checkbox-Selected' : 'checkbox_selected', score: 0.86, x: 320, y: 392, w: 28, h: 22 },
+        { id: 7, label: 'Table', score: 0.93, x: 320, y: 440, w: 220, h: 80 },
+        { id: 8, label: 'Picture', score: 0.25, x: 320, y: 550, w: 200, h: 60 },
+        null,
+        { label: 'Text', x: NaN, y: 10, w: 80, h: 20 },
+        { label: 'Picture', x: 10, y: 10, w: 0, h: 30 },
+        { label: 'Text', x: 10, y: 10, w: -25, h: 20 },
+        { label: 'UnknownRegion', x: 320, y: 550, w: 200, h: 60 },
+      ];
+      const directLines = [
+        { text: 'Nested Heading', x0: 44, y0: 44, x1: 200, y1: 60, h: 16, by: 52, dark: false },
+        { text: 'Outer body line', x0: 44, y0: 90, x1: 260, y1: 104, h: 14, by: 97, dark: false },
+        { text: 'Picture stray label', x0: 60, y0: 230, x1: 200, y1: 244, h: 14, by: 237, dark: false },
+        { text: 'Dark badge inside', x0: 60, y0: 260, x1: 200, y1: 274, h: 14, by: 267, dark: true },
+        { text: 'Caption overlapping pic', x0: 48, y0: 308, x1: 240, y1: 322, h: 14, by: 315, dark: false },
+        { text: 'Formula region line', x0: 48, y0: 356, x1: 230, y1: 370, h: 14, by: 363, dark: false },
+        { text: 'Code region line', x0: 48, y0: 398, x1: 230, y1: 412, h: 14, by: 405, dark: false },
+        { text: 'Yes', x0: 324, y0: 396, x1: 344, y1: 410, h: 14, by: 403, dark: false },
+        { text: 'Table cell one', x0: 330, y0: 452, x1: 410, y1: 466, h: 14, by: 459, dark: false },
+        { text: 'Low pic score survivor', x0: 330, y0: 566, x1: 490, y1: 580, h: 14, by: 573, dark: false },
+      ];
+      const snapLines = structuredClone(directLines);
+      const snapRegs = structuredClone(directRegions);
+      const assignedOn = assignOcrLayoutRegions(directLines, hr.shuffle(directRegions), { pageW, pageH, preserveTechnical: true });
+      const assignedOff = assignOcrLayoutRegions(directLines, hr.shuffle(directRegions), { pageW, pageH, preserveTechnical: false });
+      check(
+        deepEqual(directLines, snapLines) && deepEqual(directRegions, snapRegs),
+        'layout.heron-assign-no-mutate',
+        'assignOcrLayoutRegions mutated input lines or regions',
+        { seed }
+      );
+
+      const byTxt = new Map(assignedOn.lines.map((l) => [l.text, l]));
+      check(byTxt.get('Nested Heading')?.regionLabel === 'Section-header', 'layout.heron-smallest-area-containment', `nested heading got regionLabel=${byTxt.get('Nested Heading')?.regionLabel}`, { seed });
+      check(byTxt.get('Outer body line')?.regionLabel === 'Text', 'layout.heron-outer-text-assigned', 'outer body line not assigned to Text', { seed });
+      check(!byTxt.has('Picture stray label'), 'layout.heron-picture-drops-stray', 'non-dark line inside high-score Picture survived', { seed });
+      check(byTxt.has('Dark badge inside'), 'layout.heron-picture-keeps-dark', 'dark callout inside Picture was dropped', { seed });
+      check(byTxt.get('Caption overlapping pic')?.regionLabel === 'Caption', 'layout.heron-picture-keeps-caption', 'Caption overlapping Picture was dropped or misassigned', { seed });
+      check(!byTxt.has('Yes'), 'layout.heron-checkbox-drops-mark', 'Checkbox-Selected short mark survived', { seed });
+      check(byTxt.get('Formula region line')?.techKind === 'math', 'layout.heron-formula-techkind-on', 'Formula line missing techKind=math', { seed });
+      check(byTxt.get('Code region line')?.techKind === 'code', 'layout.heron-code-techkind-on', 'Code line missing techKind=code', { seed });
+      check(byTxt.get('Table cell one')?.tableRegionId != null, 'layout.heron-table-region-id', 'Table line missing tableRegionId', { seed });
+      check(
+        byTxt.get('Low pic score survivor')?.regionId === null && byTxt.get('Low pic score survivor')?.regionLabel === null,
+        'layout.heron-unassigned-and-low-pic',
+        'low-score Picture suppressed text or failed unassigned fallback',
+        { seed, got: byTxt.get('Low pic score survivor') }
+      );
+      check(assignedOn.droppedObstacles.length >= 2, 'layout.heron-dropped-obstacles-emitted', `expected >=2 droppedObstacles (Picture + Checkbox), got ${assignedOn.droppedObstacles.length}`, { seed });
+
+      const byTxtOff = new Map(assignedOff.lines.map((l) => [l.text, l]));
+      check(
+        byTxtOff.get('Formula region line')?.techKind == null && byTxtOff.get('Code region line')?.techKind == null,
+        'layout.heron-preserve-technical-false-respected',
+        'Formula/Code lines got techKind despite preserveTechnical=false',
+        { seed }
+      );
+
+      const gapAB = hr.float(6, 9);
+      const picGap = hr.float(10, 16);
+      const textAY = 104 + jitter();
+      const textBY = textAY + 34 + gapAB;
+      const picY = textBY + 36 + picGap;
+      const horizY = picY + 142;
+      const formY = horizY + 42;
+      const codeY = formY + 42;
+      const tblY = codeY + 46;
+      const unasY = tblY + 86;
+
+      const darkX = 72;
+      const darkY = picY + 46;
+      const darkW = 132;
+      const darkH = 15;
+      const darkCanvasRect = {
+        x0: Math.round(darkX * scale),
+        y0: Math.round(darkY * scale),
+        x1: Math.round((darkX + darkW) * scale),
+        y1: Math.round((darkY + darkH) * scale),
+      };
+      const isDarkFn = (b) => {
+        const cx = b.x + b.w * 0.5;
+        const cy = b.y + b.h * 0.5;
+        return cx >= darkCanvasRect.x0 && cx <= darkCanvasRect.x1 && cy >= darkCanvasRect.y0 && cy <= darkCanvasRect.y1;
+      };
+
+      const picRegion = { id: 4, label: 'Picture', score: +hr.float(0.75, 0.98).toFixed(3), x: 44, y: picY, w: 232, h: 124 };
+      const layoutRegions = [
+        { id: 0, label: 'Title', score: 0.96, x: 44, y: 32, w: 320, h: 30 },
+        { id: 1, label: hr.bool(0.5) ? 'section_header' : 'Section-header', score: 0.93, x: 44, y: 70, w: 240, h: 24 },
+        { id: 2, label: 'Text', score: 0.95, x: 44, y: textAY - 2, w: 232, h: 36 },
+        { id: 3, label: 'Text', score: 0.94, x: 44, y: textBY - 2, w: 232, h: 36 },
+        picRegion,
+        { id: 5, label: 'Caption', score: 0.91, x: 48, y: picY + 96, w: 224, h: 26 },
+        { id: 6, label: 'Text', score: 0.92, x: 44, y: horizY - 3, w: 128, h: 22 },
+        { id: 7, label: 'Text', score: 0.92, x: 174, y: horizY - 3, w: 134, h: 22 },
+        { id: 8, label: 'Formula', score: 0.90, x: 44, y: formY - 3, w: 240, h: 24 },
+        { id: 9, label: 'Code', score: 0.89, x: 44, y: codeY - 3, w: 240, h: 24 },
+        { id: 10, label: 'Checkbox-Selected', score: 0.88, x: 340, y: codeY - 3, w: 30, h: 24 },
+        { id: 11, label: 'Table', score: 0.94, x: 330, y: tblY - 4, w: 220, h: 66 },
+        { id: 12, label: 'Picture', score: 0.20, x: 324, y: unasY - 6, w: 232, h: 52 },
+        null,
+        { label: 'Text', x: NaN, y: 0, w: 100, h: 20 },
+        { label: 'Picture', x: 20, y: 20, w: 0, h: 50 },
+        { label: 'Code', x: 20, y: 20, w: -40, h: 20 },
+      ];
+
+      const rawItems = [
+        mkItem('Chapter Overview Guide', 48, 36, 250, 20),
+        mkItem('Method Summary', 48, 74, 175, 14),
+        mkItem('Alpha first segment continues', 48, textAY, 218, 13),
+        mkItem('alpha second segment continues', 48, textAY + 17, 212, 13),
+        mkItem('beta third segment flows', 48, textBY, 214, 13),
+        mkItem('beta fourth segment ends.', 48, textBY + 17, 204, 13),
+        mkItem('Diagram stray arrow', 68, picY + 18, 148, 13),
+        mkItem('DARK BADGE', darkX, darkY, darkW, darkH),
+        mkItem('Figure caption description.', 54, picY + 101, 198, 13),
+        mkItem('Westward column', 48, horizY, 120, 13),
+        mkItem('eastward column', 176, horizY, 124, 13),
+        mkItem('Delta energy balance', 48, formY, 190, 13),
+        mkItem('Kernel loop body', 48, codeY, 180, 13),
+        mkItem('Yes', 344, codeY, 22, 13),
+        mkItem('Metric', 338, tblY + 4, 58, 13),
+        mkItem('Value', 454, tblY + 4, 56, 13),
+        mkItem('Gamma', 338, tblY + 28, 60, 13),
+        mkItem('Omega', 454, tblY + 28, 58, 13),
+        mkItem('Standalone fallback sentence', 332, unasY, 214, 13),
+        mkItem('continues cleanly below.', 332, unasY + 17, 186, 13),
+      ];
+
+      const shuffledItems = hr.shuffle(rawItems);
+      const shuffledRegions = hr.shuffle(layoutRegions);
+
+      const legacyDefault = groupOcrItems(shuffledItems, canvasW, canvasH, pageW, pageH, isDarkFn);
+      const legacyNull = groupOcrItems(shuffledItems, canvasW, canvasH, pageW, pageH, isDarkFn, { layoutRegions: null });
+      const legacyEmpty = groupOcrItems(shuffledItems, canvasW, canvasH, pageW, pageH, isDarkFn, { layoutRegions: [] });
+      check(
+        deepEqual(legacyDefault, legacyNull) && deepEqual(legacyDefault, legacyEmpty),
+        'layout.heron-null-empty-bit-identical',
+        'groupOcrItems with null/empty layoutRegions diverged from legacy output',
+        { seed, defCount: legacyDefault.length, nullCount: legacyNull.length, emptyCount: legacyEmpty.length }
+      );
+
+      const blocks = groupOcrItems(shuffledItems, canvasW, canvasH, pageW, pageH, isDarkFn, {
+        layoutRegions: shuffledRegions,
+        preserveTechnical: true,
+      });
+      const blocksRepeat = groupOcrItems(shuffledItems, canvasW, canvasH, pageW, pageH, isDarkFn, {
+        layoutRegions: shuffledRegions,
+        preserveTechnical: true,
+      });
+      const hCtx = { stage: 'heron-groupOcr', seed, blockCount: blocks.length };
+
+      check(deepEqual(blocks, blocksRepeat), 'layout.heron-groupOcr-deterministic', 'Heron-guided groupOcrItems not deterministic', hCtx);
+      checkBlockInvariants(blocks, pageW, pageH, hCtx);
+
+      const ov = computePairwiseMaxOverlapArea(blocks);
+      check(
+        ov.maxArea === 0,
+        'layout.heron-zero-overlap',
+        `Heron-guided blocks overlapped (maxArea=${ov.maxArea}, pair=${JSON.stringify(ov.worstPair)})`,
+        { ...hCtx, ov }
+      );
+
+      const regionTokens = [
+        ['title', ['Chapter Overview Guide']],
+        ['section', ['Method Summary']],
+        ['textA', ['Alpha first', 'alpha second']],
+        ['textB', ['beta third', 'beta fourth']],
+        ['darkCallout', ['DARK BADGE']],
+        ['caption', ['Figure caption description']],
+        ['horizL', ['Westward column']],
+        ['horizR', ['eastward column']],
+        ['formula', ['Delta energy balance']],
+        ['code', ['Kernel loop body']],
+        ['table', ['Metric', 'Value', 'Gamma', 'Omega']],
+        ['unassigned', ['Standalone fallback', 'continues cleanly']],
+      ];
+      for (const b of blocks) {
+        const hitRegions = [];
+        for (const [rName, needles] of regionTokens) {
+          if (needles.some((needle) => b.text.includes(needle))) hitRegions.push(rName);
+        }
+        check(
+          hitRegions.length <= 1,
+          'layout.heron-zero-cross-region-merge',
+          `block ${b.id} merged tokens across distinct Heron regions ${JSON.stringify(hitRegions)}: ${JSON.stringify(b.text)}`,
+          { ...hCtx, blockId: b.id, hitRegions, text: b.text }
+        );
+      }
+
+      const allText = blocks.map((b) => b.text).join('\n');
+      check(!allText.includes('Diagram stray arrow'), 'layout.heron-groupOcr-picture-suppresses-noise', 'Picture stray OCR text survived into blocks', hCtx);
+      check(allText.includes('DARK BADGE'), 'layout.heron-groupOcr-picture-preserves-dark', 'dark callout inside Picture was lost', hCtx);
+      check(allText.includes('Figure caption description'), 'layout.heron-groupOcr-picture-preserves-caption', 'Caption overlapping Picture was lost', hCtx);
+      check(!blocks.some((b) => b.text.trim() === 'Yes'), 'layout.heron-groupOcr-checkbox-suppressed', 'Checkbox-Selected token survived into blocks', hCtx);
+      check(
+        allText.includes('Standalone fallback') && allText.includes('continues cleanly'),
+        'layout.heron-unassigned-fallback-recall',
+        'unassigned prose outside Heron regions was dropped',
+        hCtx
+      );
+
+      const formBlk = blocks.find((b) => b.text.includes('Delta energy balance'));
+      const codeBlk = blocks.find((b) => b.text.includes('Kernel loop body'));
+      check(
+        formBlk?.preserve === true && formBlk?.preserveReason === 'math',
+        'layout.heron-formula-preserve-true',
+        `Formula block missing preserve=true/math: ${JSON.stringify(formBlk)}`,
+        { ...hCtx, formBlk }
+      );
+      check(
+        codeBlk?.preserve === true && codeBlk?.preserveReason === 'code',
+        'layout.heron-code-preserve-true',
+        `Code block missing preserve=true/code: ${JSON.stringify(codeBlk)}`,
+        { ...hCtx, codeBlk }
+      );
+
+      const blocksNoTech = groupOcrItems(shuffledItems, canvasW, canvasH, pageW, pageH, isDarkFn, {
+        layoutRegions: shuffledRegions,
+        preserveTechnical: false,
+      });
+      const formBlkOff = blocksNoTech.find((b) => b.text.includes('Delta energy balance'));
+      const codeBlkOff = blocksNoTech.find((b) => b.text.includes('Kernel loop body'));
+      check(
+        Boolean(formBlkOff) && formBlkOff.preserve !== true && Boolean(codeBlkOff) && codeBlkOff.preserve !== true,
+        'layout.heron-preserve-technical-off',
+        'Formula/Code blocks still marked preserve=true when preserveTechnical=false',
+        { ...hCtx, formBlkOff, codeBlkOff }
+      );
+
+      const textBBlk = blocks.find((b) => b.text.includes('beta third'));
+      check(Boolean(textBBlk), 'layout.heron-textB-present', 'Text B block above Picture missing', hCtx);
+      if (textBBlk) {
+        const blocksWithBg = blocks.map((b) => ({ ...b, bg: { confident: true } }));
+        const slackMap = computeSafeSlack(blocksWithBg, pageH);
+        const sB = slackMap.get(textBBlk.id) || 0;
+        check(
+          textBBlk.box.y + textBBlk.box.h + sB <= picRegion.y + 1e-4,
+          'layout.heron-picture-obstacle-slack',
+          `Text B slack (${sB}) allows expansion past Picture top ${picRegion.y} (bottom=${textBBlk.box.y + textBBlk.box.h})`,
+          { ...hCtx, textBBox: textBBlk.box, obstacleY: textBBlk.obstacleY, slack: sB, picTop: picRegion.y }
+        );
+      }
+    });
   });
 }
 
@@ -5150,6 +5427,256 @@ async function runBackgroundSeed(seed, rng, violations) {
         `periodic aligned checkerboard (tile=${cfg.tile}) fallback failed WCAG >= 4.5`,
         { seed, tile: cfg.tile, cbRes }
       );
+    }
+  });
+
+  await runPart(violations, () => {
+    const preprocessForLayout = backgroundMod.preprocessForLayout;
+    check(
+      typeof preprocessForLayout === 'function',
+      'bg.heron-preprocess-exported',
+      'background.js does not export preprocessForLayout',
+      { seed }
+    );
+
+    const refBilinearLayout = (rgba, imgW, imgH, opts) => {
+      const sizeObj = opts?.size && typeof opts.size === 'object' ? opts.size : null;
+      const targetW = opts?.targetW ?? sizeObj?.width ?? 640;
+      const targetH = opts?.targetH ?? sizeObj?.height ?? 640;
+      const dtype = opts?.dtype === 'uint8' ? 'uint8' : 'float32';
+      const doRescale = opts?.doRescale !== undefined
+        ? Boolean(opts.doRescale)
+        : (opts?.do_rescale !== undefined ? Boolean(opts.do_rescale) : true);
+      const rescaleFactor = opts?.rescaleFactor ?? opts?.rescale_factor ?? (1 / 255);
+      const doNormalize = opts?.doNormalize !== undefined
+        ? Boolean(opts.doNormalize)
+        : Boolean(opts?.do_normalize);
+      const mean = opts?.mean ?? opts?.image_mean ?? [0.485, 0.456, 0.406];
+      const std = opts?.std ?? opts?.image_std ?? [0.229, 0.224, 0.225];
+      const planeSize = targetW * targetH;
+      const rawRgb = new Float64Array(planeSize * 3);
+      const out = dtype === 'uint8' ? new Uint8Array(planeSize * 3) : new Float32Array(planeSize * 3);
+      const scale = doRescale ? rescaleFactor : 1;
+      for (let dy = 0; dy < targetH; dy++) {
+        const syRaw = (dy + 0.5) * (imgH / targetH) - 0.5;
+        const sy = Math.max(0, Math.min(imgH - 1, syRaw));
+        const iy0 = Math.floor(sy);
+        const iy1 = Math.min(imgH - 1, iy0 + 1);
+        const fy = sy - iy0;
+        for (let dx = 0; dx < targetW; dx++) {
+          const sxRaw = (dx + 0.5) * (imgW / targetW) - 0.5;
+          const sx = Math.max(0, Math.min(imgW - 1, sxRaw));
+          const ix0 = Math.floor(sx);
+          const ix1 = Math.min(imgW - 1, ix0 + 1);
+          const fx = sx - ix0;
+          const p00 = (iy0 * imgW + ix0) * 4;
+          const p10 = (iy0 * imgW + ix1) * 4;
+          const p01 = (iy1 * imgW + ix0) * 4;
+          const p11 = (iy1 * imgW + ix1) * 4;
+          const outPos = dy * targetW + dx;
+          for (let c = 0; c < 3; c++) {
+            const top = rgba[p00 + c] * (1 - fx) + rgba[p10 + c] * fx;
+            const bot = rgba[p01 + c] * (1 - fx) + rgba[p11 + c] * fx;
+            const interp = top * (1 - fy) + bot * fy;
+            const idx = c * planeSize + outPos;
+            rawRgb[idx] = interp;
+            if (dtype === 'uint8') {
+              out[idx] = Math.max(0, Math.min(255, Math.round(interp)));
+            } else {
+              const rescaled = interp * scale;
+              out[idx] = doNormalize ? ((rescaled - mean[c]) / std[c]) : rescaled;
+            }
+          }
+        }
+      }
+      return { tensor: out, rawRgb, targetW, targetH, dtype, doRescale, rescaleFactor, doNormalize, mean, std };
+    };
+
+    const r = createRng('bg:heron-preprocess', seed);
+    const caseSpecs = [
+      {
+        tag: 'f32-rescale-norm',
+        imgW: r.int(7, 65),
+        imgH: r.int(9, 65),
+        targetW: r.int(16, 32),
+        targetH: r.int(16, 32),
+        dtype: 'float32',
+        doRescale: true,
+        rescaleFactor: r.pick([1 / 255, 1 / 127.5]),
+        doNormalize: true,
+        mean: [+r.float(0.3, 0.6).toFixed(3), +r.float(0.3, 0.6).toFixed(3), +r.float(0.3, 0.6).toFixed(3)],
+        std: [+r.float(0.15, 0.4).toFixed(3), +r.float(0.15, 0.4).toFixed(3), +r.float(0.15, 0.4).toFixed(3)],
+        snakeCase: r.bool(0.5),
+      },
+      {
+        tag: 'f32-raw-or-rescale',
+        imgW: r.pick([1, 2, r.int(3, 15), r.int(33, 72)]),
+        imgH: r.pick([1, 2, r.int(3, 15), r.int(33, 72)]),
+        targetW: r.int(16, 32),
+        targetH: r.int(16, 32),
+        dtype: 'float32',
+        doRescale: r.bool(0.5),
+        rescaleFactor: 1 / 255,
+        doNormalize: false,
+        mean: [0, 0, 0],
+        std: [1, 1, 1],
+        snakeCase: r.bool(0.5),
+      },
+      {
+        tag: 'u8-direct',
+        imgW: r.int(5, 58),
+        imgH: r.int(5, 58),
+        targetW: r.int(16, 32),
+        targetH: r.int(16, 32),
+        dtype: 'uint8',
+        doRescale: false,
+        rescaleFactor: 1 / 255,
+        doNormalize: false,
+        mean: [0, 0, 0],
+        std: [1, 1, 1],
+        snakeCase: r.bool(0.5),
+      },
+    ];
+    if (seed % 10 === 1) {
+      caseSpecs.push({
+        tag: 'periodic-64x64',
+        imgW: r.int(40, 96),
+        imgH: r.int(40, 96),
+        targetW: 64,
+        targetH: 64,
+        dtype: r.bool(0.5) ? 'uint8' : 'float32',
+        doRescale: true,
+        rescaleFactor: 1 / 255,
+        doNormalize: r.bool(0.5),
+        mean: [0.485, 0.456, 0.406],
+        std: [0.229, 0.224, 0.225],
+        snakeCase: true,
+      });
+    }
+
+    for (const spec of caseSpecs) {
+      const nPx = spec.imgW * spec.imgH;
+      const padFront = r.bool(0.35) ? r.int(4, 24) : 0;
+      const backing = new Uint8Array(padFront + nPx * 4 + 8);
+      for (let i = 0; i < nPx * 4; i++) backing[padFront + i] = r.int(0, 255);
+      const rgba = padFront > 0
+        ? backing.subarray(padFront, padFront + nPx * 4)
+        : new Uint8ClampedArray(backing.buffer, 0, nPx * 4);
+      const rgbaSnap = new rgba.constructor(rgba);
+
+      const opts = spec.snakeCase
+        ? {
+          size: { width: spec.targetW, height: spec.targetH },
+          dtype: spec.dtype,
+          do_rescale: spec.doRescale,
+          rescale_factor: spec.rescaleFactor,
+          do_normalize: spec.doNormalize,
+          image_mean: spec.mean,
+          image_std: spec.std,
+        }
+        : {
+          targetW: spec.targetW,
+          targetH: spec.targetH,
+          dtype: spec.dtype,
+          doRescale: spec.doRescale,
+          rescaleFactor: spec.rescaleFactor,
+          doNormalize: spec.doNormalize,
+          mean: spec.mean,
+          std: spec.std,
+        };
+
+      const got = preprocessForLayout(rgba, spec.imgW, spec.imgH, opts);
+      const got2 = preprocessForLayout(rgba, spec.imgW, spec.imgH, opts);
+      const ref = refBilinearLayout(rgba, spec.imgW, spec.imgH, opts);
+      const ctx = { seed, tag: spec.tag, imgW: spec.imgW, imgH: spec.imgH, targetW: spec.targetW, targetH: spec.targetH, dtype: spec.dtype };
+
+      check(deepEqual(rgba, rgbaSnap), 'bg.heron-preprocess-no-mutate', 'preprocessForLayout mutated input RGBA buffer', ctx);
+      check(deepEqual(got, got2), 'bg.heron-preprocess-deterministic', 'preprocessForLayout is non-deterministic', ctx);
+      check(
+        deepEqual(got.dims, [1, 3, spec.targetH, spec.targetW]) &&
+        got.srcW === spec.imgW && got.srcH === spec.imgH &&
+        got.targetW === spec.targetW && got.targetH === spec.targetH,
+        'bg.heron-preprocess-dims',
+        `dims/meta mismatch: got ${JSON.stringify(got.dims)} (${got.srcW}x${got.srcH}->${got.targetW}x${got.targetH})`,
+        ctx
+      );
+      const expectCtor = spec.dtype === 'uint8' ? Uint8Array : Float32Array;
+      const expectLen = 3 * spec.targetW * spec.targetH;
+      check(
+        got.tensor instanceof expectCtor && got.tensor.length === expectLen,
+        'bg.heron-preprocess-tensor-type',
+        `expected ${expectCtor.name}[${expectLen}], got ${got.tensor?.constructor?.name}[${got.tensor?.length}]`,
+        ctx
+      );
+
+      const planeSize = spec.targetW * spec.targetH;
+      const scale = spec.doRescale ? spec.rescaleFactor : 1;
+      for (let c = 0; c < 3; c++) {
+        const loBound = spec.dtype === 'uint8'
+          ? 0
+          : (spec.doNormalize ? (-spec.mean[c] / spec.std[c]) : 0) - 1e-4;
+        const hiBound = spec.dtype === 'uint8'
+          ? 255
+          : (spec.doNormalize ? ((255 * scale - spec.mean[c]) / spec.std[c]) : (255 * scale)) + 1e-4;
+        const base = c * planeSize;
+        for (let i = 0; i < planeSize; i++) {
+          const idx = base + i;
+          const gv = got.tensor[idx];
+          const rv = ref.tensor[idx];
+          check(
+            Number.isFinite(gv) && gv >= loBound && gv <= hiBound,
+            'bg.heron-preprocess-finite-bounds',
+            `tensor[${idx}] (ch=${c}) value ${gv} outside finite bounds [${loBound}, ${hiBound}]`,
+            { ...ctx, idx, c, gv, loBound, hiBound }
+          );
+          if (spec.dtype === 'uint8') {
+            const frac = ref.rawRgb[idx] - Math.floor(ref.rawRgb[idx]);
+            const maxDiff = Math.abs(frac - 0.5) < 1e-6 ? 1 : 0;
+            check(
+              Math.abs(gv - rv) <= maxDiff,
+              'bg.heron-preprocess-bilinear-oracle-u8',
+              `uint8 pixel mismatch at idx=${idx}: got ${gv}, oracle ${rv} (raw=${ref.rawRgb[idx]})`,
+              { ...ctx, idx, c, gv, rv }
+            );
+          } else {
+            const tol = 1e-4 * Math.max(1, Math.abs(rv));
+            check(
+              Math.abs(gv - rv) <= tol,
+              'bg.heron-preprocess-bilinear-oracle-f32',
+              `float32 pixel mismatch at idx=${idx}: got ${gv}, oracle ${rv} (diff=${Math.abs(gv - rv)})`,
+              { ...ctx, idx, c, gv, rv }
+            );
+          }
+        }
+      }
+    }
+
+    const solidRgb = [r.int(0, 255), r.int(0, 255), r.int(0, 255)];
+    const solidBuf = makeSolidBuf(13, 19, solidRgb);
+    const solidOut = preprocessForLayout(solidBuf, 13, 19, { targetW: 16, targetH: 16, dtype: 'uint8' });
+    for (let c = 0; c < 3; c++) {
+      for (let i = 0; i < 256; i++) {
+        check(
+          solidOut.tensor[c * 256 + i] === solidRgb[c],
+          'bg.heron-preprocess-solid-exact',
+          `solid RGB [${solidRgb}] distorted at ch=${c}, i=${i}: got ${solidOut.tensor[c * 256 + i]}`,
+          { seed, solidRgb, c, i }
+        );
+      }
+    }
+
+    const badCalls = [
+      () => preprocessForLayout(null, 8, 8, { targetW: 16, targetH: 16 }),
+      () => preprocessForLayout(new Uint8Array(12), 4, 4, { targetW: 16, targetH: 16 }),
+      () => preprocessForLayout(new Uint8Array(64), 0, 4, { targetW: 16, targetH: 16 }),
+      () => preprocessForLayout(new Uint8Array(64), 4, 4, { targetW: 0, targetH: 16 }),
+      () => preprocessForLayout(new Uint8Array(64), 4, 4, { targetW: 16, targetH: 16, rescaleFactor: 0 }),
+      () => preprocessForLayout(new Uint8Array(64), 4, 4, { targetW: 16, targetH: 16, doNormalize: true, std: [0.2, 0, 0.2] }),
+    ];
+    for (let bi = 0; bi < badCalls.length; bi++) {
+      let threw = false;
+      try { badCalls[bi](); } catch { threw = true; }
+      check(threw, 'bg.heron-preprocess-rejects-invalid', `preprocessForLayout failed to reject invalid case #${bi}`, { seed, bi });
     }
   });
 }
@@ -9488,6 +10015,573 @@ async function runExportSeed(seed, rng, violations) {
       check(threw && !isRange, 'export.tiger-ttf-parse-contract-error', `parseTrueType did not throw clean contract Error on ${label} (threw=${threw}, isRange=${isRange})`, { seed, label, threw, isRange });
     }
   });
+
+  await runPart(violations, () => {
+    const resolveBaseDirection = truetypeMod?.resolveBaseDirection;
+    const splitBidiRuns = truetypeMod?.splitBidiRuns;
+    const reorderBidiVisualRuns = truetypeMod?.reorderBidiVisualRuns;
+    const encodeActualTextHex = truetypeMod?.encodeActualTextHex;
+    const canUseVectorUnicodeFont = truetypeMod?.canUseVectorUnicodeFont;
+    const includeShapedGlyph = truetypeMod?.includeShapedGlyph;
+    const registerShapedGlyphs = truetypeMod?.registerShapedGlyphs;
+    const sanitizeUnicodeForPdf = exportMod?.sanitizeUnicodeForPdf;
+    check(
+      typeof resolveBaseDirection === 'function' &&
+      typeof splitBidiRuns === 'function' &&
+      typeof reorderBidiVisualRuns === 'function' &&
+      typeof encodeActualTextHex === 'function' &&
+      typeof canUseVectorUnicodeFont === 'function' &&
+      typeof includeShapedGlyph === 'function' &&
+      typeof registerShapedGlyphs === 'function' &&
+      typeof sanitizeUnicodeForPdf === 'function',
+      'export.hb-exports-present',
+      'truetype.js or export.js missing HarfBuzz complex-script exports',
+      { seed }
+    );
+
+    const r = createRng('export:hb-bidi-actualtext', seed);
+    const MIRROR_PAIRS = new Map([
+      [0x0028, 0x0029], [0x0029, 0x0028],
+      [0x005B, 0x005D], [0x005D, 0x005B],
+      [0x007B, 0x007D], [0x007D, 0x007B],
+      [0x003C, 0x003E], [0x003E, 0x003C],
+      [0x00AB, 0x00BB], [0x00BB, 0x00AB],
+    ]);
+    const BRACKET_PAIRS = [['(', ')'], ['[', ']'], ['{', '}'], ['<', '>'], ['«', '»']];
+    const ARAB_WORDS = ['مرحبا', 'الصفحة', 'الكتاب', 'ألا', 'كَتَبَ', 'می\u200Cخواهم', 'ب\u200Dر'];
+    const HEBR_WORDS = ['שלום', 'עולם', 'שָׁלוֹם', 'בדיקה'];
+    const DEVA_WORDS = ['नमस्ते', 'किताब', 'हिंदी'];
+    const LATN_WORDS = ['PDF', 'Hello', 'v2', 'Test'];
+    const DIGITS = ['42', '2026', '3.14', '100%', '٠١٢'];
+    const SURROGATES = ['\u{1F600}', '\u{10437}', '\u{1D400}'];
+
+    const refBaseDir = (text, baseDir) => {
+      if (baseDir === 'rtl' || baseDir === 'ltr') return baseDir;
+      for (const ch of String(text || '')) {
+        const cp = ch.codePointAt(0);
+        if (
+          cp === 0x200F || cp === 0x061C ||
+          (cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0x0600 && cp <= 0x06FF) ||
+          (cp >= 0x0750 && cp <= 0x077F) || (cp >= 0x08A0 && cp <= 0x08FF) ||
+          (cp >= 0xFB1D && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFE)
+        ) {
+          if ((cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9) || cp === 0x060C || cp === 0x066A || cp === 0x066B || cp === 0x066C || (cp >= 0x064B && cp <= 0x065F) || (cp >= 0x0591 && cp <= 0x05BD)) continue;
+          return 'rtl';
+        }
+        if (cp === 0x200E || (cp >= 0x0041 && cp <= 0x005A) || (cp >= 0x0061 && cp <= 0x007A) || (cp >= 0x0900 && cp <= 0x097F) || cp > 0xFFFF) {
+          return 'ltr';
+        }
+      }
+      return 'ltr';
+    };
+
+    const refReorderL2 = (runs, baseDir) => {
+      const arr = runs.slice();
+      const lvls = arr.map((run) => {
+        const raw = Number.isInteger(run?.level)
+          ? run.level
+          : (run?.direction === 'rtl' ? 1 : (run?.direction === 'ltr' ? 0 : (baseDir === 'rtl' ? 1 : 0)));
+        return Math.max(0, Math.min(125, raw));
+      });
+      let maxL = 0;
+      let minOdd = 126;
+      for (const l of lvls) {
+        if (l > maxL) maxL = l;
+        if ((l & 1) === 1 && l < minOdd) minOdd = l;
+      }
+      for (let lvl = maxL; lvl >= minOdd; lvl--) {
+        let i = 0;
+        while (i < arr.length) {
+          if (lvls[i] < lvl) { i++; continue; }
+          let j = i + 1;
+          while (j < arr.length && lvls[j] >= lvl) j++;
+          for (let lo = i, hi = j - 1; lo < hi; lo++, hi--) {
+            [arr[lo], arr[hi]] = [arr[hi], arr[lo]];
+            [lvls[lo], lvls[hi]] = [lvls[hi], lvls[lo]];
+          }
+          i = j;
+        }
+      }
+      return arr;
+    };
+
+    const samples = [
+      '',
+      'الصفحة 42 من PDF',
+      'مرحبا (PDF) عالم',
+      'Hello (مرحبا) world',
+      'می\u200Cخواهم ب\u200Dر (سلام) [123] «PDF» \u{1F600}',
+      'שלום [42] {PDF} <עולם> ',
+    ];
+    for (let sIdx = 0; sIdx < 8; sIdx++) {
+      const parts = [];
+      const tokCount = r.int(3, 8);
+      for (let t = 0; t < tokCount; t++) {
+        const kind = r.int(0, 6);
+        let tok;
+        if (kind === 0) tok = r.pick(ARAB_WORDS);
+        else if (kind === 1) tok = r.pick(HEBR_WORDS);
+        else if (kind === 2) tok = r.pick(LATN_WORDS);
+        else if (kind === 3) tok = r.pick(DIGITS);
+        else if (kind === 4) tok = r.pick(DEVA_WORDS);
+        else if (kind === 5) tok = r.pick(SURROGATES);
+        else {
+          const [op, cl] = r.pick(BRACKET_PAIRS);
+          const inner = r.pick([r.pick(ARAB_WORDS), r.pick(LATN_WORDS), r.pick(HEBR_WORDS), r.pick(DIGITS)]);
+          tok = `${op}${inner}${cl}`;
+        }
+        parts.push(tok);
+      }
+      let built = parts.join(' ');
+      if (r.bool(0.3)) built = `  ${built}  `;
+      samples.push(built);
+    }
+
+    for (const text of samples) {
+      const hex = encodeActualTextHex(text);
+      check(
+        hex.startsWith('FEFF') && /^[0-9A-F]+$/.test(hex) && hex.length === 4 + text.length * 4,
+        'export.hb-actualtext-hex-format',
+        `encodeActualTextHex format invalid for len=${text.length}: ${hex.slice(0, 24)}`,
+        { seed, textLen: text.length, hexLen: hex.length }
+      );
+      const roundtrip = decodeHexUtf16Be(hex.slice(4));
+      check(
+        roundtrip === text,
+        'export.hb-actualtext-utf16be-roundtrip',
+        `encodeActualTextHex roundtrip mismatch for ${JSON.stringify(text)}`,
+        { seed, text, roundtrip }
+      );
+
+      for (const baseDir of ['auto', 'rtl', 'ltr']) {
+        if (text.length > 0 && !/[\u200E\u200F\u061C]/.test(text)) {
+          const gotDir = resolveBaseDirection(text, baseDir);
+          const expDir = refBaseDir(text, baseDir);
+          check(
+            gotDir === expDir,
+            'export.hb-resolve-base-dir-oracle',
+            `resolveBaseDirection(${JSON.stringify(text)}, ${baseDir})=${gotDir}, expected ${expDir}`,
+            { seed, baseDir, gotDir, expDir }
+          );
+        }
+
+        const runs = splitBidiRuns(text, baseDir);
+        if (text.length === 0) {
+          check(Array.isArray(runs) && runs.length === 0, 'export.hb-bidi-empty', 'splitBidiRuns("") must return []', { seed });
+          continue;
+        }
+
+        let joined = '';
+        let prevEnd = 0;
+        let zwnjOut = 0;
+        let zwjOut = 0;
+        for (let i = 0; i < runs.length; i++) {
+          const run = runs[i];
+          check(
+            run.start === prevEnd && run.end > run.start && run.text === text.slice(run.start, run.end),
+            'export.hb-bidi-contiguous-spans',
+            `run ${i} span [${run.start},${run.end}] broken (prevEnd=${prevEnd})`,
+            { seed, baseDir, i, run }
+          );
+          check(
+            Number.isInteger(run.level) && run.level >= 0 && run.level <= 125 &&
+            run.direction === ((run.level & 1) ? 'rtl' : 'ltr') &&
+            typeof run.script === 'string' && run.script.length === 4,
+            'export.hb-bidi-run-metadata',
+            `invalid run metadata: ${JSON.stringify(run)}`,
+            { seed, baseDir, run }
+          );
+          const lastCu = run.text.charCodeAt(run.text.length - 1);
+          const firstCu = run.text.charCodeAt(0);
+          check(
+            !(lastCu >= 0xD800 && lastCu <= 0xDBFF) && !(firstCu >= 0xDC00 && firstCu <= 0xDFFF),
+            'export.hb-bidi-no-split-surrogate',
+            `BiDi run split a UTF-16 surrogate pair at run ${i}`,
+            { seed, baseDir, i }
+          );
+          let expMirror = '';
+          for (const ch of run.text) {
+            const cp = ch.codePointAt(0);
+            if (cp === 0x200C) zwnjOut++;
+            if (cp === 0x200D) zwjOut++;
+            if (run.direction === 'rtl' && MIRROR_PAIRS.has(cp)) {
+              expMirror += String.fromCodePoint(MIRROR_PAIRS.get(cp));
+            } else {
+              expMirror += ch;
+            }
+          }
+          check(
+            run.mirroredText === expMirror && run.mirroredText.length === run.text.length,
+            'export.hb-bidi-bracket-mirroring',
+            `mirroredText mismatch in ${run.direction} run: got ${JSON.stringify(run.mirroredText)}, expected ${JSON.stringify(expMirror)}`,
+            { seed, baseDir, run }
+          );
+          joined += run.text;
+          prevEnd = run.end;
+        }
+        const zwnjIn = (text.match(/\u200C/g) || []).length;
+        const zwjIn = (text.match(/\u200D/g) || []).length;
+        check(
+          joined === text && prevEnd === text.length && zwnjOut === zwnjIn && zwjOut === zwjIn,
+          'export.hb-bidi-char-conservation',
+          'splitBidiRuns failed character/joiner conservation',
+          { seed, baseDir, textLen: text.length, joinedLen: joined.length, zwnjIn, zwnjOut, zwjIn, zwjOut }
+        );
+
+        const runsSnap = runs.slice();
+        const visual = reorderBidiVisualRuns(runs, baseDir);
+        const refVis = refReorderL2(runs, baseDir);
+        check(
+          runs.length === runsSnap.length && runs.every((x, idx) => x === runsSnap[idx]),
+          'export.hb-bidi-reorder-no-mutate',
+          'reorderBidiVisualRuns mutated input array',
+          { seed, baseDir }
+        );
+        check(
+          visual.length === refVis.length && visual.every((x, idx) => x === refVis[idx]),
+          'export.hb-bidi-l2-oracle',
+          'reorderBidiVisualRuns diverged from UAX #9 L2 reference oracle',
+          { seed, baseDir, got: visual.map((x) => x.text), exp: refVis.map((x) => x.text) }
+        );
+      }
+    }
+
+    const arVis = reorderBidiVisualRuns(splitBidiRuns('الصفحة 42 من PDF', 'rtl'), 'rtl').map((x) => x.text.trim()).filter(Boolean);
+    check(
+      arVis[0] === 'PDF' && arVis[arVis.length - 1] === 'الصفحة',
+      'export.hb-bidi-mixed-rtl-visual-order',
+      `unexpected visual order for "الصفحة 42 من PDF": ${JSON.stringify(arVis)}`,
+      { seed, arVis }
+    );
+    const rtlBracketRuns = splitBidiRuns('مرحبا (PDF) عالم', 'rtl');
+    const openParenRun = rtlBracketRuns.find((x) => x.text.includes('('));
+    const closeParenRun = rtlBracketRuns.find((x) => x.text.includes(')'));
+    check(
+      openParenRun?.direction === 'rtl' && openParenRun?.mirroredText.includes(')') &&
+      closeParenRun?.direction === 'rtl' && closeParenRun?.mirroredText.includes('('),
+      'export.hb-bidi-bd16-rtl-bracket-mirror',
+      'BD16/L4 RTL paired brackets around LTR run did not resolve to RTL + mirror',
+      { seed, rtlBracketRuns }
+    );
+
+    const joinerRaw = 'می\u200Cخواهم\u200B ب\u200Dر\u00AD\uFEFF  test';
+    const legacySan = sanitizeUnicodeForPdf(joinerRaw);
+    const shapedSan = sanitizeUnicodeForPdf(joinerRaw, { preserveJoiners: true });
+    check(
+      !legacySan.includes('\u200C') && !legacySan.includes('\u200D') &&
+      shapedSan.includes('\u200C') && shapedSan.includes('\u200D') &&
+      !shapedSan.includes('\u200B') && !shapedSan.includes('\u00AD') && !shapedSan.includes('\uFEFF'),
+      'export.hb-sanitize-preserve-joiners',
+      `sanitizeUnicodeForPdf joiner behavior wrong: legacy=${JSON.stringify(legacySan)} shaped=${JSON.stringify(shapedSan)}`,
+      { seed, legacySan, shapedSan }
+    );
+
+    const complexTtf = getStaticComplexScriptTtf(r.pick([0, 1]));
+    for (const cSample of ['الصفحة 42 من PDF', 'می\u200Cخواهم ب\u200Dر', 'שָׁלוֹם 123', 'नमस्ते किताब']) {
+      check(
+        canUseVectorUnicodeFont(complexTtf.parsed, cSample) === false &&
+        canUseVectorUnicodeFont(complexTtf.parsed, cSample, { hasShaper: false }) === false &&
+        canUseVectorUnicodeFont(complexTtf.parsed, cSample, { hasShaper: true }) === true,
+        'export.hb-canUseVectorUnicodeFont-gated',
+        `canUseVectorUnicodeFont gating failed on "${cSample}"`,
+        { seed, cSample }
+      );
+    }
+    check(
+      canUseVectorUnicodeFont(complexTtf.parsed, 'مرحبا 龍', { hasShaper: true }) === false &&
+      canUseVectorUnicodeFont(complexTtf.parsed, '  \u200C\u200D  ', { hasShaper: true }) === false &&
+      canUseVectorUnicodeFont(complexTtf.parsed, 'Hello PDF 42') === true,
+      'export.hb-canUseVectorUnicodeFont-coverage',
+      'canUseVectorUnicodeFont coverage check failed on missing glyph / empty / Latin',
+      { seed }
+    );
+  });
+
+  await runPart(violations, async () => {
+    const r = createRng('export:hb-shaped-vector-pdf', seed);
+    const locaFmt = r.pick([0, 1]);
+    const ttfInfo = getStaticComplexScriptTtf(locaFmt);
+    const zeroGidSpace = r.bool(0.35);
+    const shaper = createMockComplexShaper(ttfInfo, { zeroGidSpace });
+    const sanitizeUnicodeForPdf = exportMod.sanitizeUnicodeForPdf;
+
+    const extWords = [];
+    for (let i = 0; i < 11; i++) {
+      let w = '';
+      for (let j = 0; j < 10; j++) {
+        const cp = 0x0100 + i * 10 + j;
+        if (cp <= 0x0169) w += String.fromCodePoint(cp);
+      }
+      if (w) extWords.push(w);
+    }
+    const arabicTr = `الصفحة 42 من PDF (ألا) كَتَبَ می‌خواهم ${extWords.join(' ')}`;
+    const hebrewTextRegion = r.bool(0.5) ? 'top' : 'bottom';
+    const hebrewSeam = hebrewTextRegion === 'top' ? +r.float(0.68, 0.84).toFixed(3) : +r.float(0.24, 0.40).toFixed(3);
+    const hebrewTr = 'שָׁלוֹם 123';
+    const devaTr = 'नमस्ते किताब हिंदी 2026';
+
+    const makeBlocks = (visW) => [
+      {
+        id: 0,
+        kind: 'prose',
+        tier: 0,
+        box: { x: 32, y: 36, w: Math.min(420, visW - 64), h: 150 },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'right',
+        family: 'sans',
+        tr: arabicTr,
+        bg: { bg: [252, 250, 246], fg: [20, 20, 24], confident: true },
+      },
+      {
+        id: 1,
+        kind: 'label',
+        box: { x: 32, y: 210, w: Math.min(220, visW - 64), h: 30 },
+        size: 11,
+        align: 'center',
+        family: 'sans',
+        tr: hebrewTr,
+        bg: {
+          bg: hebrewTextRegion === 'top' ? [128, 132, 136] : [255, 255, 255],
+          fg: hebrewTextRegion === 'top' ? [255, 255, 255] : [20, 20, 24],
+          confident: true,
+          splitBg: {
+            top: [128, 132, 136],
+            bottom: [255, 255, 255],
+            seamRatio: hebrewSeam,
+            textRegion: hebrewTextRegion,
+          },
+        },
+      },
+      {
+        id: 2,
+        kind: 'prose',
+        tier: 1,
+        box: { x: 32, y: 266, w: Math.min(340, visW - 64), h: 52 },
+        size: 11,
+        lineHeight: 1.25,
+        align: 'left',
+        family: 'sans',
+        tr: devaTr,
+        bg: { bg: [248, 250, 252], fg: [18, 20, 24], confident: true },
+      },
+    ];
+
+    const modes = [
+      { tag: 'overlay', mode: 'overlay', rot: 0, pw: 595, ph: 842 },
+      { tag: 'spread', mode: 'spread', rot: 0, pw: 595, ph: 842 },
+      { tag: 'rot90', mode: 'overlay', rot: 90, pw: 595, ph: 842 },
+    ];
+
+    for (const cfg of modes) {
+      const visW = cfg.rot === 90 ? cfg.ph : cfg.pw;
+      const { bytes: baseBytes, baseOps } = await getStaticSinglePagePdf(cfg.pw, cfg.ph, 'Helvetica', cfg.rot);
+      const blocks = makeBlocks(visW);
+      const pngCalls = [];
+      const outBytes = await exportPdf(baseBytes, new Map([[1, blocks]]), {
+        mode: cfg.mode,
+        customFontBytes: ttfInfo.bytes,
+        shaper,
+        targetLang: 'ar',
+        renderUnicodeBlock: (blk) => {
+          pngCalls.push(blk.id);
+          return makeMinimalPng(6, 6, [140, 140, 140]);
+        },
+      });
+      const reloaded = await PDFDocument.load(outBytes);
+      const raw = getPageRawContent(reloaded, 0);
+      const pageOps = await inspectPdfPage(reloaded, 0, raw);
+      const t0 = await inspectPdfType0Fonts(reloaded, 0, raw);
+      const shapedInfo = inspectShapedPdfStream(reloaded, 0, raw);
+      const sCtx = { seed, tag: cfg.tag, locaFmt, zeroGidSpace, pngCalls };
+
+      check(
+        pngCalls.length === 0 && pageOps.imageXObjectCount === (cfg.mode === 'spread' ? 0 : baseOps.imageXObjectCount),
+        'export.hb-shaped-no-png-fallback',
+        `${cfg.tag} shaped vector export unexpectedly fell back to PNG (calls=${JSON.stringify(pngCalls)})`,
+        sCtx
+      );
+      check(t0.type0Fonts.length >= 1, 'export.hb-shaped-type0-embedded', `${cfg.tag} missing Type0 font`, sCtx);
+      const tf = t0.type0Fonts[0];
+      check(
+        tf.isIdentityH && tf.isCIDFontType2 && tf.fontFile2Valid === true &&
+        tf.compositeGlyphsChecked >= 2 && tf.compositeValid === true &&
+        tf.subsetNumGlyphs > 0 && tf.subsetNumGlyphs < ttfInfo.numGlyphs,
+        'export.hb-shaped-subset-fontfile2-valid',
+        `${cfg.tag} subset FontFile2 invalid or missing composites: ${JSON.stringify({ err: tf.fontFile2Error, comp: tf.compositeGlyphsChecked, sub: tf.subsetNumGlyphs, full: ttfInfo.numGlyphs })}`,
+        { ...sCtx, tfErr: tf.fontFile2Error, comp: tf.compositeGlyphsChecked }
+      );
+      check(
+        tf.maxBfcharChunk > 0 && tf.maxBfcharChunk <= 100 && tf.gidToStr.size > 100,
+        'export.hb-shaped-tounicode-chunk-100',
+        `${cfg.tag} ToUnicode chunking invalid: maxBfcharChunk=${tf.maxBfcharChunk}, entries=${tf.gidToStr.size}`,
+        { ...sCtx, maxBfcharChunk: tf.maxBfcharChunk, entries: tf.gidToStr.size }
+      );
+      const hasLigatureMapping = [...tf.gidToStr.values()].some((v) => v.includes('\u0644\u0627'));
+      check(
+        hasLigatureMapping,
+        'export.hb-shaped-ligature-tounicode',
+        `${cfg.tag} ToUnicode missing multi-codepoint Arabic Lam-Alef ligature mapping`,
+        sCtx
+      );
+      check(
+        shapedInfo.bdcCount === shapedInfo.emcCount && shapedInfo.spans.length >= 3,
+        'export.hb-shaped-actualtext-bdc-emc-balanced',
+        `${cfg.tag} BDC/EMC mismatch: bdc=${shapedInfo.bdcCount}, emc=${shapedInfo.emcCount}, spans=${shapedInfo.spans.length}`,
+        { ...sCtx, bdc: shapedInfo.bdcCount, emc: shapedInfo.emcCount, spans: shapedInfo.spans.length }
+      );
+      check(
+        shapedInfo.rawZeroGidHexCount === 0,
+        'export.hb-shaped-zero-notdef-tofu',
+        `${cfg.tag} emitted ${shapedInfo.rawZeroGidHexCount} <0000> .notdef tofu token(s)`,
+        { ...sCtx, rawZeroGidHexCount: shapedInfo.rawZeroGidHexCount }
+      );
+
+      let sawTjAdjust = false;
+      let sawNonZeroTs = false;
+      const cleanBlockTexts = blocks.map((b) => ({ block: b, clean: sanitizeUnicodeForPdf(b.tr, { preserveJoiners: true }) }));
+      for (const sp of shapedInfo.spans) {
+        if (sp.tjNumbersCount > 0) sawTjAdjust = true;
+        if (sp.sawNonZeroTs) sawNonZeroTs = true;
+        check(
+          sp.actualTextHex.startsWith('FEFF') && !sp.hasZeroGid && sp.tjCount >= 1,
+          'export.hb-shaped-span-valid-tj',
+          `${cfg.tag} invalid shaped span: hex=${sp.actualTextHex.slice(0, 16)}, zeroGid=${sp.hasZeroGid}, tjCount=${sp.tjCount}`,
+          { ...sCtx, sp }
+        );
+        check(
+          Math.abs(sp.finalRise) <= 1e-4,
+          'export.hb-shaped-ts-reset-to-zero',
+          `${cfg.tag} GPOS Ts not reset to 0 before EMC (finalRise=${sp.finalRise})`,
+          { ...sCtx, finalRise: sp.finalRise, text: sp.actualText }
+        );
+        const owner = cleanBlockTexts.find((entry) => entry.clean.includes(sp.actualText))?.block;
+        check(Boolean(owner), 'export.hb-shaped-actualtext-matches-source', `${cfg.tag} decoded ActualText "${sp.actualText}" did not match any source block`, { ...sCtx, actualText: sp.actualText });
+        if (owner) {
+          check(
+            isFiniteNum(sp.emittedAdvPt) && sp.emittedAdvPt <= owner.box.w + 0.1,
+            'export.hb-shaped-tj-advance-within-box',
+            `${cfg.tag} total TJ advance ${sp.emittedAdvPt.toFixed(2)}pt exceeded block ${owner.id} box.w=${owner.box.w}`,
+            { ...sCtx, blockId: owner.id, advPt: +sp.emittedAdvPt.toFixed(3), boxW: owner.box.w }
+          );
+        }
+      }
+      check(sawTjAdjust, 'export.hb-shaped-tj-has-adjustments', `${cfg.tag} TJ arrays lacked numeric kerning/offset adjustments`, sCtx);
+      check(sawNonZeroTs, 'export.hb-shaped-gpos-ts-emitted', `${cfg.tag} non-zero GPOS yOffset Ts was not emitted`, sCtx);
+
+      const allActual = shapedInfo.spans.map((sp) => sp.actualText).join(' ');
+      for (const needle of ['ألا', 'می\u200Cخواهم', '42', 'PDF', 'שָׁלוֹם', 'किताब']) {
+        check(
+          allActual.includes(needle),
+          'export.hb-shaped-actualtext-recovery',
+          `${cfg.tag} ActualText missing "${needle}"`,
+          { ...sCtx, needle }
+        );
+      }
+
+      if (cfg.rot === 0) {
+        const hebSpan = shapedInfo.spans.find((sp) => sp.actualText.includes('שָׁלוֹם'));
+        const hebBox = blocks[1].box;
+        const yTop = cfg.ph - hebBox.y;
+        const seamY = yTop - hebBox.h * hebrewSeam;
+        const botY = yTop - hebBox.h;
+        check(
+          Boolean(hebSpan) && (
+            hebrewTextRegion === 'top'
+              ? (hebSpan.y > seamY && hebSpan.y < yTop)
+              : (hebSpan.y > botY && hebSpan.y < seamY)
+          ),
+          'export.hb-shaped-splitbg-band-placement',
+          `${cfg.tag} Hebrew splitBg (${hebrewTextRegion}) baseline y=${hebSpan?.y} outside active band`,
+          { ...sCtx, hebrewTextRegion, hebrewSeam, y: hebSpan?.y, seamY, yTop, botY }
+        );
+      }
+    }
+  });
+
+  await runPart(violations, async () => {
+    const r = createRng('export:hb-fallback-modes', seed);
+    const ttfInfo = getStaticComplexScriptTtf(0);
+    const { bytes: baseBytes, baseOps } = await getStaticSinglePagePdf(595, 842, 'Helvetica', 0);
+    const complexBlock = {
+      id: 0,
+      kind: r.bool(0.4) ? 'label' : 'prose',
+      tier: 0,
+      box: { x: 40, y: 48, w: 260, h: 36 },
+      size: 11,
+      lineHeight: 1.25,
+      align: 'right',
+      family: 'sans',
+      tr: r.pick(['الصفحة 42 من PDF', 'שָׁלוֹם עולם', 'नमस्ते किताब']),
+      bg: { bg: [252, 250, 246], fg: [20, 20, 24], confident: true },
+    };
+    const fbMap = new Map([[1, [complexBlock]]]);
+
+    const failModes = [
+      ['absent', null],
+      ['throws', createMockComplexShaper(ttfInfo, { failMode: 'throws' })],
+      ['empty', createMockComplexShaper(ttfInfo, { failMode: 'empty' })],
+      ['notdef', createMockComplexShaper(ttfInfo, { failMode: 'notdef' })],
+      ['corrupt', createMockComplexShaper(ttfInfo, { failMode: 'corrupt' })],
+    ];
+
+    for (const [label, badShaper] of failModes) {
+      const pngCalls = [];
+      const outBytes = await exportPdf(baseBytes, fbMap, {
+        mode: 'overlay',
+        customFontBytes: ttfInfo.bytes,
+        shaper: badShaper,
+        targetLang: 'ar',
+        renderUnicodeBlock: (blk) => {
+          pngCalls.push(blk.id);
+          return makeMinimalPng(8, 6, [180, 180, 180]);
+        },
+      });
+      const reloaded = await PDFDocument.load(outBytes);
+      const raw = getPageRawContent(reloaded, 0);
+      const ops = await inspectPdfPage(reloaded, 0, raw);
+      const t0 = await inspectPdfType0Fonts(reloaded, 0, raw);
+      const shapedInfo = inspectShapedPdfStream(reloaded, 0, raw);
+      const fCtx = { seed, failMode: label, pngCalls, ops, t0Count: t0.type0Fonts.length };
+
+      check(
+        pngCalls.length === 1 && pngCalls[0] === 0 &&
+        ops.imageXObjectCount >= baseOps.imageXObjectCount + 1 &&
+        ops.imageDoOps >= baseOps.imageDoOps + 1,
+        'export.hb-fallback-routes-to-png',
+        `shaper fallback (${label}) did not seamlessly route to PNG Image XObject`,
+        fCtx
+      );
+      check(
+        shapedInfo.rawZeroGidHexCount === 0 && t0.type0Fonts.length === 0,
+        'export.hb-fallback-zero-tofu',
+        `shaper fallback (${label}) leaked <0000> tofu or Type0 font (zeroGids=${shapedInfo.rawZeroGidHexCount}, type0=${t0.type0Fonts.length})`,
+        fCtx
+      );
+    }
+
+    for (const [label, badShaper] of [
+      ['throws-no-plate', createMockComplexShaper(ttfInfo, { failMode: 'throws' })],
+      ['notdef-no-plate', createMockComplexShaper(ttfInfo, { failMode: 'notdef' })],
+    ]) {
+      const outBytes = await exportPdf(baseBytes, fbMap, {
+        mode: 'overlay',
+        customFontBytes: ttfInfo.bytes,
+        shaper: badShaper,
+        targetLang: 'ar',
+      });
+      const reloaded = await PDFDocument.load(outBytes);
+      const raw = getPageRawContent(reloaded, 0);
+      const ops = await inspectPdfPage(reloaded, 0, raw);
+      const shapedInfo = inspectShapedPdfStream(reloaded, 0, raw);
+      check(
+        ops.fillCount === baseOps.fillCount && shapedInfo.rawZeroGidHexCount === 0,
+        'export.hb-fallback-no-orphan-cover',
+        `shaper fallback (${label}) painted orphan cover rect or tofu (fills=${ops.fillCount} vs base=${baseOps.fillCount})`,
+        { seed, label, ops, baseOps }
+      );
+    }
+  });
 }
 
 function calcTtfChecksum(bytes) {
@@ -9849,6 +10943,453 @@ function buildDstSyntheticTtf(codePoints, {
   dv.setUint32(headOff + 8, adj, false);
 
   return { bytes: out, numGlyphs, hasComp, compositeCp };
+}
+
+const staticComplexScriptTtfCache = new Map();
+function getStaticComplexScriptTtf(locaFormat = 1) {
+  const key = locaFormat === 0 ? 0 : 1;
+  if (staticComplexScriptTtfCache.has(key)) return staticComplexScriptTtfCache.get(key);
+
+  const cpSet = new Set();
+  for (let cp = 0x20; cp <= 0x7E; cp++) cpSet.add(cp);
+  cpSet.add(0x00AB);
+  cpSet.add(0x00BB);
+  cpSet.add(0x00E9);
+  for (let cp = 0x0100; cp <= 0x016F; cp++) cpSet.add(cp);
+  for (let cp = 0x05B0; cp <= 0x05C7; cp++) cpSet.add(cp);
+  for (let cp = 0x05D0; cp <= 0x05EA; cp++) cpSet.add(cp);
+  cpSet.add(0x060C);
+  cpSet.add(0x061F);
+  for (let cp = 0x0621; cp <= 0x064A; cp++) cpSet.add(cp);
+  for (let cp = 0x064B; cp <= 0x0652; cp++) cpSet.add(cp);
+  for (let cp = 0x0660; cp <= 0x0669; cp++) cpSet.add(cp);
+  for (const cp of [0x067E, 0x0686, 0x0698, 0x06A9, 0x06AF, 0x06CC]) cpSet.add(cp);
+  for (let cp = 0x0900; cp <= 0x0939; cp++) cpSet.add(cp);
+  for (let cp = 0x093E; cp <= 0x094D; cp++) cpSet.add(cp);
+  cpSet.add(0x0964);
+
+  const sortedCps = [...cpSet].sort((a, b) => a - b);
+  const compositeCp = 0x0623;
+  const k = sortedCps.length;
+  const baseCompGid = k + 1;
+  const accentCompGid = k + 2;
+  const ligComp1Gid = k + 3;
+  const ligComp2Gid = k + 4;
+  const ligLamAlefGid = k + 5;
+  const numGlyphs = k + 6;
+  const pairs = sortedCps.map((cp, idx) => [cp, idx + 1]);
+
+  const isCombiningMark = (cp) => (
+    (cp >= 0x05B0 && cp <= 0x05C7) ||
+    (cp >= 0x064B && cp <= 0x0652) ||
+    (cp >= 0x0900 && cp <= 0x0903) ||
+    (cp >= 0x093E && cp <= 0x094D)
+  );
+
+  const glyphBufs = [];
+  const advWidths = [];
+  glyphBufs.push(makeSimpleGlyfRect(50, 0, 550, 700));
+  advWidths.push(600);
+  for (let i = 0; i < sortedCps.length; i++) {
+    const cp = sortedCps[i];
+    if (cp === compositeCp) {
+      glyphBufs.push(makeCompositeGlyf(baseCompGid, accentCompGid));
+      advWidths.push(560);
+    } else if (cp === 0x20) {
+      glyphBufs.push(new Uint8Array(0));
+      advWidths.push(280);
+    } else if (isCombiningMark(cp)) {
+      glyphBufs.push(makeSimpleGlyfRect(20, 560, 180, 680));
+      advWidths.push(200);
+    } else {
+      glyphBufs.push(makeSimpleGlyfRect(40, 0, 520, 700));
+      advWidths.push(cp >= 0x0900 ? 600 : (cp >= 0x0590 ? 540 : 580));
+    }
+  }
+  glyphBufs.push(makeSimpleGlyfRect(50, 0, 480, 620));
+  advWidths.push(540);
+  glyphBufs.push(makeSimpleGlyfRect(0, 0, 140, 90));
+  advWidths.push(240);
+  glyphBufs.push(makeSimpleGlyfRect(30, 0, 380, 660));
+  advWidths.push(420);
+  glyphBufs.push(makeSimpleGlyfRect(30, 0, 340, 660));
+  advWidths.push(380);
+  glyphBufs.push(makeCompositeGlyf(ligComp1Gid, ligComp2Gid));
+  advWidths.push(740);
+
+  let glyfTotal = 0;
+  for (const g of glyphBufs) glyfTotal += g.length;
+  const glyf = new Uint8Array(glyfTotal);
+  const loca = new Uint8Array((numGlyphs + 1) * (key === 0 ? 2 : 4));
+  const locaDv = new DataView(loca.buffer);
+  let gOff = 0;
+  for (let gid = 0; gid < numGlyphs; gid++) {
+    if (key === 0) locaDv.setUint16(gid * 2, gOff >>> 1, false);
+    else locaDv.setUint32(gid * 4, gOff, false);
+    glyf.set(glyphBufs[gid], gOff);
+    gOff += glyphBufs[gid].length;
+  }
+  if (key === 0) locaDv.setUint16(numGlyphs * 2, gOff >>> 1, false);
+  else locaDv.setUint32(numGlyphs * 4, gOff, false);
+
+  const hmtx = new Uint8Array(numGlyphs * 4);
+  const hmtxDv = new DataView(hmtx.buffer);
+  for (let gid = 0; gid < numGlyphs; gid++) {
+    hmtxDv.setUint16(gid * 4, advWidths[gid], false);
+    hmtxDv.setInt16(gid * 4 + 2, 30, false);
+  }
+
+  const head = new Uint8Array(54);
+  const headDv = new DataView(head.buffer);
+  headDv.setUint32(0, 0x00010000, false);
+  headDv.setUint32(4, 0x00010000, false);
+  headDv.setUint32(8, 0, false);
+  headDv.setUint32(12, 0x5F0F3CF5, false);
+  headDv.setUint16(16, 0x000B, false);
+  headDv.setUint16(18, 1000, false);
+  headDv.setInt16(36, 0, false);
+  headDv.setInt16(38, -200, false);
+  headDv.setInt16(40, 1000, false);
+  headDv.setInt16(42, 900, false);
+  headDv.setUint16(46, 8, false);
+  headDv.setInt16(48, 2, false);
+  headDv.setInt16(50, key, false);
+
+  const hhea = new Uint8Array(36);
+  const hheaDv = new DataView(hhea.buffer);
+  hheaDv.setUint32(0, 0x00010000, false);
+  hheaDv.setInt16(4, 800, false);
+  hheaDv.setInt16(6, -200, false);
+  hheaDv.setUint16(10, 1000, false);
+  hheaDv.setInt16(16, 940, false);
+  hheaDv.setInt16(18, 1, false);
+  hheaDv.setUint16(34, numGlyphs, false);
+
+  const maxp = new Uint8Array(32);
+  const maxpDv = new DataView(maxp.buffer);
+  maxpDv.setUint32(0, 0x00010000, false);
+  maxpDv.setUint16(4, numGlyphs, false);
+  maxpDv.setUint16(6, 8, false);
+  maxpDv.setUint16(8, 2, false);
+  maxpDv.setUint16(10, 16, false);
+  maxpDv.setUint16(12, 4, false);
+  maxpDv.setUint16(14, 1, false);
+  maxpDv.setUint16(28, 2, false);
+  maxpDv.setUint16(30, 1, false);
+
+  const os2 = new Uint8Array(78);
+  const os2Dv = new DataView(os2.buffer);
+  os2Dv.setUint16(0, 1, false);
+  os2Dv.setUint16(4, 400, false);
+  os2Dv.setUint16(6, 5, false);
+  os2Dv.setInt16(68, 800, false);
+  os2Dv.setInt16(70, -200, false);
+  os2Dv.setUint16(74, 800, false);
+  os2Dv.setUint16(76, 200, false);
+
+  const post = new Uint8Array(32);
+  new DataView(post.buffer).setUint32(0, 0x00030000, false);
+  const name = buildNameTable(`DstComplexSans${key}`);
+
+  const fmt4 = buildCmapSubtableFmt4(pairs);
+  const fmt12 = buildCmapSubtableFmt12(pairs);
+  const cmapHeaderLen = 20;
+  const cmap = new Uint8Array(cmapHeaderLen + fmt4.length + fmt12.length);
+  const cmapDv = new DataView(cmap.buffer);
+  cmapDv.setUint16(0, 0, false);
+  cmapDv.setUint16(2, 2, false);
+  cmapDv.setUint16(4, 3, false);
+  cmapDv.setUint16(6, 1, false);
+  cmapDv.setUint32(8, cmapHeaderLen, false);
+  cmap.set(fmt4, cmapHeaderLen);
+  cmapDv.setUint16(12, 3, false);
+  cmapDv.setUint16(14, 10, false);
+  cmapDv.setUint32(16, cmapHeaderLen + fmt4.length, false);
+  cmap.set(fmt12, cmapHeaderLen + fmt4.length);
+
+  const tables = [
+    ['OS/2', os2],
+    ['cmap', cmap],
+    ['glyf', glyf],
+    ['head', head],
+    ['hhea', hhea],
+    ['hmtx', hmtx],
+    ['loca', loca],
+    ['maxp', maxp],
+    ['name', name],
+    ['post', post],
+  ].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+
+  const numTables = tables.length;
+  const entrySelector = Math.floor(Math.log2(numTables));
+  const searchRange = (1 << entrySelector) * 16;
+  const rangeShift = numTables * 16 - searchRange;
+  const dirEnd = 12 + numTables * 16;
+  const padded = tables.map(([tag, data]) => ({ tag, rawLen: data.length, padded: pad4(data) }));
+  const totalLen = dirEnd + padded.reduce((s, t) => s + t.padded.length, 0);
+  const out = new Uint8Array(totalLen);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, 0x00010000, false);
+  dv.setUint16(4, numTables, false);
+  dv.setUint16(6, searchRange, false);
+  dv.setUint16(8, entrySelector, false);
+  dv.setUint16(10, rangeShift, false);
+
+  let dataOff = dirEnd;
+  let headOff = -1;
+  for (let i = 0; i < numTables; i++) {
+    const t = padded[i];
+    const recOff = 12 + i * 16;
+    for (let c = 0; c < 4; c++) out[recOff + c] = t.tag.charCodeAt(c);
+    dv.setUint32(recOff + 4, calcTtfChecksum(t.padded), false);
+    dv.setUint32(recOff + 8, dataOff, false);
+    dv.setUint32(recOff + 12, t.rawLen, false);
+    out.set(t.padded, dataOff);
+    if (t.tag === 'head') headOff = dataOff;
+    dataOff += t.padded.length;
+  }
+  dv.setUint32(headOff + 8, (0xB1B0AFBA - calcTtfChecksum(out)) >>> 0, false);
+
+  const parsed = truetypeMod.parseTrueType(out);
+  const info = { bytes: out, parsed, numGlyphs, ligLamAlefGid, compositeCp };
+  staticComplexScriptTtfCache.set(key, info);
+  return info;
+}
+
+function createMockComplexShaper(ttfInfo, { zeroGidSpace = false, failMode = null } = {}) {
+  const parsed = ttfInfo.parsed;
+  const spaceGid = parsed.glyphForCodePoint(0x20).id;
+  const mirrorMap = new Map([
+    [0x28, 0x29], [0x29, 0x28], [0x5B, 0x5D], [0x5D, 0x5B],
+    [0x7B, 0x7D], [0x7D, 0x7B], [0x3C, 0x3E], [0x3E, 0x3C],
+    [0xAB, 0xBB], [0xBB, 0xAB],
+  ]);
+  const isMark = (cp) => (
+    (cp >= 0x05B0 && cp <= 0x05C7) ||
+    (cp >= 0x064B && cp <= 0x0652) ||
+    (cp >= 0x0900 && cp <= 0x0903) ||
+    (cp >= 0x093E && cp <= 0x094D)
+  );
+  const isIgnorable = (cp) => cp === 0x200C || cp === 0x200D || cp === 0x200E || cp === 0x200F || cp === 0x061C;
+
+  return {
+    shapeRun(_fontBytes, text, { direction = 'ltr' } = {}) {
+      if (failMode === 'throws') throw new Error('mock-shaper-trap');
+      if (failMode === 'empty') return [];
+      if (failMode === 'notdef') return [{ gid: 0, cluster: 0, xAdvance: 520, yAdvance: 0, xOffset: 0, yOffset: 0 }];
+      if (failMode === 'corrupt') return [{ gid: ttfInfo.numGlyphs + 99, cluster: 0, xAdvance: NaN, yAdvance: 0, xOffset: 0, yOffset: 0 }];
+
+      const s = String(text || '');
+      const clusters = [];
+      for (let pos = 0; pos < s.length;) {
+        const cp = s.codePointAt(pos);
+        const step = cp > 0xFFFF ? 2 : 1;
+        if (isIgnorable(cp)) {
+          pos += step;
+          continue;
+        }
+        if (cp === 0x0644 && pos + 1 < s.length && s.codePointAt(pos + 1) === 0x0627) {
+          clusters.push({
+            cluster: pos,
+            glyphs: [{ gid: ttfInfo.ligLamAlefGid, xAdvance: 740, yAdvance: 0, xOffset: 0, yOffset: 0 }],
+          });
+          pos += 2;
+          continue;
+        }
+        if (cp === 0x0915 && pos + 1 < s.length && s.codePointAt(pos + 1) === 0x093F) {
+          const matraGid = parsed.glyphForCodePoint(0x093F).id;
+          const kaGid = parsed.glyphForCodePoint(0x0915).id;
+          clusters.push({
+            cluster: pos,
+            glyphs: [
+              { gid: matraGid, xAdvance: 260, yAdvance: 0, xOffset: 0, yOffset: 60 },
+              { gid: kaGid, xAdvance: 580, yAdvance: 0, xOffset: 0, yOffset: 0 },
+            ],
+          });
+          pos += 2;
+          continue;
+        }
+        if (isMark(cp)) {
+          const mGid = parsed.glyphForCodePoint(cp).id;
+          const mItem = { gid: mGid, xAdvance: 0, yAdvance: 0, xOffset: -120, yOffset: 180 };
+          if (clusters.length > 0) clusters[clusters.length - 1].glyphs.push(mItem);
+          else clusters.push({ cluster: pos, glyphs: [mItem] });
+          pos += step;
+          continue;
+        }
+        if (cp === 0x20) {
+          clusters.push({
+            cluster: pos,
+            glyphs: [{ gid: zeroGidSpace ? 0 : spaceGid, xAdvance: 280, yAdvance: 0, xOffset: 0, yOffset: 0 }],
+          });
+          pos += step;
+          continue;
+        }
+        const effCp = direction === 'rtl' && mirrorMap.has(cp) ? mirrorMap.get(cp) : cp;
+        const gid = parsed.glyphForCodePoint(effCp).id;
+        const baseAdv = parsed.advanceWidthOfGid(gid) || 540;
+        clusters.push({
+          cluster: pos,
+          glyphs: [{ gid, xAdvance: Math.max(120, baseAdv - 30), yAdvance: 0, xOffset: 0, yOffset: 0 }],
+        });
+        pos += step;
+      }
+
+      if (direction === 'rtl') clusters.reverse();
+      const out = [];
+      for (const cl of clusters) {
+        for (const g of cl.glyphs) {
+          out.push({
+            gid: g.gid,
+            cluster: cl.cluster,
+            xAdvance: g.xAdvance,
+            yAdvance: g.yAdvance,
+            xOffset: g.xOffset,
+            yOffset: g.yOffset,
+          });
+        }
+      }
+      return out;
+    },
+  };
+}
+
+function readSubsetFontMetrics(ff2Bytes) {
+  if (!(ff2Bytes instanceof Uint8Array) || ff2Bytes.length < 12) return null;
+  const dv = new DataView(ff2Bytes.buffer, ff2Bytes.byteOffset, ff2Bytes.byteLength);
+  const numTables = dv.getUint16(4, false);
+  const tbls = new Map();
+  for (let i = 0; i < numTables; i++) {
+    const off = 12 + i * 16;
+    const tag = String.fromCharCode(ff2Bytes[off], ff2Bytes[off + 1], ff2Bytes[off + 2], ff2Bytes[off + 3]);
+    tbls.set(tag, { offset: dv.getUint32(off + 8, false), length: dv.getUint32(off + 12, false) });
+  }
+  const head = tbls.get('head');
+  const hhea = tbls.get('hhea');
+  const maxp = tbls.get('maxp');
+  const hmtx = tbls.get('hmtx');
+  if (!head || !hhea || !maxp || !hmtx) return null;
+  const upem = dv.getUint16(head.offset + 18, false) || 1000;
+  const numGlyphs = dv.getUint16(maxp.offset + 4, false);
+  const numHMetrics = dv.getUint16(hhea.offset + 34, false);
+  const advWidths = new Uint16Array(numGlyphs);
+  let last = 0;
+  for (let g = 0; g < numGlyphs; g++) {
+    if (g < numHMetrics) {
+      last = dv.getUint16(hmtx.offset + g * 4, false);
+    }
+    advWidths[g] = last;
+  }
+  return { upem, advWidths };
+}
+
+function inspectShapedPdfStream(doc, pageIndex, raw) {
+  const page = doc.getPage(pageIndex);
+  const metricsByFont = new Map();
+  const res = page.node.Resources();
+  const fontRaw = res?.lookup ? res.lookup(PDFName.of('Font')) : null;
+  const fontDict = fontRaw ? doc.context.lookup(fontRaw) : null;
+  if (fontDict instanceof PDFDict) {
+    for (const [k, v] of fontDict.entries()) {
+      const fObj = doc.context.lookup(v);
+      if (!(fObj instanceof PDFDict) || fObj.lookup(PDFName.of('Subtype')) !== PDFName.of('Type0')) continue;
+      const resName = typeof k.decodeText === 'function' ? k.decodeText() : String(k).replace(/^\//, '');
+      const descRaw = fObj.lookup(PDFName.of('DescendantFonts'));
+      const descArr = descRaw ? doc.context.lookup(descRaw) : null;
+      if (descArr instanceof PDFArray && descArr.size() > 0) {
+        const cidFont = doc.context.lookup(descArr.get(0));
+        const fd = cidFont instanceof PDFDict ? doc.context.lookup(cidFont.lookup(PDFName.of('FontDescriptor'))) : null;
+        const ff2 = fd instanceof PDFDict ? readPdfStreamBytes(doc.context.lookup(fd.lookup(PDFName.of('FontFile2')))) : null;
+        const m = ff2 ? readSubsetFontMetrics(ff2) : null;
+        if (m) metricsByFont.set(resName, m);
+      }
+    }
+  }
+
+  let rawZeroGidHexCount = 0;
+  const tjOrTjRe = /<([0-9A-Fa-f]+)>\s*Tj\b|\[([^\]]*)\]\s*TJ\b/g;
+  for (const m of raw.matchAll(tjOrTjRe)) {
+    const checkHex = (hex) => {
+      for (let i = 0; i + 4 <= hex.length; i += 4) {
+        if (hex.slice(i, i + 4) === '0000') rawZeroGidHexCount++;
+      }
+    };
+    if (m[1]) checkHex(m[1]);
+    else if (m[2]) {
+      for (const h of m[2].matchAll(/<([0-9A-Fa-f]+)>/g)) checkHex(h[1]);
+    }
+  }
+
+  const bdcCount = (raw.match(/\/Span\s*<<[\s\S]*?\/ActualText\s*<[0-9A-Fa-f]+>[\s\S]*?>>\s*BDC\b/g) || []).length;
+  const emcCount = (raw.match(/\bEMC\b/g) || []).length;
+
+  const spans = [];
+  const tokenRe = /\/([^\s/\[\]()<>]+)\s+([-+]?\d+(?:\.\d+)?)\s+Tf\b|([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+Tm\b|\/Span\s*<<[\s\S]*?\/ActualText\s*<([0-9A-Fa-f]+)>[\s\S]*?>>\s*BDC\b([\s\S]*?)\bEMC\b/g;
+  let curFont = null;
+  let curSize = 0;
+  let curX = 0;
+  let curY = 0;
+  for (const m of raw.matchAll(tokenRe)) {
+    if (m[1]) {
+      curFont = m[1];
+      curSize = Number(m[2]);
+    } else if (m[3] !== undefined) {
+      curX = Number(m[7]);
+      curY = Number(m[8]);
+    } else if (m[9] !== undefined) {
+      const hex = m[9].toUpperCase();
+      const body = m[10] || '';
+      const actualText = hex.startsWith('FEFF') ? decodeHexUtf16Be(hex.slice(4)) : decodeHexUtf16Be(hex);
+      const metrics = metricsByFont.get(curFont) || null;
+      let curRise = 0;
+      let sawNonZeroTs = false;
+      let tjCount = 0;
+      let tjNumbersCount = 0;
+      let hasZeroGid = false;
+      let adv1000 = 0;
+
+      const bodyRe = /([-+]?\d+(?:\.\d+)?)\s+Ts\b|\[([^\]]*)\]\s*TJ\b/g;
+      for (const bm of body.matchAll(bodyRe)) {
+        if (bm[1] !== undefined) {
+          curRise = Number(bm[1]);
+          if (Math.abs(curRise) > 1e-4) sawNonZeroTs = true;
+        } else if (bm[2] !== undefined) {
+          tjCount++;
+          const arrBody = bm[2];
+          const itemRe = /<([0-9A-Fa-f]+)>|([-+]?\d+(?:\.\d+)?)/g;
+          for (const im of arrBody.matchAll(itemRe)) {
+            if (im[1] !== undefined) {
+              const gHex = im[1];
+              for (let i = 0; i + 4 <= gHex.length; i += 4) {
+                const subGid = parseInt(gHex.slice(i, i + 4), 16);
+                if (subGid === 0) hasZeroGid = true;
+                if (metrics && subGid < metrics.advWidths.length) {
+                  adv1000 += (metrics.advWidths[subGid] * 1000) / metrics.upem;
+                }
+              }
+            } else if (im[2] !== undefined) {
+              tjNumbersCount++;
+              adv1000 -= Number(im[2]);
+            }
+          }
+        }
+      }
+      spans.push({
+        actualTextHex: hex,
+        actualText,
+        fontSize: curSize,
+        x: curX,
+        y: curY,
+        tjCount,
+        tjNumbersCount,
+        sawNonZeroTs,
+        finalRise: curRise,
+        hasZeroGid,
+        emittedAdvPt: adv1000 * (curSize / 1000),
+      });
+    }
+  }
+  return { bdcCount, emcCount, spans, rawZeroGidHexCount };
 }
 
 function makeNonZeroOffsetBufferView(bytes, padBefore, padAfter) {
@@ -11006,6 +12547,611 @@ async function runOcrSeed(seed, rng, violations) {
         { seed, url: ep.url }
       );
     }
+  });
+
+  await runPart(violations, () => {
+    const HERON_LABELS = ocrMod?.HERON_LABELS;
+    const normalizeHeronLabel = ocrMod?.normalizeHeronLabel;
+    const decodeHeronDetections = ocrMod?.decodeHeronDetections;
+    check(
+      Array.isArray(HERON_LABELS) && HERON_LABELS.length === 17 &&
+      typeof normalizeHeronLabel === 'function' &&
+      typeof decodeHeronDetections === 'function',
+      'ocr.heron-decode-exports',
+      'ocr.js missing HERON_LABELS (17), normalizeHeronLabel, or decodeHeronDetections',
+      { seed, labelCount: HERON_LABELS?.length }
+    );
+
+    const r = createRng('ocr:heron-decode', seed);
+    const seps = [' ', '-', '_', '  ', '__', ' - '];
+    for (const canon of HERON_LABELS) {
+      const sep = r.pick(seps);
+      const mutated = canon
+        .split(/[\s_-]+/)
+        .map((tok, i) => ((i + seed) % 2 === 0 ? tok.toLowerCase() : tok.toUpperCase()))
+        .join(sep);
+      const padded = r.bool(0.5) ? `  ${mutated} ` : mutated;
+      const norm = normalizeHeronLabel(padded);
+      check(
+        norm === canon,
+        'ocr.heron-normalize-label',
+        `normalizeHeronLabel(${JSON.stringify(padded)}) returned ${JSON.stringify(norm)}, expected ${JSON.stringify(canon)}`,
+        { seed, canon, padded, norm }
+      );
+    }
+    for (const bad of ['', '   ', 'unknown_block', 'Paragraph', null, undefined, 123, {}]) {
+      check(
+        normalizeHeronLabel(bad) === null,
+        'ocr.heron-normalize-label-rejects-unknown',
+        `normalizeHeronLabel(${JSON.stringify(bad)}) did not return null`,
+        { seed, bad }
+      );
+    }
+
+    const refSigmoid = (z) => (z >= 0 ? 1 / (1 + Math.exp(-z)) : Math.exp(z) / (1 + Math.exp(z)));
+    const refIou = (a, b) => {
+      const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+      if (ox <= 0) return 0;
+      const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+      if (oy <= 0) return 0;
+      const inter = ox * oy;
+      const union = a.w * a.h + b.w * b.h - inter;
+      return union > 0 ? inter / union : 0;
+    };
+    const refDecode = (lData, bData, Q, C, pageW, pageH, opts) => {
+      const labels = opts.labels || HERON_LABELS;
+      const scoreThresh = opts.scoreThreshold ?? 0.35;
+      const iouThresh = opts.iouThreshold ?? 0.55;
+      const crossIouThresh = opts.crossClassIouThreshold ?? iouThresh;
+      const classAware = Boolean(opts.classAware);
+      const maxDet = opts.maxDetections ?? 300;
+      const cands = [];
+      for (let q = 0; q < Q; q++) {
+        const cx = bData[q * 4];
+        const cy = bData[q * 4 + 1];
+        const bw = bData[q * 4 + 2];
+        const bh = bData[q * 4 + 3];
+        if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(bw) || !Number.isFinite(bh) || bw <= 0 || bh <= 0) continue;
+        const x0 = Math.max(0, Math.min(pageW, (cx - bw * 0.5) * pageW));
+        const y0 = Math.max(0, Math.min(pageH, (cy - bh * 0.5) * pageH));
+        const x1 = Math.max(0, Math.min(pageW, (cx + bw * 0.5) * pageW));
+        const y1 = Math.max(0, Math.min(pageH, (cy + bh * 0.5) * pageH));
+        const w = x1 - x0;
+        const h = y1 - y0;
+        if (!(w > 1e-4 && h > 1e-4)) continue;
+        if (!classAware) {
+          let bestC = -1;
+          let bestP = -1;
+          for (let c = 0; c < C; c++) {
+            const z = lData[q * C + c];
+            if (!Number.isFinite(z)) continue;
+            const p = refSigmoid(z);
+            if (p > bestP) { bestP = p; bestC = c; }
+          }
+          if (bestC >= 0 && bestP >= scoreThresh) {
+            cands.push({ label: labels[bestC], score: bestP, x: x0, y: y0, w, h });
+          }
+        } else {
+          for (let c = 0; c < C; c++) {
+            const z = lData[q * C + c];
+            if (!Number.isFinite(z)) continue;
+            const p = refSigmoid(z);
+            if (p >= scoreThresh) {
+              cands.push({ label: labels[c], score: p, x: x0, y: y0, w, h });
+            }
+          }
+        }
+      }
+      cands.sort((a, b) => (b.score - a.score) || (a.y - b.y) || (a.x - b.x) || a.label.localeCompare(b.label));
+      const kept = [];
+      for (const cand of cands) {
+        if (kept.length >= maxDet) break;
+        let dup = false;
+        for (const prev of kept) {
+          if (classAware && prev.label !== cand.label) continue;
+          const th = prev.label === cand.label ? iouThresh : crossIouThresh;
+          if (refIou(prev, cand) >= th) { dup = true; break; }
+        }
+        if (!dup) kept.push(cand);
+      }
+      return kept.map((k, idx) => ({ id: idx, ...k }));
+    };
+
+    const pageW = r.pick([595, 612, 792]);
+    const pageH = r.pick([842, 792, 612]);
+    const C = 17;
+    const Q = r.int(22, 34);
+    const logits = new Float32Array(Q * C);
+    const boxes = new Float32Array(Q * 4);
+    logits.fill(-6);
+
+    const setBox = (q, cx, cy, bw, bh) => {
+      boxes[q * 4] = cx;
+      boxes[q * 4 + 1] = cy;
+      boxes[q * 4 + 2] = bw;
+      boxes[q * 4 + 3] = bh;
+    };
+
+    setBox(0, 0.22, 0.18, 0.18, 0.12);
+    logits[0 * C + 0] = 4.0;
+    logits[0 * C + 1] = 3.8;
+    logits[0 * C + 2] = 3.7;
+
+    setBox(1, 0.78, 0.18, 0.18, 0.12);
+    for (let c = 0; c < C; c++) logits[1 * C + c] = 0.0;
+
+    setBox(2, 0.22, 0.82, 0.18, 0.12);
+    logits[2 * C + 6] = 50;
+    logits[2 * C + 7] = -50;
+    logits[2 * C + 8] = NaN;
+    logits[2 * C + 9] = Infinity;
+    logits[2 * C + 10] = -Infinity;
+
+    setBox(3, 0.78, 0.82, 0.18, 0.12);
+    for (let c = 0; c < C; c++) logits[3 * C + c] = c % 3 === 0 ? -50 : (c % 3 === 1 ? NaN : Infinity);
+
+    setBox(4, -0.05, 0.50, 0.24, 0.14);
+    logits[4 * C + 9] = 2.6;
+    setBox(5, 1.06, 0.50, 0.24, 0.14);
+    logits[5 * C + 10] = 2.4;
+    setBox(6, -0.5, -0.5, 0.2, 0.2);
+    logits[6 * C + 9] = 5.0;
+    setBox(7, 0.5, 0.5, 0, 0.2);
+    logits[7 * C + 9] = 5.0;
+    setBox(8, 0.5, 0.5, 0.2, -0.1);
+    logits[8 * C + 9] = 5.0;
+    setBox(9, NaN, 0.5, 0.2, 0.2);
+    logits[9 * C + 9] = 5.0;
+
+    for (let q = 10; q < Q; q++) {
+      const cluster = q % 3 === 0;
+      const cx = cluster ? 0.50 + r.float(-0.02, 0.02) : r.float(-0.15, 1.15);
+      const cy = cluster ? 0.50 + r.float(-0.02, 0.02) : r.float(-0.15, 1.15);
+      const bw = r.bool(0.08) ? r.pick([0, -0.05, NaN]) : r.float(0.04, 0.35);
+      const bh = r.bool(0.08) ? r.pick([0, -0.05, Infinity]) : r.float(0.04, 0.28);
+      setBox(q, cx, cy, bw, bh);
+      for (let c = 0; c < C; c++) {
+        const roll = r.next();
+        if (roll < 0.04) logits[q * C + c] = r.pick([50, -50, NaN, Infinity, -Infinity]);
+        else if (roll < 0.22) logits[q * C + c] = r.float(-1.5, 4.5);
+        else logits[q * C + c] = r.float(-8, -1);
+      }
+    }
+
+    const snakeId2Label = {};
+    for (let i = 0; i < HERON_LABELS.length; i++) {
+      snakeId2Label[String(i)] = HERON_LABELS[i].toLowerCase().replace(/[\s-]+/g, '_');
+    }
+
+    for (const classAware of [false, true]) {
+      const scoreThreshold = 0.35;
+      const iouThreshold = +r.float(0.45, 0.65).toFixed(2);
+      const crossClassIouThreshold = +r.float(0.50, 0.75).toFixed(2);
+      const maxDetections = r.int(8, 25);
+      const useTensorWrap = r.bool(0.5);
+      const lIn = useTensorWrap ? { data: logits, dims: [1, Q, C] } : logits;
+      const bIn = useTensorWrap ? { data: boxes, dims: [1, Q, 4] } : boxes;
+      const opts = {
+        id2label: r.bool(0.5) ? snakeId2Label : undefined,
+        scoreThreshold,
+        iouThreshold,
+        crossClassIouThreshold,
+        classAware,
+        maxDetections,
+      };
+      const got = decodeHeronDetections(lIn, bIn, pageW, pageH, opts);
+      const got2 = decodeHeronDetections(lIn, bIn, pageW, pageH, opts);
+      const ref = refDecode(logits, boxes, Q, C, pageW, pageH, {
+        labels: HERON_LABELS,
+        scoreThreshold,
+        iouThreshold,
+        crossClassIouThreshold,
+        classAware,
+        maxDetections,
+      });
+      const ctx = { seed, classAware, scoreThreshold, iouThreshold, crossClassIouThreshold, maxDetections, gotLen: got.length, refLen: ref.length };
+
+      check(deepEqual(got, got2), 'ocr.heron-decode-deterministic', 'decodeHeronDetections not deterministic', ctx);
+      check(got.length === ref.length && got.length <= maxDetections, 'ocr.heron-decode-oracle-count', `decoded count ${got.length} != oracle ${ref.length}`, ctx);
+
+      for (let i = 0; i < got.length; i++) {
+        const g = got[i];
+        const e = ref[i];
+        check(
+          g.id === i && g.label === e.label &&
+          Math.abs(g.score - e.score) <= 1e-9 &&
+          Math.abs(g.x - e.x) <= 1e-6 && Math.abs(g.y - e.y) <= 1e-6 &&
+          Math.abs(g.w - e.w) <= 1e-6 && Math.abs(g.h - e.h) <= 1e-6,
+          'ocr.heron-decode-oracle-exact',
+          `detection #${i} diverged from sigmoid+NMS reference oracle: got=${JSON.stringify(g)} ref=${JSON.stringify(e)}`,
+          { ...ctx, i, g, e }
+        );
+        check(
+          Number.isFinite(g.score) && g.score >= scoreThreshold && g.score <= 1 &&
+          g.x >= 0 && g.y >= 0 && g.w > 0 && g.h > 0 &&
+          g.x + g.w <= pageW + 1e-6 && g.y + g.h <= pageH + 1e-6,
+          'ocr.heron-decode-clamped-bounds',
+          `detection #${i} violated [0,${pageW}]x[0,${pageH}] or score bounds`,
+          { ...ctx, i, g }
+        );
+        if (i > 0) {
+          check(
+            got[i - 1].score >= g.score - 1e-12,
+            'ocr.heron-decode-descending-score',
+            `scores not descending at ${i}: ${got[i - 1].score} < ${g.score}`,
+            { ...ctx, i }
+          );
+        }
+        for (let j = i + 1; j < got.length; j++) {
+          const h = got[j];
+          if (classAware && g.label !== h.label) continue;
+          const lim = g.label === h.label ? iouThreshold : crossClassIouThreshold;
+          const iou = refIou(g, h);
+          check(
+            iou < lim + 1e-9,
+            'ocr.heron-decode-nms-iou-bound',
+            `kept pair (${i},${j}) IoU ${iou.toFixed(4)} >= threshold ${lim}`,
+            { ...ctx, i, j, iou, lim }
+          );
+        }
+      }
+    }
+
+    const sigOnly = decodeHeronDetections(logits.subarray(0, 4 * C), boxes.subarray(0, 4 * 4), pageW, pageH, {
+      scoreThreshold: 0.35,
+      iouThreshold: 0.55,
+      maxDetections: 10,
+    });
+    const q0Det = sigOnly.find((d) => d.label === 'Caption');
+    const q1Det = sigOnly.find((d) => Math.abs(d.score - 0.5) < 1e-9);
+    const q2Det = sigOnly.find((d) => d.label === 'Picture');
+    check(
+      Boolean(q0Det) && Math.abs(q0Det.score - refSigmoid(4.0)) < 1e-7 &&
+      Boolean(q1Det) &&
+      Boolean(q2Det) && q2Det.score === 1 &&
+      sigOnly.length === 3,
+      'ocr.heron-decode-sigmoid-not-softmax',
+      `sigmoid-vs-softmax or extreme ±50/NaN check failed: ${JSON.stringify(sigOnly)}`,
+      { seed, sigOnly }
+    );
+
+    check(
+      decodeHeronDetections(null, boxes, pageW, pageH).length === 0 &&
+      decodeHeronDetections(new Float32Array(0), new Float32Array(0), pageW, pageH).length === 0,
+      'ocr.heron-decode-empty-safe',
+      'decodeHeronDetections did not return [] on empty/null tensors',
+      { seed }
+    );
+    let badDimsThrew = false;
+    try { decodeHeronDetections(logits, boxes, 0, pageH); } catch { badDimsThrew = true; }
+    check(badDimsThrew, 'ocr.heron-decode-invalid-page-throws', 'decodeHeronDetections accepted pageW=0', { seed });
+  });
+
+  await runPart(violations, async () => {
+    const HERON_MODEL_CACHE_NAME = ocrMod?.HERON_MODEL_CACHE_NAME;
+    const HERON_MODEL_BASE_URL = ocrMod?.HERON_MODEL_BASE_URL;
+    const shouldReuseLayoutEngine = ocrMod?.shouldReuseLayoutEngine;
+    const hasCachedLayoutModels = ocrMod?.hasCachedLayoutModels;
+    const createCachedLayoutFetch = ocrMod?.createCachedLayoutFetch;
+    const detectLayoutRegions = ocrMod?.detectLayoutRegions;
+    check(
+      HERON_MODEL_CACHE_NAME === 'layout-model-cache-v1' &&
+      typeof HERON_MODEL_BASE_URL === 'string' &&
+      typeof shouldReuseLayoutEngine === 'function' &&
+      typeof hasCachedLayoutModels === 'function' &&
+      typeof createCachedLayoutFetch === 'function' &&
+      typeof detectLayoutRegions === 'function',
+      'ocr.heron-cache-exports',
+      'ocr.js missing Heron layout cache or detectLayoutRegions exports',
+      { seed, HERON_MODEL_CACHE_NAME }
+    );
+
+    const r = createRng('ocr:heron-cache-detect', seed);
+    const baseUrls = [HERON_MODEL_BASE_URL, 'https://example.invalid/heron-alt'];
+    const backends = ['auto', 'webgpu', 'wasm', undefined];
+    for (let i = 0; i < 16; i++) {
+      const hasSession = r.bool(0.75);
+      const st = r.bool(0.15)
+        ? null
+        : {
+          session: hasSession ? {} : null,
+          modelBaseUrl: r.pick(baseUrls),
+          backend: r.pick(['webgpu', 'wasm']),
+        };
+      const opts = {
+        forceReload: r.bool(0.2),
+        modelBaseUrl: r.bool(0.5) ? r.pick(baseUrls) : undefined,
+        backend: r.pick(backends),
+      };
+      const got = shouldReuseLayoutEngine(st, opts);
+      const wantBase = String(opts.modelBaseUrl || HERON_MODEL_BASE_URL);
+      const haveBase = String(st?.modelBaseUrl || HERON_MODEL_BASE_URL);
+      const exp = Boolean(
+        st && st.session && !opts.forceReload &&
+        wantBase === haveBase &&
+        !(opts.backend && opts.backend !== 'auto' && st.backend !== opts.backend)
+      );
+      check(
+        got === exp,
+        'ocr.heron-reuse-engine-exact',
+        `shouldReuseLayoutEngine mismatch: got ${got}, expected ${exp}`,
+        { seed, st, opts, got, exp }
+      );
+    }
+
+    {
+      const hasOnnx = r.bool(0.6);
+      const keysList = ['https://huggingface.co/docling/config.json', 'https://huggingface.co/docling/model.onnx.bak'];
+      if (hasOnnx) {
+        keysList.push(r.bool(0.5)
+          ? `https://huggingface.co/docling/model.onnx?rev=${seed}`
+          : 'https://huggingface.co/docling/model.onnx');
+      }
+      const fakeCache = {
+        async match() { return null; },
+        async keys() { return keysList.map((u) => new Request(u)); },
+      };
+      let seenName = null;
+      const viaStorage = await hasCachedLayoutModels({
+        async open(name) { seenName = name; return fakeCache; },
+      });
+      const viaDirect = await hasCachedLayoutModels(fakeCache);
+      const viaThrow = await hasCachedLayoutModels(async () => { throw new Error('cache-down'); });
+      check(
+        seenName === HERON_MODEL_CACHE_NAME && viaStorage === hasOnnx && viaDirect === hasOnnx && viaThrow === false,
+        'ocr.heron-hasCachedLayoutModels-exact',
+        `hasCachedLayoutModels mismatch: storage=${viaStorage} direct=${viaDirect} throw=${viaThrow} exp=${hasOnnx}`,
+        { seed, seenName, hasOnnx }
+      );
+    }
+
+    const layoutStore = new Map();
+    const normUrl = (req) => (typeof req === 'string' ? req : (req instanceof URL ? req.href : req?.url || ''));
+    let forceLayoutQuota = false;
+    const layoutCache = {
+      async match(req) {
+        const e = layoutStore.get(normUrl(req));
+        if (!e) return null;
+        return new Response(e.bytes.slice(), { status: 200, statusText: 'OK', headers: new Headers(e.headers) });
+      },
+      async put(req, res) {
+        if (forceLayoutQuota) {
+          const err = new Error('QuotaExceeded');
+          err.name = 'QuotaExceededError';
+          throw err;
+        }
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        layoutStore.set(normUrl(req), { bytes, headers: [...res.headers.entries()] });
+      },
+      async keys() { return [...layoutStore.keys()].map((u) => new Request(u)); },
+    };
+
+    const modelUrl = `${HERON_MODEL_BASE_URL}/model.onnx?seed=${seed}`;
+    const opaqueUrl = `${HERON_MODEL_BASE_URL}/opaque_${seed}.bin`;
+    const errUrl = `${HERON_MODEL_BASE_URL}/missing_${seed}.json`;
+    const abortUrl = `${HERON_MODEL_BASE_URL}/abort_${seed}.onnx`;
+    const quotaUrl = `${HERON_MODEL_BASE_URL}/quota_${seed}.onnx`;
+    const modelBytes = makeRandomBytes(r, r.int(90, 240));
+    const opaqueBytes = makeRandomBytes(r, 48);
+    const abortBytes = makeRandomBytes(r, 96);
+
+    let netCalls = 0;
+    const hits = [];
+    const misses = [];
+    const progressEvents = [];
+    const abortCtrl = new AbortController();
+
+    const makeStreamedResponse = (bytes) => {
+      const c1 = Math.floor(bytes.length / 3);
+      const c2 = Math.floor((bytes.length * 2) / 3);
+      const parts = [bytes.subarray(0, c1), bytes.subarray(c1, c2), bytes.subarray(c2)];
+      let idx = 0;
+      const body = new ReadableStream({
+        pull(controller) {
+          if (idx < parts.length) controller.enqueue(parts[idx++].slice());
+          else controller.close();
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        statusText: 'OK',
+        headers: { 'content-type': 'application/octet-stream', 'content-length': String(bytes.length) },
+      });
+    };
+
+    const layoutFetch = createCachedLayoutFetch({
+      cacheStorage: {
+        async open(name) {
+          check(name === HERON_MODEL_CACHE_NAME, 'ocr.heron-cache-name', `unexpected cache name ${name}`, { seed, name });
+          return layoutCache;
+        },
+      },
+      onCacheHit: (u) => hits.push(u),
+      onCacheMiss: (u) => misses.push(u),
+      onProgress: (info) => {
+        progressEvents.push(info);
+        if (info.url === abortUrl && info.loaded > 0 && !abortCtrl.signal.aborted) {
+          abortCtrl.abort();
+        }
+      },
+      fetchImpl: async (input) => {
+        netCalls++;
+        const u = normUrl(input);
+        if (u === modelUrl || u === quotaUrl) return makeStreamedResponse(modelBytes);
+        if (u === abortUrl) return makeStreamedResponse(abortBytes);
+        if (u === opaqueUrl) {
+          return {
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            type: 'opaque',
+            headers: new Headers(),
+            async arrayBuffer() { return opaqueBytes.slice().buffer; },
+          };
+        }
+        return new Response('missing', { status: 404, statusText: 'Not Found' });
+      },
+    });
+
+    const r1 = await layoutFetch(modelUrl);
+    const b1 = new Uint8Array(await r1.arrayBuffer());
+    const r2 = await layoutFetch(modelUrl);
+    const b2 = new Uint8Array(await r2.arrayBuffer());
+    const modelProg = progressEvents.filter((p) => p.url === modelUrl);
+    check(
+      netCalls === 1 && hits.length === 1 && misses.length === 1 &&
+      deepEqual(b1, modelBytes) && deepEqual(b2, modelBytes) &&
+      modelProg.length >= 2 && modelProg.at(-1).loaded === modelBytes.length && modelProg.at(-1).total === modelBytes.length,
+      'ocr.heron-cached-fetch-stream-and-hit',
+      `cached layout fetch stream/hit check failed (netCalls=${netCalls}, hits=${hits.length}, prog=${modelProg.length})`,
+      { seed, netCalls, hits: hits.length, misses: misses.length, progLen: modelProg.length }
+    );
+    check(await hasCachedLayoutModels(layoutCache) === true, 'ocr.heron-cache-populated-detected', 'hasCachedLayoutModels false after caching model.onnx', { seed });
+
+    const opq1 = await layoutFetch(opaqueUrl);
+    const opq2 = await layoutFetch(opaqueUrl);
+    check(
+      opq1.type === 'opaque' && opq2.type === 'opaque' && !layoutStore.has(opaqueUrl) && netCalls === 3,
+      'ocr.heron-cached-fetch-opaque-uncached',
+      `opaque response was cached or skipped network (netCalls=${netCalls}, stored=${layoutStore.has(opaqueUrl)})`,
+      { seed, netCalls }
+    );
+
+    const r404 = await layoutFetch(errUrl);
+    check(r404.status === 404 && !layoutStore.has(errUrl), 'ocr.heron-cached-fetch-non200-uncached', '404 response was cached', { seed });
+
+    forceLayoutQuota = true;
+    const rQuota = await layoutFetch(quotaUrl);
+    forceLayoutQuota = false;
+    const bQuota = new Uint8Array(await rQuota.arrayBuffer());
+    check(
+      rQuota.status === 200 && deepEqual(bQuota, modelBytes) && !layoutStore.has(quotaUrl),
+      'ocr.heron-cached-fetch-quota-resilient',
+      'QuotaExceededError broke createCachedLayoutFetch',
+      { seed }
+    );
+
+    const rPost = await layoutFetch(modelUrl, { method: 'POST', body: 'x' });
+    check(rPost.status === 200 && netCalls === 6, 'ocr.heron-cached-fetch-post-bypass', 'POST did not bypass layout cache', { seed, netCalls });
+
+    let streamAbortedName = null;
+    try {
+      await layoutFetch(abortUrl, { signal: abortCtrl.signal });
+    } catch (err) {
+      streamAbortedName = err?.name || 'Error';
+    }
+    check(
+      streamAbortedName === 'AbortError' && !layoutStore.has(abortUrl),
+      'ocr.heron-cached-fetch-stream-abort',
+      `mid-stream abort failed: errName=${streamAbortedName}, cached=${layoutStore.has(abortUrl)}`,
+      { seed, streamAbortedName }
+    );
+
+    const imgW = 24;
+    const imgH = 18;
+    const imgData = makeRandomBytes(r, imgW * imgH * 4);
+    const mockCanvas = r.bool(0.5)
+      ? { data: imgData, width: imgW, height: imgH }
+      : { width: imgW, height: imgH, getContext: () => ({ getImageData: () => ({ data: imgData }) }) };
+    const pageW = 595;
+    const pageH = 842;
+
+    let sawPrep = null;
+    const arrRegions = await detectLayoutRegions(mockCanvas, pageW, pageH, {
+      scoreThreshold: 0.40,
+      preprocessOpts: { targetW: 16, targetH: 16, dtype: 'float32' },
+      detector: async (payload) => {
+        sawPrep = payload;
+        return [
+          { label: 'section_header', score: 0.91, x: -12, y: 40, w: 220, h: 24 },
+          { label: 'Picture', score: 0.96, x: 500, y: 780, w: 150, h: 100 },
+          { label: 'Text', score: 0.25, x: 40, y: 100, w: 200, h: 40 },
+          { label: 'Table', score: 0.85, x: 10, y: 10, w: 0, h: 50 },
+          { label: 'Code', score: 0.85, x: NaN, y: 10, w: 80, h: 20 },
+        ];
+      },
+    });
+    const expPrep = backgroundMod.preprocessForLayout(imgData, imgW, imgH, { targetW: 16, targetH: 16, dtype: 'float32' });
+    check(
+      sawPrep && deepEqual(sawPrep.dims, [1, 3, 16, 16]) && deepEqual(sawPrep.tensor, expPrep.tensor) &&
+      sawPrep.imgW === imgW && sawPrep.imgH === imgH && sawPrep.pageW === pageW && sawPrep.pageH === pageH,
+      'ocr.heron-detect-passes-preprocessed-tensor',
+      'detectLayoutRegions did not pass exact preprocessForLayout tensor/dims to detector',
+      { seed, dims: sawPrep?.dims }
+    );
+    check(
+      arrRegions.length === 2 &&
+      arrRegions[0].id === 0 && arrRegions[0].label === 'Picture' && arrRegions[0].x === 500 && arrRegions[0].w === 95 && arrRegions[0].h === 62 &&
+      arrRegions[1].id === 1 && arrRegions[1].label === 'Section-header' && arrRegions[1].x === 0 && arrRegions[1].w === 208,
+      'ocr.heron-detect-array-sanitized-clamped',
+      `detectLayoutRegions array sanitization mismatch: ${JSON.stringify(arrRegions)}`,
+      { seed, arrRegions }
+    );
+
+    const rawLogits = new Float32Array(2 * 17).fill(-5);
+    rawLogits[0 * 17 + 9] = 3.2;
+    rawLogits[1 * 17 + 2] = 2.5;
+    const rawBoxes = new Float32Array([0.3, 0.3, 0.4, 0.2, 0.7, 0.7, 0.3, 0.15]);
+    const useSnakeBoxes = r.bool(0.5);
+    const decodedViaDetector = await detectLayoutRegions(mockCanvas, pageW, pageH, {
+      scoreThreshold: 0.35,
+      iouThreshold: 0.55,
+      skipPreprocess: true,
+      detector: (payload) => {
+        check(payload.tensor === null && payload.dims === null, 'ocr.heron-detect-skip-preprocess', 'skipPreprocess did not skip tensor prep', { seed });
+        return useSnakeBoxes
+          ? { logits: { data: rawLogits, dims: [1, 2, 17] }, pred_boxes: { data: rawBoxes, dims: [1, 2, 4] } }
+          : { logits: rawLogits, predBoxes: rawBoxes };
+      },
+    });
+    const decodedDirect = ocrMod.decodeHeronDetections(rawLogits, rawBoxes, pageW, pageH, { scoreThreshold: 0.35, iouThreshold: 0.55 });
+    check(
+      deepEqual(decodedViaDetector, decodedDirect) && decodedViaDetector.length === 2,
+      'ocr.heron-detect-raw-logits-parity',
+      'detectLayoutRegions raw { logits, predBoxes } diverged from decodeHeronDetections',
+      { seed, decodedViaDetector, decodedDirect }
+    );
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    let preAbortRan = false;
+    let preAbortErr = null;
+    try {
+      await detectLayoutRegions(mockCanvas, pageW, pageH, {
+        signal: preAborted.signal,
+        skipPreprocess: true,
+        detector: () => { preAbortRan = true; return []; },
+      });
+    } catch (err) {
+      preAbortErr = err?.name || 'Error';
+    }
+    check(
+      !preAbortRan && preAbortErr === 'AbortError',
+      'ocr.heron-detect-pre-abort',
+      `pre-aborted detectLayoutRegions ran=${preAbortRan} err=${preAbortErr}`,
+      { seed, preAbortRan, preAbortErr }
+    );
+
+    const midAborted = new AbortController();
+    let midAbortErr = null;
+    try {
+      await detectLayoutRegions(mockCanvas, pageW, pageH, {
+        signal: midAborted.signal,
+        skipPreprocess: true,
+        detector: async () => {
+          midAborted.abort();
+          return [{ label: 'Text', score: 0.9, x: 10, y: 10, w: 100, h: 20 }];
+        },
+      });
+    } catch (err) {
+      midAbortErr = err?.name || 'Error';
+    }
+    check(
+      midAbortErr === 'AbortError',
+      'ocr.heron-detect-mid-abort',
+      `mid-aborted detectLayoutRegions resolved or threw ${midAbortErr} instead of AbortError`,
+      { seed, midAbortErr }
+    );
   });
 }
 

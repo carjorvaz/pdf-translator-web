@@ -932,10 +932,11 @@ function makeCompositeGlyph(baseGid, accentGid) {
   return buf;
 }
 
-export function buildSyntheticTtf(codePoints = [], {
+function buildSyntheticTtfWithMeta(codePoints = [], {
   hasComposite = true,
   unitsPerEm = 1000,
   postscriptName = 'SynthUnicode',
+  extraGlyphs = [],
 } = {}) {
   const cpSet = new Set([0x0020]);
   for (const cp of codePoints) {
@@ -952,7 +953,9 @@ export function buildSyntheticTtf(codePoints = [], {
   const cpToGid = new Map();
   for (let i = 0; i < sortedCps.length; i++) cpToGid.set(sortedCps[i], i + 1);
   const accentGid = hasComposite ? sortedCps.length + 1 : -1;
-  const numGlyphs = hasComposite ? sortedCps.length + 2 : sortedCps.length + 1;
+  const extraBaseGid = hasComposite ? sortedCps.length + 2 : sortedCps.length + 1;
+  const extraList = Array.isArray(extraGlyphs) ? extraGlyphs : [];
+  const numGlyphs = extraBaseGid + extraList.length;
 
   const glyphBlobs = [];
   const advWidths = new Uint16Array(numGlyphs);
@@ -987,6 +990,21 @@ export function buildSyntheticTtf(codePoints = [], {
     glyphBlobs.push(makeSimpleBoxGlyph(300, 140));
     advWidths[accentGid] = 0;
     lsbs[accentGid] = 100;
+  }
+  const extraGids = {};
+  for (let i = 0; i < extraList.length; i++) {
+    const spec = extraList[i] || {};
+    const gid = extraBaseGid + i;
+    if (spec.name) extraGids[spec.name] = gid;
+    if (Array.isArray(spec.compositeOf) && spec.compositeOf.length === 2) {
+      const gA = cpToGid.get(spec.compositeOf[0]) || 1;
+      const gB = cpToGid.get(spec.compositeOf[1]) || 1;
+      glyphBlobs.push(makeCompositeGlyph(gA, gB));
+    } else {
+      glyphBlobs.push(makeSimpleBoxGlyph(spec.xMax ?? 520, spec.yMax ?? 700));
+    }
+    advWidths[gid] = Number.isInteger(spec.advanceWidth) ? spec.advanceWidth : 600;
+    lsbs[gid] = Number.isInteger(spec.lsb) ? spec.lsb : 50;
   }
 
   let totalGlyf = 0;
@@ -1187,7 +1205,11 @@ export function buildSyntheticTtf(codePoints = [], {
     dataOff += (data.length + 3) & ~3;
   }
   outDv.setUint32(headOff + 8, (0xB1B0AFBA - ttfChecksum(out)) >>> 0);
-  return out;
+  return { bytes: out, cpToGid, extraGids, advWidths, numGlyphs, unitsPerEm };
+}
+
+export function buildSyntheticTtf(codePoints = [], opts = {}) {
+  return buildSyntheticTtfWithMeta(codePoints, opts).bytes;
 }
 
 export function makeInvisibleOcrOpLists(OPS = DEFAULT_PDF_OPS) {
@@ -2398,5 +2420,263 @@ export async function buildPhase8LabelSafetyFixture() {
     narrowLabelBlock,
     widePageMap: new Map([[1, [wideLabelBlock]]]),
     narrowPageMap: new Map([[1, [narrowLabelBlock]]]),
+  };
+}
+
+export function makeHeronDeepScanFixture() {
+  const pageW = 595;
+  const pageH = 842;
+  const canvasW = 1190;
+  const canvasH = 1684;
+  const ptToPx = (x0, y0, x1, y1, text, score = 0.98) => ({
+    text,
+    score,
+    x0: x0 * 2,
+    y0: y0 * 2,
+    x1: x1 * 2,
+    y1: y1 * 2,
+  });
+
+  const imgW = 96;
+  const imgH = 128;
+  const rgba = makeSolidRgba(imgW, imgH, [246, 244, 240]);
+  paintRect(rgba, imgW, imgH, { x: 0, y: 0, w: imgW, h: 16 }, [24, 34, 52]);
+  paintRect(rgba, imgW, imgH, { x: 48, y: 20, w: 44, h: 48 }, [64, 140, 210]);
+  paintRect(rgba, imgW, imgH, { x: 6, y: 80, w: 40, h: 36 }, [230, 190, 120]);
+
+  const id2label = {
+    '0': 'caption',
+    '1': 'footnote',
+    '2': 'formula',
+    '3': 'list_item',
+    '4': 'page_footer',
+    '5': 'page_header',
+    '6': 'picture',
+    '7': 'section_header',
+    '8': 'table',
+    '9': 'text',
+    '10': 'title',
+    '11': 'document_index',
+    '12': 'code',
+    '13': 'checkbox_selected',
+    '14': 'checkbox_unselected',
+    '15': 'form',
+    '16': 'key_value_region',
+  };
+
+  const numClasses = 17;
+  const numQueries = 17;
+  const logits = new Float32Array(numQueries * numClasses);
+  logits.fill(-6.0);
+  const predBoxes = new Float32Array(numQueries * 4);
+
+  const setQuery = (q, cls, val, x0, y0, x1, y1, extraLogits = null) => {
+    logits[q * numClasses + cls] = val;
+    if (extraLogits) {
+      for (const [ec, ev] of extraLogits) logits[q * numClasses + ec] = ev;
+    }
+    const bOff = q * 4;
+    predBoxes[bOff] = ((x0 + x1) * 0.5) / pageW;
+    predBoxes[bOff + 1] = ((y0 + y1) * 0.5) / pageH;
+    predBoxes[bOff + 2] = (x1 - x0) / pageW;
+    predBoxes[bOff + 3] = (y1 - y0) / pageH;
+  };
+
+  setQuery(0, 10, 3.5, 40, 32, 555, 72);
+  setQuery(1, 9, 3.0, 40, 96, 282, 155);
+  setQuery(2, 9, 2.9, 40, 156, 282, 218);
+  setQuery(3, 6, 3.4, 300, 96, 555, 290);
+  setQuery(4, 6, 1.9, 304, 100, 551, 286);
+  setQuery(5, 0, 2.6, 306, 272, 548, 314);
+  setQuery(6, 2, 2.8, 40, 344, 555, 396);
+  setQuery(7, 8, 3.1, 40, 424, 555, 512);
+  setQuery(8, 9, 2.75, 40, 540, 282, 586);
+  setQuery(9, 6, 3.2, 40, 594, 282, 720);
+  setQuery(10, 12, 2.5, 305, 540, 550, 616);
+  setQuery(11, 13, 2.3, 305, 640, 326, 660);
+  setQuery(12, 4, 1.4, -59.5, 816.74, 654.5, 900.94);
+  setQuery(13, 9, -1.5, 100, 740, 400, 770);
+  setQuery(14, 7, 1.05, 305, 680, 548, 712, [[0, 1.0], [1, 1.0], [3, 1.0], [9, 1.0]]);
+  setQuery(15, 16, 2.7, 40, 240, 159, 266);
+  setQuery(16, 16, 2.65, 161, 240, 282, 266);
+
+  const tableRows = [
+    ['Metric', 'Baseline', 'Deep Heron'],
+    ['Precision', 'Stable high', 'Peak score'],
+    ['Recall rate', 'Good score', 'Top score'],
+  ];
+  const tableColBounds = [[50, 160], [210, 330], [380, 500]];
+  const tableItems = [];
+  for (let r = 0; r < tableRows.length; r++) {
+    const y0 = 430 + r * 17;
+    for (let c = 0; c < tableRows[r].length; c++) {
+      tableItems.push(ptToPx(tableColBounds[c][0], y0, tableColBounds[c][1], y0 + 14, tableRows[r][c]));
+    }
+  }
+
+  const ocrItems = [
+    ptToPx(120, 42, 475, 62, 'MAGAZINE ARCHITECTURE REPORT'),
+    ptToPx(46, 102, 274, 116, 'Modern document engines combine optical'),
+    ptToPx(46, 120, 274, 134, 'layout detection with fast local OCR to'),
+    ptToPx(46, 138, 274, 152, 'separate neighboring editorial columns'),
+    ptToPx(46, 158, 274, 172, 'independent sidebar article continues'),
+    ptToPx(46, 176, 274, 190, 'without blank vertical padding between'),
+    ptToPx(46, 194, 240, 208, 'adjacent magazine story panels.'),
+    ptToPx(46, 246, 154, 260, 'Author'),
+    ptToPx(164, 246, 274, 260, 'editorial desk'),
+    ptToPx(320, 112, 424, 126, 'FIGURE CALLOUT'),
+    ptToPx(340, 150, 480, 164, 'Diagram Axis 100kHz'),
+    ptToPx(340, 186, 470, 200, 'Sensor Node Beta'),
+    ptToPx(312, 276, 540, 290, 'Figure 1: Spectral response across channels.'),
+    ptToPx(120, 360, 470, 376, 'L(theta) = sum_i w_i log P(y_i | x_i)'),
+    ...tableItems,
+    ptToPx(46, 546, 274, 560, 'Summary notes directly above the lower'),
+    ptToPx(46, 564, 250, 578, 'figure must never expand onto artwork.'),
+    ptToPx(70, 636, 240, 650, 'Chart Legend 2026'),
+    ptToPx(312, 548, 520, 562, 'for region in detected_regions:'),
+    ptToPx(312, 566, 528, 580, '    emit_layout_barrier(region)'),
+    ptToPx(307, 642, 324, 658, 'Yes'),
+  ];
+
+  const isDarkFn = (rectPx) => {
+    const xPt = rectPx.x / 2;
+    const yPt = rectPx.y / 2;
+    return xPt >= 314 && xPt <= 430 && yPt >= 108 && yPt <= 130;
+  };
+
+  return {
+    pageW,
+    pageH,
+    canvasW,
+    canvasH,
+    imgW,
+    imgH,
+    rgba,
+    id2label,
+    logits: { data: logits, dims: [1, numQueries, numClasses] },
+    predBoxes: { data: predBoxes, dims: [1, numQueries, 4] },
+    ocrItems,
+    isDarkFn,
+    tableCells: tableRows.flat(),
+    lowerPictureTopY: 594,
+    sigmoidExpectedScore: 1 / (1 + Math.exp(-1.05)),
+  };
+}
+
+export function buildComplexShapedFixture() {
+  const arabicMixed = 'الصفحة 42 من PDF';
+  const arabicLigature = 'السلام عليك';
+  const arabicMirror = 'مرحبا (123) العالم';
+  const devanagariMatra = 'किताबें';
+  const persianZwnj = 'می\u200Cخواهم';
+  const notdefSentinel = '\u06DE';
+  const notdefText = `مرحبا ${notdefSentinel} النص`;
+  const surrogateSample = 'الصفحة \u{1F4D6} 42';
+
+  const cps = [];
+  for (let cp = 0x20; cp <= 0x7E; cp++) cps.push(cp);
+  for (const s of [arabicMixed, arabicLigature, arabicMirror, devanagariMatra, persianZwnj, notdefText]) {
+    for (const ch of s) {
+      const cp = ch.codePointAt(0);
+      if (cp !== 0x200C && cp !== 0x200D) cps.push(cp);
+    }
+  }
+
+  const meta = buildSyntheticTtfWithMeta(cps, {
+    hasComposite: true,
+    unitsPerEm: 1000,
+    postscriptName: 'SynthComplexHB',
+    extraGlyphs: [
+      { name: 'lamAlefLig', advanceWidth: 720, compositeOf: [0x0644, 0x0627] },
+      { name: 'arabPresentation', advanceWidth: 540, xMax: 460, yMax: 680 },
+    ],
+  });
+
+  const { cpToGid, extraGids, advWidths } = meta;
+  const notdefCp = notdefSentinel.codePointAt(0);
+
+  const shaper = {
+    shapeRun(_fontBytes, text, { direction = 'ltr', script = 'Zyyy' } = {}) {
+      const str = String(text || '');
+      const items = [];
+      for (let pos = 0; pos < str.length;) {
+        const cp = str.codePointAt(pos);
+        const step = cp > 0xFFFF ? 2 : 1;
+        items.push({ cp, cluster: pos });
+        pos += step;
+      }
+      const logicalGlyphs = [];
+      for (let i = 0; i < items.length; i++) {
+        const cur = items[i];
+        if (cur.cp === notdefCp) {
+          logicalGlyphs.push({ gid: 0, cluster: cur.cluster, xAdvance: 600, yAdvance: 0, xOffset: 0, yOffset: 0 });
+          continue;
+        }
+        if (cur.cp === 0x200C || cur.cp === 0x200D) {
+          logicalGlyphs.push({ gid: 0, cluster: cur.cluster, xAdvance: 0, yAdvance: 0, xOffset: 0, yOffset: 0 });
+          continue;
+        }
+        if (script === 'Arab' && cur.cp === 0x0644 && i + 1 < items.length && items[i + 1].cp === 0x0627) {
+          logicalGlyphs.push({
+            gid: extraGids.lamAlefLig,
+            cluster: cur.cluster,
+            xAdvance: 660,
+            yAdvance: 0,
+            xOffset: 0,
+            yOffset: 0,
+          });
+          i++;
+          continue;
+        }
+        if (script === 'Deva' && cur.cp === 0x0915 && i + 1 < items.length && items[i + 1].cp === 0x093F) {
+          const matraGid = cpToGid.get(0x093F) || 0;
+          const baseGid = cpToGid.get(0x0915) || 0;
+          logicalGlyphs.push({ gid: matraGid, cluster: cur.cluster, xAdvance: 340, yAdvance: 0, xOffset: 0, yOffset: 0 });
+          logicalGlyphs.push({ gid: baseGid, cluster: cur.cluster, xAdvance: 580, yAdvance: 0, xOffset: 0, yOffset: 0 });
+          i++;
+          continue;
+        }
+        if (script === 'Deva' && (cur.cp === 0x0902 || cur.cp === 0x0947)) {
+          const markGid = cpToGid.get(cur.cp) || 0;
+          logicalGlyphs.push({
+            gid: markGid,
+            cluster: cur.cluster,
+            xAdvance: 0,
+            yAdvance: 0,
+            xOffset: -120,
+            yOffset: 140,
+          });
+          continue;
+        }
+        const gid = cpToGid.get(cur.cp) || 0;
+        const baseAdv = advWidths[gid] || 600;
+        const kernDelta = cur.cp === 0x0050 ? -40 : 0;
+        logicalGlyphs.push({
+          gid,
+          cluster: cur.cluster,
+          xAdvance: baseAdv + kernDelta,
+          yAdvance: 0,
+          xOffset: 0,
+          yOffset: 0,
+        });
+      }
+      return direction === 'rtl' ? logicalGlyphs.reverse() : logicalGlyphs;
+    },
+  };
+
+  return {
+    ttfBytes: meta.bytes,
+    cpToGid,
+    extraGids,
+    advWidths: Array.from(advWidths),
+    notdefCp,
+    arabicMixed,
+    arabicLigature,
+    arabicMirror,
+    devanagariMatra,
+    persianZwnj,
+    notdefText,
+    surrogateSample,
+    shaper,
   };
 }

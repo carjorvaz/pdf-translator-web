@@ -3,6 +3,485 @@ const COMPLEX_OR_RTL_SCRIPT_RE = /[\u0590-\u05FF\u0600-\u06FF\u0700-\u074F\u0750
 const REQUIRED_TABLES = ['head', 'hhea', 'maxp', 'hmtx', 'cmap', 'loca', 'glyf'];
 const OPTIONAL_COPY_TABLES = ['OS/2', 'cvt ', 'fpgm', 'name', 'prep'];
 const MAX_COMPOSITE_COMPONENTS = 4096;
+const MAX_BIDI_BRACKET_DEPTH = 63;
+const MAX_BIDI_LEVEL = 125;
+
+const EMBEDDER_TO_FONT = new WeakMap();
+
+const BIDI_BRACKET_PAIR_LIST = [
+  [0x0028, 0x0029],
+  [0x005B, 0x005D],
+  [0x007B, 0x007D],
+  [0x003C, 0x003E],
+  [0x00AB, 0x00BB],
+  [0x2039, 0x203A],
+  [0x300C, 0x300D],
+  [0x300E, 0x300F],
+  [0x3010, 0x3011],
+  [0xFD3E, 0xFD3F],
+  [0xFF08, 0xFF09],
+  [0xFF3B, 0xFF3D],
+  [0xFF5B, 0xFF5D],
+];
+
+const BIDI_OPEN_TO_CLOSE = new Map();
+const BIDI_CLOSE_TO_OPEN = new Map();
+const BIDI_MIRROR_MAP = new Map();
+for (let i = 0; i < BIDI_BRACKET_PAIR_LIST.length; i++) {
+  const [openCp, closeCp] = BIDI_BRACKET_PAIR_LIST[i];
+  BIDI_OPEN_TO_CLOSE.set(openCp, closeCp);
+  BIDI_CLOSE_TO_OPEN.set(closeCp, openCp);
+  BIDI_MIRROR_MAP.set(openCp, closeCp);
+  BIDI_MIRROR_MAP.set(closeCp, openCp);
+}
+
+const BIDI_ET_CPS = new Set([
+  0x0023, 0x0024, 0x0025, 0x00A2, 0x00A3, 0x00A4, 0x00A5, 0x00B0, 0x00B1,
+  0x066A, 0x20AC,
+]);
+
+const BIDI_CS_CPS = new Set([
+  0x002C, 0x002E, 0x002F, 0x003A, 0x00A0, 0x060C, 0x202F,
+]);
+
+function isBidiNsm(cp) {
+  if (cp >= 0x0300 && cp <= 0x036F) return true;
+  if (cp >= 0x0591 && cp <= 0x05BD) return true;
+  if (cp === 0x05BF || cp === 0x05C1 || cp === 0x05C2 || cp === 0x05C4 || cp === 0x05C5 || cp === 0x05C7) return true;
+  if (cp >= 0x0610 && cp <= 0x061A) return true;
+  if (cp >= 0x064B && cp <= 0x065F) return true;
+  if (cp === 0x0670) return true;
+  if (cp >= 0x06D6 && cp <= 0x06DC) return true;
+  if (cp >= 0x06DF && cp <= 0x06E4) return true;
+  if (cp === 0x06E7 || cp === 0x06E8) return true;
+  if (cp >= 0x06EA && cp <= 0x06ED) return true;
+  if (cp >= 0x0730 && cp <= 0x074A) return true;
+  if (cp >= 0x07A6 && cp <= 0x07B0) return true;
+  if (cp >= 0x0900 && cp <= 0x0902) return true;
+  if (cp === 0x093A || cp === 0x093C || cp === 0x094D) return true;
+  if (cp >= 0x0941 && cp <= 0x0948) return true;
+  if (cp >= 0x0951 && cp <= 0x0957) return true;
+  if (cp === 0x0962 || cp === 0x0963) return true;
+  if (cp === 0x0E31 || (cp >= 0x0E34 && cp <= 0x0E3A) || (cp >= 0x0E47 && cp <= 0x0E4E)) return true;
+  if (cp >= 0xFE20 && cp <= 0xFE2F) return true;
+  return false;
+}
+
+function classifyBidiChar(cp) {
+  if (cp === 0x200B || cp === 0x200C || cp === 0x200D || cp === 0x00AD || cp === 0xFEFF) return 'BN';
+  if (cp === 0x200E) return 'L';
+  if (cp === 0x200F) return 'R';
+  if (cp === 0x061C) return 'AL';
+  if (cp === 0x0020 || cp === 0x0009 || cp === 0x000C || (cp >= 0x2000 && cp <= 0x200A) || cp === 0x3000) return 'WS';
+  if (isBidiNsm(cp)) return 'NSM';
+  if ((cp >= 0x0030 && cp <= 0x0039) || (cp >= 0x06F0 && cp <= 0x06F9)) return 'EN';
+  if ((cp >= 0x0660 && cp <= 0x0669) || cp === 0x066B || cp === 0x066C) return 'AN';
+  if (cp === 0x002B || cp === 0x002D) return 'ES';
+  if (BIDI_ET_CPS.has(cp)) return 'ET';
+  if (BIDI_CS_CPS.has(cp)) return 'CS';
+  if (BIDI_MIRROR_MAP.has(cp)) return 'ON';
+  if ((cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0x07C0 && cp <= 0x089F) || (cp >= 0xFB1D && cp <= 0xFB4F)) return 'R';
+  if (
+    (cp >= 0x0600 && cp <= 0x06FF) ||
+    (cp >= 0x0700 && cp <= 0x07BF) ||
+    (cp >= 0x08A0 && cp <= 0x08FF) ||
+    (cp >= 0xFB50 && cp <= 0xFDFF) ||
+    (cp >= 0xFE70 && cp <= 0xFEFE)
+  ) return 'AL';
+  if ((cp >= 0x0041 && cp <= 0x005A) || (cp >= 0x0061 && cp <= 0x007A)) return 'L';
+  if (cp === 0x00AA || cp === 0x00B5 || cp === 0x00BA) return 'L';
+  if (cp < 0x00C0 || cp === 0x00D7 || cp === 0x00F7) return 'ON';
+  if (
+    (cp >= 0x00C0 && cp <= 0x02AF) ||
+    (cp >= 0x0370 && cp <= 0x058F) ||
+    (cp >= 0x0900 && cp <= 0x1FFF) ||
+    (cp >= 0x3040 && cp <= 0x30FF) ||
+    (cp >= 0x3400 && cp <= 0x9FFF) ||
+    (cp >= 0xAC00 && cp <= 0xD7AF) ||
+    (cp >= 0xF900 && cp <= 0xFAFF)
+  ) return 'L';
+  if ((cp >= 0x2010 && cp <= 0x206F) || (cp >= 0x2190 && cp <= 0x2BFF) || (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFF00 && cp <= 0xFF60)) {
+    return 'ON';
+  }
+  return 'L';
+}
+
+function detectCharScript(cp) {
+  if (
+    (cp >= 0x0600 && cp <= 0x06FF && !(cp >= 0x0660 && cp <= 0x0669) && !(cp >= 0x06F0 && cp <= 0x06F9) && cp !== 0x060C && cp !== 0x066A && cp !== 0x066B && cp !== 0x066C) ||
+    (cp >= 0x0750 && cp <= 0x077F) ||
+    (cp >= 0x08A0 && cp <= 0x08FF) ||
+    (cp >= 0xFB50 && cp <= 0xFDFF && cp !== 0xFD3E && cp !== 0xFD3F) ||
+    (cp >= 0xFE70 && cp <= 0xFEFE)
+  ) return 'Arab';
+  if ((cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0xFB1D && cp <= 0xFB4F)) return 'Hebr';
+  if (cp >= 0x0700 && cp <= 0x074F) return 'Syrc';
+  if (cp >= 0x0780 && cp <= 0x07BF) return 'Thaa';
+  if (cp >= 0x0900 && cp <= 0x097F) return 'Deva';
+  if (cp >= 0x0980 && cp <= 0x09FF) return 'Beng';
+  if (cp >= 0x0A00 && cp <= 0x0A7F) return 'Guru';
+  if (cp >= 0x0A80 && cp <= 0x0AFF) return 'Gujr';
+  if (cp >= 0x0B00 && cp <= 0x0B7F) return 'Orya';
+  if (cp >= 0x0B80 && cp <= 0x0BFF) return 'Taml';
+  if (cp >= 0x0C00 && cp <= 0x0C7F) return 'Telu';
+  if (cp >= 0x0C80 && cp <= 0x0CFF) return 'Knda';
+  if (cp >= 0x0D00 && cp <= 0x0D7F) return 'Mlym';
+  if (cp >= 0x0D80 && cp <= 0x0DFF) return 'Sinh';
+  if (cp >= 0x0E00 && cp <= 0x0E7F) return 'Thai';
+  if (cp >= 0x0E80 && cp <= 0x0EFF) return 'Laoo';
+  if (cp >= 0x0F00 && cp <= 0x0FFF) return 'Tibt';
+  if (cp >= 0x1000 && cp <= 0x109F) return 'Mymr';
+  if (cp >= 0x1780 && cp <= 0x17FF) return 'Khmr';
+  if (cp >= 0x0400 && cp <= 0x052F) return 'Cyrl';
+  if (cp >= 0x0370 && cp <= 0x03FF) return 'Grek';
+  if (cp >= 0x3040 && cp <= 0x309F) return 'Hira';
+  if (cp >= 0x30A0 && cp <= 0x30FF) return 'Kana';
+  if ((cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x1100 && cp <= 0x11FF)) return 'Hang';
+  if ((cp >= 0x3400 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF)) return 'Hani';
+  if ((cp >= 0x0041 && cp <= 0x005A) || (cp >= 0x0061 && cp <= 0x007A) || (cp >= 0x00C0 && cp <= 0x02AF) || (cp >= 0x1E00 && cp <= 0x1EFF)) {
+    return 'Latn';
+  }
+  return 'Zyyy';
+}
+
+export function resolveBaseDirection(text, baseDir = 'auto') {
+  if (baseDir === 'rtl' || baseDir === 'ltr') return baseDir;
+  const s = String(text || '');
+  for (let i = 0; i < s.length;) {
+    const cp = s.codePointAt(i);
+    const step = cp > 0xFFFF ? 2 : 1;
+    const t = classifyBidiChar(cp);
+    if (t === 'R' || t === 'AL') return 'rtl';
+    if (t === 'L') return 'ltr';
+    i += step;
+  }
+  return 'ltr';
+}
+
+export function splitBidiRuns(text, baseDir = 'auto') {
+  const str = String(text || '');
+  if (!str.length) return [];
+
+  const cps = [];
+  const starts = [];
+  const ends = [];
+  for (let pos = 0; pos < str.length;) {
+    const cp = str.codePointAt(pos);
+    const step = cp > 0xFFFF ? 2 : 1;
+    cps.push(cp);
+    starts.push(pos);
+    ends.push(pos + step);
+    pos += step;
+  }
+  const n = cps.length;
+  invariant(n > 0 && n <= str.length, 'Invalid BiDi codepoint decomposition');
+
+  const origTypes = new Array(n);
+  const types = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = classifyBidiChar(cps[i]);
+    origTypes[i] = t;
+    types[i] = t;
+  }
+
+  let paragraphLevel = 0;
+  if (baseDir === 'rtl') {
+    paragraphLevel = 1;
+  } else if (baseDir === 'ltr') {
+    paragraphLevel = 0;
+  } else {
+    for (let i = 0; i < n; i++) {
+      if (origTypes[i] === 'R' || origTypes[i] === 'AL') { paragraphLevel = 1; break; }
+      if (origTypes[i] === 'L') { paragraphLevel = 0; break; }
+    }
+  }
+
+  const e = paragraphLevel === 1 ? 'R' : 'L';
+  const o = e === 'R' ? 'L' : 'R';
+  const sos = e;
+  const eos = e;
+
+  let prevNonBn = sos;
+  for (let i = 0; i < n; i++) {
+    if (types[i] === 'BN') continue;
+    if (types[i] === 'NSM') {
+      types[i] = prevNonBn;
+    } else {
+      prevNonBn = types[i];
+    }
+  }
+
+  let lastStrongW2 = sos;
+  for (let i = 0; i < n; i++) {
+    const t = types[i];
+    if (t === 'L' || t === 'R' || t === 'AL') {
+      lastStrongW2 = t;
+    } else if (t === 'EN' && lastStrongW2 === 'AL') {
+      types[i] = 'AN';
+    }
+  }
+
+  for (let i = 0; i < n; i++) {
+    if (types[i] === 'AL') types[i] = 'R';
+  }
+
+  for (let i = 0; i < n; i++) {
+    const t = types[i];
+    if (t !== 'ES' && t !== 'CS') continue;
+    let lIdx = i - 1;
+    while (lIdx >= 0 && types[lIdx] === 'BN') lIdx--;
+    let rIdx = i + 1;
+    while (rIdx < n && types[rIdx] === 'BN') rIdx++;
+    const lt = lIdx >= 0 ? types[lIdx] : null;
+    const rt = rIdx < n ? types[rIdx] : null;
+    if (t === 'ES' && lt === 'EN' && rt === 'EN') {
+      types[i] = 'EN';
+    } else if (t === 'CS' && ((lt === 'EN' && rt === 'EN') || (lt === 'AN' && rt === 'AN'))) {
+      types[i] = lt;
+    }
+  }
+
+  for (let i = 0; i < n; i++) {
+    if (types[i] !== 'ET') continue;
+    let j = i;
+    while (j < n && (types[j] === 'ET' || types[j] === 'BN')) j++;
+    let lIdx = i - 1;
+    while (lIdx >= 0 && types[lIdx] === 'BN') lIdx--;
+    const lt = lIdx >= 0 ? types[lIdx] : null;
+    const rt = j < n ? types[j] : null;
+    if (lt === 'EN' || rt === 'EN') {
+      for (let k = i; k < j; k++) {
+        if (types[k] === 'ET') types[k] = 'EN';
+      }
+    }
+    i = j - 1;
+  }
+
+  for (let i = 0; i < n; i++) {
+    if (types[i] === 'ES' || types[i] === 'ET' || types[i] === 'CS') types[i] = 'ON';
+  }
+
+  let lastStrongW7 = sos;
+  for (let i = 0; i < n; i++) {
+    const t = types[i];
+    if (t === 'L' || t === 'R') {
+      lastStrongW7 = t;
+    } else if (t === 'EN' && lastStrongW7 === 'L') {
+      types[i] = 'L';
+    }
+  }
+
+  const bracketStack = [];
+  const bracketPairs = [];
+  for (let i = 0; i < n; i++) {
+    const cp = cps[i];
+    if (BIDI_OPEN_TO_CLOSE.has(cp)) {
+      if (bracketStack.length >= MAX_BIDI_BRACKET_DEPTH) break;
+      bracketStack.push({ idx: i, closeCp: BIDI_OPEN_TO_CLOSE.get(cp) });
+    } else if (BIDI_CLOSE_TO_OPEN.has(cp)) {
+      for (let s = bracketStack.length - 1; s >= 0; s--) {
+        if (bracketStack[s].closeCp === cp) {
+          bracketPairs.push([bracketStack[s].idx, i]);
+          bracketStack.length = s;
+          break;
+        }
+      }
+    }
+  }
+  bracketPairs.sort((a, b) => a[0] - b[0]);
+
+  const strongForNeutral = (t) => {
+    if (t === 'L') return 'L';
+    if (t === 'R' || t === 'EN' || t === 'AN') return 'R';
+    return null;
+  };
+
+  for (let p = 0; p < bracketPairs.length; p++) {
+    const [openIdx, closeIdx] = bracketPairs[p];
+    let hasE = false;
+    let hasO = false;
+    for (let k = openIdx + 1; k < closeIdx; k++) {
+      const st = strongForNeutral(types[k]);
+      if (st === e) { hasE = true; break; }
+      if (st === o) hasO = true;
+    }
+    let resolved = null;
+    if (hasE) {
+      resolved = e;
+    } else if (hasO) {
+      let ctx = sos;
+      for (let k = openIdx - 1; k >= 0; k--) {
+        const st = strongForNeutral(types[k]);
+        if (st !== null) { ctx = st; break; }
+      }
+      resolved = ctx === o ? o : e;
+    }
+    if (resolved !== null) {
+      types[openIdx] = resolved;
+      types[closeIdx] = resolved;
+      for (let k = openIdx + 1; k < n && origTypes[k] === 'NSM'; k++) types[k] = resolved;
+      for (let k = closeIdx + 1; k < n && origTypes[k] === 'NSM'; k++) types[k] = resolved;
+    }
+  }
+
+  const isNeutral = (t) => t === 'ON' || t === 'WS' || t === 'BN';
+  for (let i = 0; i < n; i++) {
+    if (!isNeutral(types[i])) continue;
+    let j = i;
+    while (j < n && isNeutral(types[j])) j++;
+    const left = i > 0 ? (strongForNeutral(types[i - 1]) || sos) : sos;
+    const right = j < n ? (strongForNeutral(types[j]) || eos) : eos;
+    const resolved = left === right ? left : e;
+    for (let k = i; k < j; k++) types[k] = resolved;
+    i = j - 1;
+  }
+
+  const levels = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = types[i];
+    if (paragraphLevel === 0) {
+      if (t === 'R') levels[i] = 1;
+      else if (t === 'EN' || t === 'AN') levels[i] = 2;
+      else levels[i] = 0;
+    } else {
+      if (t === 'L' || t === 'EN' || t === 'AN') levels[i] = 2;
+      else levels[i] = 1;
+    }
+  }
+
+  for (let i = n - 1; i >= 0; i--) {
+    if (origTypes[i] === 'WS' || origTypes[i] === 'BN') {
+      levels[i] = paragraphLevel;
+    } else {
+      break;
+    }
+  }
+
+  const scripts = new Array(n);
+  for (let i = 0; i < n; i++) {
+    scripts[i] = detectCharScript(cps[i]);
+  }
+
+  const runs = [];
+  for (let segStart = 0; segStart < n;) {
+    const lvl = levels[segStart];
+    let segEnd = segStart + 1;
+    while (segEnd < n && levels[segEnd] === lvl) segEnd++;
+
+    let lastConcrete = null;
+    for (let k = segStart; k < segEnd; k++) {
+      if (scripts[k] !== 'Zyyy') lastConcrete = scripts[k];
+      else if (lastConcrete !== null) scripts[k] = lastConcrete;
+    }
+    let nextConcrete = null;
+    for (let k = segEnd - 1; k >= segStart; k--) {
+      if (scripts[k] !== 'Zyyy') nextConcrete = scripts[k];
+      else if (nextConcrete !== null) scripts[k] = nextConcrete;
+    }
+
+    const dir = (lvl & 1) ? 'rtl' : 'ltr';
+    for (let rStart = segStart; rStart < segEnd;) {
+      const scr = scripts[rStart];
+      let rEnd = rStart + 1;
+      while (rEnd < segEnd && scripts[rEnd] === scr) rEnd++;
+      const sliceStart = starts[rStart];
+      const sliceEnd = ends[rEnd - 1];
+      const runText = str.slice(sliceStart, sliceEnd);
+      let mirroredText = runText;
+      if (dir === 'rtl') {
+        let changed = false;
+        let mirrored = '';
+        for (let k = rStart; k < rEnd; k++) {
+          const m = BIDI_MIRROR_MAP.get(cps[k]);
+          if (m !== undefined) {
+            changed = true;
+            mirrored += String.fromCodePoint(m);
+          } else {
+            mirrored += String.fromCodePoint(cps[k]);
+          }
+        }
+        if (changed) mirroredText = mirrored;
+      }
+      runs.push({
+        text: runText,
+        mirroredText,
+        start: sliceStart,
+        end: sliceEnd,
+        level: lvl,
+        direction: dir,
+        script: scr,
+      });
+      rStart = rEnd;
+    }
+    segStart = segEnd;
+  }
+
+  invariant(runs.length > 0 && runs[0].start === 0 && runs[runs.length - 1].end === str.length, 'BiDi runs failed full coverage');
+  return runs;
+}
+
+export function reorderBidiVisualRuns(runs, baseDir = 'auto') {
+  invariant(Array.isArray(runs), 'reorderBidiVisualRuns requires an array of runs');
+  const len = runs.length;
+  if (len <= 1) return runs.slice();
+
+  const out = runs.slice();
+  const levels = new Uint8Array(len);
+  let maxLevel = 0;
+  let minOddLevel = MAX_BIDI_LEVEL + 1;
+  const fallbackOdd = baseDir === 'rtl' ? 1 : 0;
+
+  for (let i = 0; i < len; i++) {
+    const r = out[i];
+    const rawLvl = Number.isInteger(r?.level)
+      ? r.level
+      : (r?.direction === 'rtl' ? 1 : (r?.direction === 'ltr' ? 0 : fallbackOdd));
+    const lvl = Math.max(0, Math.min(MAX_BIDI_LEVEL, rawLvl));
+    levels[i] = lvl;
+    if (lvl > maxLevel) maxLevel = lvl;
+    if ((lvl & 1) === 1 && lvl < minOddLevel) minOddLevel = lvl;
+  }
+
+  if (minOddLevel > maxLevel) return out;
+
+  for (let lvl = maxLevel; lvl >= minOddLevel; lvl--) {
+    let i = 0;
+    while (i < len) {
+      if (levels[i] < lvl) {
+        i++;
+        continue;
+      }
+      let j = i + 1;
+      while (j < len && levels[j] >= lvl) j++;
+      let lo = i;
+      let hi = j - 1;
+      while (lo < hi) {
+        const tmpRun = out[lo];
+        out[lo] = out[hi];
+        out[hi] = tmpRun;
+        const tmpLvl = levels[lo];
+        levels[lo] = levels[hi];
+        levels[hi] = tmpLvl;
+        lo++;
+        hi--;
+      }
+      i = j;
+    }
+  }
+
+  invariant(out.length === len, 'BiDi visual reorder changed run count');
+  return out;
+}
+
+export function encodeActualTextHex(text) {
+  const s = String(text || '');
+  let hex = 'FEFF';
+  for (let i = 0; i < s.length; i++) {
+    hex += s.charCodeAt(i).toString(16).toUpperCase().padStart(4, '0');
+  }
+  invariant(hex.startsWith('FEFF') && hex.length === 4 + s.length * 4, 'Invalid ActualText UTF-16BE hex encoding');
+  return hex;
+}
 
 function invariant(cond, msg) {
   if (!cond) throw new Error(msg);
@@ -581,11 +1060,29 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
       const s = String(text || '');
       let hasPrintable = false;
       for (const ch of s) {
-        if (/\s/.test(ch) || ch === '\u00AD' || ch === '\u200B' || ch === '\uFEFF') continue;
+        if (
+          /\s/.test(ch) ||
+          ch === '\u00AD' ||
+          ch === '\u200B' ||
+          ch === '\u200C' ||
+          ch === '\u200D' ||
+          ch === '\u200E' ||
+          ch === '\u200F' ||
+          ch === '\u061C' ||
+          ch === '\uFEFF'
+        ) continue;
         hasPrintable = true;
         if (gidForCodePoint(ch.codePointAt(0)) === 0) return false;
       }
       return hasPrintable;
+    },
+    advanceWidthOfGid(origGid) {
+      return Number.isInteger(origGid) && origGid >= 0 && origGid < numGlyphs ? (advWidths[origGid] || 0) : 0;
+    },
+    glyphForId(origGid, codePoints = []) {
+      if (!Number.isInteger(origGid) || origGid < 0 || origGid >= numGlyphs) return null;
+      const cps = Array.isArray(codePoints) ? codePoints : [];
+      return { id: origGid, advanceWidth: advWidths[origGid] || 0, codePoints: cps };
     },
     glyphForCodePoint(cp) {
       const id = gidForCodePoint(cp);
@@ -607,9 +1104,11 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
         cff: false,
         includeGlyph(glyph) {
           const origId = glyph.id;
+          invariant(Number.isInteger(origId) && origId >= 0 && origId < numGlyphs, `Glyph ID out of bounds: ${origId}`);
           let subId = origToSub.get(origId);
           if (subId === undefined) {
             subId = subToOrig.length;
+            invariant(subId <= 65535, 'Subset glyph count exceeded 16-bit limit');
             origToSub.set(origId, subId);
             subToOrig.push(origId);
           }
@@ -647,12 +1146,106 @@ export function createMiniFontkit({ faceIndex = 0 } = {}) {
   };
 }
 
-export function canUseVectorUnicodeFont(parsedFont, text) {
+export function canUseVectorUnicodeFont(parsedFont, text, opts = {}) {
   if (!parsedFont || typeof parsedFont.canEncodeText !== 'function') return false;
   const s = String(text || '');
   if (!s.trim()) return false;
-  if (needsComplexShaping(s)) return false;
+  if (needsComplexShaping(s) && opts?.hasShaper !== true) return false;
   return parsedFont.canEncodeText(s);
+}
+
+function normalizeUnicodeCodePoints(unicodeInput) {
+  if (typeof unicodeInput === 'string') {
+    const out = [];
+    for (let i = 0; i < unicodeInput.length;) {
+      const cp = unicodeInput.codePointAt(i);
+      out.push(cp);
+      i += cp > 0xFFFF ? 2 : 1;
+    }
+    return out;
+  }
+  if (Array.isArray(unicodeInput)) {
+    const out = [];
+    for (let i = 0; i < unicodeInput.length; i++) {
+      const cp = unicodeInput[i];
+      if (Number.isInteger(cp) && cp >= 0 && cp <= 0x10FFFF) out.push(cp);
+    }
+    return out;
+  }
+  return [];
+}
+
+function resolveFontAndEmbedder(target) {
+  const hasEmbedder = !!(target && target.embedder);
+  const embedder = hasEmbedder ? target.embedder : target;
+  const pdfFont = hasEmbedder ? target : (embedder ? EMBEDDER_TO_FONT.get(embedder) || null : null);
+  invariant(
+    embedder &&
+    embedder.font &&
+    embedder.subset &&
+    Array.isArray(embedder.glyphs) &&
+    embedder.glyphIdMap instanceof Map &&
+    embedder.glyphCache,
+    'Invalid subset TrueType embedder target'
+  );
+  return { pdfFont, embedder };
+}
+
+export function includeShapedGlyph(target, origGid, unicodeInput = '') {
+  const { pdfFont, embedder } = resolveFontAndEmbedder(target);
+  const numGlyphs = embedder.font.numGlyphs;
+  invariant(
+    Number.isInteger(origGid) && origGid > 0 && origGid < numGlyphs,
+    `Shaped glyph ID out of range: ${origGid}`
+  );
+  const codePoints = normalizeUnicodeCodePoints(unicodeInput);
+  const existingSubId = embedder.glyphIdMap.get(origGid);
+  if (existingSubId !== undefined) {
+    const existing = embedder.glyphs[existingSubId - 1];
+    if (existing && (!existing.codePoints || existing.codePoints.length === 0) && codePoints.length > 0) {
+      existing.codePoints = codePoints;
+      embedder.glyphCache.invalidate();
+      if (pdfFont) pdfFont.modified = true;
+    }
+    const adv = existing
+      ? (existing.advanceWidth || 0)
+      : (typeof embedder.font.advanceWidthOfGid === 'function' ? embedder.font.advanceWidthOfGid(origGid) : 0);
+    return {
+      origGid,
+      subId: existingSubId,
+      advanceWidth: adv,
+      hex: existingSubId.toString(16).toUpperCase().padStart(4, '0'),
+    };
+  }
+  const glyphObj = typeof embedder.font.glyphForId === 'function'
+    ? embedder.font.glyphForId(origGid, codePoints)
+    : { id: origGid, advanceWidth: 0, codePoints };
+  invariant(glyphObj !== null, `Failed to construct glyph descriptor for GID ${origGid}`);
+  const subId = embedder.subset.includeGlyph(glyphObj);
+  invariant(Number.isInteger(subId) && subId > 0 && subId <= 65535, `Invalid subset GID: ${subId}`);
+  embedder.glyphs[subId - 1] = glyphObj;
+  embedder.glyphIdMap.set(origGid, subId);
+  embedder.glyphCache.invalidate();
+  if (pdfFont) pdfFont.modified = true;
+  return {
+    origGid,
+    subId,
+    advanceWidth: glyphObj.advanceWidth || 0,
+    hex: subId.toString(16).toUpperCase().padStart(4, '0'),
+  };
+}
+
+export function registerShapedGlyphs(target, entries) {
+  invariant(Array.isArray(entries), 'registerShapedGlyphs requires an array of glyph entries');
+  const results = new Array(entries.length);
+  for (let i = 0; i < entries.length; i++) {
+    const item = entries[i];
+    invariant(item && typeof item === 'object', `Invalid shaped glyph entry at index ${i}`);
+    const origGid = item.gid !== undefined ? item.gid : item.origGid;
+    const unicode = item.unicode !== undefined ? item.unicode : (item.codePoints !== undefined ? item.codePoints : '');
+    results[i] = includeShapedGlyph(target, origGid, unicode);
+  }
+  return results;
 }
 
 function encodeCodePointUtf16BeHex(cp) {
@@ -716,6 +1309,11 @@ export async function embedSubsetTrueType(pdfDoc, fontBytes, opts = {}) {
     customName: opts?.customName,
   });
   if (pdfFont?.embedder) {
+    EMBEDDER_TO_FONT.set(pdfFont.embedder, pdfFont);
+    pdfFont.embedder.includeShapedGlyph = (origGid, unicodeInput = '') =>
+      includeShapedGlyph(pdfFont, origGid, unicodeInput);
+    pdfFont.embedder.registerShapedGlyphs = (entries) =>
+      registerShapedGlyphs(pdfFont, entries);
     pdfFont.embedder.embedUnicodeCmap = function embedChunkedUnicodeCmap(context) {
       const glyphs = this.glyphCache.access();
       const cmap = buildChunkedToUnicodeCmap(glyphs, this.glyphId.bind(this));

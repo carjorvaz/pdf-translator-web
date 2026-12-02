@@ -26,6 +26,12 @@ const PURE_WHITE = [255, 255, 255];
 
 const MAX_BUF_CAP = 1 << 21;
 const PACK_SHIFT_MUL = 16777216;
+const LAYOUT_DEFAULT_SIZE = 640;
+const LAYOUT_MAX_SRC_DIM = 16384;
+const LAYOUT_MAX_TARGET_DIM = 2048;
+const LAYOUT_DEFAULT_RESCALE = 1 / 255;
+const LAYOUT_DEFAULT_MEAN = Object.freeze([0.485, 0.456, 0.406]);
+const LAYOUT_DEFAULT_STD = Object.freeze([0.229, 0.224, 0.225]);
 
 const SRGB_LUT = new Float64Array(256);
 for (let i = 0; i < 256; i++) {
@@ -1578,6 +1584,185 @@ export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false
   }
   const lum = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2];
   return { bg, fg, dark: confident && lum < 95, confident, bold, inverted, inkRatio, splitBg };
+}
+
+export function preprocessForLayout(rgba, imgW, imgH, opts = {}) {
+  invariant(Boolean(rgba && typeof rgba.length === 'number'), 'preprocessForLayout requires RGBA pixel buffer');
+  invariant(
+    Number.isInteger(imgW) && imgW >= 1 && imgW <= LAYOUT_MAX_SRC_DIM &&
+    Number.isInteger(imgH) && imgH >= 1 && imgH <= LAYOUT_MAX_SRC_DIM,
+    `preprocessForLayout invalid source dimensions: ${imgW}x${imgH}`
+  );
+  invariant(
+    rgba.length >= imgW * imgH * 4,
+    `preprocessForLayout RGBA buffer too short: ${rgba.length} < ${imgW * imgH * 4}`
+  );
+
+  const sizeObj = opts?.size && typeof opts.size === 'object' ? opts.size : null;
+  const targetW = opts?.targetW ?? sizeObj?.width ?? LAYOUT_DEFAULT_SIZE;
+  const targetH = opts?.targetH ?? sizeObj?.height ?? LAYOUT_DEFAULT_SIZE;
+  invariant(
+    Number.isInteger(targetW) && targetW >= 1 && targetW <= LAYOUT_MAX_TARGET_DIM &&
+    Number.isInteger(targetH) && targetH >= 1 && targetH <= LAYOUT_MAX_TARGET_DIM,
+    `preprocessForLayout invalid target dimensions: ${targetW}x${targetH}`
+  );
+
+  const dtype = opts?.dtype === 'uint8' ? 'uint8' : 'float32';
+  const doRescale = opts?.doRescale !== undefined
+    ? Boolean(opts.doRescale)
+    : (opts?.do_rescale !== undefined ? Boolean(opts.do_rescale) : true);
+  const rescaleFactor = opts?.rescaleFactor ?? opts?.rescale_factor ?? LAYOUT_DEFAULT_RESCALE;
+  invariant(
+    typeof rescaleFactor === 'number' && Number.isFinite(rescaleFactor) && rescaleFactor > 0,
+    `preprocessForLayout invalid rescaleFactor: ${rescaleFactor}`
+  );
+
+  const doNormalize = opts?.doNormalize !== undefined
+    ? Boolean(opts.doNormalize)
+    : Boolean(opts?.do_normalize);
+  const mean = opts?.mean ?? opts?.image_mean ?? LAYOUT_DEFAULT_MEAN;
+  const std = opts?.std ?? opts?.image_std ?? LAYOUT_DEFAULT_STD;
+  if (doNormalize) {
+    invariant(
+      Array.isArray(mean) && mean.length === 3 &&
+      Number.isFinite(mean[0]) && Number.isFinite(mean[1]) && Number.isFinite(mean[2]),
+      'preprocessForLayout invalid normalization mean'
+    );
+    invariant(
+      Array.isArray(std) && std.length === 3 &&
+      Number.isFinite(std[0]) && std[0] > 0 &&
+      Number.isFinite(std[1]) && std[1] > 0 &&
+      Number.isFinite(std[2]) && std[2] > 0,
+      'preprocessForLayout invalid normalization std'
+    );
+  }
+
+  const x0Arr = new Int32Array(targetW);
+  const x1Arr = new Int32Array(targetW);
+  const fxArr = new Float64Array(targetW);
+  const scaleX = imgW / targetW;
+  const maxSrcX = imgW - 1;
+  for (let dx = 0; dx < targetW; dx++) {
+    const sx = (dx + 0.5) * scaleX - 0.5;
+    if (sx <= 0) {
+      x0Arr[dx] = 0;
+      x1Arr[dx] = 0;
+      fxArr[dx] = 0;
+    } else if (sx >= maxSrcX) {
+      const off = maxSrcX << 2;
+      x0Arr[dx] = off;
+      x1Arr[dx] = off;
+      fxArr[dx] = 0;
+    } else {
+      const ix0 = Math.floor(sx);
+      x0Arr[dx] = ix0 << 2;
+      x1Arr[dx] = (ix0 + 1) << 2;
+      fxArr[dx] = sx - ix0;
+    }
+  }
+
+  const planeSize = targetW * targetH;
+  const totalLen = planeSize * 3;
+  const tensor = dtype === 'uint8' ? new Uint8Array(totalLen) : new Float32Array(totalLen);
+  const gOff = planeSize;
+  const bOff = planeSize * 2;
+
+  const scale = doRescale ? rescaleFactor : 1;
+  const mulR = doNormalize ? scale / std[0] : scale;
+  const mulG = doNormalize ? scale / std[1] : scale;
+  const mulB = doNormalize ? scale / std[2] : scale;
+  const addR = doNormalize ? -mean[0] / std[0] : 0;
+  const addG = doNormalize ? -mean[1] / std[1] : 0;
+  const addB = doNormalize ? -mean[2] / std[2] : 0;
+
+  const scaleY = imgH / targetH;
+  const maxSrcY = imgH - 1;
+  let allFinite = true;
+  let outIdx = 0;
+
+  for (let dy = 0; dy < targetH; dy++) {
+    const sy = (dy + 0.5) * scaleY - 0.5;
+    let iy0;
+    let iy1;
+    let fy;
+    if (sy <= 0) {
+      iy0 = 0;
+      iy1 = 0;
+      fy = 0;
+    } else if (sy >= maxSrcY) {
+      iy0 = maxSrcY;
+      iy1 = maxSrcY;
+      fy = 0;
+    } else {
+      iy0 = Math.floor(sy);
+      iy1 = iy0 + 1;
+      fy = sy - iy0;
+    }
+    const row0 = (iy0 * imgW) << 2;
+    const row1 = (iy1 * imgW) << 2;
+    const w0y = 1 - fy;
+    const w1y = fy;
+
+    if (dtype === 'uint8') {
+      for (let dx = 0; dx < targetW; dx++, outIdx++) {
+        const ox0 = x0Arr[dx];
+        const ox1 = x1Arr[dx];
+        const fx = fxArr[dx];
+        const w0x = 1 - fx;
+        const w00 = w0x * w0y;
+        const w10 = fx * w0y;
+        const w01 = w0x * w1y;
+        const w11 = fx * w1y;
+        const i00 = row0 + ox0;
+        const i10 = row0 + ox1;
+        const i01 = row1 + ox0;
+        const i11 = row1 + ox1;
+        const r = rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11;
+        const g = rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11;
+        const b = rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11;
+        if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) allFinite = false;
+        tensor[outIdx] = clampByte(r);
+        tensor[gOff + outIdx] = clampByte(g);
+        tensor[bOff + outIdx] = clampByte(b);
+      }
+    } else {
+      for (let dx = 0; dx < targetW; dx++, outIdx++) {
+        const ox0 = x0Arr[dx];
+        const ox1 = x1Arr[dx];
+        const fx = fxArr[dx];
+        const w0x = 1 - fx;
+        const w00 = w0x * w0y;
+        const w10 = fx * w0y;
+        const w01 = w0x * w1y;
+        const w11 = fx * w1y;
+        const i00 = row0 + ox0;
+        const i10 = row0 + ox1;
+        const i01 = row1 + ox0;
+        const i11 = row1 + ox1;
+        const r = rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11;
+        const g = rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11;
+        const b = rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11;
+        const vr = r * mulR + addR;
+        const vg = g * mulG + addG;
+        const vb = b * mulB + addB;
+        if (!Number.isFinite(vr) || !Number.isFinite(vg) || !Number.isFinite(vb)) allFinite = false;
+        tensor[outIdx] = vr;
+        tensor[gOff + outIdx] = vg;
+        tensor[bOff + outIdx] = vb;
+      }
+    }
+  }
+
+  invariant(allFinite, 'preprocessForLayout produced non-finite tensor output');
+  invariant(tensor.length === totalLen && outIdx === planeSize, 'preprocessForLayout output length mismatch');
+  return {
+    tensor,
+    dims: [1, 3, targetH, targetW],
+    srcW: imgW,
+    srcH: imgH,
+    targetW,
+    targetH,
+  };
 }
 
 export function rgbCss([r, g, b]) {
