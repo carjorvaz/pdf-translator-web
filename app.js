@@ -1349,65 +1349,62 @@ async function extractPage(n, { silent = false, signal = null, opStamp = null, p
       }
       if (!silent) startActivity(`Page ${n}: scanning with PP-OCRv6…`);
       let ocrInput = c;
-      let prepCanvas = null;
-      try {
-        const prep = preprocessForOcr(rgba, c.width, c.height);
-        if (prep?.applied && prep.data?.length === rgba.length) {
-          prepCanvas = document.createElement('canvas');
-          prepCanvas.width = c.width;
-          prepCanvas.height = c.height;
-          const pCtx = prepCanvas.getContext('2d');
-          if (pCtx) {
-            const clamped = prep.data instanceof Uint8ClampedArray ? prep.data : new Uint8ClampedArray(prep.data);
-            pCtx.putImageData(new ImageData(clamped, c.width, c.height), 0, 0);
-            ocrInput = prepCanvas;
-          }
-        }
-        const raw = await ocrCanvas(ocrInput, snapSourceLang, {
-          priority: silent ? 'low' : 'high',
-          signal,
-          onStatus: silent ? null : (msg) => startActivity(msg),
-        });
-        if (!canCommit()) throw new Error('Cancelled');
-        let layoutRegions = null;
-        if (runDeepLayout) {
-          if (!silent) startActivity(`Page ${n}: detecting layout regions…`);
-          try {
-            const detected = await detectLayoutRegions(c, vp1.width, vp1.height, {
-              priority: silent ? 'low' : 'high',
-              signal,
-              detector: injectedDetector || undefined,
-              onStatus: silent ? null : (msg) => startActivity(msg),
-              onProgress: silent ? null : (info) => {
-                const loaded = Number(info?.loaded) || 0;
-                const total = Number(info?.total) || 0;
-                if (total > 0) {
-                  const pct = Math.min(100, Math.round((loaded / total) * 100));
-                  const mb = (v) => Math.round(v / 1048576);
-                  startActivity(`Downloading layout model ${pct}% (${mb(loaded)} / ${mb(total)} MB)`, pct);
-                } else if (loaded > 0) {
-                  startActivity(`Downloading layout model (${Math.round(loaded / 1048576)} MB)…`);
-                }
-              },
-            });
-            if (Array.isArray(detected) && detected.length > 0) {
-              layoutRegions = detected;
-            }
-          } catch {
-            if (!canCommit()) throw new Error('Cancelled');
-            layoutRegions = null;
-            usedDeepLayoutFallback = true;
-          }
-        }
-        if (!canCommit()) throw new Error('Cancelled');
-        const isDark = (pxBox) => sampleBlockColors(rgba, c.width, c.height, pxBox, { preferSides: true }).dark;
-        blocks = groupOcrItems(raw, c.width, c.height, vp1.width, vp1.height, isDark, {
-          layoutRegions,
-          preserveTechnical: snapPreserveTech,
-        });
-      } finally {
-        if (prepCanvas) releaseCanvas(prepCanvas);
+      const prep = preprocessForOcr(rgba, c.width, c.height);
+      if (prep?.applied && prep.data?.length === rgba.length) {
+        const isOwnedView = prep.data instanceof Uint8ClampedArray &&
+          prep.data.buffer !== rgba.buffer &&
+          prep.data.byteOffset === 0 &&
+          prep.data.byteLength === prep.data.buffer.byteLength;
+        const clamped = isOwnedView ? prep.data : new Uint8ClampedArray(prep.data);
+        ocrInput = {
+          data: clamped,
+          width: c.width,
+          height: c.height,
+          transferBuffer: true,
+        };
       }
+      const raw = await ocrCanvas(ocrInput, snapSourceLang, {
+        priority: silent ? 'low' : 'high',
+        signal,
+        onStatus: silent ? null : (msg) => startActivity(msg),
+      });
+      if (!canCommit()) throw new Error('Cancelled');
+      let layoutRegions = null;
+      if (runDeepLayout) {
+        if (!silent) startActivity(`Page ${n}: detecting layout regions…`);
+        try {
+          const detected = await detectLayoutRegions(c, vp1.width, vp1.height, {
+            priority: silent ? 'low' : 'high',
+            signal,
+            detector: injectedDetector || undefined,
+            onStatus: silent ? null : (msg) => startActivity(msg),
+            onProgress: silent ? null : (info) => {
+              const loaded = Number(info?.loaded) || 0;
+              const total = Number(info?.total) || 0;
+              if (total > 0) {
+                const pct = Math.min(100, Math.round((loaded / total) * 100));
+                const mb = (v) => Math.round(v / 1048576);
+                startActivity(`Downloading layout model ${pct}% (${mb(loaded)} / ${mb(total)} MB)`, pct);
+              } else if (loaded > 0) {
+                startActivity(`Downloading layout model (${Math.round(loaded / 1048576)} MB)…`);
+              }
+            },
+          });
+          if (Array.isArray(detected) && detected.length > 0) {
+            layoutRegions = detected;
+          }
+        } catch {
+          if (!canCommit()) throw new Error('Cancelled');
+          layoutRegions = null;
+          usedDeepLayoutFallback = true;
+        }
+      }
+      if (!canCommit()) throw new Error('Cancelled');
+      const isDark = (pxBox) => sampleBlockColors(rgba, c.width, c.height, pxBox, { preferSides: true }).dark;
+      blocks = groupOcrItems(raw, c.width, c.height, vp1.width, vp1.height, isDark, {
+        layoutRegions,
+        preserveTechnical: snapPreserveTech,
+      });
     }
 
     for (const b of blocks) {
