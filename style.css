@@ -306,7 +306,7 @@ input[type="checkbox"]:focus-visible {
 
 #viewerMeta {
   position: fixed;
-  right: 16px;
+  right: 12px;
   bottom: 14px;
   z-index: 25;
   display: flex;
@@ -399,7 +399,7 @@ body.has-notice #status {
   position: fixed;
   top: auto;
   left: auto;
-  right: 16px;
+  right: 12px;
   bottom: 14px;
   transform: none;
   z-index: 35;

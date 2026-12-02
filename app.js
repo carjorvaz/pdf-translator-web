@@ -5,7 +5,7 @@ import {
   resolveOverlayWritingMode,
 } from './layout.js';
 import { sampleBlockColors, rgbCss, preprocessForOcr } from './background.js';
-import { ocrCanvas } from './ocr.js';
+import { ocrCanvas, detectLayoutRegions, hasCachedLayoutModels } from './ocr.js';
 import {
   LANGUAGES, API_PRESETS, PROMPT_VERSION, isNonLatinLang, isRtlLang, isRtlText, langInfo,
   parseGlossary, lookupGlossaryExact, cleanOutput, aggregateShardProgress,
@@ -20,7 +20,7 @@ import {
   getPageBlocks, setPageBlocks, getAllPageBlocks, getDocMeta, setDocMeta,
 } from './cache.js';
 import { exportPdf, downloadBytes } from './export.js';
-import { isSupportedTrueType } from './truetype.js';
+import { isSupportedTrueType, parseTrueType, needsComplexShaping, canUseVectorUnicodeFont } from './truetype.js';
 import {
   computeDocId, createReaderState, transition,
   canLoadDoc, canStartBatch, canStartExport, isNavCurrent, createPageCache,
@@ -37,6 +37,7 @@ const API_CONCURRENCY = 5;
 const LAYOUT_CACHE_REV = 'v8';
 const PAGE_CACHE_MAX = 24;
 const EXPORT_FONT_IDB_KEY = '__export_ttf__';
+const HARFBUZZ_CDN_URL = 'https://cdn.jsdelivr.net/npm/harfbuzzjs@1.6.4/dist/index.mjs';
 
 const FONT_STACKS = {
   serif: 'Charter, "Iowan Old Style", Georgia, "Liberation Serif", "Times New Roman", serif',
@@ -63,6 +64,9 @@ let glossaryRaw = '';
 let glossaryEntries = [];
 let activePopoverBlock = null;
 let localModelConfirmed = false;
+let deepLayoutConfirmed = false;
+let harfBuzzModPromise = null;
+const harfBuzzFontCache = new WeakMap();
 let pendingNoticeCancel = null;
 let currentBlockLabel = '';
 let currentBlockPct = null;
@@ -157,18 +161,6 @@ function setPageState(pageNo, entry) {
   }
 }
 
-window.__pdfTranslatorDiag = () => {
-  const st = pageState.stats();
-  return {
-    docId: reader.docId,
-    pageCacheSize: pageState.size(),
-    pageCacheMax: st.maxEntries,
-    pageCacheEvictions: st.evictions,
-    ocrReleases,
-    pageCleanups,
-  };
-};
-
 const cfg = {
   provider: 'local',
   preset: 'deepseek',
@@ -180,6 +172,7 @@ const cfg = {
   targetLang: 'en',
   autoTranslate: false,
   forceOcr: false,
+  deepLayout: false,
   preserveTechnical: true,
   fontPref: 'auto',
 };
@@ -187,8 +180,31 @@ const cfg = {
 function modeCacheKey() {
   const ocrLang = langInfo(cfg.sourceLang === 'auto' ? 'fr' : cfg.sourceLang).ocr || 'fr';
   const tech = cfg.preserveTechnical ? 'tech1' : 'tech0';
-  return cfg.forceOcr ? `ocr-${ocrLang}-${tech}-${LAYOUT_CACHE_REV}` : `auto-${ocrLang}-${tech}-${LAYOUT_CACHE_REV}`;
+  const dl = cfg.deepLayout ? 'dl1' : 'dl0';
+  return cfg.forceOcr ? `ocr-${ocrLang}-${tech}-${dl}-${LAYOUT_CACHE_REV}` : `auto-${ocrLang}-${tech}-${dl}-${LAYOUT_CACHE_REV}`;
 }
+
+const prevDiag = window.__pdfTranslatorDiag;
+const diagFn = () => {
+  const st = pageState.stats();
+  return {
+    docId: reader.docId,
+    pageCacheSize: pageState.size(),
+    pageCacheMax: st.maxEntries,
+    pageCacheEvictions: st.evictions,
+    ocrReleases,
+    pageCleanups,
+    deepLayout: Boolean($('chkDeepLayout')?.checked),
+    modeCacheKey: modeCacheKey(),
+  };
+};
+diagFn.getDeepLayout = () => Boolean($('chkDeepLayout')?.checked);
+diagFn.getModeCacheKey = () => modeCacheKey();
+if (prevDiag && (typeof prevDiag === 'object' || typeof prevDiag === 'function')) {
+  if (prevDiag.layoutDetector !== undefined) diagFn.layoutDetector = prevDiag.layoutDetector;
+  if (prevDiag.complexShaper !== undefined) diagFn.complexShaper = prevDiag.complexShaper;
+}
+window.__pdfTranslatorDiag = diagFn;
 
 function setStatus(msg, tone = '') {
   const el = $('status');
@@ -308,7 +324,7 @@ function updateExportFontUI() {
   if (nameEl) nameEl.textContent = customExportFont ? customExportFont.name : '';
   if (scriptNote) {
     if (customExportFont) {
-      scriptNote.textContent = `Using selectable vector font (${customExportFont.name}) for CJK/Cyrillic/Greek export (Arabic/RTL uses 2× crisp plates).`;
+      scriptNote.textContent = `Using selectable vector font (${customExportFont.name}) for Unicode & complex-script export.`;
       scriptNote.hidden = false;
     } else {
       scriptNote.textContent = 'Non-Latin export uses 2× crisp plates; load a local .ttf for selectable vector text.';
@@ -329,6 +345,7 @@ function syncSettingsUI() {
   $('dstLang').value = cfg.targetLang;
   $('chkAuto').checked = cfg.autoTranslate;
   $('chkForceOcr').checked = cfg.forceOcr;
+  if ($('chkDeepLayout')) $('chkDeepLayout').checked = cfg.deepLayout;
   if ($('chkPreserveTech')) $('chkPreserveTech').checked = cfg.preserveTechnical;
   if ($('fontPref')) $('fontPref').value = cfg.fontPref;
   updateExportFontUI();
@@ -399,6 +416,7 @@ function saveDocMetaNow(extra = {}) {
     zoomMode,
     sideBySide,
     forceOcr: cfg.forceOcr,
+    deepLayout: Boolean($('chkDeepLayout') ? $('chkDeepLayout').checked : cfg.deepLayout),
     preserveTechnical: cfg.preserveTechnical,
     fontPref: cfg.fontPref,
     glossaryText: glossaryRaw,
@@ -992,6 +1010,53 @@ async function ensureLocalModelReady() {
   localModelConfirmed = true;
 }
 
+async function ensureDeepLayoutReady({ silent = false, signal = null } = {}) {
+  if (!cfg.deepLayout) return false;
+  if (typeof window.__pdfTranslatorDiag?.layoutDetector === 'function') return true;
+  if (deepLayoutConfirmed) return true;
+  if (await hasCachedLayoutModels()) {
+    deepLayoutConfirmed = true;
+    return true;
+  }
+  if (signal?.aborted) throw new Error('Cancelled');
+  if (silent) return false;
+  try { navigator.storage?.persist?.().catch?.(() => {}); } catch {}
+  stopActivity();
+  setStatus('Confirm deep layout model download');
+  const choice = await new Promise((resolve) => {
+    let settled = false;
+    const finish = (v) => {
+      if (settled) return;
+      settled = true;
+      if (pendingNoticeCancel === onCancel) pendingNoticeCancel = null;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve(v);
+    };
+    const onCancel = () => { hideNotice(); finish('decline'); };
+    const onAbort = () => { hideNotice(); finish('abort'); };
+    pendingNoticeCancel = onCancel;
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    showNotice(
+      'First-time deep scan layout download (~171 MB): Docling Heron ONNX runs locally in your browser and caches for reuse on complex multi-figure scans.',
+      {
+        actions: [
+          { label: 'Download & Use Deep Layout', primary: true, onClick: () => finish('download') },
+          { label: 'Use Standard Layout', onClick: () => finish('decline') },
+        ],
+      }
+    );
+  });
+  if (choice === 'abort' || signal?.aborted) throw new Error('Cancelled');
+  if (choice !== 'download') {
+    cfg.deepLayout = false;
+    if ($('chkDeepLayout')) $('chkDeepLayout').checked = false;
+    await saveDocMetaNow();
+    return false;
+  }
+  deepLayoutConfirmed = true;
+  return true;
+}
+
 function enrichTextContentStyles(tc, pdfPage) {
   if (!tc?.styles || !pdfPage?.commonObjs) return tc;
   for (const [loadedName, st] of Object.entries(tc.styles)) {
@@ -1051,7 +1116,23 @@ async function extractPage(n, { silent = false, signal = null } = {}) {
       mode = 'ocr';
     }
 
+    let usedDeepLayoutFallback = false;
     if (mode === 'ocr') {
+      const injectedDetector = typeof window.__pdfTranslatorDiag?.layoutDetector === 'function'
+        ? window.__pdfTranslatorDiag.layoutDetector
+        : null;
+      let runDeepLayout = false;
+      if (cfg.deepLayout) {
+        if (injectedDetector) {
+          runDeepLayout = true;
+        } else {
+          runDeepLayout = await ensureDeepLayoutReady({ silent, signal });
+          if (signal?.aborted) throw new Error('Cancelled');
+          if (!runDeepLayout && silent && cfg.deepLayout) {
+            throw new Error('Cancelled');
+          }
+        }
+      }
       if (!silent) startActivity(`Page ${n}: scanning with PP-OCRv6…`);
       let ocrInput = c;
       let prepCanvas = null;
@@ -1074,8 +1155,40 @@ async function extractPage(n, { silent = false, signal = null } = {}) {
           onStatus: silent ? null : (msg) => startActivity(msg),
         });
         if (signal?.aborted) throw new Error('Cancelled');
+        let layoutRegions = null;
+        if (runDeepLayout) {
+          if (!silent) startActivity(`Page ${n}: detecting layout regions…`);
+          try {
+            const detected = await detectLayoutRegions(c, vp1.width, vp1.height, {
+              priority: silent ? 'low' : 'high',
+              signal,
+              detector: injectedDetector || undefined,
+              onStatus: silent ? null : (msg) => startActivity(msg),
+              onProgress: silent ? null : (info) => {
+                const loaded = Number(info?.loaded) || 0;
+                const total = Number(info?.total) || 0;
+                if (total > 0) {
+                  const pct = Math.min(100, Math.round((loaded / total) * 100));
+                  const mb = (v) => Math.round(v / 1048576);
+                  startActivity(`Downloading layout model ${pct}% (${mb(loaded)} / ${mb(total)} MB)`, pct);
+                } else if (loaded > 0) {
+                  startActivity(`Downloading layout model (${Math.round(loaded / 1048576)} MB)…`);
+                }
+              },
+            });
+            if (Array.isArray(detected) && detected.length > 0) {
+              layoutRegions = detected;
+            }
+          } catch {
+            if (signal?.aborted) throw new Error('Cancelled');
+            layoutRegions = null;
+            usedDeepLayoutFallback = true;
+          }
+        }
+        if (signal?.aborted) throw new Error('Cancelled');
         const isDark = (pxBox) => sampleBlockColors(rgba, c.width, c.height, pxBox, { preferSides: true }).dark;
         blocks = groupOcrItems(raw, c.width, c.height, vp1.width, vp1.height, isDark, {
+          layoutRegions,
           preserveTechnical: cfg.preserveTechnical,
         });
       } finally {
@@ -1094,8 +1207,9 @@ async function extractPage(n, { silent = false, signal = null } = {}) {
     harmonizeBlockWeights(blocks);
 
     const record = { mode, blocks };
-    if (!signal?.aborted && reader.docId === activeDocId) {
-      await setPageBlocks(activeDocId, n, modeKey, record);
+    const saveModeKey = modeCacheKey();
+    if (!signal?.aborted && reader.docId === activeDocId && !usedDeepLayoutFallback) {
+      await setPageBlocks(activeDocId, n, saveModeKey, record);
     }
     return record;
   } finally {
@@ -1609,6 +1723,7 @@ async function loadPdfBytes(bytes, name, startPage = null) {
     glossaryEntries = parseGlossary(glossaryRaw);
     blockOverrides = sanitizeOverrides(meta.overrides);
     cfg.forceOcr = !!meta.forceOcr;
+    cfg.deepLayout = !!meta.deepLayout;
     cfg.preserveTechnical = meta.preserveTechnical !== undefined ? !!meta.preserveTechnical : true;
     if (meta.fontPref) cfg.fontPref = meta.fontPref;
     $('docTitle').textContent = docName;
@@ -1915,6 +2030,77 @@ async function renderUnicodeBlockCanvas(block, spec = {}) {
   }
 }
 
+async function loadHarfBuzzModule() {
+  if (!harfBuzzModPromise) {
+    const p = import(HARFBUZZ_CDN_URL).catch((err) => {
+      if (harfBuzzModPromise === p) harfBuzzModPromise = null;
+      throw err;
+    });
+    harfBuzzModPromise = p;
+  }
+  return harfBuzzModPromise;
+}
+
+async function ensureHarfBuzzShaper(fontBytes) {
+  const injected = window.__pdfTranslatorDiag?.complexShaper;
+  if (typeof injected === 'function' || (injected && typeof injected.shapeRun === 'function')) {
+    return injected;
+  }
+  if (!fontBytes || !(fontBytes instanceof Uint8Array) || fontBytes.byteLength === 0) {
+    return null;
+  }
+  try {
+    const hb = await loadHarfBuzzModule();
+    const getEntry = (bytes) => {
+      let entry = harfBuzzFontCache.get(bytes);
+      if (!entry) {
+        const blob = new hb.Blob(bytes);
+        const face = new hb.Face(blob, 0);
+        const font = new hb.Font(face);
+        entry = { blob, face, font };
+        harfBuzzFontCache.set(bytes, entry);
+      }
+      return entry;
+    };
+    getEntry(fontBytes);
+    return {
+      shapeRun(bytes, text, { direction, script } = {}) {
+        const srcBytes = bytes instanceof Uint8Array ? bytes : fontBytes;
+        const { font } = getEntry(srcBytes);
+        const buf = new hb.Buffer();
+        buf.addText(String(text || ''));
+        if (direction === 'rtl' && hb.Direction?.RTL !== undefined) {
+          buf.setDirection(hb.Direction.RTL);
+        } else if (direction === 'ltr' && hb.Direction?.LTR !== undefined) {
+          buf.setDirection(hb.Direction.LTR);
+        }
+        if (script && script !== 'Zyyy') {
+          buf.setScript(script);
+        }
+        buf.guessSegmentProperties();
+        hb.shape(font, buf);
+        const infos = buf.getGlyphInfos();
+        const pos = buf.getGlyphPositions();
+        const len = Math.min(infos.length, pos.length);
+        const out = new Array(len);
+        for (let i = 0; i < len; i++) {
+          out[i] = {
+            gid: infos[i].codepoint,
+            cluster: infos[i].cluster,
+            xAdvance: pos[i].xAdvance,
+            yAdvance: pos[i].yAdvance,
+            xOffset: pos[i].xOffset,
+            yOffset: pos[i].yOffset,
+          };
+        }
+        return out;
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function doExport() {
   if (!doc || !originalBytes || !canStartExport(reader) || reader.translating) return;
   cancelPrefetch();
@@ -1939,12 +2125,47 @@ async function doExport() {
       const blocks = applyOverridesToBlocks(st.blocks, n, blockOverrides);
       if (blocks.some((b) => !b.preserve && !b.hidden && b.tr)) pageMap.set(n, blocks);
     }
+    const customFontBytes = customExportFont?.bytes || null;
+    let shaper = null;
+    if (customFontBytes) {
+      let hasComplexBlock = false;
+      let parsedCustom = null;
+      try {
+        parsedCustom = parseTrueType(customFontBytes);
+      } catch {
+        parsedCustom = null;
+      }
+      if (parsedCustom) {
+        for (const blocks of pageMap.values()) {
+          for (const b of blocks) {
+            if (b?.preserve || b?.hidden === true || !b?.tr) continue;
+            if (resolveOverlayWritingMode(b, cfg.targetLang) === 'vertical-rl') continue;
+            if (needsComplexShaping(b.tr) && canUseVectorUnicodeFont(parsedCustom, b.tr, { hasShaper: true })) {
+              hasComplexBlock = true;
+              break;
+            }
+          }
+          if (hasComplexBlock) break;
+        }
+      }
+      if (hasComplexBlock) {
+        const injected = window.__pdfTranslatorDiag?.complexShaper;
+        if (typeof injected === 'function' || (injected && typeof injected.shapeRun === 'function')) {
+          shaper = injected;
+        } else {
+          startActivity('Loading complex-script shaper…');
+          shaper = await ensureHarfBuzzShaper(customFontBytes);
+          startActivity('Building lossless PDF…');
+        }
+      }
+    }
     const bytes = await exportPdf(originalBytes, pageMap, {
       mode,
       title: docName,
       fontPref: cfg.fontPref,
       targetLang: cfg.targetLang,
-      customFontBytes: customExportFont?.bytes || null,
+      customFontBytes,
+      shaper,
       pageCount: reader.totalPages,
       renderUnicodeBlock: renderUnicodeBlockCanvas,
       renderFallbackPage: async (n) => {
@@ -2411,6 +2632,13 @@ function bindEvents() {
     await saveDocMetaNow();
     invalidateTranslations();
   };
+  if ($('chkDeepLayout')) {
+    $('chkDeepLayout').onchange = async (e) => {
+      cfg.deepLayout = Boolean(e.target.checked);
+      await saveDocMetaNow();
+      invalidateTranslations();
+    };
+  }
   if ($('chkPreserveTech')) {
     $('chkPreserveTech').onchange = async (e) => {
       cfg.preserveTechnical = e.target.checked;
