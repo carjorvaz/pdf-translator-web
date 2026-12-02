@@ -479,8 +479,13 @@ function unwrapTensor(val) {
 }
 
 function resolveHeronLabels(opts) {
-  if (Array.isArray(opts?.labels) && opts.labels.length > 0) {
-    return opts.labels.map((raw, idx) => normalizeHeronLabel(String(raw || '')) || String(raw || HERON_LABELS[idx] || `Class-${idx}`));
+  const rawArr = Array.isArray(opts?.classLabels) && opts.classLabels.length > 0
+    ? opts.classLabels
+    : (Array.isArray(opts?.labels) && opts.labels.length > 0 && typeof opts.labels[0] === 'string'
+      ? opts.labels
+      : null);
+  if (rawArr) {
+    return rawArr.map((raw, idx) => normalizeHeronLabel(String(raw || '')) || String(raw || HERON_LABELS[idx] || `Class-${idx}`));
   }
   if (opts?.id2label && typeof opts.id2label === 'object') {
     const keys = Object.keys(opts.id2label)
@@ -516,6 +521,61 @@ function boxIou(a, b) {
   const inter = ox * oy;
   const union = a.area + b.area - inter;
   return union > 0 ? inter / union : 0;
+}
+
+function finalizeHeronCandidates(candidates, pageW, pageH, {
+  iouThreshold,
+  crossClassIouThreshold,
+  classAware,
+  maxDetections,
+  candCap,
+  fnName,
+}) {
+  candidates.sort((a, b) => (b.score - a.score) || (a.y - b.y) || (a.x - b.x) || a.label.localeCompare(b.label));
+
+  const kept = [];
+  const candLimit = Math.min(candidates.length, candCap);
+  for (let i = 0; i < candLimit && kept.length < maxDetections; i++) {
+    const cand = candidates[i];
+    let suppressed = false;
+    for (let j = 0; j < kept.length; j++) {
+      const prev = kept[j];
+      if (classAware && prev.label !== cand.label) continue;
+      const thresh = prev.label === cand.label ? iouThreshold : crossClassIouThreshold;
+      if (thresh <= 1 && boxIou(prev, cand) >= thresh) {
+        suppressed = true;
+        break;
+      }
+    }
+    if (!suppressed) kept.push(cand);
+  }
+
+  const out = new Array(kept.length);
+  for (let i = 0; i < kept.length; i++) {
+    const r = kept[i];
+    const item = {
+      id: i,
+      label: r.label,
+      score: r.score,
+      x: r.x,
+      y: r.y,
+      w: r.w,
+      h: r.h,
+    };
+    invariant(
+      Number.isInteger(item.id) && item.id >= 0 &&
+      typeof item.label === 'string' && item.label.length > 0 &&
+      Number.isFinite(item.score) && item.score >= 0 && item.score <= 1 &&
+      Number.isFinite(item.x) && Number.isFinite(item.y) &&
+      Number.isFinite(item.w) && Number.isFinite(item.h) &&
+      item.w > 0 && item.h > 0 &&
+      item.x >= 0 && item.y >= 0 &&
+      item.x + item.w <= pageW + 1e-6 && item.y + item.h <= pageH + 1e-6,
+      `${fnName} produced invalid region`
+    );
+    out[i] = item;
+  }
+  return out;
 }
 
 export function decodeHeronDetections(logits, predBoxes, pageW, pageH, opts = {}) {
@@ -624,51 +684,133 @@ export function decodeHeronDetections(logits, predBoxes, pageW, pageH, opts = {}
     }
   }
 
-  candidates.sort((a, b) => (b.score - a.score) || (a.y - b.y) || (a.x - b.x) || a.label.localeCompare(b.label));
+  return finalizeHeronCandidates(candidates, pageW, pageH, {
+    iouThreshold,
+    crossClassIouThreshold,
+    classAware,
+    maxDetections,
+    candCap: maxCandidates,
+    fnName: 'decodeHeronDetections',
+  });
+}
 
-  const kept = [];
-  const candLimit = Math.min(candidates.length, maxCandidates);
-  for (let i = 0; i < candLimit && kept.length < maxDetections; i++) {
-    const cand = candidates[i];
-    let suppressed = false;
-    for (let j = 0; j < kept.length; j++) {
-      const prev = kept[j];
-      if (classAware && prev.label !== cand.label) continue;
-      const thresh = prev.label === cand.label ? iouThreshold : crossClassIouThreshold;
-      if (boxIou(prev, cand) >= thresh) {
-        suppressed = true;
-        break;
-      }
+export function decodeHeronPostprocessedDetections(labels, boxes, scores, pageW, pageH, opts = {}) {
+  invariant(
+    Number.isFinite(pageW) && Number.isFinite(pageH) && pageW > 0 && pageH > 0,
+    `decodeHeronPostprocessedDetections invalid page dimensions: ${pageW}x${pageH}`
+  );
+
+  const origSizes = opts?.origTargetSizes ?? opts?.orig_target_sizes;
+  const srcW = opts?.srcW !== undefined && opts?.srcW !== null
+    ? Number(opts.srcW)
+    : (origSizes && origSizes.length >= 2 ? Number(origSizes[0]) : pageW);
+  const srcH = opts?.srcH !== undefined && opts?.srcH !== null
+    ? Number(opts.srcH)
+    : (origSizes && origSizes.length >= 2 ? Number(origSizes[1]) : pageH);
+  invariant(
+    Number.isFinite(srcW) && Number.isFinite(srcH) && srcW > 0 && srcH > 0,
+    `decodeHeronPostprocessedDetections invalid source dimensions: ${srcW}x${srcH}`
+  );
+
+  const lWrap = unwrapTensor(labels);
+  const bWrap = unwrapTensor(boxes);
+  const sWrap = unwrapTensor(scores);
+  if (
+    !lWrap.data || !bWrap.data || !sWrap.data ||
+    lWrap.data.length === 0 || bWrap.data.length === 0 || sWrap.data.length === 0
+  ) {
+    return [];
+  }
+
+  const availQueries = Math.min(
+    lWrap.data.length,
+    sWrap.data.length,
+    Math.floor(bWrap.data.length / 4)
+  );
+  if (availQueries <= 0) return [];
+
+  const reqQueries = opts?.numQueries ?? (
+    bWrap.dims && bWrap.dims.length >= 2 && Number.isInteger(bWrap.dims[bWrap.dims.length - 2])
+      ? bWrap.dims[bWrap.dims.length - 2]
+      : availQueries
+  );
+  const numQueries = Math.min(availQueries, Math.max(0, Math.min(MAX_HERON_QUERIES, Math.floor(reqQueries))));
+  if (numQueries <= 0) return [];
+
+  const labelTable = resolveHeronLabels(opts);
+  const scoreThreshold = Number.isFinite(opts?.scoreThreshold)
+    ? Math.max(0, Math.min(1, opts.scoreThreshold))
+    : 0.35;
+  const iouThreshold = Number.isFinite(opts?.iouThreshold)
+    ? Math.max(0, Math.min(1, opts.iouThreshold))
+    : 0.55;
+  const crossClassIouThreshold = opts?.crossClassIouThreshold === false || opts?.crossClassIouThreshold === null
+    ? Infinity
+    : (Number.isFinite(opts?.crossClassIouThreshold)
+      ? Math.max(0, Math.min(1, opts.crossClassIouThreshold))
+      : 0.70);
+  const classAware = Boolean(opts?.classAware);
+  const maxDetections = Number.isInteger(opts?.maxDetections) && opts.maxDetections > 0
+    ? Math.min(MAX_HERON_QUERIES, opts.maxDetections)
+    : 300;
+
+  const scaleX = pageW / srcW;
+  const scaleY = pageH / srcH;
+  const labelsData = lWrap.data;
+  const boxesData = bWrap.data;
+  const scoresData = sWrap.data;
+  const candidates = [];
+
+  for (let q = 0; q < numQueries; q++) {
+    const score = Number(scoresData[q]);
+    if (!Number.isFinite(score) || score < 0 || score > 1 || score < scoreThreshold) {
+      continue;
     }
-    if (!suppressed) kept.push(cand);
+
+    const rawLabel = labelsData[q];
+    let classId = -1;
+    if (typeof rawLabel === 'bigint') {
+      if (rawLabel >= 0n && rawLabel < BigInt(MAX_HERON_CLASSES)) {
+        classId = Number(rawLabel);
+      }
+    } else if (typeof rawLabel === 'number' && Number.isInteger(rawLabel) && rawLabel >= 0 && rawLabel < MAX_HERON_CLASSES) {
+      classId = rawLabel;
+    }
+    if (classId < 0) continue;
+
+    const bOff = q * 4;
+    const rx0 = Number(boxesData[bOff]);
+    const ry0 = Number(boxesData[bOff + 1]);
+    const rx1 = Number(boxesData[bOff + 2]);
+    const ry1 = Number(boxesData[bOff + 3]);
+    if (
+      !Number.isFinite(rx0) || !Number.isFinite(ry0) ||
+      !Number.isFinite(rx1) || !Number.isFinite(ry1) ||
+      !(rx1 > rx0 && ry1 > ry0)
+    ) {
+      continue;
+    }
+
+    const x0 = Math.max(0, Math.min(pageW, rx0 * scaleX));
+    const y0 = Math.max(0, Math.min(pageH, ry0 * scaleY));
+    const x1 = Math.max(0, Math.min(pageW, rx1 * scaleX));
+    const y1 = Math.max(0, Math.min(pageH, ry1 * scaleY));
+    const w = x1 - x0;
+    const h = y1 - y0;
+    if (!(w > 1e-4 && h > 1e-4)) continue;
+
+    const label = labelTable[classId] || HERON_LABELS[classId] || `Class-${classId}`;
+    candidates.push({ label, score, x: x0, y: y0, w, h, x1, y1, area: w * h });
   }
 
-  const out = new Array(kept.length);
-  for (let i = 0; i < kept.length; i++) {
-    const r = kept[i];
-    const item = {
-      id: i,
-      label: r.label,
-      score: r.score,
-      x: r.x,
-      y: r.y,
-      w: r.w,
-      h: r.h,
-    };
-    invariant(
-      Number.isInteger(item.id) && item.id >= 0 &&
-      typeof item.label === 'string' && item.label.length > 0 &&
-      Number.isFinite(item.score) && item.score >= 0 && item.score <= 1 &&
-      Number.isFinite(item.x) && Number.isFinite(item.y) &&
-      Number.isFinite(item.w) && Number.isFinite(item.h) &&
-      item.w > 0 && item.h > 0 &&
-      item.x >= 0 && item.y >= 0 &&
-      item.x + item.w <= pageW + 1e-6 && item.y + item.h <= pageH + 1e-6,
-      'decodeHeronDetections produced invalid region'
-    );
-    out[i] = item;
-  }
-  return out;
+  return finalizeHeronCandidates(candidates, pageW, pageH, {
+    iouThreshold,
+    crossClassIouThreshold,
+    classAware,
+    maxDetections,
+    candCap: MAX_HERON_QUERIES,
+    fnName: 'decodeHeronPostprocessedDetections',
+  });
 }
 
 export function shouldReuseLayoutEngine(state, opts = {}) {
@@ -886,40 +1028,127 @@ function sanitizeDetectedRegions(rawRegions, pageW, pageH, scoreThreshold) {
   return out;
 }
 
+function normalizeOrtType(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.toLowerCase().trim();
+  if (!s) return null;
+  if (s === 'uint8' || s === 'tensor(uint8)') return 'uint8';
+  if (s === 'float32' || s === 'float' || s === 'tensor(float)' || s === 'tensor(float32)') return 'float32';
+  return s;
+}
+
 function detectSessionInputSpec(session) {
   const inputNames = Array.isArray(session?.inputNames) ? session.inputNames : [];
   const inputName = inputNames.includes('pixel_values')
     ? 'pixel_values'
     : (inputNames.includes('images') ? 'images' : (inputNames[0] || 'pixel_values'));
-  let inputType = null;
+  const inputIdx = inputNames.indexOf(inputName);
+  let rawType = null;
   const meta = session?.inputMetadata;
   if (Array.isArray(meta)) {
-    const entry = meta.find((m) => m && m.name === inputName) || meta[0];
-    if (entry && typeof entry.type === 'string') inputType = entry.type.toLowerCase();
+    const entry = meta.find((m) => m && m.name === inputName) || (inputIdx >= 0 ? meta[inputIdx] : meta[0]);
+    const t = typeof entry?.type === 'string'
+      ? entry.type
+      : (typeof entry?.dataType === 'string' ? entry.dataType : null);
+    if (t) rawType = t;
   } else if (meta && typeof meta === 'object') {
     const entry = meta[inputName];
-    if (entry && typeof entry.type === 'string') inputType = entry.type.toLowerCase();
+    const t = typeof entry?.type === 'string'
+      ? entry.type
+      : (typeof entry?.dataType === 'string' ? entry.dataType : null);
+    if (t) rawType = t;
   }
-  return { inputName, inputType, inputNames };
+  return { inputName, inputType: normalizeOrtType(rawType), inputNames };
+}
+
+function isInputDtypeError(err) {
+  const msg = String(err?.message || err || '');
+  return /unexpected input data type|input data type|expected.*(?:uint8|float32|float)|invalid.*data\s*type|tensor.*(?:uint8|float32)/i.test(msg);
 }
 
 function selectHeronOutputs(outputs, session) {
-  if (outputs?.logits && outputs?.pred_boxes) {
-    return { logits: outputs.logits, predBoxes: outputs.pred_boxes };
+  if (!outputs || typeof outputs !== 'object') {
+    return { kind: 'none' };
+  }
+  if (outputs.labels != null && outputs.boxes != null && outputs.scores != null) {
+    return {
+      kind: 'postprocessed',
+      labels: outputs.labels,
+      boxes: outputs.boxes,
+      scores: outputs.scores,
+    };
+  }
+  if (outputs.logits != null && (outputs.pred_boxes != null || outputs.predBoxes != null)) {
+    return {
+      kind: 'raw',
+      logits: outputs.logits,
+      predBoxes: outputs.pred_boxes ?? outputs.predBoxes,
+    };
   }
   const names = Array.isArray(session?.outputNames) && session.outputNames.length
     ? session.outputNames
-    : Object.keys(outputs || {});
-  let logits = outputs?.logits || null;
-  let predBoxes = outputs?.pred_boxes || outputs?.boxes || null;
+    : Object.keys(outputs);
+  let logits = outputs.logits || null;
+  let predBoxes = outputs.pred_boxes || outputs.predBoxes || null;
+  let boxes = outputs.boxes || null;
+  let labels = outputs.labels || null;
+  let scores = outputs.scores || null;
+
   for (const name of names) {
-    const t = outputs?.[name];
-    if (!t || !t.dims) continue;
-    const lastDim = t.dims[t.dims.length - 1];
-    if (!predBoxes && lastDim === 4) predBoxes = t;
-    else if (!logits && lastDim >= 10) logits = t;
+    const t = outputs[name];
+    if (!t || !Array.isArray(t.dims)) continue;
+    const dims = t.dims;
+    const rank = dims.length;
+    const lastDim = dims[rank - 1];
+    const lowName = String(name).toLowerCase();
+    if (rank >= 2 && lastDim === 4) {
+      if (!boxes && lowName.includes('box')) boxes = t;
+      if (!predBoxes) predBoxes = t;
+    } else if (rank >= 3 && lastDim >= 1 && lastDim <= MAX_HERON_CLASSES && lastDim !== 4) {
+      if (!logits) logits = t;
+    } else if (rank <= 2) {
+      const tType = typeof t.type === 'string' ? t.type.toLowerCase() : '';
+      const isIntTensor = tType.includes('int') || Boolean(
+        t.data && (
+          t.data instanceof BigInt64Array ||
+          t.data instanceof BigUint64Array ||
+          t.data instanceof Int32Array ||
+          t.data instanceof Uint32Array
+        )
+      );
+      if (!labels && (lowName.includes('label') || lowName.includes('class') || isIntTensor)) {
+        labels = t;
+      } else if (!scores && (lowName.includes('score') || lowName.includes('conf') || lowName.includes('prob') || tType.includes('float') || Boolean(t.data && t.data instanceof Float32Array))) {
+        scores = t;
+      }
+    }
   }
-  return { logits, predBoxes };
+  const postBoxes = boxes || predBoxes;
+  if (labels && postBoxes && scores) {
+    return { kind: 'postprocessed', labels, boxes: postBoxes, scores };
+  }
+  if (logits && predBoxes) {
+    return { kind: 'raw', logits, predBoxes };
+  }
+  return { kind: 'none' };
+}
+
+function canReuseCachedLayoutEngine(state, { modelBaseUrl, backend, forceReload }) {
+  if (shouldReuseLayoutEngine(state, { modelBaseUrl, backend, forceReload })) {
+    return true;
+  }
+  if (
+    !forceReload &&
+    backend === 'webgpu' &&
+    state &&
+    state.session &&
+    state.backend === 'wasm' &&
+    state.webgpuFallback === true &&
+    String(state.modelBaseUrl || HERON_MODEL_BASE_URL) === String(modelBaseUrl || HERON_MODEL_BASE_URL)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 async function getLayoutEngine(opts = {}) {
@@ -930,11 +1159,12 @@ async function getLayoutEngine(opts = {}) {
   const signal = opts.signal;
   if (onStatus) activeLayoutStatusCb = onStatus;
 
-  if (shouldReuseLayoutEngine(layoutEngineState, { modelBaseUrl, backend, forceReload: opts.forceReload })) {
+  if (canReuseCachedLayoutEngine(layoutEngineState, { modelBaseUrl, backend, forceReload: opts.forceReload })) {
     return layoutEngineState;
   }
-  if (!layoutEnginePromise || opts.forceReload) {
+  if (!layoutEnginePromise || opts.forceReload || Boolean(layoutEngineState)) {
     const prevPromise = layoutEnginePromise;
+    layoutEngineState = null;
     const notify = (msg) => {
       const cb = activeLayoutStatusCb || onStatus;
       if (cb) cb(msg);
@@ -943,6 +1173,7 @@ async function getLayoutEngine(opts = {}) {
       if (prevPromise) {
         try {
           const prev = await prevPromise.catch(() => null);
+          if (prev) prev.modelBytes = null;
           if (typeof prev?.session?.release === 'function') await prev.session.release();
         } catch {}
       }
@@ -955,6 +1186,9 @@ async function getLayoutEngine(opts = {}) {
       const ort = ortMod?.default && ortMod.default.InferenceSession ? ortMod.default : ortMod;
       if (signal?.aborted) throw makeAbortError();
 
+      if (ort?.env) {
+        ort.env.logLevel = 'error';
+      }
       if (ort?.env?.wasm) {
         ort.env.wasm.numThreads = 1;
         ort.env.wasm.wasmPaths = ORT_WASM_PATHS;
@@ -998,17 +1232,28 @@ async function getLayoutEngine(opts = {}) {
       const modelBytes = new Uint8Array(modelBuf);
       let session = null;
       let resolvedBackend = 'wasm';
-      if (backend !== 'wasm') {
+      let webgpuFallback = false;
+      if (backend === 'webgpu') {
         try {
-          session = await ort.InferenceSession.create(modelBytes, { executionProviders: ['webgpu', 'wasm'] });
+          session = await ort.InferenceSession.create(modelBytes, {
+            executionProviders: ['webgpu', 'wasm'],
+            logSeverityLevel: 3,
+          });
           resolvedBackend = 'webgpu';
         } catch {
           if (signal?.aborted) throw makeAbortError();
-          session = await ort.InferenceSession.create(modelBytes, { executionProviders: ['wasm'] });
+          session = await ort.InferenceSession.create(modelBytes, {
+            executionProviders: ['wasm'],
+            logSeverityLevel: 3,
+          });
           resolvedBackend = 'wasm';
+          webgpuFallback = true;
         }
       } else {
-        session = await ort.InferenceSession.create(modelBytes, { executionProviders: ['wasm'] });
+        session = await ort.InferenceSession.create(modelBytes, {
+          executionProviders: ['wasm'],
+          logSeverityLevel: 3,
+        });
         resolvedBackend = 'wasm';
       }
 
@@ -1019,6 +1264,8 @@ async function getLayoutEngine(opts = {}) {
         preproc,
         modelBaseUrl,
         backend: resolvedBackend,
+        webgpuFallback,
+        modelBytes: resolvedBackend === 'webgpu' ? modelBytes : null,
       };
       layoutEngineState = state;
       return state;
@@ -1036,6 +1283,56 @@ async function getLayoutEngine(opts = {}) {
   return layoutEnginePromise;
 }
 
+async function fallbackLayoutEngineToWasm(brokenEngine, opts = {}) {
+  const signal = opts.signal;
+  const onStatus = typeof opts.onStatus === 'function' ? opts.onStatus : null;
+  if (layoutEngineState === brokenEngine) {
+    layoutEngineState = null;
+    layoutEnginePromise = null;
+  }
+  try {
+    if (typeof brokenEngine?.session?.release === 'function') {
+      await brokenEngine.session.release();
+    }
+  } catch {}
+  if (signal?.aborted) throw makeAbortError();
+  if (onStatus) onStatus('Layout: switching Docling Heron to WASM…');
+
+  const bytes = brokenEngine?.modelBytes;
+  if (bytes && bytes.byteLength > 0 && brokenEngine?.ort?.InferenceSession) {
+    let wasmSession = null;
+    try {
+      wasmSession = await brokenEngine.ort.InferenceSession.create(bytes, {
+        executionProviders: ['wasm'],
+        logSeverityLevel: 3,
+      });
+    } finally {
+      brokenEngine.modelBytes = null;
+    }
+    if (signal?.aborted) {
+      try { await wasmSession?.release?.(); } catch {}
+      throw makeAbortError();
+    }
+    const nextState = {
+      ort: brokenEngine.ort,
+      session: wasmSession,
+      config: brokenEngine.config,
+      preproc: brokenEngine.preproc,
+      modelBaseUrl: brokenEngine.modelBaseUrl,
+      backend: 'wasm',
+      webgpuFallback: true,
+      modelBytes: null,
+    };
+    layoutEngineState = nextState;
+    layoutEnginePromise = Promise.resolve(nextState);
+    return nextState;
+  }
+
+  const reloaded = await getLayoutEngine({ ...opts, backend: 'wasm', forceReload: true });
+  reloaded.webgpuFallback = true;
+  return reloaded;
+}
+
 export function detectLayoutRegions(canvas, pageW, pageH, opts = {}) {
   invariant(
     Number.isFinite(pageW) && Number.isFinite(pageH) && pageW > 0 && pageH > 0,
@@ -1048,6 +1345,9 @@ export function detectLayoutRegions(canvas, pageW, pageH, opts = {}) {
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
   const scoreThreshold = Number.isFinite(options.scoreThreshold) ? options.scoreThreshold : 0.35;
   const iouThreshold = Number.isFinite(options.iouThreshold) ? options.iouThreshold : 0.55;
+  const crossClassIouThreshold = options.crossClassIouThreshold === false || options.crossClassIouThreshold === null
+    ? options.crossClassIouThreshold
+    : (Number.isFinite(options.crossClassIouThreshold) ? options.crossClassIouThreshold : undefined);
   const classAware = Boolean(options.classAware);
   const maxDetections = options.maxDetections;
 
@@ -1076,75 +1376,159 @@ export function detectLayoutRegions(canvas, pageW, pageH, opts = {}) {
       if (Array.isArray(raw)) {
         return sanitizeDetectedRegions(raw, pageW, pageH, scoreThreshold);
       }
-      if (raw && raw.logits != null && (raw.predBoxes != null || raw.pred_boxes != null)) {
-        return decodeHeronDetections(raw.logits, raw.predBoxes ?? raw.pred_boxes, pageW, pageH, {
-          labels: raw.labels,
-          id2label: raw.id2label,
-          scoreThreshold,
-          iouThreshold,
-          classAware,
-          maxDetections,
-        });
+      if (raw && typeof raw === 'object') {
+        if (raw.labels != null && raw.boxes != null && raw.scores != null) {
+          return decodeHeronPostprocessedDetections(raw.labels, raw.boxes, raw.scores, pageW, pageH, {
+            classLabels: raw.classLabels,
+            id2label: raw.id2label,
+            srcW: raw.srcW,
+            srcH: raw.srcH,
+            origTargetSizes: raw.origTargetSizes ?? raw.orig_target_sizes,
+            scoreThreshold,
+            iouThreshold,
+            crossClassIouThreshold,
+            classAware,
+            maxDetections,
+          });
+        }
+        if (raw.logits != null && (raw.predBoxes != null || raw.pred_boxes != null)) {
+          return decodeHeronDetections(raw.logits, raw.predBoxes ?? raw.pred_boxes, pageW, pageH, {
+            labels: raw.labels,
+            classLabels: raw.classLabels,
+            id2label: raw.id2label,
+            scoreThreshold,
+            iouThreshold,
+            crossClassIouThreshold,
+            classAware,
+            maxDetections,
+          });
+        }
       }
       return [];
     }
 
     invariant(Boolean(pixels), 'detectLayoutRegions requires a canvas or RGBA image buffer');
-    const engine = await getLayoutEngine(options);
+    let activeEngine = await getLayoutEngine(options);
     if (signal?.aborted) throw makeAbortError();
 
-    const { ort, session, config, preproc } = engine;
-    const { inputName, inputType, inputNames } = detectSessionInputSpec(session);
-    const wantsUint8 = inputType === 'uint8' || (inputType === null && preproc?.do_rescale === false);
+    const origTargetW = Math.max(1, Math.round(pixels.width));
+    const origTargetH = Math.max(1, Math.round(pixels.height));
 
-    const runWithDtype = async (dtype) => {
-      const prepOpts = {
-        size: preproc?.size,
-        dtype,
-        doRescale: dtype === 'uint8' ? false : (preproc?.do_rescale !== false),
-        rescaleFactor: preproc?.rescale_factor,
-        doNormalize: dtype === 'uint8' ? false : Boolean(preproc?.do_normalize),
-        mean: preproc?.image_mean,
-        std: preproc?.image_std,
+    const runWithEngine = async (eng) => {
+      const spec = detectSessionInputSpec(eng.session);
+      const wantsUint8 = spec.inputType === 'uint8' || (
+        spec.inputType === null && (
+          eng.preproc?.do_rescale === false ||
+          (spec.inputName === 'images' && spec.inputNames.includes('orig_target_sizes') && eng.preproc?.do_rescale !== true)
+        )
+      );
+      const primaryDtype = wantsUint8 ? 'uint8' : 'float32';
+      const altDtype = wantsUint8 ? 'float32' : 'uint8';
+      const hasOrigTargetSizes = spec.inputNames.includes('orig_target_sizes') && typeof BigInt64Array === 'function';
+
+      const runOnce = async (dtype) => {
+        const prepOpts = {
+          size: eng.preproc?.size,
+          dtype,
+          doRescale: dtype === 'uint8' ? false : (eng.preproc?.do_rescale !== false),
+          rescaleFactor: eng.preproc?.rescale_factor,
+          doNormalize: dtype === 'uint8' ? false : Boolean(eng.preproc?.do_normalize),
+          mean: eng.preproc?.image_mean,
+          std: eng.preproc?.image_std,
+        };
+        const prep = preprocessForLayout(pixels.data, pixels.width, pixels.height, prepOpts);
+        const feeds = {
+          [spec.inputName]: new eng.ort.Tensor(dtype, prep.tensor, prep.dims),
+        };
+        if (hasOrigTargetSizes) {
+          feeds.orig_target_sizes = new eng.ort.Tensor(
+            'int64',
+            BigInt64Array.from([BigInt(origTargetW), BigInt(origTargetH)]),
+            [1, 2]
+          );
+        }
+        let inSessionRun = false;
+        try {
+          inSessionRun = true;
+          const out = await eng.session.run(feeds);
+          inSessionRun = false;
+          return { out, prep, hasOrigTargetSizes };
+        } catch (err) {
+          if (inSessionRun) throw { __heronRunErr: true, err };
+          throw err;
+        }
       };
-      const prep = preprocessForLayout(pixels.data, pixels.width, pixels.height, prepOpts);
-      const feeds = {
-        [inputName]: new ort.Tensor(dtype, prep.tensor, prep.dims),
-      };
-      if (inputNames.includes('orig_target_sizes') && typeof BigInt64Array === 'function') {
-        feeds.orig_target_sizes = new ort.Tensor(
-          'int64',
-          BigInt64Array.from([BigInt(pixels.height), BigInt(pixels.width)]),
-          [1, 2]
-        );
+
+      try {
+        return await runOnce(primaryDtype);
+      } catch (wrapped) {
+        if (signal?.aborted) throw makeAbortError();
+        const err = wrapped?.__heronRunErr ? wrapped.err : wrapped;
+        if (wrapped?.__heronRunErr && isInputDtypeError(err)) {
+          return await runOnce(altDtype);
+        }
+        throw wrapped;
       }
-      return session.run(feeds);
     };
 
-    let outputs = null;
+    let runRes = null;
     try {
       try {
-        outputs = await runWithDtype(wantsUint8 ? 'uint8' : 'float32');
-      } catch (err) {
+        runRes = await runWithEngine(activeEngine);
+        if (activeEngine.modelBytes) activeEngine.modelBytes = null;
+      } catch (wrapped) {
         if (signal?.aborted) throw makeAbortError();
-        const msg = String(err?.message || err || '');
-        if (/type|uint8|float32|tensor/i.test(msg)) {
-          outputs = await runWithDtype(wantsUint8 ? 'float32' : 'uint8');
+        const err = wrapped?.__heronRunErr ? wrapped.err : wrapped;
+        if (activeEngine.backend === 'webgpu' && wrapped?.__heronRunErr) {
+          activeEngine = await fallbackLayoutEngineToWasm(activeEngine, options);
+          if (signal?.aborted) throw makeAbortError();
+          try {
+            runRes = await runWithEngine(activeEngine);
+          } catch (retryWrapped) {
+            throw retryWrapped?.__heronRunErr ? retryWrapped.err : retryWrapped;
+          }
         } else {
           throw err;
         }
       }
       if (signal?.aborted) throw makeAbortError();
-      const { logits, predBoxes } = selectHeronOutputs(outputs, session);
-      if (!logits || !predBoxes) return [];
-      return decodeHeronDetections(logits, predBoxes, pageW, pageH, {
-        id2label: config?.id2label,
-        scoreThreshold,
-        iouThreshold,
-        classAware,
-        maxDetections,
-      });
+
+      const outputs = runRes.out;
+      const selected = selectHeronOutputs(outputs, activeEngine.session);
+      if (selected.kind === 'postprocessed') {
+        const srcW = runRes.hasOrigTargetSizes ? origTargetW : runRes.prep.targetW;
+        const srcH = runRes.hasOrigTargetSizes ? origTargetH : runRes.prep.targetH;
+        return decodeHeronPostprocessedDetections(
+          selected.labels,
+          selected.boxes,
+          selected.scores,
+          pageW,
+          pageH,
+          {
+            id2label: activeEngine.config?.id2label,
+            srcW,
+            srcH,
+            scoreThreshold,
+            iouThreshold,
+            crossClassIouThreshold,
+            classAware,
+            maxDetections,
+          }
+        );
+      }
+      if (selected.kind === 'raw') {
+        return decodeHeronDetections(selected.logits, selected.predBoxes, pageW, pageH, {
+          id2label: activeEngine.config?.id2label,
+          scoreThreshold,
+          iouThreshold,
+          crossClassIouThreshold,
+          classAware,
+          maxDetections,
+        });
+      }
+      return [];
     } finally {
+      const outputs = runRes?.out;
       if (outputs && typeof outputs === 'object') {
         for (const key of Object.keys(outputs)) {
           try { outputs[key]?.dispose?.(); } catch {}

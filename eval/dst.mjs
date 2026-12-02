@@ -5,7 +5,7 @@ import { availableParallelism } from 'node:os';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { deflateSync, inflateSync } from 'node:zlib';
 import {
-  PDFDocument, StandardFonts, rgb, degrees,
+  PDFDocument, StandardFonts, ParseSpeeds, rgb, degrees,
   PDFName, PDFArray, PDFDict, PDFRawStream,
 } from '../vendor/pdf-lib.esm.min.js';
 import * as layoutMod from '../layout.js';
@@ -2305,6 +2305,102 @@ async function runLayoutSeed(seed, rng, violations) {
         const cur = ownerByKey.get(`${row},${col}`);
         check(cur > prevIdx, 'layout.ocr-table-row-major', `OCR table cell (${row},${col}) at index ${cur} out of row-major order after ${prevIdx}`, { ...ctx, row, col, cur, prevIdx });
         prevIdx = cur;
+      }
+    }
+
+    if (seed === 1 || seed === 7546 || seed % 10 === 0) {
+      const checkJitterTable = (tag, rowH, rowY0s, invPrefix) => {
+        const jItems = [];
+        const jCells = [];
+        for (let row = 0; row < rowY0s.length; row++) {
+          for (let col = 0; col < 3; col++) {
+            const cTag = `${tag}r${row}c${col}z`;
+            const x0 = colStarts[col];
+            const x1 = x0 + 172;
+            const y0 = rowY0s[row];
+            jItems.push({ text: `Entry ${cTag}`, score: 0.96, x0, y0, x1, y1: y0 + rowH });
+            jCells.push({ row, col, tag: cTag });
+          }
+        }
+        const jBlocks = groupOcrItems(jItems, canvasW, canvasH, pW, pH);
+        const jOv = computePairwiseMaxOverlapArea(jBlocks);
+        const jCtx = { stage: tag, seed, rowH, rowY0s, blockCount: jBlocks.length, jOv };
+        checkBlockInvariants(jBlocks, pW, pH, jCtx);
+        check(
+          jBlocks.length === 12 && jOv.maxArea <= 0.5,
+          `${invPrefix}-cell-count`,
+          `${tag} expected 12 separated table cells with zero overlap, got blocks=${jBlocks.length} ov=${jOv.maxArea}`,
+          jCtx
+        );
+        const jOwner = new Map();
+        for (let bi = 0; bi < jBlocks.length; bi++) {
+          const hits = jCells.filter((c) => jBlocks[bi].text.includes(c.tag));
+          const dCols = new Set(hits.map((c) => c.col));
+          const dRows = new Set(hits.map((c) => c.row));
+          check(
+            dCols.size === 1 && dRows.size === 1 && hits.length === 1,
+            `${invPrefix}-no-flatten`,
+            `${tag} merged/flattened cells: cols=${JSON.stringify([...dCols])} rows=${JSON.stringify([...dRows])}`,
+            { ...jCtx, text: jBlocks[bi].text }
+          );
+          if (hits.length === 1) jOwner.set(`${hits[0].row},${hits[0].col}`, bi);
+        }
+        let jPrev = -1;
+        for (let row = 0; row < 4; row++) {
+          for (let col = 0; col < 3; col++) {
+            const cur = jOwner.get(`${row},${col}`);
+            check(cur !== undefined && cur > jPrev, `${invPrefix}-row-major`, `${tag} cell (${row},${col}) missing or out of order`, { ...jCtx, row, col, cur, jPrev });
+            jPrev = cur;
+          }
+        }
+      };
+
+      checkJitterTable('s7546', 25, [186, 219, 256, 289], 'layout.ocr-table-seed7546-regression');
+      checkJitterTable('wj26', 26, [186, 220, 258, 292], 'layout.ocr-table-worst-jitter-regression');
+
+      const proseColStarts = [54, 342, 630];
+      const proseRowY0s = [160, 192, 224, 272, 304, 336];
+      const proseItems = [];
+      const proseTokens = [];
+      const proseLines = [
+        'Keep steady breathing through',
+        'every smooth movement while',
+        'holding balanced posture now.',
+        'Maintain shoulder alignment on',
+        'each controlled cycle before',
+        'returning cleanly to neutral.',
+      ];
+      for (let col = 0; col < 3; col++) {
+        for (let li = 0; li < proseRowY0s.length; li++) {
+          const tok = `pc${col}l${li}q`;
+          const para = li < 3 ? 0 : 1;
+          const x0 = proseColStarts[col];
+          const x1 = x0 + (li % 3 === 2 ? 196 : 220);
+          const y0 = proseRowY0s[li];
+          proseItems.push({ text: `${proseLines[li]} ${tok}`, score: 0.96, x0, y0, x1, y1: y0 + 25 });
+          proseTokens.push({ col, para, li, tok });
+        }
+      }
+      const proseBlocks = groupOcrItems(proseItems, canvasW, canvasH, pW, pH);
+      const proseOv = computePairwiseMaxOverlapArea(proseBlocks);
+      const proseCtx = { stage: 'p6-ocr-3col-prose-non-table', seed, blockCount: proseBlocks.length, proseOv };
+      checkBlockInvariants(proseBlocks, pW, pH, proseCtx);
+      check(
+        proseBlocks.length === 6 && proseOv.maxArea <= 0.5,
+        'layout.ocr-3col-prose-not-table',
+        `tightly-leaded 3-col OCR prose with paragraph breaks misclassified as table (blocks=${proseBlocks.length}, expected 6)`,
+        proseCtx
+      );
+      for (let bi = 0; bi < proseBlocks.length; bi++) {
+        const hits = proseTokens.filter((t) => proseBlocks[bi].text.includes(t.tok));
+        const dCols = new Set(hits.map((t) => t.col));
+        const dParas = new Set(hits.map((t) => t.para));
+        check(
+          hits.length === 3 && dCols.size === 1 && dParas.size === 1,
+          'layout.ocr-3col-prose-paragraph-grouping',
+          `3-col OCR prose block #${bi} bad grouping: hits=${hits.length} cols=${JSON.stringify([...dCols])} paras=${JSON.stringify([...dParas])}`,
+          { ...proseCtx, bi, text: proseBlocks[bi].text.slice(0, 80) }
+        );
       }
     }
   });
@@ -8544,6 +8640,9 @@ async function getProbeFonts() {
   return probeFontsPromise;
 }
 
+const DST_PDF_LOAD_OPTS = { parseSpeed: ParseSpeeds.Fastest };
+const DST_PDF_SAVE_OPTS = { useObjectStreams: false };
+
 const staticSinglePdfCache = new Map();
 async function getStaticSinglePagePdf(w, h, fontName = 'Helvetica', rotAngle = 0) {
   const key = `${w}x${h}@${rotAngle}:${fontName}`;
@@ -8554,8 +8653,8 @@ async function getStaticSinglePagePdf(w, h, fontName = 'Helvetica', rotAngle = 0
   const page = doc.addPage([w, h]);
   if (rotAngle !== 0) page.setRotation(degrees(rotAngle));
   page.drawText(`Static base ${w}x${h} r${rotAngle}`, { x: 24, y: h - 36, size: 11, font, color: rgb(0.1, 0.1, 0.1) });
-  const bytes = await doc.save();
-  const loaded = await PDFDocument.load(bytes);
+  const bytes = await doc.save(DST_PDF_SAVE_OPTS);
+  const loaded = await PDFDocument.load(bytes, DST_PDF_LOAD_OPTS);
   const baseOps = await inspectPdfPage(loaded, 0);
   const entry = { bytes, baseOps };
   staticSinglePdfCache.set(key, entry);
@@ -8574,7 +8673,7 @@ async function getStaticMultiPagePdf(dims) {
     const page = srcDoc.addPage([w, h]);
     page.drawText(`Synthetic page ${p + 1}`, { x: 36, y: h - 48, size: 12, font: baseFont, color: rgb(0.1, 0.1, 0.1) });
   }
-  const bytes = await srcDoc.save();
+  const bytes = await srcDoc.save(DST_PDF_SAVE_OPTS);
   if (staticMultiPdfCache.size < 128) staticMultiPdfCache.set(key, bytes);
   return bytes;
 }
@@ -8589,6 +8688,35 @@ function getStaticTigerCmapTtf(locaFormat) {
   }
   return bytes;
 }
+
+const dstSyntheticTtfCache = new Map();
+function getCachedDstSyntheticTtf(ttfCjk, locaFormat, includeFormat12, baseCps) {
+  const key = `${ttfCjk}|${locaFormat}|${includeFormat12 ? 1 : 0}`;
+  let entry = dstSyntheticTtfCache.get(key);
+  if (!entry) {
+    entry = buildDstSyntheticTtf([...baseCps], {
+      postscriptName: `DstSynthL${locaFormat}F${includeFormat12 ? 12 : 4}`,
+      locaFormat,
+      includeFormat12,
+      compositeCp: 0x00E9,
+    });
+    dstSyntheticTtfCache.set(key, entry);
+  }
+  return entry;
+}
+
+const HB_EXT_WORDS_STR = (() => {
+  const words = [];
+  for (let i = 0; i < 11; i++) {
+    let w = '';
+    for (let j = 0; j < 10; j++) {
+      const cp = 0x0100 + i * 10 + j;
+      if (cp <= 0x0169) w += String.fromCodePoint(cp);
+    }
+    if (w) words.push(w);
+  }
+  return words.join(' ');
+})();
 
 const SINGLELINE_EXPORT_POOL = [
   'Hello world — simple English prose for layout verification.',
@@ -8730,7 +8858,7 @@ async function runExportSeed(seed, rng, violations) {
     const inplaceBytes = await exportPdf(origBytes, pageMap, { mode: 'overlay', title, fontPref });
     check(inplaceBytes instanceof Uint8Array && inplaceBytes.byteLength > 100, 'export.inplace-bytes', 'invalid inplace output bytes', { seed });
 
-    const reloadedInplace = await PDFDocument.load(inplaceBytes);
+    const reloadedInplace = await PDFDocument.load(inplaceBytes, DST_PDF_LOAD_OPTS);
     check(reloadedInplace.getPageCount() === pageCount, 'export.inplace-page-count', `expected ${pageCount} pages, got ${reloadedInplace.getPageCount()}`, { seed, pageCount });
     for (let i = 0; i < pageCount; i++) {
       const sz = reloadedInplace.getPage(i).getSize();
@@ -8745,7 +8873,7 @@ async function runExportSeed(seed, rng, violations) {
     const spreadBytes = await exportPdf(origBytes, pageMap, { mode: 'spread', title, fontPref });
     check(spreadBytes instanceof Uint8Array && spreadBytes.byteLength > 100, 'export.spread-bytes', 'invalid spread output bytes', { seed });
 
-    const reloadedSpread = await PDFDocument.load(spreadBytes);
+    const reloadedSpread = await PDFDocument.load(spreadBytes, DST_PDF_LOAD_OPTS);
     check(reloadedSpread.getPageCount() === pageCount, 'export.spread-page-count', `expected ${pageCount} pages, got ${reloadedSpread.getPageCount()}`, { seed, pageCount });
     for (let i = 0; i < pageCount; i++) {
       const sz = reloadedSpread.getPage(i).getSize();
@@ -8757,19 +8885,21 @@ async function runExportSeed(seed, rng, violations) {
       );
     }
 
-    const { bytes: tinyOrig } = await getStaticSinglePagePdf(612, 792, 'Helvetica', 0);
-    const tinyMap = new Map([[1, [
-      { kind: 'prose', box: { x: 70, y: 78, w: 240, h: 24 }, size: 13, align: 'left', tr: 'Hello world — VARIANT≡1 · Łódź · café', bg: { bg: [248, 246, 240], fg: [22, 22, 24] } },
-      { kind: 'label', box: { x: 100, y: 200, w: 140, h: 22 }, size: 12, align: 'center', tr: 'BOTTOM POSITION', bg: { bg: [18, 18, 18], fg: [246, 246, 244] } },
-    ]]]);
-    const tinyOut = await exportPdf(tinyOrig, tinyMap, { mode: 'overlay', title: 'Letter Overhead Test' });
-    const overhead = tinyOut.byteLength - tinyOrig.byteLength;
-    check(
-      overhead < 15000,
-      'export.inplace-tiny-overhead',
-      `vector overlay overhead ${overhead}B exceeded 15000B ceiling`,
-      { seed, overhead, origLen: tinyOrig.byteLength, outLen: tinyOut.byteLength }
-    );
+    if (seed === 1 || seed % 20 === 0) {
+      const { bytes: tinyOrig } = await getStaticSinglePagePdf(612, 792, 'Helvetica', 0);
+      const tinyMap = new Map([[1, [
+        { kind: 'prose', box: { x: 70, y: 78, w: 240, h: 24 }, size: 13, align: 'left', tr: 'Hello world — VARIANT≡1 · Łódź · café', bg: { bg: [248, 246, 240], fg: [22, 22, 24] } },
+        { kind: 'label', box: { x: 100, y: 200, w: 140, h: 22 }, size: 12, align: 'center', tr: 'BOTTOM POSITION', bg: { bg: [18, 18, 18], fg: [246, 246, 244] } },
+      ]]]);
+      const tinyOut = await exportPdf(tinyOrig, tinyMap, { mode: 'overlay', title: 'Letter Overhead Test' });
+      const overhead = tinyOut.byteLength - tinyOrig.byteLength;
+      check(
+        overhead < 15000,
+        'export.inplace-tiny-overhead',
+        `vector overlay overhead ${overhead}B exceeded 15000B ceiling`,
+        { seed, overhead, origLen: tinyOrig.byteLength, outLen: tinyOut.byteLength }
+      );
+    }
   });
 
   await runPart(violations, async () => {
@@ -8785,7 +8915,7 @@ async function runExportSeed(seed, rng, violations) {
     }]]]);
     try {
       const bytes = await exportPdf(origBytes, labelMap, { mode: 'overlay', title: 'Label multiline test', fontPref });
-      const reloaded = await PDFDocument.load(bytes);
+      const reloaded = await PDFDocument.load(bytes, DST_PDF_LOAD_OPTS);
       check(reloaded.getPageCount() === pageCount, 'export.multiline-label-pages', 'page count mismatch', { seed, labelText });
     } catch (err) {
       check(
@@ -8919,74 +9049,81 @@ async function runExportSeed(seed, rng, violations) {
         (baseRgb[2] + shift * 3) % 255,
       ]);
     };
-    const overlayCalled = [];
-    const renderUnicodeBlock = (block, spec) => {
-      overlayCalled.push(block?.id);
-      if (spec !== undefined && spec !== null) {
-        check(typeof spec === 'object', 'export.unicode-spec-object', 'renderUnicodeBlock spec must be an object when provided', { ...uniCtx, blockId: block?.id });
-      }
-      return makeBlockPng(block);
-    };
+    const p5Modes = seed === 1 ? ['overlay', 'spread'] : [seed % 2 === 0 ? 'overlay' : 'spread'];
+    if (p5Modes.includes('overlay')) {
+      const overlayCalled = [];
+      const renderUnicodeBlock = (block, spec) => {
+        overlayCalled.push(block?.id);
+        if (spec !== undefined && spec !== null) {
+          check(typeof spec === 'object', 'export.unicode-spec-object', 'renderUnicodeBlock spec must be an object when provided', { ...uniCtx, blockId: block?.id });
+        }
+        return makeBlockPng(block);
+      };
 
-    const overlayOut = await exportPdf(uniBytes, uniMap, { mode: 'overlay', fontPref, renderUnicodeBlock });
-    check(
-      overlayCalled.includes(0) && overlayCalled.includes(1),
-      'export.unicode-callback-invoked',
-      `renderUnicodeBlock not called for all non-Latin blocks: called=${JSON.stringify(overlayCalled)}`,
-      { ...uniCtx, overlayCalled }
-    );
-    check(
-      !overlayCalled.includes(2),
-      'export.unicode-callback-skips-winansi',
-      `renderUnicodeBlock unnecessarily called for pure WinAnsi block 2`,
-      { ...uniCtx, overlayCalled }
-    );
-    const reloadedOv = await PDFDocument.load(overlayOut);
-    check(reloadedOv.getPageCount() === 1, 'export.unicode-overlay-reload', 'overlay Unicode PDF reload page count mismatch', uniCtx);
-    const ovOps = await inspectPdfPage(reloadedOv, 0);
-    check(
-      ovOps.imageXObjectCount >= 2 && ovOps.imageDoOps >= 2,
-      'export.unicode-overlay-image-embedded',
-      `expected >=2 embedded Image XObjects & Do ops in overlay PDF, got images=${ovOps.imageXObjectCount}, imageDoOps=${ovOps.imageDoOps}`,
-      { ...uniCtx, ovOps }
-    );
+      const overlayOut = await exportPdf(uniBytes, uniMap, { mode: 'overlay', fontPref, renderUnicodeBlock });
+      check(
+        overlayCalled.includes(0) && overlayCalled.includes(1),
+        'export.unicode-callback-invoked',
+        `renderUnicodeBlock not called for all non-Latin blocks: called=${JSON.stringify(overlayCalled)}`,
+        { ...uniCtx, overlayCalled }
+      );
+      check(
+        !overlayCalled.includes(2),
+        'export.unicode-callback-skips-winansi',
+        `renderUnicodeBlock unnecessarily called for pure WinAnsi block 2`,
+        { ...uniCtx, overlayCalled }
+      );
+      const reloadedOv = await PDFDocument.load(overlayOut, DST_PDF_LOAD_OPTS);
+      check(reloadedOv.getPageCount() === 1, 'export.unicode-overlay-reload', 'overlay Unicode PDF reload page count mismatch', uniCtx);
+      const ovOps = await inspectPdfPage(reloadedOv, 0, null, false);
+      check(
+        ovOps.imageXObjectCount >= 2 && ovOps.imageDoOps >= 2,
+        'export.unicode-overlay-image-embedded',
+        `expected >=2 embedded Image XObjects & Do ops in overlay PDF, got images=${ovOps.imageXObjectCount}, imageDoOps=${ovOps.imageDoOps}`,
+        { ...uniCtx, ovOps }
+      );
+    }
 
-    const spreadCalled = [];
-    const spreadOut = await exportPdf(uniBytes, uniMap, {
-      mode: 'spread',
-      fontPref,
-      renderUnicodeBlock: (block) => { spreadCalled.push(block?.id); return makeBlockPng(block); },
-    });
-    const reloadedSp = await PDFDocument.load(spreadOut);
-    check(reloadedSp.getPageCount() === 1, 'export.unicode-spread-reload', 'spread Unicode PDF reload page count mismatch', uniCtx);
-    const spSize = reloadedSp.getPage(0).getSize();
-    check(
-      Math.abs(spSize.width - visW * 2) < 0.5 && Math.abs(spSize.height - visH) < 0.5,
-      'export.unicode-spread-dims',
-      `spread dims mismatch: got ${spSize.width}x${spSize.height}, expected ${visW * 2}x${visH}`,
-      { ...uniCtx, spSize, expected: [visW * 2, visH] }
-    );
-    const spOps = await inspectPdfPage(reloadedSp, 0);
-    check(
-      spreadCalled.includes(0) && spreadCalled.includes(1) && spOps.imageXObjectCount >= 2 && spOps.imageDoOps >= 2,
-      'export.unicode-spread-image-embedded',
-      `expected >=2 embedded Image XObjects & Do ops in spread PDF, got called=${JSON.stringify(spreadCalled)} images=${spOps.imageXObjectCount} imageDoOps=${spOps.imageDoOps}`,
-      { ...uniCtx, spreadCalled, spOps }
-    );
+    if (p5Modes.includes('spread')) {
+      const spreadCalled = [];
+      const spreadOut = await exportPdf(uniBytes, uniMap, {
+        mode: 'spread',
+        fontPref,
+        renderUnicodeBlock: (block) => { spreadCalled.push(block?.id); return makeBlockPng(block); },
+      });
+      const reloadedSp = await PDFDocument.load(spreadOut, DST_PDF_LOAD_OPTS);
+      check(reloadedSp.getPageCount() === 1, 'export.unicode-spread-reload', 'spread Unicode PDF reload page count mismatch', uniCtx);
+      const spSize = reloadedSp.getPage(0).getSize();
+      check(
+        Math.abs(spSize.width - visW * 2) < 0.5 && Math.abs(spSize.height - visH) < 0.5,
+        'export.unicode-spread-dims',
+        `spread dims mismatch: got ${spSize.width}x${spSize.height}, expected ${visW * 2}x${visH}`,
+        { ...uniCtx, spSize, expected: [visW * 2, visH] }
+      );
+      const spOps = await inspectPdfPage(reloadedSp, 0, null, false);
+      check(
+        spreadCalled.includes(0) && spreadCalled.includes(1) && spOps.imageXObjectCount >= 2 && spOps.imageDoOps >= 2,
+        'export.unicode-spread-image-embedded',
+        `expected >=2 embedded Image XObjects & Do ops in spread PDF, got called=${JSON.stringify(spreadCalled)} images=${spOps.imageXObjectCount} imageDoOps=${spOps.imageDoOps}`,
+        { ...uniCtx, spreadCalled, spOps }
+      );
+    }
   });
 
   await runPart(violations, async () => {
     const pureOnlyMap = new Map([[1, [pureBlock]]]);
     const baseOps = uniBaseOps;
 
-    for (const [label, opts] of [
+    const allFbCases = [
       ['omitted', { mode: 'overlay', fontPref }],
       ['returns-null', { mode: 'overlay', fontPref, renderUnicodeBlock: () => null }],
-    ]) {
+    ];
+    const fbCases = seed === 1 ? allFbCases : [allFbCases[seed % 2]];
+    for (const [label, opts] of fbCases) {
       const out = await exportPdf(uniBytes, pureOnlyMap, opts);
-      const reloaded = await PDFDocument.load(out);
+      const reloaded = await PDFDocument.load(out, DST_PDF_LOAD_OPTS);
       check(reloaded.getPageCount() === 1, 'export.unicode-fallback-reload', `fallback (${label}) reload failed`, { ...uniCtx, label });
-      const ops = await inspectPdfPage(reloaded, 0);
+      const ops = await inspectPdfPage(reloaded, 0, null, false);
       check(
         ops.fillCount === baseOps.fillCount,
         'export.unicode-fallback-no-blank-cover',
@@ -9018,12 +9155,7 @@ async function runExportSeed(seed, rng, violations) {
 
   const locaFormat = rTtf.bool(0.5) ? 0 : 1;
   const includeFormat12 = rTtf.bool(0.6);
-  const synthTtf = buildDstSyntheticTtf([...baseCps], {
-    postscriptName: `DstSynth${seed}`,
-    locaFormat,
-    includeFormat12,
-    compositeCp: 0x00E9,
-  });
+  const synthTtf = getCachedDstSyntheticTtf(ttfCjk, locaFormat, includeFormat12, baseCps);
   const padBefore = rTtf.int(11, 79);
   const padAfter = rTtf.int(7, 41);
   const paddedTtfBuf = makeNonZeroOffsetBufferView(synthTtf.bytes, padBefore, padAfter);
@@ -9090,9 +9222,9 @@ async function runExportSeed(seed, rng, violations) {
     const sampleLine = `${ttfComp} ${ttfCjk} ${ttfCyr} ${ttfGrk}`;
     page.drawText(sampleLine, { x: 36, y: 760, size: 12, font: pdfFont, color: rgb(0.1, 0.1, 0.1) });
     page.drawText(chunkLine, { x: 36, y: 720, size: 10, font: pdfFont, color: rgb(0.1, 0.1, 0.1) });
-    const outBytes = await embedDoc.save();
+    const outBytes = await embedDoc.save(DST_PDF_SAVE_OPTS);
 
-    const reloaded = await PDFDocument.load(outBytes);
+    const reloaded = await PDFDocument.load(outBytes, DST_PDF_LOAD_OPTS);
     check(reloaded.getPageCount() === 1, 'export.ttf-embed-reload', 'embedded Type0 PDF reload failed', tCtx);
 
     const info = await inspectPdfType0Fonts(reloaded, 0);
@@ -9152,7 +9284,8 @@ async function runExportSeed(seed, rng, violations) {
     ];
     const vecMap = new Map([[1, vecBlocks]]);
 
-    for (const mode of ['overlay', 'spread']) {
+    const p8Modes = seed === 1 ? ['overlay', 'spread'] : [seed % 2 === 0 ? 'overlay' : 'spread'];
+    for (const mode of p8Modes) {
       const pngCalls = [];
       const outBytes = await exportPdf(uniBytes, vecMap, {
         mode,
@@ -9164,7 +9297,7 @@ async function runExportSeed(seed, rng, violations) {
           return makeMinimalPng(8, 6, [120, 140, 160]);
         },
       });
-      const reloaded = await PDFDocument.load(outBytes);
+      const reloaded = await PDFDocument.load(outBytes, DST_PDF_LOAD_OPTS);
       check(reloaded.getPageCount() === 1, 'export.vector-pdf-reload', `${mode} vector Unicode export reload failed`, { ...uniCtx, mode });
 
       check(!pngCalls.includes(0), 'export.vector-nonlatin-skips-png', `${mode} covered CJK/Cyrillic/Greek block 0 fell back to PNG instead of vector Type0`, { ...uniCtx, mode, pngCalls });
@@ -9172,7 +9305,7 @@ async function runExportSeed(seed, rng, violations) {
       check(pngCalls.includes(2), 'export.vector-missing-glyph-uses-png', `${mode} unmapped glyph block 2 did not fall back to PNG plate`, { ...uniCtx, mode, pngCalls });
 
       const raw = getPageRawContent(reloaded, 0);
-      const ops = await inspectPdfPage(reloaded, 0, raw);
+      const ops = await inspectPdfPage(reloaded, 0, raw, false);
       check(ops.imageXObjectCount >= 2 && ops.imageDoOps >= 2, 'export.vector-fallback-images-embedded', `${mode} expected >=2 PNG fallback Image XObjects, got ${ops.imageXObjectCount}`, { ...uniCtx, mode, ops });
 
       const t0Info = await inspectPdfType0Fonts(reloaded, 0, raw);
@@ -9217,23 +9350,27 @@ async function runExportSeed(seed, rng, violations) {
       },
     ]]]);
 
-    const ovPresBytes = await exportPdf(uniBytes, preserveMap, { mode: 'overlay', fontPref });
-    const ovPresOps = await inspectPdfPage(ovPresBytes, 0);
-    check(
-      ovPresOps.fillCount === baseOps.fillCount && ovPresOps.imageXObjectCount === baseOps.imageXObjectCount,
-      'export.preserve-zero-cover-rects',
-      `preserve:true blocks painted ${ovPresOps.fillCount - baseOps.fillCount} cover rect(s) over math/code`,
-      { ...uniCtx, baseFills: baseOps.fillCount, outFills: ovPresOps.fillCount }
-    );
+    if (seed === 1 || seed % 2 === 0) {
+      const ovPresBytes = await exportPdf(uniBytes, preserveMap, { mode: 'overlay', fontPref });
+      const ovPresOps = await inspectPdfPage(ovPresBytes, 0, null, false);
+      check(
+        ovPresOps.fillCount === baseOps.fillCount && ovPresOps.imageXObjectCount === baseOps.imageXObjectCount,
+        'export.preserve-zero-cover-rects',
+        `preserve:true blocks painted ${ovPresOps.fillCount - baseOps.fillCount} cover rect(s) over math/code`,
+        { ...uniCtx, baseFills: baseOps.fillCount, outFills: ovPresOps.fillCount }
+      );
+    }
 
-    const spPresBytes = await exportPdf(uniBytes, preserveMap, { mode: 'spread', fontPref });
-    const spPresOps = await inspectPdfPage(spPresBytes, 0);
-    check(
-      spPresOps.fillCount === 0 && spPresOps.imageXObjectCount === 0,
-      'export.preserve-spread-zero-cover-rects',
-      `spread preserve:true blocks painted ${spPresOps.fillCount} cover rect(s)`,
-      { ...uniCtx, spPresOps }
-    );
+    if (seed === 1 || seed % 2 === 1) {
+      const spPresBytes = await exportPdf(uniBytes, preserveMap, { mode: 'spread', fontPref });
+      const spPresOps = await inspectPdfPage(spPresBytes, 0, null, false);
+      check(
+        spPresOps.fillCount === 0 && spPresOps.imageXObjectCount === 0,
+        'export.preserve-spread-zero-cover-rects',
+        `spread preserve:true blocks painted ${spPresOps.fillCount} cover rect(s)`,
+        { ...uniCtx, spPresOps }
+      );
+    }
 
     const vertJaBlock = {
       id: 0,
@@ -9248,38 +9385,42 @@ async function runExportSeed(seed, rng, violations) {
       tr: '日本語の縦書きテストです。',
       bg: { bg: [252, 250, 246], fg: [22, 22, 24], confident: true },
     };
-    const capturedSpecs = [];
-    const vertJaBytes = await exportPdf(uniBytes, new Map([[1, [vertJaBlock]]]), {
-      mode: 'overlay',
-      fontPref,
-      customFontBytes: paddedTtfBuf,
-      targetLang: 'ja',
-      renderUnicodeBlock: (blk, spec) => {
-        capturedSpecs.push({ id: blk.id, spec });
-        return makeMinimalPng(8, 12, [240, 238, 232]);
-      },
-    });
-    const vertJaOps = await inspectPdfPage(vertJaBytes, 0);
-    check(
-      capturedSpecs.length === 1 && capturedSpecs[0].spec?.writingMode === 'vertical-rl' && vertJaOps.imageXObjectCount >= 1,
-      'export.vertical-rl-ja-plate',
-      `vertical-rl ja block did not route to renderUnicodeBlock with writingMode="vertical-rl"`,
-      { ...uniCtx, capturedSpecs, vertJaOps }
-    );
+    if (seed === 1 || seed % 2 === 0) {
+      const capturedSpecs = [];
+      const vertJaBytes = await exportPdf(uniBytes, new Map([[1, [vertJaBlock]]]), {
+        mode: 'overlay',
+        fontPref,
+        customFontBytes: paddedTtfBuf,
+        targetLang: 'ja',
+        renderUnicodeBlock: (blk, spec) => {
+          capturedSpecs.push({ id: blk.id, spec });
+          return makeMinimalPng(8, 12, [240, 238, 232]);
+        },
+      });
+      const vertJaOps = await inspectPdfPage(vertJaBytes, 0, null, false);
+      check(
+        capturedSpecs.length === 1 && capturedSpecs[0].spec?.writingMode === 'vertical-rl' && vertJaOps.imageXObjectCount >= 1,
+        'export.vertical-rl-ja-plate',
+        `vertical-rl ja block did not route to renderUnicodeBlock with writingMode="vertical-rl"`,
+        { ...uniCtx, capturedSpecs, vertJaOps }
+      );
+    }
 
-    const vertEnWideBlock = {
-      ...vertJaBlock,
-      tr: 'Horizontal English translation inside wide vertical box.',
-    };
-    let enPngCalls = 0;
-    const vertEnBytes = await exportPdf(uniBytes, new Map([[1, [vertEnWideBlock]]]), {
-      mode: 'overlay',
-      fontPref,
-      targetLang: 'en',
-      renderUnicodeBlock: () => { enPngCalls++; return makeMinimalPng(8, 8, [255, 255, 255]); },
-    });
-    const reloadedEn = await PDFDocument.load(vertEnBytes);
-    check(reloadedEn.getPageCount() === 1 && enPngCalls === 0, 'export.vertical-rl-en-wide-horizontal', `wide vertical-rl -> en unexpectedly invoked PNG plate (${enPngCalls})`, { ...uniCtx, enPngCalls });
+    if (seed === 1 || seed % 2 === 1) {
+      const vertEnWideBlock = {
+        ...vertJaBlock,
+        tr: 'Horizontal English translation inside wide vertical box.',
+      };
+      let enPngCalls = 0;
+      const vertEnBytes = await exportPdf(uniBytes, new Map([[1, [vertEnWideBlock]]]), {
+        mode: 'overlay',
+        fontPref,
+        targetLang: 'en',
+        renderUnicodeBlock: () => { enPngCalls++; return makeMinimalPng(8, 8, [255, 255, 255]); },
+      });
+      const reloadedEn = await PDFDocument.load(vertEnBytes, DST_PDF_LOAD_OPTS);
+      check(reloadedEn.getPageCount() === 1 && enPngCalls === 0, 'export.vertical-rl-en-wide-horizontal', `wide vertical-rl -> en unexpectedly invoked PNG plate (${enPngCalls})`, { ...uniCtx, enPngCalls });
+    }
   });
 
   await runPart(violations, async () => {
@@ -9364,7 +9505,8 @@ async function runExportSeed(seed, rng, violations) {
     ];
     const hiddenOnlyMap = new Map([[1, hiddenOnlyBlocks]]);
 
-    for (const mode of ['overlay', 'spread']) {
+    const p10HiddenModes = seed === 1 ? ['overlay', 'spread'] : [seed % 2 === 0 ? 'overlay' : 'spread'];
+    for (const mode of p10HiddenModes) {
       const pngCalls = [];
       const outBytes = await exportPdf(uniBytes, hiddenOnlyMap, {
         mode,
@@ -9376,7 +9518,7 @@ async function runExportSeed(seed, rng, violations) {
           return makeMinimalPng(6, 6, [180, 180, 180]);
         },
       });
-      const reloaded = await PDFDocument.load(outBytes);
+      const reloaded = await PDFDocument.load(outBytes, DST_PDF_LOAD_OPTS);
       check(reloaded.getPageCount() === 1, 'export.hidden-only-reload', `${mode} all-hidden PDF reload failed`, { ...uniCtx, mode });
       const sz = reloaded.getPage(0).getSize();
       const expW = mode === 'spread' ? visW * 2 : uW;
@@ -9389,7 +9531,7 @@ async function runExportSeed(seed, rng, violations) {
       );
 
       const raw = getPageRawContent(reloaded, 0);
-      const ops = await inspectPdfPage(reloaded, 0, raw);
+      const ops = await inspectPdfPage(reloaded, 0, raw, false);
       const t0 = await inspectPdfType0Fonts(reloaded, 0, raw);
       const expFills = mode === 'overlay' ? baseOps.fillCount : 0;
       const expBt = mode === 'overlay' ? baseOps.btOps : 0;
@@ -9512,7 +9654,10 @@ async function runExportSeed(seed, rng, violations) {
       b.hidden ? { ...b, hidden: undefined, preserve: true, preserveReason: 'math' } : b
     ));
 
-    for (const mode of ['overlay', 'spread']) {
+    const p10MixedModes = seed === 1
+      ? ['overlay', 'spread']
+      : (seed % 3 === 0 ? ['overlay'] : (seed % 3 === 1 ? ['spread'] : []));
+    for (const mode of p10MixedModes) {
       const mixedPngCalls = [];
       const presPngCalls = [];
       const mixedBytes = await exportPdf(uniBytes, new Map([[1, mixedBlocks]]), {
@@ -9536,12 +9681,12 @@ async function runExportSeed(seed, rng, violations) {
         },
       });
 
-      const reloadedMixed = await PDFDocument.load(mixedBytes);
+      const reloadedMixed = await PDFDocument.load(mixedBytes, DST_PDF_LOAD_OPTS);
       check(reloadedMixed.getPageCount() === 1, 'export.hidden-mixed-reload', `${mode} mixed hidden/preserve PDF reload failed`, { ...uniCtx, mode });
 
       const rawMixed = getPageRawContent(reloadedMixed, 0);
-      const mixedOps = await inspectPdfPage(reloadedMixed, 0, rawMixed);
-      const presOps = await inspectPdfPage(presBytes, 0);
+      const mixedOps = await inspectPdfPage(reloadedMixed, 0, rawMixed, false);
+      const presOps = await inspectPdfPage(presBytes, 0, null, false);
       check(
         mixedOps.fillCount === presOps.fillCount &&
         mixedOps.btOps === presOps.btOps &&
@@ -9601,7 +9746,10 @@ async function runExportSeed(seed, rng, violations) {
     };
     const presBelow = { ...hidBelow, hidden: undefined, preserve: true, preserveReason: 'math' };
 
-    for (const mode of ['overlay', 'spread']) {
+    const p10ObsModes = seed === 1
+      ? ['overlay', 'spread']
+      : (seed % 3 === 1 ? ['overlay'] : (seed % 3 === 2 ? ['spread'] : []));
+    for (const mode of p10ObsModes) {
       const hidOut = await exportPdf(obsBaseBytes, new Map([[1, [visTop, hidBelow]]]), { mode, fontPref });
       const presOut = await exportPdf(obsBaseBytes, new Map([[1, [visTop, presBelow]]]), { mode, fontPref });
       const hidOps = await inspectPdfPage(hidOut, 0);
@@ -9682,9 +9830,10 @@ async function runExportSeed(seed, rng, violations) {
       bg: { bg: [24, 28, 32], fg: [252, 252, 250], confident: true, inverted: true },
     };
 
-    for (const mode of ['overlay', 'spread']) {
+    const p11Modes = seed === 1 ? ['overlay', 'spread'] : [seed % 2 === 0 ? 'overlay' : 'spread'];
+    for (const mode of p11Modes) {
       const outBytes = await exportPdf(baseBytes, new Map([[1, [wideBlock]]]), { mode, fontPref: lblFontPref });
-      const reloaded = await PDFDocument.load(outBytes);
+      const reloaded = await PDFDocument.load(outBytes, DST_PDF_LOAD_OPTS);
       check(reloaded.getPageCount() === 1, 'export.p8-wide-label-reload', `${mode} wide-label PDF reload failed`, { seed, mode });
 
       const ops = await extractPdfTextDrawOps(reloaded, 0);
@@ -9754,9 +9903,10 @@ async function runExportSeed(seed, rng, violations) {
     };
 
     const narrowResults = [];
-    for (const mode of ['overlay', 'spread']) {
+    const p12Modes = seed === 1 ? ['overlay', 'spread'] : [seed % 2 === 1 ? 'overlay' : 'spread'];
+    for (const mode of p12Modes) {
       const outBytes = await exportPdf(baseBytes, new Map([[1, [narrowBlock]]]), { mode, fontPref: lblFontPref });
-      const reloaded = await PDFDocument.load(outBytes);
+      const reloaded = await PDFDocument.load(outBytes, DST_PDF_LOAD_OPTS);
       check(reloaded.getPageCount() === 1, 'export.p8-narrow-label-reload', `${mode} narrow-label PDF reload failed`, { seed, mode });
 
       const ops = await extractPdfTextDrawOps(reloaded, 0);
@@ -9865,18 +10015,19 @@ async function runExportSeed(seed, rng, violations) {
       },
     ];
 
-    for (const mode of ['overlay', 'spread']) {
+    const p13Modes = seed === 1 ? ['overlay', 'spread'] : [seed % 2 === 0 ? 'overlay' : 'spread'];
+    for (const mode of p13Modes) {
       const outBytes = await exportPdf(baseBytes, new Map([[1, splitBlocks]]), { mode, title: `Split Overhang ${seed}`, fontPref: lblFontPref });
       check(outBytes instanceof Uint8Array && outBytes.byteLength > 100, 'export.p8-split-overhang-bytes', `${mode} splitBg export emitted invalid bytes`, { seed, mode });
 
-      const reloaded = await PDFDocument.load(outBytes);
+      const reloaded = await PDFDocument.load(outBytes, DST_PDF_LOAD_OPTS);
       check(reloaded.getPageCount() === 1, 'export.p8-split-overhang-reload', `${mode} splitBg PDF reload failed`, { seed, mode });
       const sz = reloaded.getPage(0).getSize();
       const expW = mode === 'spread' ? pageW * 2 : pageW;
       check(Math.abs(sz.width - expW) < 0.01 && Math.abs(sz.height - pageH) < 0.01, 'export.p8-split-overhang-dims', `${mode} dims mismatch`, { seed, mode, sz, expW, pageH });
 
       const raw = getPageRawContent(reloaded, 0);
-      const pageOps = await inspectPdfPage(reloaded, 0, raw);
+      const pageOps = await inspectPdfPage(reloaded, 0, raw, false);
       check(pageOps.fillCount >= 4, 'export.p8-split-overhang-cover-rects', `${mode} expected >=4 cover rects (2 per splitBg block), got ${pageOps.fillCount}`, { seed, mode, fillCount: pageOps.fillCount });
 
       const textOps = await extractPdfTextDrawOps(reloaded, 0, raw);
@@ -10105,7 +10256,7 @@ async function runExportSeed(seed, rng, violations) {
       return arr;
     };
 
-    const samples = [
+    const fixedSamples = [
       '',
       'الصفحة 42 من PDF',
       'مرحبا (PDF) عالم',
@@ -10113,7 +10264,9 @@ async function runExportSeed(seed, rng, violations) {
       'می\u200Cخواهم ب\u200Dر (سلام) [123] «PDF» \u{1F600}',
       'שלום [42] {PDF} <עולם> ',
     ];
-    for (let sIdx = 0; sIdx < 8; sIdx++) {
+    const samples = (seed === 1 || seed % 4 === 0) ? fixedSamples.slice() : [fixedSamples[seed % fixedSamples.length]];
+    const randSampleCount = seed === 1 ? 8 : 4;
+    for (let sIdx = 0; sIdx < randSampleCount; sIdx++) {
       const parts = [];
       const tokCount = r.int(3, 8);
       for (let t = 0; t < tokCount; t++) {
@@ -10305,22 +10458,14 @@ async function runExportSeed(seed, rng, violations) {
     const shaper = createMockComplexShaper(ttfInfo, { zeroGidSpace });
     const sanitizeUnicodeForPdf = exportMod.sanitizeUnicodeForPdf;
 
-    const extWords = [];
-    for (let i = 0; i < 11; i++) {
-      let w = '';
-      for (let j = 0; j < 10; j++) {
-        const cp = 0x0100 + i * 10 + j;
-        if (cp <= 0x0169) w += String.fromCodePoint(cp);
-      }
-      if (w) extWords.push(w);
-    }
-    const arabicTr = `الصفحة 42 من PDF (ألا) كَتَبَ می‌خواهم ${extWords.join(' ')}`;
+    const arabicBaseTr = 'الصفحة 42 من PDF (ألا) كَتَبَ می‌خواهم';
+    const arabicFullTr = `${arabicBaseTr} ${HB_EXT_WORDS_STR}`;
     const hebrewTextRegion = r.bool(0.5) ? 'top' : 'bottom';
     const hebrewSeam = hebrewTextRegion === 'top' ? +r.float(0.68, 0.84).toFixed(3) : +r.float(0.24, 0.40).toFixed(3);
     const hebrewTr = 'שָׁלוֹם 123';
     const devaTr = 'नमस्ते किताब हिंदी 2026';
 
-    const makeBlocks = (visW) => [
+    const makeBlocks = (visW, useExtWords) => [
       {
         id: 0,
         kind: 'prose',
@@ -10330,7 +10475,7 @@ async function runExportSeed(seed, rng, violations) {
         lineHeight: 1.25,
         align: 'right',
         family: 'sans',
-        tr: arabicTr,
+        tr: useExtWords ? arabicFullTr : arabicBaseTr,
         bg: { bg: [252, 250, 246], fg: [20, 20, 24], confident: true },
       },
       {
@@ -10367,16 +10512,19 @@ async function runExportSeed(seed, rng, violations) {
       },
     ];
 
-    const modes = [
+    const allModes = [
       { tag: 'overlay', mode: 'overlay', rot: 0, pw: 595, ph: 842 },
       { tag: 'spread', mode: 'spread', rot: 0, pw: 595, ph: 842 },
       { tag: 'rot90', mode: 'overlay', rot: 90, pw: 595, ph: 842 },
     ];
+    const modes = seed === 1
+      ? allModes.map((cfg) => ({ ...cfg, useExtWords: true }))
+      : [{ ...allModes[seed % 3], useExtWords: true }];
 
     for (const cfg of modes) {
       const visW = cfg.rot === 90 ? cfg.ph : cfg.pw;
       const { bytes: baseBytes, baseOps } = await getStaticSinglePagePdf(cfg.pw, cfg.ph, 'Helvetica', cfg.rot);
-      const blocks = makeBlocks(visW);
+      const blocks = makeBlocks(visW, cfg.useExtWords);
       const pngCalls = [];
       const outBytes = await exportPdf(baseBytes, new Map([[1, blocks]]), {
         mode: cfg.mode,
@@ -10388,12 +10536,12 @@ async function runExportSeed(seed, rng, violations) {
           return makeMinimalPng(6, 6, [140, 140, 140]);
         },
       });
-      const reloaded = await PDFDocument.load(outBytes);
+      const reloaded = await PDFDocument.load(outBytes, DST_PDF_LOAD_OPTS);
       const raw = getPageRawContent(reloaded, 0);
-      const pageOps = await inspectPdfPage(reloaded, 0, raw);
+      const pageOps = await inspectPdfPage(reloaded, 0, raw, false);
       const t0 = await inspectPdfType0Fonts(reloaded, 0, raw);
-      const shapedInfo = inspectShapedPdfStream(reloaded, 0, raw);
-      const sCtx = { seed, tag: cfg.tag, locaFmt, zeroGidSpace, pngCalls };
+      const shapedInfo = await inspectShapedPdfStream(reloaded, 0, raw, t0);
+      const sCtx = { seed, tag: cfg.tag, useExtWords: cfg.useExtWords, locaFmt, zeroGidSpace, pngCalls };
 
       check(
         pngCalls.length === 0 && pageOps.imageXObjectCount === (cfg.mode === 'spread' ? 0 : baseOps.imageXObjectCount),
@@ -10412,7 +10560,7 @@ async function runExportSeed(seed, rng, violations) {
         { ...sCtx, tfErr: tf.fontFile2Error, comp: tf.compositeGlyphsChecked }
       );
       check(
-        tf.maxBfcharChunk > 0 && tf.maxBfcharChunk <= 100 && tf.gidToStr.size > 100,
+        tf.maxBfcharChunk > 0 && tf.maxBfcharChunk <= 100 && (cfg.useExtWords ? tf.gidToStr.size > 100 : tf.gidToStr.size > 0),
         'export.hb-shaped-tounicode-chunk-100',
         `${cfg.tag} ToUnicode chunking invalid: maxBfcharChunk=${tf.maxBfcharChunk}, entries=${tf.gidToStr.size}`,
         { ...sCtx, maxBfcharChunk: tf.maxBfcharChunk, entries: tf.gidToStr.size }
@@ -10517,13 +10665,17 @@ async function runExportSeed(seed, rng, violations) {
     };
     const fbMap = new Map([[1, [complexBlock]]]);
 
-    const failModes = [
+    const allFailModes = [
       ['absent', null],
       ['throws', createMockComplexShaper(ttfInfo, { failMode: 'throws' })],
       ['empty', createMockComplexShaper(ttfInfo, { failMode: 'empty' })],
       ['notdef', createMockComplexShaper(ttfInfo, { failMode: 'notdef' })],
       ['corrupt', createMockComplexShaper(ttfInfo, { failMode: 'corrupt' })],
     ];
+    const fmBase = ((seed * 2) % allFailModes.length + allFailModes.length) % allFailModes.length;
+    const failModes = seed === 1
+      ? allFailModes
+      : [allFailModes[fmBase], allFailModes[(fmBase + 1) % allFailModes.length]];
 
     for (const [label, badShaper] of failModes) {
       const pngCalls = [];
@@ -10537,11 +10689,11 @@ async function runExportSeed(seed, rng, violations) {
           return makeMinimalPng(8, 6, [180, 180, 180]);
         },
       });
-      const reloaded = await PDFDocument.load(outBytes);
+      const reloaded = await PDFDocument.load(outBytes, DST_PDF_LOAD_OPTS);
       const raw = getPageRawContent(reloaded, 0);
-      const ops = await inspectPdfPage(reloaded, 0, raw);
+      const ops = await inspectPdfPage(reloaded, 0, raw, false);
       const t0 = await inspectPdfType0Fonts(reloaded, 0, raw);
-      const shapedInfo = inspectShapedPdfStream(reloaded, 0, raw);
+      const shapedInfo = await inspectShapedPdfStream(reloaded, 0, raw, t0);
       const fCtx = { seed, failMode: label, pngCalls, ops, t0Count: t0.type0Fonts.length };
 
       check(
@@ -10560,20 +10712,22 @@ async function runExportSeed(seed, rng, violations) {
       );
     }
 
-    for (const [label, badShaper] of [
+    const allNoPlateModes = [
       ['throws-no-plate', createMockComplexShaper(ttfInfo, { failMode: 'throws' })],
       ['notdef-no-plate', createMockComplexShaper(ttfInfo, { failMode: 'notdef' })],
-    ]) {
+    ];
+    const noPlateModes = seed === 1 ? allNoPlateModes : [allNoPlateModes[seed % 2]];
+    for (const [label, badShaper] of noPlateModes) {
       const outBytes = await exportPdf(baseBytes, fbMap, {
         mode: 'overlay',
         customFontBytes: ttfInfo.bytes,
         shaper: badShaper,
         targetLang: 'ar',
       });
-      const reloaded = await PDFDocument.load(outBytes);
+      const reloaded = await PDFDocument.load(outBytes, DST_PDF_LOAD_OPTS);
       const raw = getPageRawContent(reloaded, 0);
-      const ops = await inspectPdfPage(reloaded, 0, raw);
-      const shapedInfo = inspectShapedPdfStream(reloaded, 0, raw);
+      const ops = await inspectPdfPage(reloaded, 0, raw, false);
+      const shapedInfo = await inspectShapedPdfStream(reloaded, 0, raw);
       check(
         ops.fillCount === baseOps.fillCount && shapedInfo.rawZeroGidHexCount === 0,
         'export.hb-fallback-no-orphan-cover',
@@ -11283,25 +11437,33 @@ function readSubsetFontMetrics(ff2Bytes) {
   return { upem, advWidths };
 }
 
-function inspectShapedPdfStream(doc, pageIndex, raw) {
-  const page = doc.getPage(pageIndex);
+async function inspectShapedPdfStream(pdfBytesOrDoc, pageIndex = 0, rawContentArg = null, preloadedType0 = null) {
+  const doc = await resolvePdfDoc(pdfBytesOrDoc);
+  const raw = rawContentArg !== null ? rawContentArg : getPageRawContent(doc, pageIndex);
   const metricsByFont = new Map();
-  const res = page.node.Resources();
-  const fontRaw = res?.lookup ? res.lookup(PDFName.of('Font')) : null;
-  const fontDict = fontRaw ? doc.context.lookup(fontRaw) : null;
-  if (fontDict instanceof PDFDict) {
-    for (const [k, v] of fontDict.entries()) {
-      const fObj = doc.context.lookup(v);
-      if (!(fObj instanceof PDFDict) || fObj.lookup(PDFName.of('Subtype')) !== PDFName.of('Type0')) continue;
-      const resName = typeof k.decodeText === 'function' ? k.decodeText() : String(k).replace(/^\//, '');
-      const descRaw = fObj.lookup(PDFName.of('DescendantFonts'));
-      const descArr = descRaw ? doc.context.lookup(descRaw) : null;
-      if (descArr instanceof PDFArray && descArr.size() > 0) {
-        const cidFont = doc.context.lookup(descArr.get(0));
-        const fd = cidFont instanceof PDFDict ? doc.context.lookup(cidFont.lookup(PDFName.of('FontDescriptor'))) : null;
-        const ff2 = fd instanceof PDFDict ? readPdfStreamBytes(doc.context.lookup(fd.lookup(PDFName.of('FontFile2')))) : null;
-        const m = ff2 ? readSubsetFontMetrics(ff2) : null;
-        if (m) metricsByFont.set(resName, m);
+  if (preloadedType0 && Array.isArray(preloadedType0.type0Fonts)) {
+    for (const tf of preloadedType0.type0Fonts) {
+      if (tf.fontMetrics) metricsByFont.set(tf.resName, tf.fontMetrics);
+    }
+  } else {
+    const page = doc.getPage(pageIndex);
+    const res = page.node.Resources();
+    const fontRaw = res?.lookup ? res.lookup(PDFName.of('Font')) : null;
+    const fontDict = fontRaw ? doc.context.lookup(fontRaw) : null;
+    if (fontDict instanceof PDFDict) {
+      for (const [k, v] of fontDict.entries()) {
+        const fObj = doc.context.lookup(v);
+        if (!(fObj instanceof PDFDict) || fObj.lookup(PDFName.of('Subtype')) !== PDFName.of('Type0')) continue;
+        const resName = typeof k.decodeText === 'function' ? k.decodeText() : String(k).replace(/^\//, '');
+        const descRaw = fObj.lookup(PDFName.of('DescendantFonts'));
+        const descArr = descRaw ? doc.context.lookup(descRaw) : null;
+        if (descArr instanceof PDFArray && descArr.size() > 0) {
+          const cidFont = doc.context.lookup(descArr.get(0));
+          const fd = cidFont instanceof PDFDict ? doc.context.lookup(cidFont.lookup(PDFName.of('FontDescriptor'))) : null;
+          const ff2 = fd instanceof PDFDict ? readPdfStreamBytes(doc.context.lookup(fd.lookup(PDFName.of('FontFile2')))) : null;
+          const m = ff2 ? readSubsetFontMetrics(ff2) : null;
+          if (m) metricsByFont.set(resName, m);
+        }
       }
     }
   }
@@ -11529,7 +11691,7 @@ const PDF_HEX_ITEM_RE = /<([0-9A-Fa-f]+)>/g;
 const PDF_TJ_PART_RE = /<([0-9A-Fa-f\s]*)>|\(((?:\\.|[^\\)])*)\)/g;
 
 async function resolvePdfDoc(pdfBytesOrDoc) {
-  return pdfBytesOrDoc instanceof PDFDocument ? pdfBytesOrDoc : await PDFDocument.load(pdfBytesOrDoc);
+  return pdfBytesOrDoc instanceof PDFDocument ? pdfBytesOrDoc : await PDFDocument.load(pdfBytesOrDoc, DST_PDF_LOAD_OPTS);
 }
 
 function readPdfStreamBytes(stream) {
@@ -11577,6 +11739,7 @@ async function inspectPdfType0Fonts(pdfBytesOrDoc, pageIndex = 0, rawContentArg 
 
       let isCIDFontType2 = false;
       let ff2Res = { valid: false, error: 'missing FontFile2', subsetNumGlyphs: 0, compositeGlyphsChecked: 0, compositeValid: false };
+      let fontMetrics = null;
       const descRaw = fObj.lookup(PDFName.of('DescendantFonts'));
       const descArr = descRaw ? doc.context.lookup(descRaw) : null;
       if (descArr instanceof PDFArray && descArr.size() > 0) {
@@ -11587,7 +11750,10 @@ async function inspectPdfType0Fonts(pdfBytesOrDoc, pageIndex = 0, rawContentArg 
           if (fd instanceof PDFDict) {
             const ff2Stream = doc.context.lookup(fd.lookup(PDFName.of('FontFile2')));
             const ff2Bytes = readPdfStreamBytes(ff2Stream);
-            if (ff2Bytes) ff2Res = validateSubsetFontFile2(ff2Bytes);
+            if (ff2Bytes) {
+              ff2Res = validateSubsetFontFile2(ff2Bytes);
+              fontMetrics = readSubsetFontMetrics(ff2Bytes);
+            }
           }
         }
       }
@@ -11603,6 +11769,7 @@ async function inspectPdfType0Fonts(pdfBytesOrDoc, pageIndex = 0, rawContentArg 
         subsetNumGlyphs: ff2Res.subsetNumGlyphs,
         compositeGlyphsChecked: ff2Res.compositeGlyphsChecked,
         compositeValid: ff2Res.compositeValid,
+        fontMetrics,
       };
       type0Fonts.push(entry);
       type0ByRes.set(resName, entry);
@@ -11702,7 +11869,7 @@ function makeMinimalPng(w, h, [r, g, b]) {
   return out;
 }
 
-async function inspectPdfPage(pdfBytesOrDoc, pageIndex = 0, rawContentArg = null) {
+async function inspectPdfPage(pdfBytesOrDoc, pageIndex = 0, rawContentArg = null, needRects = true) {
   const doc = await resolvePdfDoc(pdfBytesOrDoc);
   const page = doc.getPage(pageIndex);
 
@@ -11717,7 +11884,7 @@ async function inspectPdfPage(pdfBytesOrDoc, pageIndex = 0, rawContentArg = null
   }
 
   const fillRects = [];
-  if (fillCount > 0) {
+  if (needRects && fillCount > 0) {
     PDF_LIB_RECT_RE.lastIndex = 0;
     for (const m of raw.matchAll(PDF_LIB_RECT_RE)) {
       fillRects.push({
@@ -13153,6 +13320,333 @@ async function runOcrSeed(seed, rng, violations) {
       { seed, midAbortErr }
     );
   });
+
+  await runPart(violations, async () => {
+    const HERON_LABELS = ocrMod?.HERON_LABELS;
+    const decodeHeronPostprocessedDetections = ocrMod?.decodeHeronPostprocessedDetections;
+    const decodeHeronDetections = ocrMod?.decodeHeronDetections;
+    const detectLayoutRegions = ocrMod?.detectLayoutRegions;
+    check(
+      Array.isArray(HERON_LABELS) && HERON_LABELS.length === 17 &&
+      typeof decodeHeronPostprocessedDetections === 'function' &&
+      typeof decodeHeronDetections === 'function' &&
+      typeof detectLayoutRegions === 'function',
+      'ocr.heron-postprocessed-exports',
+      'ocr.js missing decodeHeronPostprocessedDetections, decodeHeronDetections, or detectLayoutRegions',
+      { seed }
+    );
+
+    const r = createRng('ocr:heron-postprocessed', seed);
+    const refIou = (a, b) => {
+      const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+      if (ox <= 0) return 0;
+      const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+      if (oy <= 0) return 0;
+      const inter = ox * oy;
+      const union = a.w * a.h + b.w * b.h - inter;
+      return union > 0 ? inter / union : 0;
+    };
+
+    const refDecodePost = (lData, bData, sData, Q, srcW, srcH, pageW, pageH, opts) => {
+      const scoreThresh = opts.scoreThreshold ?? 0.35;
+      const iouThresh = opts.iouThreshold ?? 0.55;
+      const crossIouThresh = opts.crossClassIouThreshold === false || opts.crossClassIouThreshold === null
+        ? Infinity
+        : (opts.crossClassIouThreshold ?? 0.70);
+      const classAware = Boolean(opts.classAware);
+      const maxDet = opts.maxDetections ?? 300;
+      const sx = pageW / srcW;
+      const sy = pageH / srcH;
+      const cands = [];
+
+      for (let q = 0; q < Q; q++) {
+        const sc = Number(sData[q]);
+        if (!Number.isFinite(sc) || sc < 0 || sc > 1 || sc < scoreThresh) continue;
+        const rl = lData[q];
+        let cid = -1;
+        if (typeof rl === 'bigint') {
+          if (rl >= 0n && rl < 256n) cid = Number(rl);
+        } else if (typeof rl === 'number' && Number.isInteger(rl) && rl >= 0 && rl < 256) {
+          cid = rl;
+        }
+        if (cid < 0) continue;
+        const rx0 = Number(bData[q * 4]);
+        const ry0 = Number(bData[q * 4 + 1]);
+        const rx1 = Number(bData[q * 4 + 2]);
+        const ry1 = Number(bData[q * 4 + 3]);
+        if (!Number.isFinite(rx0) || !Number.isFinite(ry0) || !Number.isFinite(rx1) || !Number.isFinite(ry1)) continue;
+        if (!(rx1 > rx0 && ry1 > ry0)) continue;
+        const x0 = Math.max(0, Math.min(pageW, rx0 * sx));
+        const y0 = Math.max(0, Math.min(pageH, ry0 * sy));
+        const x1 = Math.max(0, Math.min(pageW, rx1 * sx));
+        const y1 = Math.max(0, Math.min(pageH, ry1 * sy));
+        const w = x1 - x0;
+        const h = y1 - y0;
+        if (!(w > 1e-4 && h > 1e-4)) continue;
+        const label = HERON_LABELS[cid] || `Class-${cid}`;
+        cands.push({ label, score: sc, x: x0, y: y0, w, h });
+      }
+
+      cands.sort((a, b) => (b.score - a.score) || (a.y - b.y) || (a.x - b.x) || a.label.localeCompare(b.label));
+      const kept = [];
+      for (const cand of cands) {
+        if (kept.length >= maxDet) break;
+        let dup = false;
+        for (const prev of kept) {
+          if (classAware && prev.label !== cand.label) continue;
+          const lim = prev.label === cand.label ? iouThresh : crossIouThresh;
+          if (lim <= 1 && refIou(prev, cand) >= lim) { dup = true; break; }
+        }
+        if (!dup) kept.push(cand);
+      }
+      return kept.map((k, idx) => ({ id: idx, ...k }));
+    };
+
+    const [srcW, srcH] = r.pick([[900, 1274], [1274, 900], [640, 640], [1080, 1520], [800, 1040]]);
+    const [pageW, pageH] = r.pick([[595.28, 841.89], [612, 792], [792, 612], [841.89, 595.28]]);
+    const Q = r.int(28, 40);
+    const labelsBig = new BigInt64Array(Q);
+    const labelsInt = new Int32Array(Q);
+    const boxes = new Float32Array(Q * 4);
+    const scores = new Float32Array(Q);
+
+    const setEntry = (q, cid, x0, y0, x1, y1, sc) => {
+      labelsBig[q] = BigInt(cid);
+      labelsInt[q] = cid;
+      boxes[q * 4] = x0;
+      boxes[q * 4 + 1] = y0;
+      boxes[q * 4 + 2] = x1;
+      boxes[q * 4 + 3] = y1;
+      scores[q] = sc;
+    };
+
+    const hdrX0 = srcW * 0.10;
+    const hdrY0 = srcH * 0.05;
+    const hdrX1 = srcW * 0.62;
+    const hdrY1 = srcH * 0.095;
+    setEntry(0, 7, hdrX0, hdrY0, hdrX1, hdrY1, 0.91);
+    setEntry(1, 10, hdrX0 + 1.2, hdrY0 + 0.8, hdrX1 - 1.5, hdrY1 - 0.6, 0.42);
+    setEntry(2, 9, srcW * 0.12, srcH * 0.44, srcW * 0.56, srcH * 0.56, 0.94);
+    setEntry(3, 9, srcW * 0.125, srcH * 0.445, srcW * 0.555, srcH * 0.558, 0.71);
+    setEntry(4, 6, -8.5, -4.2, srcW * 0.30, srcH * 0.16, 0.86);
+    setEntry(5, 0, srcW * 0.72, srcH * 0.84, srcW + 14.3, srcH + 11.7, 0.82);
+    setEntry(6, 9, -90, -60, -5, -2, 0.95);
+    setEntry(7, 9, srcW * 0.60, srcH * 0.20, srcW * 0.40, srcH * 0.30, 0.95);
+    setEntry(8, 9, srcW * 0.40, srcH * 0.35, srcW * 0.60, srcH * 0.25, 0.95);
+    setEntry(9, 8, srcW * 0.20, srcH * 0.20, srcW * 0.20, srcH * 0.35, 0.95);
+    setEntry(10, 12, NaN, srcH * 0.20, srcW * 0.45, srcH * 0.30, 0.95);
+    setEntry(11, 9, -12, -8, srcW + 15, srcH + 12, 0.12);
+    setEntry(12, 9, srcW * 0.20, srcH * 0.60, srcW * 0.40, srcH * 0.68, r.pick([1.25, -0.05, NaN]));
+    setEntry(13, r.pick([-1, 300]), srcW * 0.20, srcH * 0.70, srcW * 0.40, srcH * 0.76, 0.92);
+
+    for (let q = 14; q < Q; q++) {
+      const cid = r.bool(0.08) ? r.pick([-2, 260]) : r.int(0, 16);
+      const cluster = q % 4 === 0;
+      const x0 = cluster ? srcW * 0.42 + r.float(-6, 6) : r.float(-20, srcW * 0.95);
+      const y0 = cluster ? srcH * 0.28 + r.float(-6, 6) : r.float(-20, srcH * 0.95);
+      const bw = r.bool(0.08) ? r.pick([0, -15, NaN]) : r.float(srcW * 0.04, srcW * 0.36);
+      const bh = r.bool(0.08) ? r.pick([0, -10, Infinity]) : r.float(srcH * 0.03, srcH * 0.26);
+      const sc = r.bool(0.06) ? r.pick([-0.2, 1.3, NaN]) : r.float(0.05, 0.99);
+      setEntry(q, cid, x0, y0, x0 + bw, y0 + bh, sc);
+    }
+
+    const snakeId2Label = {};
+    for (let i = 0; i < HERON_LABELS.length; i++) {
+      snakeId2Label[String(i)] = HERON_LABELS[i].toLowerCase().replace(/[\s-]+/g, '_');
+    }
+
+    const configs = [
+      { tag: 'big-default-nms', useBig: true, classAware: false, crossClassIouThreshold: undefined, useOrigSizes: true },
+      { tag: 'int-cross-off', useBig: false, classAware: false, crossClassIouThreshold: false, useOrigSizes: false },
+      { tag: 'big-class-aware', useBig: true, classAware: true, crossClassIouThreshold: 0.70, useOrigSizes: r.bool(0.5) },
+    ];
+
+    for (const cfg of configs) {
+      const scoreThreshold = 0.35;
+      const iouThreshold = +r.float(0.45, 0.62).toFixed(2);
+      const maxDetections = r.int(10, 28);
+      const lRaw = cfg.useBig ? labelsBig : labelsInt;
+      const wrap = r.bool(0.5);
+      const lIn = wrap ? { data: lRaw, dims: [1, Q] } : lRaw;
+      const bIn = wrap ? { data: boxes, dims: [1, Q, 4] } : boxes;
+      const sIn = wrap ? { data: scores, dims: [1, Q] } : scores;
+      const opts = {
+        id2label: r.bool(0.5) ? snakeId2Label : undefined,
+        scoreThreshold,
+        iouThreshold,
+        crossClassIouThreshold: cfg.crossClassIouThreshold,
+        classAware: cfg.classAware,
+        maxDetections,
+      };
+      if (cfg.useOrigSizes) {
+        if (r.bool(0.5)) opts.origTargetSizes = BigInt64Array.from([BigInt(srcW), BigInt(srcH)]);
+        else opts.orig_target_sizes = [srcW, srcH];
+      } else {
+        opts.srcW = srcW;
+        opts.srcH = srcH;
+      }
+
+      const got = decodeHeronPostprocessedDetections(lIn, bIn, sIn, pageW, pageH, opts);
+      const got2 = decodeHeronPostprocessedDetections(lIn, bIn, sIn, pageW, pageH, opts);
+      const ref = refDecodePost(lRaw, boxes, scores, Q, srcW, srcH, pageW, pageH, {
+        scoreThreshold,
+        iouThreshold,
+        crossClassIouThreshold: cfg.crossClassIouThreshold,
+        classAware: cfg.classAware,
+        maxDetections,
+      });
+      const ctx = { seed, tag: cfg.tag, srcW, srcH, pageW, pageH, gotLen: got.length, refLen: ref.length };
+
+      check(deepEqual(got, got2), 'ocr.heron-post-deterministic', 'decodeHeronPostprocessedDetections not deterministic', ctx);
+      check(got.length === ref.length && got.length <= maxDetections, 'ocr.heron-post-oracle-count', `postprocessed count ${got.length} != oracle ${ref.length}`, ctx);
+
+      const effCross = cfg.crossClassIouThreshold === false ? Infinity : (cfg.crossClassIouThreshold ?? 0.70);
+      for (let i = 0; i < got.length; i++) {
+        const g = got[i];
+        const e = ref[i];
+        check(
+          g.id === i && g.label === e.label &&
+          Math.abs(g.score - e.score) <= 1e-9 &&
+          Math.abs(g.x - e.x) <= 1e-6 && Math.abs(g.y - e.y) <= 1e-6 &&
+          Math.abs(g.w - e.w) <= 1e-6 && Math.abs(g.h - e.h) <= 1e-6,
+          'ocr.heron-post-oracle-exact',
+          `postprocessed detection #${i} diverged from reference oracle: got=${JSON.stringify(g)} ref=${JSON.stringify(e)}`,
+          { ...ctx, i, g, e }
+        );
+        check(
+          Number.isFinite(g.score) && g.score >= scoreThreshold && g.score <= 1 &&
+          g.x >= 0 && g.y >= 0 && g.w > 0 && g.h > 0 &&
+          g.x + g.w <= pageW + 1e-6 && g.y + g.h <= pageH + 1e-6,
+          'ocr.heron-post-clamped-bounds',
+          `postprocessed detection #${i} out of [0,${pageW}]x[0,${pageH}] bounds`,
+          { ...ctx, i, g }
+        );
+        if (i > 0) {
+          check(
+            got[i - 1].score >= g.score - 1e-12,
+            'ocr.heron-post-descending-score',
+            `postprocessed scores not descending at ${i}`,
+            { ...ctx, i }
+          );
+        }
+        for (let j = i + 1; j < got.length; j++) {
+          const h = got[j];
+          if (cfg.classAware && g.label !== h.label) continue;
+          const lim = g.label === h.label ? iouThreshold : effCross;
+          if (lim <= 1) {
+            const iou = refIou(g, h);
+            check(
+              iou < lim + 1e-9,
+              'ocr.heron-post-nms-iou-bound',
+              `kept postprocessed pair (${i},${j}) IoU ${iou.toFixed(4)} >= ${lim}`,
+              { ...ctx, i, j, iou, lim }
+            );
+          }
+        }
+      }
+    }
+
+    const dedupLabels = BigInt64Array.from([7n, 10n, 6n]);
+    const dedupBoxes = new Float32Array([
+      88, 70, 520, 112,
+      89, 71, 518, 111,
+      -6, 188, 912, 510,
+    ]);
+    const dedupScores = new Float32Array([0.908, 0.375, 0.988]);
+    const dedupDefault = decodeHeronPostprocessedDetections(dedupLabels, dedupBoxes, dedupScores, 595.28, 841.89, {
+      orig_target_sizes: BigInt64Array.from([900n, 1274n]),
+      id2label: snakeId2Label,
+    });
+    const dedupAware = decodeHeronPostprocessedDetections(dedupLabels, dedupBoxes, dedupScores, 595.28, 841.89, {
+      srcW: 900,
+      srcH: 1274,
+      classAware: true,
+      id2label: snakeId2Label,
+    });
+    const picReg = dedupDefault.find((d) => d.label === 'Picture');
+    const hdrReg = dedupDefault.find((d) => d.label === 'Section-header');
+    check(
+      dedupDefault.length === 2 &&
+      !dedupDefault.some((d) => d.label === 'Title') &&
+      dedupAware.length === 3 &&
+      dedupAware.some((d) => d.label === 'Title') &&
+      Boolean(picReg) && picReg.x === 0 && Math.abs((picReg.x + picReg.w) - 595.28) < 1e-5 &&
+      Boolean(hdrReg) && Math.abs(hdrReg.x - (88 * 595.28) / 900) < 1e-4 && Math.abs(hdrReg.y - (70 * 841.89) / 1274) < 1e-4,
+      'ocr.heron-post-cross-class-dedup-and-scale',
+      `Section-header+Title cross-class NMS or [900,1274]->[595.28,841.89] scaling failed: default=${JSON.stringify(dedupDefault)} awareLen=${dedupAware.length}`,
+      { seed, dedupDefault, awareLen: dedupAware.length }
+    );
+
+    check(
+      decodeHeronPostprocessedDetections(null, boxes, scores, pageW, pageH).length === 0 &&
+      decodeHeronPostprocessedDetections(new BigInt64Array(0), new Float32Array(0), new Float32Array(0), pageW, pageH).length === 0,
+      'ocr.heron-post-empty-safe',
+      'decodeHeronPostprocessedDetections did not return [] on empty/null inputs',
+      { seed }
+    );
+    let badPageThrew = false;
+    let badSrcThrew = false;
+    try { decodeHeronPostprocessedDetections(labelsBig, boxes, scores, 0, pageH); } catch { badPageThrew = true; }
+    try { decodeHeronPostprocessedDetections(labelsBig, boxes, scores, pageW, pageH, { srcW: -10, srcH }); } catch { badSrcThrew = true; }
+    check(
+      badPageThrew && badSrcThrew,
+      'ocr.heron-post-invalid-dims-throws',
+      `invalid dims did not fail fast (badPageThrew=${badPageThrew}, badSrcThrew=${badSrcThrew})`,
+      { seed, badPageThrew, badSrcThrew }
+    );
+
+    const mockCanvas = { data: makeRandomBytes(r, 16 * 12 * 4), width: 16, height: 12 };
+    const useBigForDetect = r.bool(0.5);
+    const detPostLabels = useBigForDetect ? dedupLabels : new Int32Array([7, 10, 6]);
+    const autoPost = await detectLayoutRegions(mockCanvas, 595.28, 841.89, {
+      skipPreprocess: true,
+      scoreThreshold: 0.35,
+      iouThreshold: 0.55,
+      detector: () => (useBigForDetect
+        ? {
+          labels: { data: detPostLabels, dims: [1, 3] },
+          boxes: { data: dedupBoxes, dims: [1, 3, 4] },
+          scores: { data: dedupScores, dims: [1, 3] },
+          orig_target_sizes: BigInt64Array.from([900n, 1274n]),
+          id2label: snakeId2Label,
+        }
+        : {
+          labels: detPostLabels,
+          boxes: dedupBoxes,
+          scores: dedupScores,
+          srcW: 900,
+          srcH: 1274,
+          id2label: snakeId2Label,
+        }),
+    });
+    check(
+      deepEqual(autoPost, dedupDefault),
+      'ocr.heron-detect-autodetect-postprocessed',
+      'detectLayoutRegions failed to auto-detect and decode post-processed { labels, boxes, scores }',
+      { seed, autoPost, dedupDefault }
+    );
+
+    const autoRawLogits = new Float32Array(2 * 17).fill(-5);
+    autoRawLogits[0 * 17 + 7] = 3.5;
+    autoRawLogits[1 * 17 + 6] = 4.0;
+    const autoRawBoxes = new Float32Array([0.34, 0.08, 0.48, 0.05, 0.50, 0.30, 0.80, 0.25]);
+    const autoRaw = await detectLayoutRegions(mockCanvas, 595.28, 841.89, {
+      skipPreprocess: true,
+      scoreThreshold: 0.35,
+      iouThreshold: 0.55,
+      detector: () => ({
+        logits: { data: autoRawLogits, dims: [1, 2, 17] },
+        predBoxes: { data: autoRawBoxes, dims: [1, 2, 4] },
+      }),
+    });
+    const expRaw = decodeHeronDetections(autoRawLogits, autoRawBoxes, 595.28, 841.89, { scoreThreshold: 0.35, iouThreshold: 0.55 });
+    check(
+      deepEqual(autoRaw, expRaw) && autoRaw.length === 2,
+      'ocr.heron-detect-autodetect-raw-and-postprocessed',
+      'detectLayoutRegions failed raw { logits, predBoxes } auto-detection alongside post-processed',
+      { seed, autoRaw, expRaw }
+    );
+  });
 }
 
 function createReferencePageCache(maxEntries = 24, { onEvict } = {}) {
@@ -13226,6 +13720,10 @@ function createReferencePageCache(maxEntries = 24, { onEvict } = {}) {
     },
     unpin(key) {
       pinned.delete(key);
+    },
+    setPinned(key) {
+      pinned.clear();
+      if (key !== null && key !== undefined) pinned.add(key);
     },
     size() {
       return entries.length;
@@ -13591,7 +14089,7 @@ async function runStateSeed(seed, rng, violations) {
     );
 
     const defCache = createPageCache();
-    const requiredMethods = ['get', 'set', 'has', 'delete', 'clear', 'pin', 'unpin', 'size', 'keys', 'stats'];
+    const requiredMethods = ['get', 'set', 'has', 'delete', 'clear', 'pin', 'unpin', 'setPinned', 'size', 'keys', 'stats'];
     for (const m of requiredMethods) {
       check(
         typeof defCache?.[m] === 'function',
@@ -13610,6 +14108,9 @@ async function runStateSeed(seed, rng, violations) {
     check(defCache.has(999) === false && defCache.get(999) === undefined, 'state.pageCache-empty-ops-safe', 'empty cache get/has failed', { seed });
     defCache.pin(999);
     defCache.unpin(999);
+    defCache.setPinned(999);
+    defCache.setPinned(null);
+    defCache.setPinned(undefined);
     defCache.delete(999);
     defCache.clear();
     check(defCache.size() === 0, 'state.pageCache-empty-ops-safe', 'empty cache ops left non-zero size', { seed });
@@ -13677,6 +14178,40 @@ async function runStateSeed(seed, rng, violations) {
         'state.pageCache-unpin-allows-eviction',
         'unpinned key 1 was not evicted after churning capacity',
         { seed, cap }
+      );
+    }
+
+    {
+      const cap = rng.int(3, 8);
+      const ev = [];
+      const c = createPageCache(cap, { onEvict: (k, v) => ev.push([k, v]) });
+      const preKey = 77;
+      c.setPinned(preKey);
+      c.set(preKey, { p: preKey, pre: true });
+      for (let k = 1; k <= cap * 2; k++) c.set(k, { p: k });
+      check(
+        c.size() === cap && c.has(preKey) && !ev.some(([k]) => k === preKey),
+        'state.pageCache-setPinned-pre-insertion',
+        'pre-inserted setPinned key was evicted under churn',
+        { seed, cap, preKey }
+      );
+      const keepKey = cap * 2;
+      c.pin(cap * 2 - 1);
+      c.setPinned(keepKey);
+      for (let k = 200; k < 200 + cap * 2; k++) c.set(k, { p: k });
+      check(
+        c.size() === cap && c.has(keepKey) && !c.has(preKey) && !c.has(cap * 2 - 1),
+        'state.pageCache-setPinned-replaces-prior-pins',
+        'setPinned did not atomically replace previous pinned keys',
+        { seed, cap, keepKey, preKey }
+      );
+      c.setPinned(rng.bool(0.5) ? null : undefined);
+      for (let k = 400; k < 400 + cap; k++) c.set(k, { p: k });
+      check(
+        !c.has(keepKey) && ev.some(([k]) => k === keepKey),
+        'state.pageCache-setPinned-null-clears',
+        'setPinned(null/undefined) did not clear pinned key for eviction',
+        { seed, cap, keepKey }
       );
     }
 
@@ -13749,14 +14284,18 @@ async function runStateSeed(seed, rng, violations) {
       } else if (roll < 0.74) {
         const key = rng.bool(0.55) ? rng.pick(existing) : pickPage();
         op = { type: 'has', key };
-      } else if (roll < 0.83) {
+      } else if (roll < 0.80) {
         const key = unpinnedExisting.length > 0 && rng.bool(0.8)
           ? rng.pick(unpinnedExisting)
           : rng.pick(existing);
         op = { type: 'pin', key };
-      } else if (roll < 0.90) {
+      } else if (roll < 0.86) {
         const key = pinnedList.length > 0 && rng.bool(0.75) ? rng.pick(pinnedList) : pickPage();
         op = { type: 'unpin', key };
+      } else if (roll < 0.92) {
+        const spMode = rng.int(0, 3);
+        const key = spMode === 0 ? rng.pick(existing) : (spMode === 1 ? pickPage() : (spMode === 2 ? null : undefined));
+        op = { type: 'setPinned', key };
       } else if (roll < 0.97) {
         const key = rng.bool(0.7) ? rng.pick(existing) : pickPage();
         op = { type: 'delete', key };
@@ -13787,6 +14326,9 @@ async function runStateSeed(seed, rng, violations) {
       } else if (op.type === 'unpin') {
         cache.unpin(op.key);
         oracle.unpin(op.key);
+      } else if (op.type === 'setPinned') {
+        cache.setPinned(op.key);
+        oracle.setPinned(op.key);
       } else if (op.type === 'delete') {
         cache.delete(op.key);
         oracle.delete(op.key);
@@ -13884,6 +14426,7 @@ async function runStateSeed(seed, rng, violations) {
       else if (op.type === 'has') replayCache.has(op.key);
       else if (op.type === 'pin') replayCache.pin(op.key);
       else if (op.type === 'unpin') replayCache.unpin(op.key);
+      else if (op.type === 'setPinned') replayCache.setPinned(op.key);
       else if (op.type === 'delete') replayCache.delete(op.key);
       else if (op.type === 'clear') replayCache.clear();
     }
@@ -14443,6 +14986,927 @@ async function runStateSeed(seed, rng, violations) {
       `maxResults=${cap} or malformed entry handling failed (got len=${capped.length})`,
       { ...sCtx, cap, gotLen: capped.length }
     );
+  });
+
+  await runPart(violations, () => {
+    const createReaderState = stateMod?.createReaderState;
+    const transition = stateMod?.transition;
+    const createAppLifecycleState = stateMod?.createAppLifecycleState;
+    const assertAppLifecycleInvariants = stateMod?.assertAppLifecycleInvariants;
+    const appTransition = stateMod?.appTransition;
+    const canCommitOutline = stateMod?.canCommitOutline;
+    const canCommitExtract = stateMod?.canCommitExtract;
+    const shouldAbortPageOp = stateMod?.shouldAbortPageOp;
+    const shouldKeepWorkerOnCancel = stateMod?.shouldKeepWorkerOnCancel;
+    const canMutateConfig = stateMod?.canMutateConfig;
+    const activeCancelAction = stateMod?.activeCancelAction;
+
+    check(
+      typeof createAppLifecycleState === 'function' &&
+      typeof assertAppLifecycleInvariants === 'function' &&
+      typeof appTransition === 'function' &&
+      typeof canCommitOutline === 'function' &&
+      typeof canCommitExtract === 'function' &&
+      typeof shouldAbortPageOp === 'function' &&
+      typeof shouldKeepWorkerOnCancel === 'function' &&
+      typeof canMutateConfig === 'function' &&
+      typeof activeCancelAction === 'function',
+      'state.app-lifecycle-exports',
+      'state.js missing one or more appLifecycle exports or derived guards',
+      { seed }
+    );
+
+    const r = createRng('state:wave4-app-lifecycle', seed);
+    const SUB_KEYS = ['docLoad', 'pageOp', 'prefetch', 'confirmGate', 'search', 'glossaryMine', 'worker'];
+    const VALID_PAGE_PHASES = new Set(['idle', 'rendering', 'extracting', 'confirming', 'translating']);
+
+    const checkDeepFrozen = (s, ctx) => {
+      check(s !== null && typeof s === 'object' && Object.isFrozen(s), 'state.app-root-frozen', 'appLifecycle root is not Object.freeze-d', ctx);
+      for (const k of SUB_KEYS) {
+        check(s[k] !== null && typeof s[k] === 'object' && Object.isFrozen(s[k]), 'state.app-sub-frozen', `appLifecycle.${k} is not Object.freeze-d`, { ...ctx, sub: k });
+      }
+    };
+
+    const refInit = () => ({
+      docLoad: { phase: 'idle', loadToken: 0, docId: null, outlineDocId: null },
+      pageOp: { phase: 'idle', opToken: 0, navSeq: 0, page: null, docId: null, modeKey: null, pageVersion: 0, cancelScope: 'none' },
+      prefetch: { phase: 'idle', token: 0, page: null, navSeq: 0 },
+      confirmGate: { kind: 'none', token: 0, navSeq: 0, localConfirmed: false, heronConfirmed: false },
+      search: { open: false, phase: 'idle', docId: null, pageVersion: 0, buildToken: 0, dirty: false },
+      glossaryMine: { running: false, docId: null, token: 0 },
+      worker: { phase: 'idle', fromNetwork: false, maxPct: 0 },
+    });
+
+    const isStr = (v) => typeof v === 'string' && v.length > 0;
+    const refHasDoc = (dl) => Boolean(dl) && dl.phase !== 'loading' && isStr(dl.docId);
+    const refMono = (v, prev) => (Number.isInteger(v) && v >= prev ? v : prev);
+    const refIdleOp = (op, { bump = false, scope = 'none', navSeq = op.navSeq, pv = op.pageVersion } = {}) => ({
+      phase: 'idle',
+      opToken: bump ? op.opToken + 1 : op.opToken,
+      navSeq,
+      page: null,
+      docId: null,
+      modeKey: null,
+      pageVersion: pv,
+      cancelScope: scope,
+    });
+    const refClrPf = (pf) => (pf.phase === 'idle' ? { ...pf } : { phase: 'idle', token: pf.token + 1, page: null, navSeq: pf.navSeq });
+    const refClrCg = (cg) => (cg.kind === 'none' ? { ...cg } : { ...cg, kind: 'none', token: cg.token + 1 });
+    const refClrGm = (gm) => (!gm.running ? { ...gm } : { running: false, docId: null, token: gm.token + 1 });
+
+    const refCanCommitOutline = (s, st) => Boolean(
+      s && st && typeof st === 'object' &&
+      s.docLoad.phase === 'ready' &&
+      Number.isInteger(st.loadToken) && s.docLoad.loadToken === st.loadToken &&
+      isStr(st.docId) && s.docLoad.docId === st.docId
+    );
+    const refCanCommitExtract = (s, st, curMode) => Boolean(
+      s && st && typeof st === 'object' &&
+      refHasDoc(s.docLoad) &&
+      isStr(st.docId) && s.docLoad.docId === st.docId &&
+      isStr(st.modeKey) && isStr(curMode) && st.modeKey === curMode &&
+      s.pageOp.phase !== 'idle' && s.pageOp.cancelScope === 'none' &&
+      Number.isInteger(st.opToken) && s.pageOp.opToken === st.opToken &&
+      s.pageOp.docId === st.docId && s.pageOp.modeKey === st.modeKey &&
+      Number.isInteger(st.pageVersion) && s.pageOp.pageVersion === st.pageVersion
+    );
+    const refShouldAbortPageOp = (rd, s, st) => {
+      if (!rd || !s || !st || typeof st !== 'object') return true;
+      if (s.docLoad.phase === 'loading') return true;
+      if (s.pageOp.phase === 'idle' || s.pageOp.cancelScope !== 'none') return true;
+      if (!Number.isInteger(st.opToken) || s.pageOp.opToken !== st.opToken) return true;
+      if (st.navSeq !== undefined && st.navSeq !== null && rd.navSeq !== st.navSeq) return true;
+      if (isStr(st.docId) && (s.docLoad.docId !== st.docId || rd.docId !== st.docId)) return true;
+      return false;
+    };
+    const refShouldKeepWorker = (s) => Boolean(s?.worker?.phase === 'ready');
+    const refCanMutateConfig = (rd, s) => Boolean(rd && s && !rd.batchRunning && !rd.exporting && s.docLoad.phase !== 'loading');
+    const refActiveCancelAction = (rd, s) => {
+      if (!rd || !s) return 'none';
+      if (rd.exporting) return 'none';
+      if (rd.batchRunning) return 'batch';
+      if (rd.translating || s.pageOp.phase !== 'idle' || s.confirmGate.kind !== 'none') return 'page';
+      return 'none';
+    };
+
+    const refStep = (s, ev) => {
+      if (!s || !ev || typeof ev.type !== 'string') return s;
+      const clone = (p) => ({
+        docLoad: p.docLoad ? { ...p.docLoad } : { ...s.docLoad },
+        pageOp: p.pageOp ? { ...p.pageOp } : { ...s.pageOp },
+        prefetch: p.prefetch ? { ...p.prefetch } : { ...s.prefetch },
+        confirmGate: p.confirmGate ? { ...p.confirmGate } : { ...s.confirmGate },
+        search: p.search ? { ...p.search } : { ...s.search },
+        glossaryMine: p.glossaryMine ? { ...p.glossaryMine } : { ...s.glossaryMine },
+        worker: p.worker ? { ...p.worker } : { ...s.worker },
+      });
+      switch (ev.type) {
+        case 'BEGIN_DOC_LOAD': {
+          if (s.docLoad.phase === 'loading') return s;
+          const indexing = s.search.phase === 'indexing';
+          return clone({
+            docLoad: { phase: 'loading', loadToken: s.docLoad.loadToken + 1, docId: s.docLoad.docId, outlineDocId: s.docLoad.outlineDocId },
+            pageOp: refIdleOp(s.pageOp, { bump: s.pageOp.phase !== 'idle', scope: 'none', navSeq: refMono(ev.navSeq, s.pageOp.navSeq) }),
+            prefetch: refClrPf(s.prefetch),
+            confirmGate: refClrCg(s.confirmGate),
+            search: {
+              ...s.search,
+              open: false,
+              phase: indexing ? 'idle' : s.search.phase,
+              docId: indexing ? null : s.search.docId,
+              buildToken: indexing ? s.search.buildToken + 1 : s.search.buildToken,
+              dirty: indexing ? true : s.search.dirty,
+            },
+            glossaryMine: refClrGm(s.glossaryMine),
+          });
+        }
+        case 'COMMIT_DOC_LOAD':
+        case 'LOAD_DOC': {
+          if (!isStr(ev.docId)) return s;
+          if (ev.type === 'COMMIT_DOC_LOAD') {
+            if (s.docLoad.phase !== 'loading') return s;
+            if (ev.loadToken !== undefined && ev.loadToken !== s.docLoad.loadToken) return s;
+          } else if (s.docLoad.phase === 'loading' && ev.loadToken !== undefined && ev.loadToken !== s.docLoad.loadToken) {
+            return s;
+          }
+          const tok = s.docLoad.phase === 'loading' ? s.docLoad.loadToken : s.docLoad.loadToken + 1;
+          return clone({
+            docLoad: { phase: 'ready', loadToken: tok, docId: ev.docId, outlineDocId: null },
+            pageOp: refIdleOp(s.pageOp, { bump: true, scope: 'none', navSeq: refMono(ev.navSeq, s.pageOp.navSeq), pv: refMono(ev.pageVersion, s.pageOp.pageVersion) }),
+            prefetch: refClrPf(s.prefetch),
+            confirmGate: refClrCg(s.confirmGate),
+            search: { open: false, phase: 'idle', docId: null, pageVersion: refMono(ev.pageVersion, s.search.pageVersion), buildToken: s.search.buildToken + 1, dirty: false },
+            glossaryMine: refClrGm(s.glossaryMine),
+          });
+        }
+        case 'FAIL_DOC_LOAD': {
+          if (s.docLoad.phase !== 'loading') return s;
+          if (ev.loadToken !== undefined && ev.loadToken !== s.docLoad.loadToken) return s;
+          return clone({ docLoad: { ...s.docLoad, phase: 'error' } });
+        }
+        case 'COMMIT_OUTLINE': {
+          if (!refCanCommitOutline(s, { loadToken: ev.loadToken, docId: ev.docId })) return s;
+          return clone({ docLoad: { ...s.docLoad, outlineDocId: ev.docId } });
+        }
+        case 'NAVIGATE': {
+          if (!refHasDoc(s.docLoad)) return s;
+          return clone({
+            pageOp: refIdleOp(s.pageOp, { bump: s.pageOp.phase !== 'idle', scope: 'none', navSeq: refMono(ev.navSeq, s.pageOp.navSeq) }),
+            prefetch: refClrPf(s.prefetch),
+            confirmGate: refClrCg(s.confirmGate),
+          });
+        }
+        case 'START_PAGE_OP': {
+          if (!refHasDoc(s.docLoad)) return s;
+          const ph = ev.phase || 'extracting';
+          if (!VALID_PAGE_PHASES.has(ph) || ph === 'idle') return s;
+          if (!Number.isInteger(ev.page) || ev.page < 1) return s;
+          if (!isStr(ev.docId) || ev.docId !== s.docLoad.docId) return s;
+          if (!isStr(ev.modeKey)) return s;
+          if (ev.navSeq !== undefined && (!Number.isInteger(ev.navSeq) || ev.navSeq < s.pageOp.navSeq)) return s;
+          if (ev.pageVersion !== undefined && (!Number.isInteger(ev.pageVersion) || ev.pageVersion < s.pageOp.pageVersion)) return s;
+          return clone({
+            pageOp: {
+              phase: ph,
+              opToken: s.pageOp.opToken + 1,
+              navSeq: ev.navSeq !== undefined ? ev.navSeq : s.pageOp.navSeq,
+              page: ev.page,
+              docId: ev.docId,
+              modeKey: ev.modeKey,
+              pageVersion: ev.pageVersion !== undefined ? ev.pageVersion : s.pageOp.pageVersion,
+              cancelScope: 'none',
+            },
+            prefetch: refClrPf(s.prefetch),
+            confirmGate: refClrCg(s.confirmGate),
+          });
+        }
+        case 'SET_PAGE_OP_PHASE': {
+          if (s.pageOp.phase === 'idle' || ev.opToken !== s.pageOp.opToken) return s;
+          if (!VALID_PAGE_PHASES.has(ev.phase) || ev.phase === 'idle') return s;
+          const mk = isStr(ev.modeKey) ? ev.modeKey : s.pageOp.modeKey;
+          if (ev.phase === s.pageOp.phase && mk === s.pageOp.modeKey) return s;
+          return clone({ pageOp: { ...s.pageOp, phase: ev.phase, modeKey: mk } });
+        }
+        case 'FINISH_PAGE_OP': {
+          if (s.pageOp.phase === 'idle') return s;
+          if (ev.opToken !== undefined && ev.opToken !== s.pageOp.opToken) return s;
+          return clone({ pageOp: refIdleOp(s.pageOp, { bump: false, scope: 'none' }) });
+        }
+        case 'CANCEL_PAGE_OP': {
+          return clone({
+            pageOp: refIdleOp(s.pageOp, { bump: true, scope: 'page', navSeq: refMono(ev.navSeq, s.pageOp.navSeq) }),
+            prefetch: refClrPf(s.prefetch),
+            confirmGate: refClrCg(s.confirmGate),
+          });
+        }
+        case 'CANCEL_BATCH_OP': {
+          return clone({
+            pageOp: refIdleOp(s.pageOp, { bump: true, scope: 'batch' }),
+            prefetch: refClrPf(s.prefetch),
+            confirmGate: refClrCg(s.confirmGate),
+          });
+        }
+        case 'CANCEL_ACTIVE': {
+          const scope = s.pageOp.phase !== 'idle' ? 'page' : (s.pageOp.cancelScope === 'batch' ? 'batch' : 'none');
+          return clone({
+            pageOp: refIdleOp(s.pageOp, { bump: true, scope, navSeq: refMono(ev.navSeq, s.pageOp.navSeq) }),
+            prefetch: refClrPf(s.prefetch),
+            confirmGate: refClrCg(s.confirmGate),
+          });
+        }
+        case 'TOGGLE_MODE':
+        case 'INVALIDATE_TRANSLATIONS':
+        case 'INVALIDATE': {
+          const basePv = Math.max(s.pageOp.pageVersion, s.search.pageVersion);
+          const nextPv = ev.pageVersion !== undefined ? refMono(ev.pageVersion, basePv) : basePv + 1;
+          return clone({
+            pageOp: refIdleOp(s.pageOp, { bump: true, scope: 'none', navSeq: refMono(ev.navSeq, s.pageOp.navSeq), pv: nextPv }),
+            prefetch: refClrPf(s.prefetch),
+            confirmGate: refClrCg(s.confirmGate),
+            search: { ...s.search, phase: 'idle', docId: null, pageVersion: nextPv, buildToken: s.search.buildToken + 1, dirty: true },
+          });
+        }
+        case 'START_BATCH': {
+          if (!refHasDoc(s.docLoad)) return s;
+          return clone({
+            pageOp: refIdleOp(s.pageOp, { bump: true, scope: 'none', navSeq: refMono(ev.navSeq, s.pageOp.navSeq) }),
+            prefetch: refClrPf(s.prefetch),
+            confirmGate: refClrCg(s.confirmGate),
+            glossaryMine: refClrGm(s.glossaryMine),
+          });
+        }
+        case 'FINISH_BATCH':
+        case 'CANCEL_BATCH': {
+          return clone({
+            pageOp: refIdleOp(s.pageOp, { bump: s.pageOp.phase !== 'idle', scope: 'none' }),
+            confirmGate: refClrCg(s.confirmGate),
+          });
+        }
+        case 'START_EXPORT': {
+          if (!refHasDoc(s.docLoad)) return s;
+          return clone({
+            pageOp: refIdleOp(s.pageOp, { bump: s.pageOp.phase !== 'idle', scope: 'none' }),
+            prefetch: refClrPf(s.prefetch),
+            confirmGate: refClrCg(s.confirmGate),
+            glossaryMine: refClrGm(s.glossaryMine),
+          });
+        }
+        case 'FINISH_EXPORT': {
+          if (s.pageOp.cancelScope === 'none') return s;
+          return clone({ pageOp: refIdleOp(s.pageOp, { bump: false, scope: 'none' }) });
+        }
+        case 'START_PREFETCH_TIMER': {
+          if (!refHasDoc(s.docLoad) || s.pageOp.phase !== 'idle') return s;
+          if (!Number.isInteger(ev.page) || ev.page < 1) return s;
+          if (!Number.isInteger(ev.navSeq) || ev.navSeq < 0) return s;
+          return clone({ prefetch: { phase: 'scheduled', token: s.prefetch.token + 1, page: ev.page, navSeq: ev.navSeq } });
+        }
+        case 'FIRE_PREFETCH': {
+          if (!refHasDoc(s.docLoad) || s.pageOp.phase !== 'idle' || s.prefetch.phase !== 'scheduled') return s;
+          if (ev.token !== s.prefetch.token) return s;
+          if (ev.navSeq !== undefined && ev.navSeq !== s.prefetch.navSeq) return s;
+          return clone({ prefetch: { ...s.prefetch, phase: 'running' } });
+        }
+        case 'FINISH_PREFETCH': {
+          if (s.prefetch.phase === 'idle') return s;
+          if (ev.token !== undefined && ev.token !== s.prefetch.token) return s;
+          return clone({ prefetch: { phase: 'idle', token: s.prefetch.token, page: null, navSeq: s.prefetch.navSeq } });
+        }
+        case 'CANCEL_PREFETCH': {
+          if (s.prefetch.phase === 'idle') return s;
+          return clone({ prefetch: refClrPf(s.prefetch) });
+        }
+        case 'OPEN_CONFIRM': {
+          if (!refHasDoc(s.docLoad)) return s;
+          if (ev.kind !== 'local' && ev.kind !== 'heron') return s;
+          if (ev.navSeq !== undefined && (!Number.isInteger(ev.navSeq) || ev.navSeq < 0)) return s;
+          const nav = ev.navSeq !== undefined ? ev.navSeq : s.pageOp.navSeq;
+          return clone({
+            confirmGate: { ...s.confirmGate, kind: ev.kind, token: s.confirmGate.token + 1, navSeq: nav },
+            pageOp: s.pageOp.phase !== 'idle' ? { ...s.pageOp, phase: 'confirming' } : { ...s.pageOp },
+          });
+        }
+        case 'RESOLVE_CONFIRM': {
+          if (s.confirmGate.kind === 'none' || ev.token !== s.confirmGate.token) return s;
+          const acc = Boolean(ev.accepted);
+          const k = s.confirmGate.kind;
+          const nextCg = {
+            kind: 'none',
+            token: s.confirmGate.token,
+            navSeq: s.confirmGate.navSeq,
+            localConfirmed: k === 'local' ? (acc || s.confirmGate.localConfirmed) : s.confirmGate.localConfirmed,
+            heronConfirmed: k === 'heron' ? (acc || s.confirmGate.heronConfirmed) : s.confirmGate.heronConfirmed,
+          };
+          let nextOp = { ...s.pageOp };
+          if (s.pageOp.phase === 'confirming') {
+            if (ev.nextPhase === 'idle') {
+              nextOp = refIdleOp(s.pageOp, { bump: false, scope: 'none' });
+            } else {
+              const fb = k === 'heron' ? 'extracting' : 'translating';
+              const rp = VALID_PAGE_PHASES.has(ev.nextPhase) && ev.nextPhase !== 'idle' ? ev.nextPhase : fb;
+              nextOp = { ...s.pageOp, phase: rp, modeKey: isStr(ev.nextModeKey) ? ev.nextModeKey : s.pageOp.modeKey };
+            }
+          }
+          return clone({ confirmGate: nextCg, pageOp: nextOp });
+        }
+        case 'CANCEL_CONFIRM': {
+          if (s.confirmGate.kind === 'none') return s;
+          if (ev.token !== undefined && ev.token !== s.confirmGate.token) return s;
+          return clone({
+            confirmGate: refClrCg(s.confirmGate),
+            pageOp: s.pageOp.phase === 'confirming' ? refIdleOp(s.pageOp, { bump: true, scope: 'page' }) : { ...s.pageOp },
+          });
+        }
+        case 'MARK_CONFIRMED': {
+          if (ev.kind !== 'local' && ev.kind !== 'heron') return s;
+          if (ev.kind === 'local' && s.confirmGate.localConfirmed) return s;
+          if (ev.kind === 'heron' && s.confirmGate.heronConfirmed) return s;
+          return clone({
+            confirmGate: {
+              ...s.confirmGate,
+              localConfirmed: ev.kind === 'local' ? true : s.confirmGate.localConfirmed,
+              heronConfirmed: ev.kind === 'heron' ? true : s.confirmGate.heronConfirmed,
+            },
+          });
+        }
+        case 'OPEN_SEARCH': {
+          if (!refHasDoc(s.docLoad) || s.search.open) return s;
+          return clone({ search: { ...s.search, open: true } });
+        }
+        case 'CLOSE_SEARCH': {
+          if (!s.search.open) return s;
+          return clone({ search: { ...s.search, open: false } });
+        }
+        case 'START_SEARCH_INDEX': {
+          if (!refHasDoc(s.docLoad) || !isStr(ev.docId) || ev.docId !== s.docLoad.docId) return s;
+          return clone({
+            search: { ...s.search, phase: 'indexing', docId: ev.docId, pageVersion: refMono(ev.pageVersion, s.search.pageVersion), buildToken: s.search.buildToken + 1, dirty: false },
+          });
+        }
+        case 'COMMIT_SEARCH_INDEX': {
+          if (s.search.phase !== 'indexing' || ev.buildToken !== s.search.buildToken) return s;
+          if (!isStr(ev.docId) || ev.docId !== s.search.docId || ev.docId !== s.docLoad.docId) return s;
+          if (ev.pageVersion !== undefined && ev.pageVersion !== s.search.pageVersion) return s;
+          return clone({ search: { ...s.search, phase: 'ready' } });
+        }
+        case 'FAIL_SEARCH_INDEX': {
+          if (s.search.phase !== 'indexing' || ev.buildToken !== s.search.buildToken) return s;
+          return clone({ search: { ...s.search, phase: 'idle', docId: null, dirty: true } });
+        }
+        case 'MARK_PAGE_DIRTY': {
+          const pv = refMono(ev.pageVersion, s.search.pageVersion);
+          if (s.search.dirty && pv === s.search.pageVersion) return s;
+          return clone({ search: { ...s.search, dirty: true, pageVersion: pv } });
+        }
+        case 'START_GLOSSARY_MINE': {
+          if (s.glossaryMine.running || !refHasDoc(s.docLoad) || !isStr(ev.docId) || ev.docId !== s.docLoad.docId) return s;
+          return clone({ glossaryMine: { running: true, docId: ev.docId, token: s.glossaryMine.token + 1 } });
+        }
+        case 'FINISH_GLOSSARY_MINE': {
+          if (!s.glossaryMine.running || ev.token !== s.glossaryMine.token) return s;
+          if (ev.docId !== undefined && ev.docId !== s.glossaryMine.docId) return s;
+          return clone({ glossaryMine: { running: false, docId: null, token: s.glossaryMine.token } });
+        }
+        case 'WORKER_INIT':
+          return clone({ worker: { phase: 'loading', fromNetwork: false, maxPct: 0 } });
+        case 'WORKER_PROGRESS': {
+          if (s.worker.phase === 'ready') return s;
+          const raw = Number(ev.pct);
+          const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : s.worker.maxPct;
+          return clone({
+            worker: {
+              phase: 'loading',
+              fromNetwork: Boolean(s.worker.fromNetwork || ev.fromNetwork),
+              maxPct: Math.max(s.worker.maxPct, clamped),
+            },
+          });
+        }
+        case 'WORKER_READY':
+          return clone({ worker: { phase: 'ready', fromNetwork: false, maxPct: 0 } });
+        case 'WORKER_RESET':
+          return clone({
+            worker: { phase: 'idle', fromNetwork: false, maxPct: 0 },
+            confirmGate: ev.resetLocalConfirm === true ? { ...s.confirmGate, localConfirmed: false } : { ...s.confirmGate },
+          });
+        default:
+          return s;
+      }
+    };
+
+    const app0 = createAppLifecycleState();
+    const app0b = createAppLifecycleState();
+    check(app0 !== app0b && deepEqual(app0, refInit()), 'state.app-initial-shape', 'createAppLifecycleState() shape mismatch or reused ref', { seed });
+    checkDeepFrozen(app0, { seed, phase: 'init' });
+
+    {
+      let rd = createReaderState();
+      let ap = createAppLifecycleState();
+      const docA = `docA-${seed}`;
+      const docB = `docB-${seed}`;
+      const mode0 = `dl0:fr:en:${seed}`;
+      const mode1 = `dl1:fr:en:${seed}`;
+
+      ap = appTransition(ap, { type: 'BEGIN_DOC_LOAD', navSeq: rd.navSeq });
+      const tokA = ap.docLoad.loadToken;
+      const overlap = appTransition(ap, { type: 'BEGIN_DOC_LOAD', navSeq: rd.navSeq });
+      check(
+        overlap === ap && ap.docLoad.phase === 'loading' && !canMutateConfig(rd, ap) && activeCancelAction(rd, ap) === 'none',
+        'state.app-race1a-loading-blocks-overlap-and-config',
+        'loading phase failed to block overlapping load or config mutation',
+        { seed }
+      );
+
+      rd = transition(rd, { type: 'LOAD_DOC', docId: docA, totalPages: 12 });
+      ap = appTransition(ap, { type: 'COMMIT_DOC_LOAD', docId: docA, loadToken: tokA, navSeq: rd.navSeq, pageVersion: rd.pageVersion });
+      check(
+        canCommitOutline(ap, { loadToken: tokA, docId: docA }) === true && canMutateConfig(rd, ap) === true,
+        'state.app-race1-ready-state',
+        'ready state failed outline/config guard',
+        { seed }
+      );
+
+      rd = transition(rd, { type: 'START_TRANSLATE', navSeq: rd.navSeq });
+      ap = appTransition(ap, { type: 'START_PAGE_OP', phase: 'translating', page: 1, docId: docA, modeKey: mode0, navSeq: rd.navSeq, pageVersion: rd.pageVersion });
+      const stamp1 = { opToken: ap.pageOp.opToken, navSeq: rd.navSeq, docId: docA };
+      check(
+        shouldAbortPageOp(rd, ap, stamp1) === false && activeCancelAction(rd, ap) === 'page',
+        'state.app-bug2a-active-translate',
+        'active translate op unexpectedly aborted or wrong cancel action',
+        { seed, stamp1 }
+      );
+      rd = transition(rd, { type: 'CANCEL_ACTIVE' });
+      ap = appTransition(ap, { type: 'CANCEL_PAGE_OP', navSeq: rd.navSeq });
+      check(
+        ap.pageOp.phase === 'idle' && ap.pageOp.cancelScope === 'page' && shouldAbortPageOp(rd, ap, stamp1) === true,
+        'state.app-bug2a-cancel-sets-page-scope',
+        'CANCEL_PAGE_OP did not idle pageOp with cancelScope=page and abort old stamp',
+        { seed, pageOp: ap.pageOp }
+      );
+      rd = transition(rd, { type: 'START_TRANSLATE', navSeq: rd.navSeq });
+      ap = appTransition(ap, { type: 'START_PAGE_OP', phase: 'translating', page: 1, docId: docA, modeKey: mode0, navSeq: rd.navSeq, pageVersion: rd.pageVersion });
+      const stamp2 = { opToken: ap.pageOp.opToken, navSeq: rd.navSeq, docId: docA };
+      check(
+        ap.pageOp.cancelScope === 'none' &&
+        shouldAbortPageOp(rd, ap, stamp2) === false &&
+        shouldAbortPageOp(rd, ap, stamp1) === true,
+        'state.app-bug2a-no-permanent-lockout',
+        'Bug 2A regression: next START_PAGE_OP after CANCEL_PAGE_OP stayed locked out',
+        { seed, pageOp: ap.pageOp, stamp1, stamp2 }
+      );
+      ap = appTransition(ap, { type: 'CANCEL_BATCH_OP' });
+      ap = appTransition(ap, { type: 'START_PAGE_OP', phase: 'translating', page: 1, docId: docA, modeKey: mode0, navSeq: rd.navSeq, pageVersion: rd.pageVersion });
+      const stamp3 = { opToken: ap.pageOp.opToken, navSeq: rd.navSeq, docId: docA };
+      check(
+        ap.pageOp.cancelScope === 'none' && shouldAbortPageOp(rd, ap, stamp3) === false,
+        'state.app-bug2a-batch-cancel-no-lockout',
+        'Bug 2A regression: START_PAGE_OP after CANCEL_BATCH_OP stayed locked out',
+        { seed, pageOp: ap.pageOp }
+      );
+
+      for (const invKind of ['TOGGLE_MODE', 'INVALIDATE_TRANSLATIONS', 'DOC_SWITCH']) {
+        const opAp = appTransition(ap, { type: 'START_PAGE_OP', phase: 'extracting', page: 2, docId: docA, modeKey: mode0, navSeq: rd.navSeq, pageVersion: rd.pageVersion });
+        const exStamp = { opToken: opAp.pageOp.opToken, docId: docA, modeKey: mode0, pageVersion: opAp.pageOp.pageVersion };
+        check(
+          canCommitExtract(opAp, exStamp, mode0) === true && canCommitExtract(opAp, exStamp, mode1) === false,
+          'state.app-bug3a-extract-pre-check',
+          'canCommitExtract failed matching vs mismatched modeKey check',
+          { seed, invKind, exStamp }
+        );
+        let afterInv;
+        if (invKind === 'TOGGLE_MODE') {
+          afterInv = appTransition(opAp, { type: 'TOGGLE_MODE', navSeq: rd.navSeq + 1 });
+        } else if (invKind === 'INVALIDATE_TRANSLATIONS') {
+          afterInv = appTransition(opAp, { type: 'INVALIDATE_TRANSLATIONS', navSeq: rd.navSeq + 1 });
+        } else {
+          const b = appTransition(opAp, { type: 'BEGIN_DOC_LOAD', navSeq: rd.navSeq + 1 });
+          afterInv = appTransition(b, { type: 'COMMIT_DOC_LOAD', docId: docB, loadToken: b.docLoad.loadToken, navSeq: rd.navSeq + 1 });
+        }
+        check(
+          canCommitExtract(afterInv, exStamp, mode0) === false && canCommitExtract(afterInv, exStamp, mode1) === false,
+          'state.app-bug3a-no-cache-poisoning',
+          `Bug 3A regression: stale extract stamp allowed to commit after ${invKind}`,
+          { seed, invKind, exStamp, afterPageOp: afterInv.pageOp }
+        );
+      }
+
+      const failStart = appTransition(ap, { type: 'BEGIN_DOC_LOAD', navSeq: rd.navSeq });
+      const failEnd = appTransition(failStart, { type: 'FAIL_DOC_LOAD', loadToken: failStart.docLoad.loadToken });
+      check(
+        failEnd.docLoad.phase === 'error' && failEnd.docLoad.docId === docA && canMutateConfig(rd, failEnd) === true,
+        'state.app-race1c-fail-load-rollback',
+        'FAIL_DOC_LOAD did not preserve prior docId cleanly',
+        { seed, docLoad: failEnd.docLoad }
+      );
+
+      let gmAp = appTransition(ap, { type: 'START_GLOSSARY_MINE', docId: docA });
+      const gmTok = gmAp.glossaryMine.token;
+      check(gmAp.glossaryMine.running === true && gmAp.glossaryMine.docId === docA, 'state.app-race7-glossary-start', 'START_GLOSSARY_MINE failed', { seed });
+      let swAp = appTransition(gmAp, { type: 'BEGIN_DOC_LOAD', navSeq: rd.navSeq + 1 });
+      swAp = appTransition(swAp, { type: 'COMMIT_DOC_LOAD', docId: docB, loadToken: swAp.docLoad.loadToken, navSeq: rd.navSeq + 1 });
+      const tokB = swAp.docLoad.loadToken;
+      check(
+        swAp.glossaryMine.running === false && swAp.glossaryMine.docId === null && swAp.glossaryMine.token > gmTok,
+        'state.app-race7-glossary-clears-on-doc-switch',
+        'glossaryMine did not clear and bump token on doc switch',
+        { seed, gm: swAp.glossaryMine }
+      );
+      check(
+        appTransition(swAp, { type: 'FINISH_GLOSSARY_MINE', token: gmTok, docId: docA }) === swAp,
+        'state.app-race7-glossary-rejects-stale-finish',
+        'stale FINISH_GLOSSARY_MINE mutated state after doc switch',
+        { seed }
+      );
+      check(
+        canCommitOutline(swAp, { loadToken: tokA, docId: docA }) === false &&
+        canCommitOutline(swAp, { loadToken: tokB, docId: docA }) === false &&
+        appTransition(swAp, { type: 'COMMIT_OUTLINE', loadToken: tokA, docId: docA }) === swAp &&
+        appTransition(swAp, { type: 'COMMIT_OUTLINE', loadToken: tokB, docId: docB }).docLoad.outlineDocId === docB,
+        'state.app-race1b-outline-rejects-stale',
+        'canCommitOutline/COMMIT_OUTLINE failed stale outline rejection',
+        { seed }
+      );
+
+      for (const interruptType of ['NAVIGATE', 'BEGIN_DOC_LOAD', 'TOGGLE_MODE', 'CANCEL_PAGE_OP', 'CANCEL_BATCH_OP', 'CANCEL_ACTIVE']) {
+        const cgKind = r.pick(['local', 'heron']);
+        const opened = appTransition(ap, { type: 'OPEN_CONFIRM', kind: cgKind, navSeq: rd.navSeq });
+        const cgTok = opened.confirmGate.token;
+        const cleared = appTransition(opened, { type: interruptType, navSeq: rd.navSeq + 1 });
+        const staleResolve = appTransition(cleared, { type: 'RESOLVE_CONFIRM', token: cgTok, accepted: true });
+        check(
+          cleared.confirmGate.kind === 'none' &&
+          cleared.confirmGate.token > cgTok &&
+          staleResolve === cleared &&
+          !staleResolve.confirmGate.localConfirmed &&
+          !staleResolve.confirmGate.heronConfirmed,
+          'state.app-race3-confirmgate-autoclear',
+          `confirmGate failed auto-clear or stale resolve rejection on ${interruptType}`,
+          { seed, interruptType, cgKind }
+        );
+      }
+
+      const rdExp = transition(transition(createReaderState(), { type: 'LOAD_DOC', docId: docA, totalPages: 5 }), { type: 'START_EXPORT' });
+      const rdBat = transition(transition(createReaderState(), { type: 'LOAD_DOC', docId: docA, totalPages: 5 }), { type: 'START_BATCH' });
+      const apWithOp = appTransition(ap, { type: 'START_PAGE_OP', phase: 'extracting', page: 1, docId: docA, modeKey: mode0, navSeq: rd.navSeq });
+      check(
+        activeCancelAction(rdExp, apWithOp) === 'none' &&
+        canMutateConfig(rdExp, apWithOp) === false &&
+        activeCancelAction(rdBat, apWithOp) === 'batch' &&
+        canMutateConfig(rdBat, apWithOp) === false,
+        'state.app-race2b-race9-busy-guards',
+        'activeCancelAction or canMutateConfig violated exporting/batchRunning policy',
+        { seed }
+      );
+
+      let srAp = appTransition(ap, { type: 'START_SEARCH_INDEX', docId: docA, pageVersion: rd.pageVersion });
+      const bTok = srAp.search.buildToken;
+      srAp = appTransition(srAp, { type: 'COMMIT_SEARCH_INDEX', docId: docA, buildToken: bTok, pageVersion: srAp.search.pageVersion });
+      check(srAp.search.phase === 'ready' && srAp.search.dirty === false, 'state.app-race6-search-ready', 'COMMIT_SEARCH_INDEX failed', { seed });
+      srAp = appTransition(srAp, { type: 'MARK_PAGE_DIRTY', pageVersion: srAp.search.pageVersion + 1 });
+      check(srAp.search.dirty === true, 'state.app-race6-search-dirty', 'MARK_PAGE_DIRTY did not set search.dirty=true', { seed });
+
+      let wkAp = createAppLifecycleState();
+      check(shouldKeepWorkerOnCancel(wkAp) === false, 'state.app-race8-worker-idle', 'idle worker must not be kept on cancel', { seed });
+      wkAp = appTransition(wkAp, { type: 'WORKER_INIT' });
+      wkAp = appTransition(wkAp, { type: 'WORKER_PROGRESS', pct: 45, fromNetwork: true });
+      wkAp = appTransition(wkAp, { type: 'WORKER_PROGRESS', pct: 20, fromNetwork: false });
+      check(
+        wkAp.worker.phase === 'loading' && wkAp.worker.maxPct === 45 && wkAp.worker.fromNetwork === true && shouldKeepWorkerOnCancel(wkAp) === false,
+        'state.app-race8-worker-loading',
+        'loading worker telemetry/keep policy wrong',
+        { seed, worker: wkAp.worker }
+      );
+      wkAp = appTransition(wkAp, { type: 'WORKER_READY' });
+      check(shouldKeepWorkerOnCancel(wkAp) === true && wkAp.worker.fromNetwork === false, 'state.app-race8-worker-ready', 'ready worker must be kept on cancel', { seed });
+      wkAp = appTransition(wkAp, { type: 'MARK_CONFIRMED', kind: 'local' });
+      wkAp = appTransition(wkAp, { type: 'WORKER_RESET', resetLocalConfirm: true });
+      check(
+        shouldKeepWorkerOnCancel(wkAp) === false && wkAp.worker.phase === 'idle' && wkAp.confirmGate.localConfirmed === false,
+        'state.app-race8-worker-reset',
+        'WORKER_RESET did not reset worker and localConfirmed',
+        { seed }
+      );
+
+      let unfrozenThrew = false;
+      try { assertAppLifecycleInvariants(app0, refInit()); } catch { unfrozenThrew = true; }
+      check(unfrozenThrew, 'state.app-invariants-reject-unfrozen', 'assertAppLifecycleInvariants accepted unfrozen state', { seed });
+    }
+
+    let reader = createReaderState();
+    let actual = createAppLifecycleState();
+    let ref = refInit();
+    let docSeq = 0;
+    let currentModeKey = `dl0:fr:en`;
+    const MODE_KEYS = ['dl0:fr:en', 'dl1:fr:en', 'dl0:ja:en', 'dl1:ar:en'];
+    const docIds = [];
+    const loadStamps = [];
+    const opStamps = [];
+    const pfTokens = [];
+    const cgTokens = [];
+    const searchStamps = [];
+    const gmStamps = [];
+    const trace = [];
+
+    const pickDocId = () => {
+      if (docIds.length > 0 && r.bool(0.7)) return r.pick(docIds);
+      return `ghost-doc-${seed}-${r.int(1, 5)}`;
+    };
+    const pickToken = (pool, cur) => {
+      const roll = r.next();
+      if (roll < 0.55) return cur;
+      if (roll < 0.85 && pool.length > 0) return r.pick(pool);
+      return Math.max(0, cur - r.int(1, 3));
+    };
+
+    const FUZZ_STEPS = 84;
+    for (let step = 0; step < FUZZ_STEPS; step++) {
+      let ev;
+      let rdEv = null;
+      if (step === 0) {
+        ev = { type: 'BEGIN_DOC_LOAD', navSeq: reader.navSeq };
+      } else if (step === 1) {
+        const d = `fdoc-${seed}-${++docSeq}`;
+        docIds.push(d);
+        rdEv = { type: 'LOAD_DOC', docId: d, totalPages: r.int(4, 24) };
+        const nextRd = transition(reader, rdEv);
+        ev = { type: 'COMMIT_DOC_LOAD', docId: d, loadToken: actual.docLoad.loadToken, navSeq: nextRd.navSeq, pageVersion: nextRd.pageVersion };
+      } else {
+        const kind = r.pick([
+          'BEGIN_DOC_LOAD', 'COMMIT_DOC_LOAD', 'LOAD_DOC', 'FAIL_DOC_LOAD', 'COMMIT_OUTLINE',
+          'NAVIGATE', 'START_PAGE_OP', 'START_PAGE_OP', 'SET_PAGE_OP_PHASE', 'FINISH_PAGE_OP',
+          'CANCEL_PAGE_OP', 'CANCEL_BATCH_OP', 'CANCEL_ACTIVE', 'TOGGLE_MODE', 'INVALIDATE_TRANSLATIONS',
+          'START_BATCH', 'FINISH_BATCH', 'CANCEL_BATCH', 'START_EXPORT', 'FINISH_EXPORT',
+          'START_PREFETCH_TIMER', 'FIRE_PREFETCH', 'FINISH_PREFETCH', 'CANCEL_PREFETCH',
+          'OPEN_CONFIRM', 'RESOLVE_CONFIRM', 'CANCEL_CONFIRM', 'MARK_CONFIRMED',
+          'OPEN_SEARCH', 'CLOSE_SEARCH', 'START_SEARCH_INDEX', 'COMMIT_SEARCH_INDEX', 'FAIL_SEARCH_INDEX', 'MARK_PAGE_DIRTY',
+          'START_GLOSSARY_MINE', 'FINISH_GLOSSARY_MINE',
+          'WORKER_INIT', 'WORKER_PROGRESS', 'WORKER_READY', 'WORKER_RESET', 'UNKNOWN_EVENT',
+        ]);
+        if (kind === 'BEGIN_DOC_LOAD') {
+          if (reader.translating) rdEv = { type: 'CANCEL_ACTIVE' };
+          const nSeq = rdEv ? transition(reader, rdEv).navSeq : reader.navSeq;
+          ev = { type: 'BEGIN_DOC_LOAD', navSeq: nSeq };
+        } else if (kind === 'COMMIT_DOC_LOAD' || kind === 'LOAD_DOC') {
+          const d = r.bool(0.65) ? `fdoc-${seed}-${++docSeq}` : (docIds.length > 0 ? r.pick(docIds) : `fdoc-${seed}-${++docSeq}`);
+          if (!docIds.includes(d)) docIds.push(d);
+          const tok = pickToken(loadStamps.map((x) => x.loadToken), actual.docLoad.loadToken);
+          const willCommit = (kind === 'COMMIT_DOC_LOAD'
+            ? (actual.docLoad.phase === 'loading' && tok === actual.docLoad.loadToken)
+            : (actual.docLoad.phase !== 'loading' || tok === actual.docLoad.loadToken)) && !reader.batchRunning && !reader.exporting;
+          if (willCommit) {
+            rdEv = { type: 'LOAD_DOC', docId: d, totalPages: r.int(3, 30) };
+            const nextRd = transition(reader, rdEv);
+            ev = { type: kind, docId: d, loadToken: tok, navSeq: nextRd.navSeq, pageVersion: nextRd.pageVersion };
+          } else {
+            ev = { type: kind, docId: r.bool(0.9) ? d : '', loadToken: tok, navSeq: reader.navSeq, pageVersion: reader.pageVersion };
+          }
+        } else if (kind === 'FAIL_DOC_LOAD') {
+          ev = { type: 'FAIL_DOC_LOAD', loadToken: pickToken(loadStamps.map((x) => x.loadToken), actual.docLoad.loadToken) };
+        } else if (kind === 'COMMIT_OUTLINE') {
+          const useCur = r.bool(0.5) && actual.docLoad.docId !== null;
+          ev = {
+            type: 'COMMIT_OUTLINE',
+            loadToken: useCur ? actual.docLoad.loadToken : pickToken(loadStamps.map((x) => x.loadToken), actual.docLoad.loadToken),
+            docId: useCur ? actual.docLoad.docId : pickDocId(),
+          };
+        } else if (kind === 'NAVIGATE') {
+          if (reader.docId) {
+            rdEv = { type: 'NAVIGATE', page: r.int(1, Math.max(2, reader.totalPages)) };
+            ev = { type: 'NAVIGATE', navSeq: transition(reader, rdEv).navSeq };
+          } else {
+            ev = { type: 'NAVIGATE', navSeq: reader.navSeq };
+          }
+        } else if (kind === 'START_PAGE_OP') {
+          const ph = r.pick(['rendering', 'extracting', 'translating', 'confirming', 'idle', 'bogus']);
+          const dId = r.bool(0.75) ? actual.docLoad.docId : pickDocId();
+          const mk = r.bool(0.8) ? currentModeKey : r.pick(MODE_KEYS);
+          if (ph === 'translating' && reader.docId && !reader.batchRunning && !reader.exporting && actual.docLoad.phase !== 'loading' && dId === actual.docLoad.docId) {
+            rdEv = { type: 'START_TRANSLATE', navSeq: reader.navSeq };
+          }
+          ev = {
+            type: 'START_PAGE_OP',
+            phase: ph,
+            page: r.bool(0.9) ? r.int(1, Math.max(2, reader.totalPages || 4)) : 0,
+            docId: dId,
+            modeKey: mk,
+            navSeq: r.bool(0.85) ? Math.max(reader.navSeq, actual.pageOp.navSeq) : Math.max(0, actual.pageOp.navSeq - 1),
+            pageVersion: r.bool(0.85) ? Math.max(reader.pageVersion, actual.pageOp.pageVersion) : Math.max(0, actual.pageOp.pageVersion - 1),
+          };
+        } else if (kind === 'SET_PAGE_OP_PHASE') {
+          ev = {
+            type: 'SET_PAGE_OP_PHASE',
+            opToken: pickToken(opStamps.map((x) => x.opToken), actual.pageOp.opToken),
+            phase: r.pick(['rendering', 'extracting', 'translating', 'confirming', 'idle']),
+            modeKey: r.bool(0.5) ? currentModeKey : undefined,
+          };
+        } else if (kind === 'FINISH_PAGE_OP') {
+          if (reader.translating && actual.pageOp.phase === 'translating') {
+            rdEv = { type: 'FINISH_TRANSLATE', navSeq: reader.navSeq };
+          }
+          ev = { type: 'FINISH_PAGE_OP', opToken: r.bool(0.75) ? pickToken(opStamps.map((x) => x.opToken), actual.pageOp.opToken) : undefined };
+        } else if (kind === 'CANCEL_PAGE_OP' || kind === 'CANCEL_ACTIVE') {
+          rdEv = { type: 'CANCEL_ACTIVE' };
+          ev = { type: kind, navSeq: transition(reader, rdEv).navSeq };
+        } else if (kind === 'CANCEL_BATCH_OP') {
+          if (reader.batchRunning) rdEv = { type: 'CANCEL_BATCH' };
+          ev = { type: 'CANCEL_BATCH_OP' };
+        } else if (kind === 'TOGGLE_MODE' || kind === 'INVALIDATE_TRANSLATIONS') {
+          currentModeKey = r.pick(MODE_KEYS);
+          rdEv = { type: 'INVALIDATE_TRANSLATIONS' };
+          const nRd = transition(reader, rdEv);
+          ev = { type: kind, navSeq: nRd.navSeq, pageVersion: r.bool(0.5) ? nRd.pageVersion : undefined };
+        } else if (kind === 'START_BATCH') {
+          if (reader.docId && !reader.batchRunning && !reader.exporting && actual.docLoad.phase !== 'loading') {
+            rdEv = { type: 'START_BATCH' };
+          }
+          ev = { type: 'START_BATCH', navSeq: reader.navSeq };
+        } else if (kind === 'FINISH_BATCH' || kind === 'CANCEL_BATCH') {
+          rdEv = { type: kind };
+          ev = { type: kind };
+        } else if (kind === 'START_EXPORT') {
+          if (reader.docId && !reader.batchRunning && !reader.exporting && actual.docLoad.phase !== 'loading') {
+            rdEv = { type: 'START_EXPORT' };
+          }
+          ev = { type: 'START_EXPORT' };
+        } else if (kind === 'FINISH_EXPORT') {
+          rdEv = { type: 'FINISH_EXPORT' };
+          ev = { type: 'FINISH_EXPORT' };
+        } else if (kind === 'START_PREFETCH_TIMER') {
+          ev = { type: 'START_PREFETCH_TIMER', page: r.bool(0.9) ? r.int(1, 20) : 0, navSeq: r.bool(0.9) ? reader.navSeq : -1 };
+        } else if (kind === 'FIRE_PREFETCH') {
+          ev = { type: 'FIRE_PREFETCH', token: pickToken(pfTokens, actual.prefetch.token), navSeq: r.bool(0.6) ? actual.prefetch.navSeq : reader.navSeq };
+        } else if (kind === 'FINISH_PREFETCH') {
+          ev = { type: 'FINISH_PREFETCH', token: r.bool(0.75) ? pickToken(pfTokens, actual.prefetch.token) : undefined };
+        } else if (kind === 'CANCEL_PREFETCH') {
+          ev = { type: 'CANCEL_PREFETCH' };
+        } else if (kind === 'OPEN_CONFIRM') {
+          ev = { type: 'OPEN_CONFIRM', kind: r.pick(['local', 'heron', 'invalid']), navSeq: r.bool(0.8) ? reader.navSeq : undefined };
+        } else if (kind === 'RESOLVE_CONFIRM') {
+          ev = {
+            type: 'RESOLVE_CONFIRM',
+            token: pickToken(cgTokens, actual.confirmGate.token),
+            accepted: r.bool(0.6),
+            nextPhase: r.pick([undefined, 'idle', 'extracting', 'translating', 'bogus']),
+            nextModeKey: r.bool(0.4) ? currentModeKey : undefined,
+          };
+        } else if (kind === 'CANCEL_CONFIRM') {
+          ev = { type: 'CANCEL_CONFIRM', token: r.bool(0.7) ? pickToken(cgTokens, actual.confirmGate.token) : undefined };
+        } else if (kind === 'MARK_CONFIRMED') {
+          ev = { type: 'MARK_CONFIRMED', kind: r.pick(['local', 'heron', 'bogus']) };
+        } else if (kind === 'OPEN_SEARCH' || kind === 'CLOSE_SEARCH') {
+          ev = { type: kind };
+        } else if (kind === 'START_SEARCH_INDEX') {
+          ev = { type: 'START_SEARCH_INDEX', docId: r.bool(0.75) ? actual.docLoad.docId : pickDocId(), pageVersion: Math.max(reader.pageVersion, actual.search.pageVersion) };
+        } else if (kind === 'COMMIT_SEARCH_INDEX') {
+          const st = searchStamps.length > 0 && r.bool(0.45) ? r.pick(searchStamps) : { buildToken: actual.search.buildToken, docId: actual.search.docId, pageVersion: actual.search.pageVersion };
+          ev = { type: 'COMMIT_SEARCH_INDEX', buildToken: st.buildToken, docId: st.docId, pageVersion: r.bool(0.7) ? st.pageVersion : undefined };
+        } else if (kind === 'FAIL_SEARCH_INDEX') {
+          ev = { type: 'FAIL_SEARCH_INDEX', buildToken: pickToken(searchStamps.map((x) => x.buildToken), actual.search.buildToken) };
+        } else if (kind === 'MARK_PAGE_DIRTY') {
+          ev = { type: 'MARK_PAGE_DIRTY', pageVersion: actual.search.pageVersion + r.pick([0, 1]) };
+        } else if (kind === 'START_GLOSSARY_MINE') {
+          ev = { type: 'START_GLOSSARY_MINE', docId: r.bool(0.75) ? actual.docLoad.docId : pickDocId() };
+        } else if (kind === 'FINISH_GLOSSARY_MINE') {
+          const st = gmStamps.length > 0 && r.bool(0.45) ? r.pick(gmStamps) : { token: actual.glossaryMine.token, docId: actual.glossaryMine.docId };
+          ev = { type: 'FINISH_GLOSSARY_MINE', token: st.token, docId: r.bool(0.7) ? st.docId : undefined };
+        } else if (kind === 'WORKER_INIT' || kind === 'WORKER_READY') {
+          ev = { type: kind };
+        } else if (kind === 'WORKER_PROGRESS') {
+          ev = { type: 'WORKER_PROGRESS', pct: r.pick([-10, 0, 15, 42.5, 88, 100, 140, NaN]), fromNetwork: r.bool(0.5) };
+        } else if (kind === 'WORKER_RESET') {
+          ev = { type: 'WORKER_RESET', resetLocalConfirm: r.bool(0.5) };
+        } else {
+          ev = { type: 'UNKNOWN_EVENT', payload: step };
+        }
+      }
+
+      if (rdEv) reader = transition(reader, rdEv);
+      trace.push(ev);
+
+      const beforeSnap = {
+        docLoad: { ...actual.docLoad },
+        pageOp: { ...actual.pageOp },
+        prefetch: { ...actual.prefetch },
+        confirmGate: { ...actual.confirmGate },
+        search: { ...actual.search },
+        glossaryMine: { ...actual.glossaryMine },
+        worker: { ...actual.worker },
+      };
+      const next = appTransition(actual, ev);
+      const nextReplay = appTransition(actual, ev);
+      const refNext = refStep(ref, ev);
+      const stepCtx = { seed, step, ev };
+
+      check(deepEqual(actual, beforeSnap), 'state.app-input-immutable', `appTransition mutated input on ${ev.type}`, stepCtx);
+      checkDeepFrozen(next, stepCtx);
+      check(deepEqual(next, nextReplay), 'state.app-deterministic', `appTransition non-deterministic on ${ev.type}`, stepCtx);
+      check(deepEqual(next, refNext), 'state.app-oracle-parity', `appTransition diverged from reference oracle on ${ev.type}`, { ...stepCtx, got: next, exp: refNext });
+
+      check(
+        next.docLoad.loadToken >= actual.docLoad.loadToken &&
+        next.pageOp.opToken >= actual.pageOp.opToken &&
+        next.pageOp.navSeq >= actual.pageOp.navSeq &&
+        next.pageOp.pageVersion >= actual.pageOp.pageVersion &&
+        next.prefetch.token >= actual.prefetch.token &&
+        next.confirmGate.token >= actual.confirmGate.token &&
+        next.search.buildToken >= actual.search.buildToken &&
+        next.search.pageVersion >= actual.search.pageVersion &&
+        next.glossaryMine.token >= actual.glossaryMine.token,
+        'state.app-monotonic-tokens',
+        `token or sequence regressed on ${ev.type}`,
+        stepCtx
+      );
+
+      if (next.docLoad.loadToken !== actual.docLoad.loadToken && next.docLoad.docId) {
+        loadStamps.push({ loadToken: next.docLoad.loadToken, docId: next.docLoad.docId });
+      }
+      if (next.docLoad.phase === 'ready' && (next.docLoad.loadToken !== actual.docLoad.loadToken || next.docLoad.docId !== actual.docLoad.docId)) {
+        loadStamps.push({ loadToken: next.docLoad.loadToken, docId: next.docLoad.docId });
+      }
+      if (next.pageOp.phase !== 'idle' && next.pageOp.opToken !== actual.pageOp.opToken) {
+        opStamps.push({
+          opToken: next.pageOp.opToken,
+          docId: next.pageOp.docId,
+          modeKey: next.pageOp.modeKey,
+          pageVersion: next.pageOp.pageVersion,
+          navSeq: next.pageOp.navSeq,
+        });
+      }
+      if (next.prefetch.token !== actual.prefetch.token) pfTokens.push(next.prefetch.token);
+      if (next.confirmGate.token !== actual.confirmGate.token) cgTokens.push(next.confirmGate.token);
+      if (next.search.buildToken !== actual.search.buildToken && next.search.docId) {
+        searchStamps.push({ buildToken: next.search.buildToken, docId: next.search.docId, pageVersion: next.search.pageVersion });
+      }
+      if (next.glossaryMine.token !== actual.glossaryMine.token && next.glossaryMine.docId) {
+        gmStamps.push({ token: next.glossaryMine.token, docId: next.glossaryMine.docId });
+      }
+
+      check(
+        shouldKeepWorkerOnCancel(next) === refShouldKeepWorker(next) &&
+        canMutateConfig(reader, next) === refCanMutateConfig(reader, next) &&
+        activeCancelAction(reader, next) === refActiveCancelAction(reader, next),
+        'state.app-guards-oracle-parity',
+        `derived guard diverged from reference model at step ${step}`,
+        stepCtx
+      );
+
+      if (reader.exporting) {
+        check(
+          activeCancelAction(reader, next) === 'none' && canMutateConfig(reader, next) === false,
+          'state.app-export-guard-invariant',
+          'exporting must force activeCancelAction=none and canMutateConfig=false',
+          stepCtx
+        );
+      }
+      if (next.docLoad.phase === 'loading') {
+        check(
+          next.pageOp.phase === 'idle' && next.prefetch.phase === 'idle' && next.confirmGate.kind === 'none' &&
+          !next.glossaryMine.running && canMutateConfig(reader, next) === false,
+          'state.app-loading-clears-work-and-locks-config',
+          'loading docLoad failed to clear concurrent sub-machines or lock config',
+          stepCtx
+        );
+      }
+
+      const probeOutlineStamps = [
+        { loadToken: next.docLoad.loadToken, docId: next.docLoad.docId },
+        ...(loadStamps.length > 0 ? [r.pick(loadStamps)] : []),
+      ];
+      for (const ls of probeOutlineStamps) {
+        check(
+          canCommitOutline(next, ls) === refCanCommitOutline(next, ls),
+          'state.app-canCommitOutline-oracle',
+          `canCommitOutline mismatch at step ${step}`,
+          { ...stepCtx, ls }
+        );
+      }
+
+      const probeOpStamps = [
+        { opToken: next.pageOp.opToken, docId: next.pageOp.docId, modeKey: next.pageOp.modeKey, pageVersion: next.pageOp.pageVersion, navSeq: next.pageOp.navSeq },
+        ...(opStamps.length > 0 ? [r.pick(opStamps)] : []),
+      ];
+      for (const os of probeOpStamps) {
+        const probeMode = r.bool(0.5) ? currentModeKey : r.pick(MODE_KEYS);
+        check(
+          canCommitExtract(next, os, probeMode) === refCanCommitExtract(next, os, probeMode),
+          'state.app-canCommitExtract-oracle',
+          `canCommitExtract mismatch at step ${step}`,
+          { ...stepCtx, os, probeMode }
+        );
+        check(
+          shouldAbortPageOp(reader, next, os) === refShouldAbortPageOp(reader, next, os),
+          'state.app-shouldAbortPageOp-oracle',
+          `shouldAbortPageOp mismatch at step ${step}`,
+          { ...stepCtx, os }
+        );
+      }
+
+      actual = next;
+      ref = refNext;
+    }
+
+    let replayed = createAppLifecycleState();
+    for (const ev of trace) replayed = appTransition(replayed, ev);
+    check(deepEqual(replayed, actual), 'state.app-full-trace-replay', 'replaying 84-step appTransition trace produced different final state', { seed });
   });
 }
 

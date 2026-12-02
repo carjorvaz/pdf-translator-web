@@ -2,6 +2,13 @@ const DOC_SAMPLE_BYTES = 16384;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const READER_MODES = new Set(['idle', 'ready', 'translating', 'batch', 'exporting']);
 const MAX_EVICT_BASE = 64;
+const DOC_LOAD_PHASES = new Set(['idle', 'loading', 'ready', 'error']);
+const PAGE_OP_PHASES = new Set(['idle', 'rendering', 'extracting', 'confirming', 'translating']);
+const CANCEL_SCOPES = new Set(['none', 'page', 'batch']);
+const PREFETCH_PHASES = new Set(['idle', 'scheduled', 'running']);
+const CONFIRM_KINDS = new Set(['none', 'local', 'heron']);
+const SEARCH_PHASES = new Set(['idle', 'indexing', 'ready']);
+const WORKER_PHASES = new Set(['idle', 'loading', 'ready']);
 
 function invariant(cond, msg) {
   if (!cond) throw new Error(`state invariant failed: ${msg}`);
@@ -433,6 +440,13 @@ export function createPageCache(maxEntries = 24, opts = {}) {
       pinned.delete(key);
     },
 
+    setPinned(key) {
+      pinned.clear();
+      if (key !== null && key !== undefined) {
+        pinned.add(key);
+      }
+    },
+
     size() {
       return map.size;
     },
@@ -743,4 +757,874 @@ export function searchDocumentPages(pagesInput, query, opts = {}) {
   }
 
   return hits;
+}
+
+function isNonEmptyString(v) {
+  return typeof v === 'string' && v.length > 0;
+}
+
+function hasActiveDoc(docLoad) {
+  return Boolean(docLoad) && docLoad.phase !== 'loading' && isNonEmptyString(docLoad.docId);
+}
+
+function monoInt(v, prevVal) {
+  return Number.isInteger(v) && v >= prevVal ? v : prevVal;
+}
+
+function freezeLifecycle(s) {
+  Object.freeze(s.docLoad);
+  Object.freeze(s.pageOp);
+  Object.freeze(s.prefetch);
+  Object.freeze(s.confirmGate);
+  Object.freeze(s.search);
+  Object.freeze(s.glossaryMine);
+  Object.freeze(s.worker);
+  return Object.freeze(s);
+}
+
+function idlePageOp(prevOp, { bumpToken = false, cancelScope = 'none', navSeq = prevOp.navSeq, pageVersion = prevOp.pageVersion } = {}) {
+  return {
+    phase: 'idle',
+    opToken: bumpToken ? prevOp.opToken + 1 : prevOp.opToken,
+    navSeq,
+    page: null,
+    docId: null,
+    modeKey: null,
+    pageVersion,
+    cancelScope,
+  };
+}
+
+function clearPrefetchState(prevPf) {
+  if (prevPf.phase === 'idle') return { ...prevPf };
+  return {
+    phase: 'idle',
+    token: prevPf.token + 1,
+    page: null,
+    navSeq: prevPf.navSeq,
+  };
+}
+
+function clearConfirmGateState(prevCg) {
+  if (prevCg.kind === 'none') return { ...prevCg };
+  return {
+    ...prevCg,
+    kind: 'none',
+    token: prevCg.token + 1,
+  };
+}
+
+function clearGlossaryMineState(prevGm) {
+  if (!prevGm.running) return { ...prevGm };
+  return {
+    running: false,
+    docId: null,
+    token: prevGm.token + 1,
+  };
+}
+
+function cloneLifecycle(state, patch = {}) {
+  return freezeLifecycle({
+    docLoad: patch.docLoad ? { ...patch.docLoad } : { ...state.docLoad },
+    pageOp: patch.pageOp ? { ...patch.pageOp } : { ...state.pageOp },
+    prefetch: patch.prefetch ? { ...patch.prefetch } : { ...state.prefetch },
+    confirmGate: patch.confirmGate ? { ...patch.confirmGate } : { ...state.confirmGate },
+    search: patch.search ? { ...patch.search } : { ...state.search },
+    glossaryMine: patch.glossaryMine ? { ...patch.glossaryMine } : { ...state.glossaryMine },
+    worker: patch.worker ? { ...patch.worker } : { ...state.worker },
+  });
+}
+
+export function createAppLifecycleState() {
+  return freezeLifecycle({
+    docLoad: {
+      phase: 'idle',
+      loadToken: 0,
+      docId: null,
+      outlineDocId: null,
+    },
+    pageOp: {
+      phase: 'idle',
+      opToken: 0,
+      navSeq: 0,
+      page: null,
+      docId: null,
+      modeKey: null,
+      pageVersion: 0,
+      cancelScope: 'none',
+    },
+    prefetch: {
+      phase: 'idle',
+      token: 0,
+      page: null,
+      navSeq: 0,
+    },
+    confirmGate: {
+      kind: 'none',
+      token: 0,
+      navSeq: 0,
+      localConfirmed: false,
+      heronConfirmed: false,
+    },
+    search: {
+      open: false,
+      phase: 'idle',
+      docId: null,
+      pageVersion: 0,
+      buildToken: 0,
+      dirty: false,
+    },
+    glossaryMine: {
+      running: false,
+      docId: null,
+      token: 0,
+    },
+    worker: {
+      phase: 'idle',
+      fromNetwork: false,
+      maxPct: 0,
+    },
+  });
+}
+
+export function assertAppLifecycleInvariants(prev, next) {
+  invariant(next !== null && typeof next === 'object', 'appLifecycle must be a non-null object');
+  invariant(Object.isFrozen(next), 'appLifecycle root must be frozen');
+
+  const dl = next.docLoad;
+  const po = next.pageOp;
+  const pf = next.prefetch;
+  const cg = next.confirmGate;
+  const sr = next.search;
+  const gm = next.glossaryMine;
+  const wk = next.worker;
+
+  invariant(dl && typeof dl === 'object' && Object.isFrozen(dl), 'docLoad must be frozen');
+  invariant(po && typeof po === 'object' && Object.isFrozen(po), 'pageOp must be frozen');
+  invariant(pf && typeof pf === 'object' && Object.isFrozen(pf), 'prefetch must be frozen');
+  invariant(cg && typeof cg === 'object' && Object.isFrozen(cg), 'confirmGate must be frozen');
+  invariant(sr && typeof sr === 'object' && Object.isFrozen(sr), 'search must be frozen');
+  invariant(gm && typeof gm === 'object' && Object.isFrozen(gm), 'glossaryMine must be frozen');
+  invariant(wk && typeof wk === 'object' && Object.isFrozen(wk), 'worker must be frozen');
+
+  invariant(DOC_LOAD_PHASES.has(dl.phase), `invalid docLoad.phase: ${dl.phase}`);
+  invariant(Number.isInteger(dl.loadToken) && dl.loadToken >= 0, 'docLoad.loadToken must be non-negative int');
+  invariant(dl.docId === null || isNonEmptyString(dl.docId), 'docLoad.docId must be null or non-empty string');
+  invariant(dl.outlineDocId === null || isNonEmptyString(dl.outlineDocId), 'docLoad.outlineDocId must be null or non-empty string');
+  if (dl.phase === 'idle') {
+    invariant(dl.docId === null && dl.outlineDocId === null, 'idle docLoad must have null docId and outlineDocId');
+  }
+  if (dl.phase === 'ready') {
+    invariant(dl.docId !== null, 'ready docLoad must have non-null docId');
+  }
+  if (dl.outlineDocId !== null) {
+    invariant(dl.outlineDocId === dl.docId, 'docLoad.outlineDocId must match docLoad.docId');
+  }
+
+  invariant(PAGE_OP_PHASES.has(po.phase), `invalid pageOp.phase: ${po.phase}`);
+  invariant(CANCEL_SCOPES.has(po.cancelScope), `invalid pageOp.cancelScope: ${po.cancelScope}`);
+  invariant(Number.isInteger(po.opToken) && po.opToken >= 0, 'pageOp.opToken must be non-negative int');
+  invariant(Number.isInteger(po.navSeq) && po.navSeq >= 0, 'pageOp.navSeq must be non-negative int');
+  invariant(Number.isInteger(po.pageVersion) && po.pageVersion >= 0, 'pageOp.pageVersion must be non-negative int');
+  if (po.phase === 'idle') {
+    invariant(po.page === null && po.docId === null && po.modeKey === null, 'idle pageOp must clear page/docId/modeKey');
+  } else {
+    invariant(
+      Number.isInteger(po.page) && po.page >= 1 && isNonEmptyString(po.docId) && isNonEmptyString(po.modeKey),
+      'active pageOp must carry valid page, docId, modeKey'
+    );
+    invariant(po.cancelScope === 'none', 'active pageOp must have cancelScope=none');
+  }
+
+  invariant(PREFETCH_PHASES.has(pf.phase), `invalid prefetch.phase: ${pf.phase}`);
+  invariant(Number.isInteger(pf.token) && pf.token >= 0, 'prefetch.token must be non-negative int');
+  invariant(Number.isInteger(pf.navSeq) && pf.navSeq >= 0, 'prefetch.navSeq must be non-negative int');
+  if (pf.phase === 'idle') {
+    invariant(pf.page === null, 'idle prefetch must have null page');
+  } else {
+    invariant(Number.isInteger(pf.page) && pf.page >= 1, 'active prefetch must have valid page');
+  }
+
+  invariant(CONFIRM_KINDS.has(cg.kind), `invalid confirmGate.kind: ${cg.kind}`);
+  invariant(Number.isInteger(cg.token) && cg.token >= 0, 'confirmGate.token must be non-negative int');
+  invariant(Number.isInteger(cg.navSeq) && cg.navSeq >= 0, 'confirmGate.navSeq must be non-negative int');
+  invariant(typeof cg.localConfirmed === 'boolean' && typeof cg.heronConfirmed === 'boolean', 'confirm flags must be booleans');
+
+  invariant(typeof sr.open === 'boolean' && typeof sr.dirty === 'boolean', 'search flags must be booleans');
+  invariant(SEARCH_PHASES.has(sr.phase), `invalid search.phase: ${sr.phase}`);
+  invariant(sr.docId === null || isNonEmptyString(sr.docId), 'search.docId must be null or non-empty string');
+  invariant(Number.isInteger(sr.pageVersion) && sr.pageVersion >= 0, 'search.pageVersion must be non-negative int');
+  invariant(Number.isInteger(sr.buildToken) && sr.buildToken >= 0, 'search.buildToken must be non-negative int');
+  if (sr.phase !== 'idle') {
+    invariant(sr.docId !== null, 'active search must have non-null docId');
+  }
+
+  invariant(typeof gm.running === 'boolean', 'glossaryMine.running must be boolean');
+  invariant(Number.isInteger(gm.token) && gm.token >= 0, 'glossaryMine.token must be non-negative int');
+  if (gm.running) {
+    invariant(isNonEmptyString(gm.docId), 'running glossaryMine must have docId');
+    invariant(gm.docId === dl.docId, 'running glossaryMine.docId must match docLoad.docId');
+  } else {
+    invariant(gm.docId === null, 'idle glossaryMine must have null docId');
+  }
+
+  invariant(WORKER_PHASES.has(wk.phase), `invalid worker.phase: ${wk.phase}`);
+  invariant(typeof wk.fromNetwork === 'boolean', 'worker.fromNetwork must be boolean');
+  invariant(typeof wk.maxPct === 'number' && Number.isFinite(wk.maxPct) && wk.maxPct >= 0 && wk.maxPct <= 100, 'worker.maxPct out of [0, 100]');
+  if (wk.phase === 'idle') {
+    invariant(wk.fromNetwork === false && wk.maxPct === 0, 'idle worker must reset telemetry');
+  }
+  if (wk.phase === 'ready') {
+    invariant(wk.fromNetwork === false, 'ready worker must clear fromNetwork');
+  }
+
+  if (dl.phase === 'loading') {
+    invariant(
+      po.phase === 'idle' && pf.phase === 'idle' && cg.kind === 'none' && !gm.running,
+      'loading docLoad must clear pageOp, prefetch, confirmGate, and glossaryMine'
+    );
+  }
+  if (sr.phase !== 'idle' && dl.phase === 'ready') {
+    invariant(sr.docId === dl.docId, 'search.docId must match ready docLoad.docId');
+  }
+
+  if (prev !== null && prev !== undefined) {
+    invariant(dl.loadToken >= prev.docLoad.loadToken, 'docLoad.loadToken must be monotonic');
+    invariant(po.opToken >= prev.pageOp.opToken, 'pageOp.opToken must be monotonic');
+    invariant(po.navSeq >= prev.pageOp.navSeq, 'pageOp.navSeq must be monotonic');
+    invariant(po.pageVersion >= prev.pageOp.pageVersion, 'pageOp.pageVersion must be monotonic');
+    invariant(pf.token >= prev.prefetch.token, 'prefetch.token must be monotonic');
+    invariant(cg.token >= prev.confirmGate.token, 'confirmGate.token must be monotonic');
+    invariant(sr.buildToken >= prev.search.buildToken, 'search.buildToken must be monotonic');
+    invariant(sr.pageVersion >= prev.search.pageVersion, 'search.pageVersion must be monotonic');
+    invariant(gm.token >= prev.glossaryMine.token, 'glossaryMine.token must be monotonic');
+  }
+
+  return next;
+}
+
+export function canCommitOutline(appState, stamp) {
+  if (!appState || !stamp || typeof stamp !== 'object') return false;
+  const dl = appState.docLoad;
+  if (!dl || dl.phase !== 'ready') return false;
+  if (!Number.isInteger(stamp.loadToken) || dl.loadToken !== stamp.loadToken) return false;
+  if (!isNonEmptyString(stamp.docId) || dl.docId !== stamp.docId) return false;
+  return true;
+}
+
+export function canCommitExtract(appState, stamp, currentModeKey) {
+  if (!appState || !stamp || typeof stamp !== 'object') return false;
+  const dl = appState.docLoad;
+  const po = appState.pageOp;
+  if (!dl || !po) return false;
+  if (!hasActiveDoc(dl)) return false;
+  if (!isNonEmptyString(stamp.docId) || dl.docId !== stamp.docId) return false;
+  if (!isNonEmptyString(stamp.modeKey) || !isNonEmptyString(currentModeKey)) return false;
+  if (stamp.modeKey !== currentModeKey) return false;
+  if (po.phase === 'idle' || po.cancelScope !== 'none') return false;
+  if (!Number.isInteger(stamp.opToken) || po.opToken !== stamp.opToken) return false;
+  if (po.docId !== stamp.docId || po.modeKey !== stamp.modeKey) return false;
+  if (!Number.isInteger(stamp.pageVersion) || po.pageVersion !== stamp.pageVersion) return false;
+  return true;
+}
+
+export function shouldAbortPageOp(readerState, appState, stamp) {
+  if (!readerState || !appState || !stamp || typeof stamp !== 'object') return true;
+  const po = appState.pageOp;
+  const dl = appState.docLoad;
+  if (!po || !dl) return true;
+  if (dl.phase === 'loading') return true;
+  if (po.phase === 'idle') return true;
+  if (po.cancelScope !== 'none') return true;
+  if (!Number.isInteger(stamp.opToken) || po.opToken !== stamp.opToken) return true;
+  if (stamp.navSeq !== undefined && stamp.navSeq !== null && !isNavCurrent(readerState, stamp.navSeq)) return true;
+  if (isNonEmptyString(stamp.docId) && (dl.docId !== stamp.docId || readerState.docId !== stamp.docId)) return true;
+  return false;
+}
+
+export function shouldKeepWorkerOnCancel(appState) {
+  return Boolean(appState && appState.worker && appState.worker.phase === 'ready');
+}
+
+export function canMutateConfig(readerState, appState) {
+  return Boolean(readerState && appState && appState.docLoad) &&
+    !readerState.batchRunning &&
+    !readerState.exporting &&
+    appState.docLoad.phase !== 'loading';
+}
+
+export function activeCancelAction(readerState, appState) {
+  if (!readerState || !appState) return 'none';
+  if (readerState.exporting) return 'none';
+  if (readerState.batchRunning) return 'batch';
+  if (
+    readerState.translating ||
+    (appState.pageOp && appState.pageOp.phase !== 'idle') ||
+    (appState.confirmGate && appState.confirmGate.kind !== 'none')
+  ) {
+    return 'page';
+  }
+  return 'none';
+}
+
+export function appTransition(state, event) {
+  if (!state || !event || typeof event.type !== 'string') return state;
+
+  switch (event.type) {
+    case 'BEGIN_DOC_LOAD': {
+      if (state.docLoad.phase === 'loading') return state;
+      const nextNavSeq = monoInt(event.navSeq, state.pageOp.navSeq);
+      const searchWasIndexing = state.search.phase === 'indexing';
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        docLoad: {
+          phase: 'loading',
+          loadToken: state.docLoad.loadToken + 1,
+          docId: state.docLoad.docId,
+          outlineDocId: state.docLoad.outlineDocId,
+        },
+        pageOp: idlePageOp(state.pageOp, {
+          bumpToken: state.pageOp.phase !== 'idle',
+          cancelScope: 'none',
+          navSeq: nextNavSeq,
+        }),
+        prefetch: clearPrefetchState(state.prefetch),
+        confirmGate: clearConfirmGateState(state.confirmGate),
+        search: {
+          ...state.search,
+          open: false,
+          phase: searchWasIndexing ? 'idle' : state.search.phase,
+          docId: searchWasIndexing ? null : state.search.docId,
+          buildToken: searchWasIndexing ? state.search.buildToken + 1 : state.search.buildToken,
+          dirty: searchWasIndexing ? true : state.search.dirty,
+        },
+        glossaryMine: clearGlossaryMineState(state.glossaryMine),
+      }));
+    }
+
+    case 'COMMIT_DOC_LOAD':
+    case 'LOAD_DOC': {
+      if (!isNonEmptyString(event.docId)) return state;
+      if (event.type === 'COMMIT_DOC_LOAD') {
+        if (state.docLoad.phase !== 'loading') return state;
+        if (event.loadToken !== undefined && event.loadToken !== state.docLoad.loadToken) return state;
+      } else if (state.docLoad.phase === 'loading' && event.loadToken !== undefined && event.loadToken !== state.docLoad.loadToken) {
+        return state;
+      }
+      const nextLoadToken = state.docLoad.phase === 'loading'
+        ? state.docLoad.loadToken
+        : state.docLoad.loadToken + 1;
+      const nextNavSeq = monoInt(event.navSeq, state.pageOp.navSeq);
+      const nextOpPv = monoInt(event.pageVersion, state.pageOp.pageVersion);
+      const nextSrPv = monoInt(event.pageVersion, state.search.pageVersion);
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        docLoad: {
+          phase: 'ready',
+          loadToken: nextLoadToken,
+          docId: event.docId,
+          outlineDocId: null,
+        },
+        pageOp: idlePageOp(state.pageOp, {
+          bumpToken: true,
+          cancelScope: 'none',
+          navSeq: nextNavSeq,
+          pageVersion: nextOpPv,
+        }),
+        prefetch: clearPrefetchState(state.prefetch),
+        confirmGate: clearConfirmGateState(state.confirmGate),
+        search: {
+          open: false,
+          phase: 'idle',
+          docId: null,
+          pageVersion: nextSrPv,
+          buildToken: state.search.buildToken + 1,
+          dirty: false,
+        },
+        glossaryMine: clearGlossaryMineState(state.glossaryMine),
+      }));
+    }
+
+    case 'FAIL_DOC_LOAD': {
+      if (state.docLoad.phase !== 'loading') return state;
+      if (event.loadToken !== undefined && event.loadToken !== state.docLoad.loadToken) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        docLoad: {
+          phase: 'error',
+          loadToken: state.docLoad.loadToken,
+          docId: state.docLoad.docId,
+          outlineDocId: state.docLoad.outlineDocId,
+        },
+      }));
+    }
+
+    case 'COMMIT_OUTLINE': {
+      if (!canCommitOutline(state, { loadToken: event.loadToken, docId: event.docId })) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        docLoad: {
+          ...state.docLoad,
+          outlineDocId: event.docId,
+        },
+      }));
+    }
+
+    case 'NAVIGATE': {
+      if (!hasActiveDoc(state.docLoad)) return state;
+      const nextNavSeq = monoInt(event.navSeq, state.pageOp.navSeq);
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        pageOp: idlePageOp(state.pageOp, {
+          bumpToken: state.pageOp.phase !== 'idle',
+          cancelScope: 'none',
+          navSeq: nextNavSeq,
+        }),
+        prefetch: clearPrefetchState(state.prefetch),
+        confirmGate: clearConfirmGateState(state.confirmGate),
+      }));
+    }
+
+    case 'START_PAGE_OP': {
+      if (!hasActiveDoc(state.docLoad)) return state;
+      const nextPhase = event.phase || 'extracting';
+      if (!PAGE_OP_PHASES.has(nextPhase) || nextPhase === 'idle') return state;
+      if (!Number.isInteger(event.page) || event.page < 1) return state;
+      if (!isNonEmptyString(event.docId) || event.docId !== state.docLoad.docId) return state;
+      if (!isNonEmptyString(event.modeKey)) return state;
+      if (event.navSeq !== undefined && (!Number.isInteger(event.navSeq) || event.navSeq < state.pageOp.navSeq)) return state;
+      if (event.pageVersion !== undefined && (!Number.isInteger(event.pageVersion) || event.pageVersion < state.pageOp.pageVersion)) return state;
+      const nextNavSeq = event.navSeq !== undefined ? event.navSeq : state.pageOp.navSeq;
+      const nextPv = event.pageVersion !== undefined ? event.pageVersion : state.pageOp.pageVersion;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        pageOp: {
+          phase: nextPhase,
+          opToken: state.pageOp.opToken + 1,
+          navSeq: nextNavSeq,
+          page: event.page,
+          docId: event.docId,
+          modeKey: event.modeKey,
+          pageVersion: nextPv,
+          cancelScope: 'none',
+        },
+        prefetch: clearPrefetchState(state.prefetch),
+        confirmGate: clearConfirmGateState(state.confirmGate),
+      }));
+    }
+
+    case 'SET_PAGE_OP_PHASE': {
+      if (state.pageOp.phase === 'idle') return state;
+      if (event.opToken !== state.pageOp.opToken) return state;
+      if (!PAGE_OP_PHASES.has(event.phase) || event.phase === 'idle') return state;
+      const nextModeKey = isNonEmptyString(event.modeKey) ? event.modeKey : state.pageOp.modeKey;
+      if (event.phase === state.pageOp.phase && nextModeKey === state.pageOp.modeKey) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        pageOp: {
+          ...state.pageOp,
+          phase: event.phase,
+          modeKey: nextModeKey,
+        },
+      }));
+    }
+
+    case 'FINISH_PAGE_OP': {
+      if (state.pageOp.phase === 'idle') return state;
+      if (event.opToken !== undefined && event.opToken !== state.pageOp.opToken) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        pageOp: idlePageOp(state.pageOp, {
+          bumpToken: false,
+          cancelScope: 'none',
+        }),
+      }));
+    }
+
+    case 'CANCEL_PAGE_OP': {
+      const nextNavSeq = monoInt(event.navSeq, state.pageOp.navSeq);
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        pageOp: idlePageOp(state.pageOp, {
+          bumpToken: true,
+          cancelScope: 'page',
+          navSeq: nextNavSeq,
+        }),
+        prefetch: clearPrefetchState(state.prefetch),
+        confirmGate: clearConfirmGateState(state.confirmGate),
+      }));
+    }
+
+    case 'CANCEL_BATCH_OP': {
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        pageOp: idlePageOp(state.pageOp, {
+          bumpToken: true,
+          cancelScope: 'batch',
+        }),
+        prefetch: clearPrefetchState(state.prefetch),
+        confirmGate: clearConfirmGateState(state.confirmGate),
+      }));
+    }
+
+    case 'CANCEL_ACTIVE': {
+      const nextNavSeq = monoInt(event.navSeq, state.pageOp.navSeq);
+      const nextScope = state.pageOp.phase !== 'idle'
+        ? 'page'
+        : (state.pageOp.cancelScope === 'batch' ? 'batch' : 'none');
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        pageOp: idlePageOp(state.pageOp, {
+          bumpToken: true,
+          cancelScope: nextScope,
+          navSeq: nextNavSeq,
+        }),
+        prefetch: clearPrefetchState(state.prefetch),
+        confirmGate: clearConfirmGateState(state.confirmGate),
+      }));
+    }
+
+    case 'TOGGLE_MODE':
+    case 'INVALIDATE_TRANSLATIONS':
+    case 'INVALIDATE': {
+      const nextNavSeq = monoInt(event.navSeq, state.pageOp.navSeq);
+      const basePv = Math.max(state.pageOp.pageVersion, state.search.pageVersion);
+      const nextPv = event.pageVersion !== undefined
+        ? monoInt(event.pageVersion, basePv)
+        : basePv + 1;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        pageOp: idlePageOp(state.pageOp, {
+          bumpToken: true,
+          cancelScope: 'none',
+          navSeq: nextNavSeq,
+          pageVersion: nextPv,
+        }),
+        prefetch: clearPrefetchState(state.prefetch),
+        confirmGate: clearConfirmGateState(state.confirmGate),
+        search: {
+          ...state.search,
+          phase: 'idle',
+          docId: null,
+          pageVersion: nextPv,
+          buildToken: state.search.buildToken + 1,
+          dirty: true,
+        },
+      }));
+    }
+
+    case 'START_BATCH': {
+      if (!hasActiveDoc(state.docLoad)) return state;
+      const nextNavSeq = monoInt(event.navSeq, state.pageOp.navSeq);
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        pageOp: idlePageOp(state.pageOp, {
+          bumpToken: true,
+          cancelScope: 'none',
+          navSeq: nextNavSeq,
+        }),
+        prefetch: clearPrefetchState(state.prefetch),
+        confirmGate: clearConfirmGateState(state.confirmGate),
+        glossaryMine: clearGlossaryMineState(state.glossaryMine),
+      }));
+    }
+
+    case 'FINISH_BATCH':
+    case 'CANCEL_BATCH': {
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        pageOp: idlePageOp(state.pageOp, {
+          bumpToken: state.pageOp.phase !== 'idle',
+          cancelScope: 'none',
+        }),
+        confirmGate: clearConfirmGateState(state.confirmGate),
+      }));
+    }
+
+    case 'START_EXPORT': {
+      if (!hasActiveDoc(state.docLoad)) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        pageOp: idlePageOp(state.pageOp, {
+          bumpToken: state.pageOp.phase !== 'idle',
+          cancelScope: 'none',
+        }),
+        prefetch: clearPrefetchState(state.prefetch),
+        confirmGate: clearConfirmGateState(state.confirmGate),
+        glossaryMine: clearGlossaryMineState(state.glossaryMine),
+      }));
+    }
+
+    case 'FINISH_EXPORT': {
+      if (state.pageOp.cancelScope === 'none') return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        pageOp: idlePageOp(state.pageOp, {
+          bumpToken: false,
+          cancelScope: 'none',
+        }),
+      }));
+    }
+
+    case 'START_PREFETCH_TIMER': {
+      if (!hasActiveDoc(state.docLoad)) return state;
+      if (state.pageOp.phase !== 'idle') return state;
+      if (!Number.isInteger(event.page) || event.page < 1) return state;
+      if (!Number.isInteger(event.navSeq) || event.navSeq < 0) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        prefetch: {
+          phase: 'scheduled',
+          token: state.prefetch.token + 1,
+          page: event.page,
+          navSeq: event.navSeq,
+        },
+      }));
+    }
+
+    case 'FIRE_PREFETCH': {
+      if (!hasActiveDoc(state.docLoad)) return state;
+      if (state.pageOp.phase !== 'idle') return state;
+      if (state.prefetch.phase !== 'scheduled') return state;
+      if (event.token !== state.prefetch.token) return state;
+      if (event.navSeq !== undefined && event.navSeq !== state.prefetch.navSeq) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        prefetch: {
+          ...state.prefetch,
+          phase: 'running',
+        },
+      }));
+    }
+
+    case 'FINISH_PREFETCH': {
+      if (state.prefetch.phase === 'idle') return state;
+      if (event.token !== undefined && event.token !== state.prefetch.token) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        prefetch: {
+          phase: 'idle',
+          token: state.prefetch.token,
+          page: null,
+          navSeq: state.prefetch.navSeq,
+        },
+      }));
+    }
+
+    case 'CANCEL_PREFETCH': {
+      if (state.prefetch.phase === 'idle') return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        prefetch: clearPrefetchState(state.prefetch),
+      }));
+    }
+
+    case 'OPEN_CONFIRM': {
+      if (!hasActiveDoc(state.docLoad)) return state;
+      if (event.kind !== 'local' && event.kind !== 'heron') return state;
+      if (event.navSeq !== undefined && (!Number.isInteger(event.navSeq) || event.navSeq < 0)) return state;
+      const nextNav = event.navSeq !== undefined ? event.navSeq : state.pageOp.navSeq;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        confirmGate: {
+          ...state.confirmGate,
+          kind: event.kind,
+          token: state.confirmGate.token + 1,
+          navSeq: nextNav,
+        },
+        pageOp: state.pageOp.phase !== 'idle'
+          ? { ...state.pageOp, phase: 'confirming' }
+          : { ...state.pageOp },
+      }));
+    }
+
+    case 'RESOLVE_CONFIRM': {
+      if (state.confirmGate.kind === 'none') return state;
+      if (event.token !== state.confirmGate.token) return state;
+      const accepted = Boolean(event.accepted);
+      const kind = state.confirmGate.kind;
+      const nextConfirm = {
+        kind: 'none',
+        token: state.confirmGate.token,
+        navSeq: state.confirmGate.navSeq,
+        localConfirmed: kind === 'local' ? (accepted || state.confirmGate.localConfirmed) : state.confirmGate.localConfirmed,
+        heronConfirmed: kind === 'heron' ? (accepted || state.confirmGate.heronConfirmed) : state.confirmGate.heronConfirmed,
+      };
+      let nextPageOp = { ...state.pageOp };
+      if (state.pageOp.phase === 'confirming') {
+        if (event.nextPhase === 'idle') {
+          nextPageOp = idlePageOp(state.pageOp, { bumpToken: false, cancelScope: 'none' });
+        } else {
+          const fallbackPhase = kind === 'heron' ? 'extracting' : 'translating';
+          const resumedPhase = PAGE_OP_PHASES.has(event.nextPhase) && event.nextPhase !== 'idle'
+            ? event.nextPhase
+            : fallbackPhase;
+          nextPageOp = {
+            ...state.pageOp,
+            phase: resumedPhase,
+            modeKey: isNonEmptyString(event.nextModeKey) ? event.nextModeKey : state.pageOp.modeKey,
+          };
+        }
+      }
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        confirmGate: nextConfirm,
+        pageOp: nextPageOp,
+      }));
+    }
+
+    case 'CANCEL_CONFIRM': {
+      if (state.confirmGate.kind === 'none') return state;
+      if (event.token !== undefined && event.token !== state.confirmGate.token) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        confirmGate: clearConfirmGateState(state.confirmGate),
+        pageOp: state.pageOp.phase === 'confirming'
+          ? idlePageOp(state.pageOp, { bumpToken: true, cancelScope: 'page' })
+          : { ...state.pageOp },
+      }));
+    }
+
+    case 'MARK_CONFIRMED': {
+      if (event.kind !== 'local' && event.kind !== 'heron') return state;
+      if (event.kind === 'local' && state.confirmGate.localConfirmed) return state;
+      if (event.kind === 'heron' && state.confirmGate.heronConfirmed) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        confirmGate: {
+          ...state.confirmGate,
+          localConfirmed: event.kind === 'local' ? true : state.confirmGate.localConfirmed,
+          heronConfirmed: event.kind === 'heron' ? true : state.confirmGate.heronConfirmed,
+        },
+      }));
+    }
+
+    case 'OPEN_SEARCH': {
+      if (!hasActiveDoc(state.docLoad)) return state;
+      if (state.search.open) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        search: {
+          ...state.search,
+          open: true,
+        },
+      }));
+    }
+
+    case 'CLOSE_SEARCH': {
+      if (!state.search.open) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        search: {
+          ...state.search,
+          open: false,
+        },
+      }));
+    }
+
+    case 'START_SEARCH_INDEX': {
+      if (!hasActiveDoc(state.docLoad)) return state;
+      if (!isNonEmptyString(event.docId) || event.docId !== state.docLoad.docId) return state;
+      const nextPv = monoInt(event.pageVersion, state.search.pageVersion);
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        search: {
+          ...state.search,
+          phase: 'indexing',
+          docId: event.docId,
+          pageVersion: nextPv,
+          buildToken: state.search.buildToken + 1,
+          dirty: false,
+        },
+      }));
+    }
+
+    case 'COMMIT_SEARCH_INDEX': {
+      if (state.search.phase !== 'indexing') return state;
+      if (event.buildToken !== state.search.buildToken) return state;
+      if (!isNonEmptyString(event.docId) || event.docId !== state.search.docId || event.docId !== state.docLoad.docId) return state;
+      if (event.pageVersion !== undefined && event.pageVersion !== state.search.pageVersion) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        search: {
+          ...state.search,
+          phase: 'ready',
+        },
+      }));
+    }
+
+    case 'FAIL_SEARCH_INDEX': {
+      if (state.search.phase !== 'indexing') return state;
+      if (event.buildToken !== state.search.buildToken) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        search: {
+          ...state.search,
+          phase: 'idle',
+          docId: null,
+          dirty: true,
+        },
+      }));
+    }
+
+    case 'MARK_PAGE_DIRTY': {
+      const nextPv = monoInt(event.pageVersion, state.search.pageVersion);
+      if (state.search.dirty && nextPv === state.search.pageVersion) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        search: {
+          ...state.search,
+          dirty: true,
+          pageVersion: nextPv,
+        },
+      }));
+    }
+
+    case 'START_GLOSSARY_MINE': {
+      if (state.glossaryMine.running) return state;
+      if (!hasActiveDoc(state.docLoad)) return state;
+      if (!isNonEmptyString(event.docId) || event.docId !== state.docLoad.docId) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        glossaryMine: {
+          running: true,
+          docId: event.docId,
+          token: state.glossaryMine.token + 1,
+        },
+      }));
+    }
+
+    case 'FINISH_GLOSSARY_MINE': {
+      if (!state.glossaryMine.running) return state;
+      if (event.token !== state.glossaryMine.token) return state;
+      if (event.docId !== undefined && event.docId !== state.glossaryMine.docId) return state;
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        glossaryMine: {
+          running: false,
+          docId: null,
+          token: state.glossaryMine.token,
+        },
+      }));
+    }
+
+    case 'WORKER_INIT': {
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        worker: {
+          phase: 'loading',
+          fromNetwork: false,
+          maxPct: 0,
+        },
+      }));
+    }
+
+    case 'WORKER_PROGRESS': {
+      if (state.worker.phase === 'ready') return state;
+      const rawPct = Number(event.pct);
+      const clampedPct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : state.worker.maxPct;
+      const nextPct = Math.max(state.worker.maxPct, clampedPct);
+      const nextFromNet = Boolean(state.worker.fromNetwork || event.fromNetwork);
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        worker: {
+          phase: 'loading',
+          fromNetwork: nextFromNet,
+          maxPct: nextPct,
+        },
+      }));
+    }
+
+    case 'WORKER_READY': {
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        worker: {
+          phase: 'ready',
+          fromNetwork: false,
+          maxPct: 0,
+        },
+      }));
+    }
+
+    case 'WORKER_RESET': {
+      return assertAppLifecycleInvariants(state, cloneLifecycle(state, {
+        worker: {
+          phase: 'idle',
+          fromNetwork: false,
+          maxPct: 0,
+        },
+        confirmGate: event.resetLocalConfirm === true
+          ? { ...state.confirmGate, localConfirmed: false }
+          : { ...state.confirmGate },
+      }));
+    }
+
+    default:
+      return state;
+  }
 }

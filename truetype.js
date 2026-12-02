@@ -7,6 +7,9 @@ const MAX_BIDI_BRACKET_DEPTH = 63;
 const MAX_BIDI_LEVEL = 125;
 
 const EMBEDDER_TO_FONT = new WeakMap();
+const PARSED_FONTS = new WeakSet();
+const HEX_BYTE = Array.from({ length: 256 }, (_, i) => i.toString(16).toUpperCase().padStart(2, '0'));
+const MAX_NON_ASCII_GID_CACHE = 16384;
 
 const BIDI_BRACKET_PAIR_LIST = [
   [0x0028, 0x0029],
@@ -477,7 +480,8 @@ export function encodeActualTextHex(text) {
   const s = String(text || '');
   let hex = 'FEFF';
   for (let i = 0; i < s.length; i++) {
-    hex += s.charCodeAt(i).toString(16).toUpperCase().padStart(4, '0');
+    const c = s.charCodeAt(i);
+    hex += HEX_BYTE[c >>> 8] + HEX_BYTE[c & 0xFF];
   }
   invariant(hex.startsWith('FEFF') && hex.length === 4 + s.length * 4, 'Invalid ActualText UTF-16BE hex encoding');
   return hex;
@@ -786,12 +790,34 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
   const { fmt12Off, fmt4Off } = findUnicodeCmapSubtables(dv, cmap, bytes.byteLength);
   invariant(fmt12Off >= 0 || fmt4Off >= 0, 'No Unicode cmap subtable (format 4 or 12) found');
 
+  const fmt12NGroups = (fmt12Off >= 0 && fmt12Off + 16 <= bytes.byteLength)
+    ? dv.getUint32(fmt12Off + 12, false)
+    : 0;
+
+  let fmt4SegCount = 0;
+  let fmt4EndBase = 0;
+  let fmt4StartBase = 0;
+  let fmt4DeltaBase = 0;
+  let fmt4RangeBase = 0;
+  if (fmt4Off >= 0 && fmt4Off + 14 <= bytes.byteLength) {
+    const sc = dv.getUint16(fmt4Off + 6, false) >>> 1;
+    const eb = fmt4Off + 14;
+    const sb = eb + sc * 2 + 2;
+    const db = sb + sc * 2;
+    const rb = db + sc * 2;
+    if (sc > 0 && rb + sc * 2 <= bytes.byteLength) {
+      fmt4SegCount = sc;
+      fmt4EndBase = eb;
+      fmt4StartBase = sb;
+      fmt4DeltaBase = db;
+      fmt4RangeBase = rb;
+    }
+  }
+
   function lookupGidFmt12(cp) {
-    if (cp < 0 || fmt12Off + 16 > bytes.byteLength) return 0;
-    const nGroups = dv.getUint32(fmt12Off + 12, false);
-    if (nGroups === 0) return 0;
+    if (cp < 0 || fmt12NGroups === 0) return 0;
     let lo = 0;
-    let hi = nGroups - 1;
+    let hi = fmt12NGroups - 1;
     let iters = 0;
     while (lo <= hi && iters < 33) {
       iters++;
@@ -808,25 +834,17 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
   }
 
   function lookupGidFmt4(cp) {
-    if (cp < 0 || cp > 0xFFFF) return 0;
-    if (fmt4Off + 14 > bytes.byteLength) return 0;
-    const segCount = dv.getUint16(fmt4Off + 6, false) >>> 1;
-    if (segCount === 0) return 0;
-    const endBase = fmt4Off + 14;
-    const startBase = endBase + segCount * 2 + 2;
-    const deltaBase = startBase + segCount * 2;
-    const rangeBase = deltaBase + segCount * 2;
-    if (rangeBase + segCount * 2 > bytes.byteLength) return 0;
+    if (cp < 0 || cp > 0xFFFF || fmt4SegCount === 0) return 0;
     let lo = 0;
-    let hi = segCount - 1;
+    let hi = fmt4SegCount - 1;
     let iters = 0;
     while (lo <= hi && iters < 32) {
       iters++;
       const mid = (lo + hi) >>> 1;
-      const endOff = endBase + mid * 2;
-      const startOff = startBase + mid * 2;
-      const deltaOff = deltaBase + mid * 2;
-      const rangeOffPos = rangeBase + mid * 2;
+      const endOff = fmt4EndBase + mid * 2;
+      const startOff = fmt4StartBase + mid * 2;
+      const deltaOff = fmt4DeltaBase + mid * 2;
+      const rangeOffPos = fmt4RangeBase + mid * 2;
       if (
         endOff + 2 > bytes.byteLength ||
         startOff + 2 > bytes.byteLength ||
@@ -845,7 +863,7 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
         return (cp + delta) & 0xFFFF;
       }
       const gIdxOff = rangeOffPos + rangeOff + (cp - startCode) * 2;
-      if (gIdxOff < rangeBase || gIdxOff + 2 > bytes.byteLength) return 0;
+      if (gIdxOff < fmt4RangeBase || gIdxOff + 2 > bytes.byteLength) return 0;
       const gid = dv.getUint16(gIdxOff, false);
       if (gid === 0) return 0;
       const delta = dv.getInt16(deltaOff, false);
@@ -854,16 +872,37 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     return 0;
   }
 
-  function gidForCodePoint(cp) {
-    if (fmt12Off >= 0) {
+  const asciiGid = new Int32Array(128).fill(-1);
+  const nonAsciiGid = new Map();
+
+  function resolveGidUncached(cp) {
+    if (fmt12NGroups > 0) {
       const g = lookupGidFmt12(cp);
       if (g > 0 && g < numGlyphs) return g;
     }
-    if (fmt4Off >= 0) {
+    if (fmt4SegCount > 0) {
       const g = lookupGidFmt4(cp);
       if (g > 0 && g < numGlyphs) return g;
     }
     return 0;
+  }
+
+  function gidForCodePoint(cp) {
+    if ((cp | 0) === cp && cp >= 0 && cp < 128) {
+      let g = asciiGid[cp];
+      if (g < 0) {
+        g = resolveGidUncached(cp);
+        asciiGid[cp] = g;
+      }
+      return g;
+    }
+    if (!Number.isInteger(cp) || cp < 0 || cp > 0x10FFFF) return 0;
+    let g = nonAsciiGid.get(cp);
+    if (g === undefined) {
+      g = resolveGidUncached(cp);
+      if (nonAsciiGid.size < MAX_NON_ASCII_GID_CACHE) nonAsciiGid.set(cp, g);
+    }
+    return g;
   }
 
   function getCompositeComponents(origGid) {
@@ -1038,7 +1077,7 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     return out;
   }
 
-  return {
+  const parsedFont = {
     unitsPerEm,
     postscriptName,
     numGlyphs,
@@ -1136,6 +1175,8 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
       };
     },
   };
+  PARSED_FONTS.add(parsedFont);
+  return parsedFont;
 }
 
 export function createMiniFontkit({ faceIndex = 0 } = {}) {
@@ -1214,7 +1255,7 @@ export function includeShapedGlyph(target, origGid, unicodeInput = '') {
       origGid,
       subId: existingSubId,
       advanceWidth: adv,
-      hex: existingSubId.toString(16).toUpperCase().padStart(4, '0'),
+      hex: HEX_BYTE[(existingSubId >>> 8) & 0xFF] + HEX_BYTE[existingSubId & 0xFF],
     };
   }
   const glyphObj = typeof embedder.font.glyphForId === 'function'
@@ -1231,7 +1272,7 @@ export function includeShapedGlyph(target, origGid, unicodeInput = '') {
     origGid,
     subId,
     advanceWidth: glyphObj.advanceWidth || 0,
-    hex: subId.toString(16).toUpperCase().padStart(4, '0'),
+    hex: HEX_BYTE[(subId >>> 8) & 0xFF] + HEX_BYTE[subId & 0xFF],
   };
 }
 
@@ -1249,11 +1290,11 @@ export function registerShapedGlyphs(target, entries) {
 }
 
 function encodeCodePointUtf16BeHex(cp) {
-  if (cp <= 0xFFFF) return cp.toString(16).toUpperCase().padStart(4, '0');
+  if (cp <= 0xFFFF) return HEX_BYTE[cp >>> 8] + HEX_BYTE[cp & 0xFF];
   const v = cp - 0x10000;
   const hi = 0xD800 | (v >> 10);
   const lo = 0xDC00 | (v & 0x3FF);
-  return hi.toString(16).toUpperCase().padStart(4, '0') + lo.toString(16).toUpperCase().padStart(4, '0');
+  return HEX_BYTE[hi >>> 8] + HEX_BYTE[hi & 0xFF] + HEX_BYTE[lo >>> 8] + HEX_BYTE[lo & 0xFF];
 }
 
 function buildChunkedToUnicodeCmap(glyphs, glyphIdFn) {
@@ -1264,10 +1305,13 @@ function buildChunkedToUnicodeCmap(glyphs, glyphIdFn) {
     if (!g) continue;
     const gid = glyphIdFn(g);
     if (gid < 0 || seen.has(gid)) continue;
-    const dstHex = (g.codePoints || []).map(encodeCodePointUtf16BeHex).join('');
+    const cps = g.codePoints;
+    if (!cps || !cps.length) continue;
+    let dstHex = '';
+    for (let k = 0; k < cps.length; k++) dstHex += encodeCodePointUtf16BeHex(cps[k]);
     if (!dstHex) continue;
     seen.add(gid);
-    const srcHex = gid.toString(16).toUpperCase().padStart(4, '0');
+    const srcHex = HEX_BYTE[(gid >>> 8) & 0xFF] + HEX_BYTE[gid & 0xFF];
     entries.push(`<${srcHex}> <${dstHex}>`);
   }
   const sections = [];
@@ -1300,10 +1344,27 @@ function buildChunkedToUnicodeCmap(glyphs, glyphIdFn) {
 export async function embedSubsetTrueType(pdfDoc, fontBytes, opts = {}) {
   const raw = toUint8View(fontBytes);
   const faceIndex = Number.isInteger(opts?.faceIndex) ? opts.faceIndex : 0;
-  if (!raw || !isSupportedTrueType(raw, { faceIndex })) {
+  let preParsed = opts?.parsedFont && PARSED_FONTS.has(opts.parsedFont) ? opts.parsedFont : null;
+  if (!raw || raw.byteLength < 64) {
     throw new Error('Unsupported or invalid TrueType font');
   }
-  pdfDoc.registerFontkit(createMiniFontkit({ faceIndex }));
+  if (!preParsed) {
+    try {
+      preParsed = parseTrueType(raw, { faceIndex });
+    } catch {
+      throw new Error('Unsupported or invalid TrueType font');
+    }
+  }
+  let usedPreParsed = false;
+  pdfDoc.registerFontkit({
+    create(bytes) {
+      if (!usedPreParsed) {
+        usedPreParsed = true;
+        return preParsed;
+      }
+      return parseTrueType(bytes, { faceIndex });
+    },
+  });
   const pdfFont = await pdfDoc.embedFont(raw, {
     subset: true,
     customName: opts?.customName,
@@ -1317,7 +1378,7 @@ export async function embedSubsetTrueType(pdfDoc, fontBytes, opts = {}) {
     pdfFont.embedder.embedUnicodeCmap = function embedChunkedUnicodeCmap(context) {
       const glyphs = this.glyphCache.access();
       const cmap = buildChunkedToUnicodeCmap(glyphs, this.glyphId.bind(this));
-      const stream = context.flateStream(cmap);
+      const stream = cmap.length <= 2048 ? context.stream(cmap) : context.flateStream(cmap);
       return context.register(stream);
     };
   }

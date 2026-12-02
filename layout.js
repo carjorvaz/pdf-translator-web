@@ -3033,6 +3033,11 @@ function detectTableBands(lines, { source = 'pdf', startTableId = 0, inTableRegi
       const medPitch = median(pitches, cellH * 1.5);
       const minPitch = Math.min(...pitches);
       const maxPitch = Math.max(...pitches);
+      const meanPitch = (run.at(-1).by - run[0].by) / (run.length - 1);
+      invariant(
+        pitches.length === run.length - 1 && Number.isFinite(meanPitch) && meanPitch > 0,
+        'detectTableBands meanPitch must be positive and finite'
+      );
 
       const row0Bold = run[0].segs.filter((s) => s.bold).length / run[0].segs.length;
       const bodySegs = run.slice(1).flatMap((r) => r.segs);
@@ -3060,14 +3065,18 @@ function detectTableBands(lines, { source = 'pdf', startTableId = 0, inTableRegi
       const shortCellFrac = cellLens.filter((n) => n <= 28).length / Math.max(1, cellLens.length);
       const compactBooktabsGrid = cols.length >= 3 && run.length >= 3 && fillRatio >= 0.85 && !hasColCont &&
         (hasHeaderRow || (medCellChars <= 24 && shortCellFrac >= 0.75));
+      const pitchEps = cellH * 1e-6;
+      const tightOcrJitter = (maxPitch - minPitch) <= cellH * 0.30 + pitchEps &&
+        maxPitch <= medPitch * 1.25 + pitchEps;
+      const ocrPitch = tightOcrJitter ? meanPitch : medPitch;
       let pitchOk;
       if (source === 'ocr') {
         if (inTableRegion) {
-          pitchOk = minPitch >= cellH * 1.05 && medPitch >= cellH * 1.08;
+          pitchOk = minPitch + pitchEps >= cellH * 1.05 && Math.max(medPitch, meanPitch) + pitchEps >= cellH * 1.08;
         } else if (cols.length >= 3 && run.length >= 3 && fillRatio >= 0.85 && !hasColCont) {
-          pitchOk = minPitch >= cellH * 1.25 && medPitch >= cellH * 1.32;
+          pitchOk = minPitch + pitchEps >= cellH * 1.25 && ocrPitch + pitchEps >= cellH * 1.32;
         } else {
-          pitchOk = !(hasColCont && cols.length === 2) && minPitch >= cellH * 1.35 && medPitch >= cellH * 1.45;
+          pitchOk = !(hasColCont && cols.length === 2) && minPitch + pitchEps >= cellH * 1.35 && ocrPitch + pitchEps >= cellH * 1.45;
         }
       } else if (compactBooktabsGrid) {
         pitchOk = minPitch >= cellH * 1.05 && medPitch >= cellH * 1.08;
