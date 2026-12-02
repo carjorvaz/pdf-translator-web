@@ -1,13 +1,12 @@
-// Pure-JS, zero-dependency TrueType (.ttf/.ttc) parser, glyph subsetter, and pdf-lib
-// Type0/CIDFontType2 (Identity-H + chunked ToUnicode CMap) embedder.
-// Pure Core: zero DOM, browser, network, or Node-builtin globals.
-
-// Scripts requiring OpenType GSUB/GPOS shaping or BiDi visual reordering
-// (Arabic, Hebrew, Syriac, Thaana, Indic Devanagari-Malayalam, Thai, Lao, Tibetan, Myanmar, Khmer).
 const COMPLEX_OR_RTL_SCRIPT_RE = /[\u0590-\u05FF\u0600-\u06FF\u0700-\u074F\u0750-\u077F\u0780-\u07BF\u08A0-\u08FF\u0900-\u0DFF\u0E00-\u0E7F\u0E80-\u0EFF\u0F00-\u0FFF\u1000-\u109F\u1780-\u17FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
 
 const REQUIRED_TABLES = ['head', 'hhea', 'maxp', 'hmtx', 'cmap', 'loca', 'glyf'];
 const OPTIONAL_COPY_TABLES = ['OS/2', 'cvt ', 'fpgm', 'name', 'prep'];
+const MAX_COMPOSITE_COMPONENTS = 4096;
+
+function invariant(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
 
 function toUint8View(input) {
   if (input instanceof Uint8Array) {
@@ -53,7 +52,7 @@ function calcTableChecksum(bytes) {
 }
 
 function isTrueTypeSfntVersion(ver) {
-  return ver === 0x00010000 || ver === 0x74727565; // 1.0 or 'true'
+  return ver === 0x00010000 || ver === 0x74727565;
 }
 
 function resolveSfntOffset(dv, byteLength, faceIndex = 0) {
@@ -70,7 +69,6 @@ function resolveSfntOffset(dv, byteLength, faceIndex = 0) {
         return off;
       }
     }
-    // Fall back to first TrueType-outlined face in a mixed TTC when default faceIndex=0 is CFF.
     if (faceIndex === 0) {
       for (let i = 0; i < numFonts; i++) {
         if (12 + (i + 1) * 4 > byteLength) break;
@@ -194,10 +192,10 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     if (!tables.has(req)) throw new Error(`Missing required TrueType table: ${req}`);
   }
 
-  // head
   const head = tables.get('head');
-  if (head.length < 54) throw new Error('Truncated head table');
+  invariant(head.length >= 54, 'Truncated head table');
   const unitsPerEm = dv.getUint16(head.offset + 18, false);
+  invariant(unitsPerEm >= 16 && unitsPerEm <= 16384, `Invalid head.unitsPerEm: ${unitsPerEm}`);
   const bbox = {
     minX: dv.getInt16(head.offset + 36, false),
     minY: dv.getInt16(head.offset + 38, false),
@@ -206,24 +204,23 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
   };
   const macStyleBits = dv.getUint16(head.offset + 44, false);
   const indexToLocFormat = dv.getInt16(head.offset + 50, false);
-  if (indexToLocFormat !== 0 && indexToLocFormat !== 1) {
-    throw new Error(`Invalid head.indexToLocFormat: ${indexToLocFormat}`);
-  }
+  invariant(indexToLocFormat === 0 || indexToLocFormat === 1, `Invalid head.indexToLocFormat: ${indexToLocFormat}`);
 
-  // hhea
   const hhea = tables.get('hhea');
-  if (hhea.length < 36) throw new Error('Truncated hhea table');
+  invariant(hhea.length >= 36, 'Truncated hhea table');
   const ascent = dv.getInt16(hhea.offset + 4, false);
   const descent = dv.getInt16(hhea.offset + 6, false);
   const numberOfHMetrics = dv.getUint16(hhea.offset + 34, false);
 
-  // maxp
   const maxp = tables.get('maxp');
-  if (maxp.length < 6) throw new Error('Truncated maxp table');
+  invariant(maxp.length >= 6, 'Truncated maxp table');
   const numGlyphs = dv.getUint16(maxp.offset + 4, false);
-  if (numGlyphs === 0) throw new Error('Font contains zero glyphs');
+  invariant(numGlyphs > 0, 'Font contains zero glyphs');
+  invariant(
+    numberOfHMetrics > 0 && numberOfHMetrics <= numGlyphs,
+    `Invalid hhea.numberOfHMetrics: ${numberOfHMetrics}`
+  );
 
-  // OS/2 (optional)
   let capHeight = ascent;
   let xHeight = Math.round(ascent * 0.5);
   let sFamilyClass = 0;
@@ -237,7 +234,6 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     }
   }
 
-  // post (optional)
   let italicAngle = 0;
   let isFixedPitch = false;
   if (tables.has('post')) {
@@ -248,7 +244,6 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     }
   }
 
-  // name (optional, extract nameID 6 PostScript name)
   let postscriptName = 'SubsetTTF';
   if (tables.has('name')) {
     const nt = tables.get('name');
@@ -279,8 +274,8 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     }
   }
 
-  // hmtx
   const hmtx = tables.get('hmtx');
+  invariant(hmtx.length >= numberOfHMetrics * 4, 'Truncated hmtx table');
   const advWidths = new Uint16Array(numGlyphs);
   const lsbs = new Int16Array(numGlyphs);
   let lastAdv = 0;
@@ -296,11 +291,10 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     }
   }
 
-  // loca
   const loca = tables.get('loca');
   const glyf = tables.get('glyf');
   const minLocaLen = (numGlyphs + 1) * (indexToLocFormat === 0 ? 2 : 4);
-  if (loca.length < minLocaLen) throw new Error('Truncated loca table');
+  invariant(loca.length >= minLocaLen, 'Truncated loca table');
   const glyphOffsets = new Uint32Array(numGlyphs + 1);
   for (let g = 0; g <= numGlyphs; g++) {
     const o = indexToLocFormat === 0
@@ -309,21 +303,22 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     glyphOffsets[g] = Math.min(glyf.length, o);
   }
 
-  // cmap
   const cmap = tables.get('cmap');
   const { fmt12Off, fmt4Off } = findUnicodeCmapSubtables(dv, cmap, bytes.byteLength);
-  if (fmt12Off < 0 && fmt4Off < 0) {
-    throw new Error('No Unicode cmap subtable (format 4 or 12) found');
-  }
+  invariant(fmt12Off >= 0 || fmt4Off >= 0, 'No Unicode cmap subtable (format 4 or 12) found');
 
   function lookupGidFmt12(cp) {
+    if (cp < 0 || fmt12Off + 16 > bytes.byteLength) return 0;
     const nGroups = dv.getUint32(fmt12Off + 12, false);
+    if (nGroups === 0) return 0;
     let lo = 0;
     let hi = nGroups - 1;
-    while (lo <= hi) {
+    let iters = 0;
+    while (lo <= hi && iters < 33) {
+      iters++;
       const mid = (lo + hi) >>> 1;
       const gOff = fmt12Off + 16 + mid * 12;
-      if (gOff + 12 > bytes.byteLength) return 0;
+      if (gOff < fmt12Off + 16 || gOff + 12 > bytes.byteLength) return 0;
       const start = dv.getUint32(gOff, false);
       const end = dv.getUint32(gOff + 4, false);
       if (cp < start) hi = mid - 1;
@@ -334,30 +329,47 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
   }
 
   function lookupGidFmt4(cp) {
-    if (cp > 0xFFFF) return 0;
+    if (cp < 0 || cp > 0xFFFF) return 0;
+    if (fmt4Off + 14 > bytes.byteLength) return 0;
     const segCount = dv.getUint16(fmt4Off + 6, false) >>> 1;
+    if (segCount === 0) return 0;
     const endBase = fmt4Off + 14;
     const startBase = endBase + segCount * 2 + 2;
     const deltaBase = startBase + segCount * 2;
     const rangeBase = deltaBase + segCount * 2;
+    if (rangeBase + segCount * 2 > bytes.byteLength) return 0;
     let lo = 0;
     let hi = segCount - 1;
-    while (lo <= hi) {
+    let iters = 0;
+    while (lo <= hi && iters < 32) {
+      iters++;
       const mid = (lo + hi) >>> 1;
-      const endCode = dv.getUint16(endBase + mid * 2, false);
+      const endOff = endBase + mid * 2;
+      const startOff = startBase + mid * 2;
+      const deltaOff = deltaBase + mid * 2;
+      const rangeOffPos = rangeBase + mid * 2;
+      if (
+        endOff + 2 > bytes.byteLength ||
+        startOff + 2 > bytes.byteLength ||
+        deltaOff + 2 > bytes.byteLength ||
+        rangeOffPos + 2 > bytes.byteLength
+      ) {
+        return 0;
+      }
+      const endCode = dv.getUint16(endOff, false);
       if (cp > endCode) { lo = mid + 1; continue; }
-      const startCode = dv.getUint16(startBase + mid * 2, false);
+      const startCode = dv.getUint16(startOff, false);
       if (cp < startCode) { hi = mid - 1; continue; }
-      const rangeOff = dv.getUint16(rangeBase + mid * 2, false);
+      const rangeOff = dv.getUint16(rangeOffPos, false);
       if (rangeOff === 0) {
-        const delta = dv.getInt16(deltaBase + mid * 2, false);
+        const delta = dv.getInt16(deltaOff, false);
         return (cp + delta) & 0xFFFF;
       }
-      const gIdxOff = rangeBase + mid * 2 + rangeOff + (cp - startCode) * 2;
-      if (gIdxOff + 2 > bytes.byteLength) return 0;
+      const gIdxOff = rangeOffPos + rangeOff + (cp - startCode) * 2;
+      if (gIdxOff < rangeBase || gIdxOff + 2 > bytes.byteLength) return 0;
       const gid = dv.getUint16(gIdxOff, false);
       if (gid === 0) return 0;
-      const delta = dv.getInt16(deltaBase + mid * 2, false);
+      const delta = dv.getInt16(deltaOff, false);
       return (gid + delta) & 0xFFFF;
     }
     return 0;
@@ -376,36 +388,42 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
   }
 
   function getCompositeComponents(origGid) {
+    if (!Number.isInteger(origGid) || origGid < 0 || origGid >= numGlyphs) return [];
     const start = glyphOffsets[origGid];
     const end = glyphOffsets[origGid + 1];
     if (end <= start + 10) return [];
     const abs = glyf.offset + start;
+    const limit = Math.min(bytes.byteLength, glyf.offset + end);
+    if (abs + 10 > limit) return [];
     if (dv.getInt16(abs, false) >= 0) return [];
     const comps = [];
     let pos = abs + 10;
-    const limit = glyf.offset + end;
-    while (pos + 4 <= limit) {
+    let iters = 0;
+    while (pos + 4 <= limit && iters < MAX_COMPOSITE_COMPONENTS) {
+      iters++;
       const flags = dv.getUint16(pos, false);
       const compGid = dv.getUint16(pos + 2, false);
       comps.push({ offsetInGlyph: pos + 2 - abs, origGid: compGid });
       pos += 4;
-      pos += (flags & 0x0001) ? 4 : 2; // ARG_1_AND_2_ARE_WORDS
-      if (flags & 0x0008) pos += 2;    // WE_HAVE_A_SCALE
-      else if (flags & 0x0040) pos += 4; // WE_HAVE_AN_X_AND_Y_SCALE
-      else if (flags & 0x0080) pos += 8; // WE_HAVE_A_TWO_BY_TWO
-      if (!(flags & 0x0020)) break;    // MORE_COMPONENTS
+      pos += (flags & 0x0001) ? 4 : 2;
+      if (flags & 0x0008) pos += 2;
+      else if (flags & 0x0040) pos += 4;
+      else if (flags & 0x0080) pos += 8;
+      if (!(flags & 0x0020)) break;
     }
     return comps;
   }
 
   function buildSubsetTtf(subToOrigSeed) {
+    invariant(
+      Array.isArray(subToOrigSeed) && subToOrigSeed.length > 0 && subToOrigSeed[0] === 0,
+      'Subset glyph seed must start with .notdef'
+    );
     const list = subToOrigSeed.slice();
     const oldToNew = new Map();
     for (let i = 0; i < list.length; i++) oldToNew.set(list[i], i);
 
-    // BFS resolve composite glyph components, appending missing components after 1..N
-    // so already-emitted PDFHexString subset GIDs 1..N never shift.
-    for (let i = 0; i < list.length; i++) {
+    for (let i = 0; i < list.length && list.length <= numGlyphs; i++) {
       const origGid = list[i];
       for (const comp of getCompositeComponents(origGid)) {
         if (!oldToNew.has(comp.origGid) && comp.origGid < numGlyphs) {
@@ -416,6 +434,10 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     }
 
     const newNumGlyphs = list.length;
+    invariant(
+      newNumGlyphs > 0 && newNumGlyphs <= 65535 && newNumGlyphs <= numGlyphs,
+      'Subset glyph count out of TrueType bounds'
+    );
     const glyphSlices = [];
     let totalGlyf = 0;
     const newLoca = new Uint8Array((newNumGlyphs + 1) * 4);
@@ -459,21 +481,17 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
       gPos += s.length;
     }
 
-    // Patch head (checkSumAdjustment = 0, indexToLocFormat = 1)
     const newHead = copySlice(bytes, head.offset, head.offset + head.length);
     const headDv = new DataView(newHead.buffer);
     headDv.setUint32(8, 0, false);
     headDv.setInt16(50, 1, false);
 
-    // Patch hhea (numberOfHMetrics = newNumGlyphs)
     const newHhea = copySlice(bytes, hhea.offset, hhea.offset + hhea.length);
     new DataView(newHhea.buffer).setUint16(34, newNumGlyphs, false);
 
-    // Patch maxp (numGlyphs = newNumGlyphs)
     const newMaxp = copySlice(bytes, maxp.offset, maxp.offset + maxp.length);
     new DataView(newMaxp.buffer).setUint16(4, newNumGlyphs, false);
 
-    // Minimal post v3.0 (32 bytes, no glyph name table bloat)
     const newPost = new Uint8Array(32);
     const postDv = new DataView(newPost.buffer);
     postDv.setUint32(0, 0x00030000, false);
@@ -495,13 +513,12 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
         outTables.push([optTag, copySlice(bytes, t.offset, t.offset + t.length)]);
       }
     }
-    // OpenType spec requires strict ASCII byte-order sorting of table tags.
     outTables.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 
     const nT = outTables.length;
     let searchRange = 16;
     let entrySelector = 0;
-    while (searchRange * 2 <= nT * 16) {
+    for (let s = 0; s < 16 && searchRange * 2 <= nT * 16; s++) {
       searchRange *= 2;
       entrySelector++;
     }
@@ -534,6 +551,11 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
 
     const wholeChecksum = calcTableChecksum(out);
     outDv.setUint32(headOffInOut + 8, (0xB1B0AFBA - wholeChecksum) >>> 0, false);
+    invariant(out instanceof Uint8Array && out.byteLength >= 12 + nT * 16, 'Invalid subset TrueType output buffer');
+    invariant(outDv.getUint32(0, false) === 0x00010000, 'Invalid subset TrueType SFNT magic');
+    invariant(outDv.getUint16(4, false) === nT && nT >= 7, 'Invalid subset TrueType table count');
+    invariant(dataOff === totalLen, 'Subset TrueType output length mismatch');
+    invariant(headOffInOut >= 12 + nT * 16 && headOffInOut + 12 <= out.byteLength, 'Invalid subset TrueType head table offset');
     return out;
   }
 
@@ -580,7 +602,7 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     },
     createSubset() {
       const origToSub = new Map([[0, 0]]);
-      const subToOrig = [0]; // index 0 = .notdef
+      const subToOrig = [0];
       return {
         cff: false,
         includeGlyph(glyph) {
@@ -655,7 +677,6 @@ function buildChunkedToUnicodeCmap(glyphs, glyphIdFn) {
     const srcHex = gid.toString(16).toUpperCase().padStart(4, '0');
     entries.push(`<${srcHex}> <${dstHex}>`);
   }
-  // ISO 32000-1 §9.10.3: at most 100 entries per beginbfchar..endbfchar section.
   const sections = [];
   for (let i = 0; i < entries.length; i += 100) {
     const chunk = entries.slice(i, i + 100);

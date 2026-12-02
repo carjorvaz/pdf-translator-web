@@ -1,12 +1,4 @@
 #!/usr/bin/env node
-// Deterministic 0-1000 Swarm Reward Scoreboard for pdf-translator-web.
-// Pure Node.js ESM, zero npm dependencies, zero score variance across runs.
-//
-// Usage:
-//   node eval/scoreboard.mjs
-//   node eval/scoreboard.mjs --json
-//   node eval/scoreboard.mjs --write-baseline <path>
-//   node eval/scoreboard.mjs --compare <baseline.json>
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -57,8 +49,6 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const REPO_ROOT = resolve(__dirname, '..');
-
-// --- Scoring primitives ---
 
 async function runCheck(label, max, fn) {
   try {
@@ -112,31 +102,22 @@ function boxOverlapArea(a, b) {
   return (x1 - x0) * (y1 - y0);
 }
 
-// ============================================================================
-// Category 1: Layout & Typography Fidelity (246 pts)
-// ============================================================================
-
 async function evalLayout() {
   const cases = [];
 
-  // 1.1 Symmetric 2-column with uneven column heights, top/bottom spans, rotated artifacts (10 pts)
   cases.push(await runCase('layout.digital-multicolumn-symmetric', 'Symmetric 2-column digital layout + rotated filters', 10, (() => {
     const vp = topLeftViewport(612, 792);
     const tc = {
       items: [
-        // 90-deg margin running head + 45-deg diagonal watermark
         { str: 'SIDEBAR MARGIN HEAD', width: 120, transform: [0, 12, -12, 0, 18, 420] },
         { str: 'CONFIDENTIAL DRAFT', width: 240, transform: [28, 28, -28, 28, 120, 260] },
-        // Full-width top banner spanning both columns (top-left y ~ 56)
         { str: 'Experimental Analysis of Multi-Column Book Pagination', width: 460, transform: [15, 0, 0, 15, 76, 736] },
-        // Left column: 6 lines (2 paragraphs, shorter total height)
         { str: 'Left column paragraph one introduces', width: 215, transform: [10.5, 0, 0, 10.5, 54, 680] },
         { str: 'the primary empirical measurements', width: 210, transform: [10.5, 0, 0, 10.5, 54, 665] },
         { str: 'recorded across every sample.', width: 170, transform: [10.5, 0, 0, 10.5, 54, 650] },
         { str: 'Left column paragraph two follows', width: 210, transform: [10.5, 0, 0, 10.5, 54, 622] },
         { str: 'after a clear blank-line break', width: 205, transform: [10.5, 0, 0, 10.5, 54, 607] },
         { str: 'and ends much higher than right.', width: 185, transform: [10.5, 0, 0, 10.5, 54, 592] },
-        // Right column: 9 lines (uneven taller column)
         { str: 'Right column begins at the same top', width: 218, transform: [10.5, 0, 0, 10.5, 332, 680] },
         { str: 'baseline and continues much deeper', width: 214, transform: [10.5, 0, 0, 10.5, 332, 665] },
         { str: 'down the page without colliding', width: 212, transform: [10.5, 0, 0, 10.5, 332, 650] },
@@ -146,7 +127,6 @@ async function evalLayout() {
         { str: 'so uneven column heights are tested', width: 216, transform: [10.5, 0, 0, 10.5, 332, 575] },
         { str: 'against full-width footer placement', width: 214, transform: [10.5, 0, 0, 10.5, 332, 560] },
         { str: 'without losing reading order.', width: 175, transform: [10.5, 0, 0, 10.5, 332, 545] },
-        // Full-width bottom footnote
         { str: 'Footnote spanning both columns at the bottom of the US Letter page.', width: 470, transform: [9, 0, 0, 9, 54, 480] },
       ],
     };
@@ -181,11 +161,9 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.2 Asymmetric columns, mid-page spanning heading, and narrow-gutter 2-col (12 pts)
   cases.push(await runCase('layout.digital-asymmetric-and-midspan', 'Asymmetric columns, mid-page section break & narrow gutter', 12, [
     ['asymmetric 65/35 layout keeps wide main column before narrow sidebar', 4, () => {
       const vp = topLeftViewport(612, 792);
-      // Wide main column x=48..388 (crosses pageW/2=306!), narrow right sidebar x=424..564
       const tc = {
         items: [
           { str: 'Main narrative line one spans sixty percent width', width: 340, transform: [10.5, 0, 0, 10.5, 48, 700] },
@@ -193,7 +171,6 @@ async function evalLayout() {
           { str: 'Main narrative line three finishes paragraph one.', width: 320, transform: [10.5, 0, 0, 10.5, 48, 668] },
           { str: 'Main second paragraph begins right underneath', width: 338, transform: [10.5, 0, 0, 10.5, 48, 636] },
           { str: 'and must appear before right marginalia notes.', width: 315, transform: [10.5, 0, 0, 10.5, 48, 620] },
-          // Right marginalia sidebar (2 notes)
           { str: 'Sidebar note alpha', width: 135, transform: [9.5, 0, 0, 9.5, 424, 700] },
           { str: 'clarifies section one.', width: 130, transform: [9.5, 0, 0, 9.5, 424, 686] },
           { str: 'Sidebar note beta', width: 135, transform: [9.5, 0, 0, 9.5, 424, 636] },
@@ -214,16 +191,13 @@ async function evalLayout() {
       const vp = topLeftViewport(612, 792);
       const tc = {
         items: [
-          // Upper 2-col section (y_pdf 700..655)
           { str: 'Upper left line one here', width: 205, transform: [10.5, 0, 0, 10.5, 54, 700] },
           { str: 'Upper left line two here', width: 205, transform: [10.5, 0, 0, 10.5, 54, 685] },
           { str: 'Upper left line three end.', width: 190, transform: [10.5, 0, 0, 10.5, 54, 670] },
           { str: 'Upper right line one here', width: 205, transform: [10.5, 0, 0, 10.5, 336, 700] },
           { str: 'Upper right line two here', width: 205, transform: [10.5, 0, 0, 10.5, 336, 685] },
           { str: 'Upper right line three end.', width: 190, transform: [10.5, 0, 0, 10.5, 336, 670] },
-          // Mid-page full-width section heading (y_pdf 610)
           { str: 'Section Two: Lower Multi-Column Continuation Heading', width: 470, transform: [14, 0, 0, 14, 68, 610] },
-          // Lower 2-col section (y_pdf 565..520)
           { str: 'Lower left line one here', width: 205, transform: [10.5, 0, 0, 10.5, 54, 565] },
           { str: 'Lower left line two here', width: 205, transform: [10.5, 0, 0, 10.5, 54, 550] },
           { str: 'Lower left line three end.', width: 190, transform: [10.5, 0, 0, 10.5, 54, 535] },
@@ -244,7 +218,6 @@ async function evalLayout() {
     }],
     ['narrow 15pt gutter between 9pt academic columns separates columns cleanly', 4, () => {
       const vp = topLeftViewport(612, 792);
-      // Left col x=48..288 (width 240), 15pt gutter, right col x=303..543 (width 240)
       const tc = {
         items: [
           { str: 'Dense IEEE left column line one here', width: 240, transform: [9, 0, 0, 9, 48, 700] },
@@ -259,7 +232,6 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.3 Scan detection, upside-down 180-deg stamp filtering, and rotated-page upright extraction (12 pts)
   cases.push(await runCase('layout.digital-rotated-and-scan-detection', 'Scan detection, 180-deg artifact filtering & rotated viewport', 12, [
     ['URL footer + page number + symbol junk triggers scan OCR fallback (isDigital=false)', 4, () => {
       const vp = topLeftViewport(595, 842);
@@ -277,7 +249,6 @@ async function evalLayout() {
       const vp = topLeftViewport(612, 792);
       const res = extractDigitalBlocks({
         items: [
-          // Upside-down 180-deg footer stamp (negative x/y scale)
           { str: 'UPSIDE DOWN STAMP', width: 130, transform: [-11, 0, 0, -11, 420, 760] },
           { str: 'VERTICAL MARGIN', width: 100, transform: [0, 11, -11, 0, 20, 400] },
           { str: 'Upright body text line one for reliable digital extraction.', width: 340, transform: [11, 0, 0, 11, 72, 690] },
@@ -301,7 +272,6 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.4 Dehyphenation across accents, elisions/punctuation, compounds, Unicode hyphens, proper nouns (12 pts)
   cases.push(await runCase('layout.dehyphenation-tricky', 'Dehyphenation across accents, punctuation, Unicode hyphens & proper nouns', 12, [
     ['standard accented French line breaks', 2, () => {
       const got = dehyphenate(['développe-', 'ment durable', 'prépara-', 'tion physique']);
@@ -341,7 +311,6 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.5 Noise filtering precision & recall (10 pts)
   cases.push(await runCase('layout.noise-filtering', 'Pre-LLM noise & URL/page-number discrimination', 10, [
     ['flags low OCR confidence, ASCII soup, pure digits, page fractions, URLs, and single letters', 5, () => {
       const mustReject = [
@@ -370,29 +339,20 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.6 OCR prose vs dark-bar labels, vertical poly drop, TOC prose preservation (10 pts)
   cases.push(await runCase('layout.ocr-prose-vs-labels', 'OCR prose clustering, dark-bar isolation & TOC handling', 10, (() => {
     const raw = [
-      // Vertical poly running head -> drop
       { text: 'CHAPITRE 4', score: 0.98, poly: [[15, 420], [15, 160], [36, 160], [36, 420]], x0: 15, y0: 160, x1: 36, y1: 420 },
-      // Tall bbox vertical -> drop
       { text: 'MARGIN', score: 0.97, x0: 860, y0: 200, x1: 882, y1: 390 },
-      // Noise & low confidence -> drop
       { text: '--|==--', score: 0.96, x0: 100, y0: 40, x1: 160, y1: 58 },
       { text: 'ghost line', score: 0.48, x0: 100, y0: 60, x1: 220, y1: 78 },
-      // Two dark-bar figure labels -> standalone labels
       { text: 'POSITION BASSE', score: 0.98, x0: 120, y0: 160, x1: 280, y1: 184 },
       { text: 'POSITION HAUTE', score: 0.98, x0: 420, y0: 160, x1: 580, y1: 184 },
-      // Short ALL-CAPS standalone heading
       { text: 'EXERCICES', score: 0.99, x0: 360, y0: 230, x1: 540, y1: 256 },
-      // Title-case dotted TOC entry -> must stay prose, NOT label
       { text: 'Le B.A. BA...', score: 0.99, x0: 100, y0: 300, x1: 310, y1: 324 },
-      // Paragraph 1 (justified + indented + short lowercase closing line)
       { text: 'Premier paragraphe avec un retrait initial clair', score: 0.98, x0: 145, y0: 400, x1: 760, y1: 422 },
       { text: 'qui continue sur toute la largeur de la colonne', score: 0.98, x0: 100, y0: 428, x1: 762, y1: 450 },
       { text: 'exactement alignée sur la marge droite du livre', score: 0.98, x0: 100, y0: 456, x1: 758, y1: 478 },
       { text: 'et finit plus vite.', score: 0.98, x0: 100, y0: 482, x1: 360, y1: 499 },
-      // Paragraph 2 (fresh indent immediately below)
       { text: 'Deuxième paragraphe distinct qui démarre juste', score: 0.98, x0: 145, y0: 512, x1: 760, y1: 534 },
       { text: 'en dessous sans jamais fusionner.', score: 0.98, x0: 100, y0: 540, x1: 480, y1: 562 },
     ];
@@ -427,15 +387,13 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.7 Non-overlapping overlay geometry & computeSafeSlack collision safety (12 pts)
   cases.push(await runCase('layout.non-overlapping-geometry', 'Non-overlapping block boxes & safe vertical slack', 12, [
     ['tightly spaced sibling labels & paragraphs do not overlap after padding', 3, () => {
-      // Two dark-bar labels only 4pt apart horizontally + two paragraphs separated tightly vertically
       const raw = [
         { text: 'LEFT BAR', score: 0.99, x0: 100, y0: 200, x1: 240, y1: 224 },
-        { text: 'RIGHT BAR', score: 0.99, x0: 246, y0: 200, x1: 390, y1: 224 }, // 6px = 3.97pt gap; padX=3 on both causes overlap!
+        { text: 'RIGHT BAR', score: 0.99, x0: 246, y0: 200, x1: 390, y1: 224 },
         { text: 'First short paragraph ends cleanly here.', score: 0.99, x0: 100, y0: 400, x1: 420, y1: 424 },
-        { text: 'Second paragraph starts closely below here.', score: 0.99, x0: 100, y0: 429, x1: 430, y1: 453 }, // 5px = 3.3pt gap; padY=2 on both causes overlap!
+        { text: 'Second paragraph starts closely below here.', score: 0.99, x0: 100, y0: 429, x1: 430, y1: 453 },
       ];
       const blocks = groupOcrItems(raw, 900, 1274, 595, 842, (px) => px.y < 240);
       let maxArea = 0;
@@ -453,7 +411,6 @@ async function evalLayout() {
       const blocks = [
         { id: 1, kind: 'prose', size: 11, lineHeight: 1.3, box: { x: 50, y: 100, w: 220, h: 60 }, bg: { confident: true } },
         { id: 2, kind: 'prose', size: 11, lineHeight: 1.3, box: { x: 50, y: 176, w: 220, h: 60 }, bg: { confident: true } },
-        // Adjacent right column at overlapping y must not restrict left column slack
         { id: 3, kind: 'prose', size: 11, lineHeight: 1.3, box: { x: 310, y: 162, w: 220, h: 60 }, bg: { confident: true } },
       ];
       const slack = computeSafeSlack(blocks, 842);
@@ -462,7 +419,6 @@ async function evalLayout() {
       return { pass: ok, detail: ok ? '' : `slack(1)=${s1}` };
     }],
     ['computeSafeSlack returns 0 (never expands through) when next block touches/overlaps by 2pt', 3, () => {
-      // Block 2 starts 2pt above block 1 bottom (e.g. from box padding overlap)
       const blocks = [
         { id: 1, kind: 'prose', size: 11, lineHeight: 1.3, box: { x: 50, y: 100, w: 400, h: 60 }, bg: { confident: true } },
         { id: 2, kind: 'prose', size: 11, lineHeight: 1.3, box: { x: 50, y: 158, w: 400, h: 60 }, bg: { confident: true } },
@@ -483,7 +439,6 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.8 Typography calibration & PDF font style hints (12 pts)
   cases.push(await runCase('layout.typography-calibration', 'Optical font calibration, pitch capping & font hints', 12, [
     ['calibrates multi-line OCR pitch & optical fontSize accurately', 3, () => {
       const t = measureTypography([{ y0: 100, y1: 118, h: 18 }, { y0: 121, y1: 139, h: 18 }, { y0: 142, y1: 160, h: 18 }], 'ocr');
@@ -521,7 +476,6 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.9 Tier harmonization, anti-chaining drift, and relative boldness (12 pts)
   cases.push(await runCase('layout.tier-harmonization', 'Typographic tier harmonization & weight consistency', 12, [
     ['unifies jittered OCR siblings (including 1-line body) while separating headings', 4, () => {
       const blocks = harmonizeTiers([
@@ -545,7 +499,6 @@ async function evalLayout() {
       ];
       const origSizes = new Map(orig.map((b) => [b.id, b.size]));
       const out = harmonizeTiers(orig);
-      // Every tier's max/min original size ratio must stay <= 1.35 (never merge 8pt footnote with 12.5pt lead!)
       const byTier = new Map();
       for (const b of out) {
         if (!byTier.has(b.tier)) byTier.set(b.tier, []);
@@ -572,7 +525,6 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.10 Tier size coordination across multi-tier pages (11 pts)
   cases.push(await runCase('layout.tier-size-coordination', 'Coordinated per-tier fitting & outlier isolation', 11, [
     ['unifies modest sibling shrinks while isolating extreme cramped outliers', 4, () => {
       const blocks = [
@@ -603,14 +555,12 @@ async function evalLayout() {
         { id: 2, kind: 'prose', tier: 0, size: 10.0 },
         { id: 3, kind: 'prose', tier: 1, size: 16.0 },
       ];
-      // With minRatio=0.90, 8.6 is below floor (9.0) -> stays isolated while block 1 stays 10.0
       const coord = coordinateTierSizes(blocks, new Map([[1, 10.0], [2, 8.6], [3, 15.2]]), 0.90);
       const ok = coord.get(1) === 10.0 && coord.get(2) === 8.6 && coord.get(3) === 15.2;
       return { pass: ok, detail: ok ? '' : `got [${coord.get(1)}, ${coord.get(2)}, ${coord.get(3)}]` };
     }],
   ]));
 
-  // 1.11 Frontier: Sparse born-digital pages vs scan-only margin stamps & full-page image override (12 pts)
   cases.push(await runCase('layout.sparse-digital-vs-scan-heuristic', 'Sparse born-digital title pages vs scan stamps & image override', 12, [
     ['recognizes short born-digital cover/chapter/dedication pages (4-39 alpha chars) as digital', 4, () => {
       const pages = [
@@ -658,7 +608,6 @@ async function evalLayout() {
     }],
     ['discriminates interior sparse digital text from tiny <=10pt top/bottom 8% edge scan stamps', 4, () => {
       const vp = topLeftViewport(595, 842);
-      // Scan with <=10pt stamps only in top/bottom 8% margin edges + URL + page number (29 alpha chars)
       const scanRes = extractDigitalBlocks({
         items: [
           { str: 'Scanned by Archive', width: 95, transform: [9, 0, 0, 9, 40, 822] },
@@ -667,7 +616,6 @@ async function evalLayout() {
           { str: '42', width: 12, transform: [9, 0, 0, 9, 540, 20] },
         ],
       }, vp);
-      // Genuine sparse digital interior heading (19 alpha chars)
       const digRes = extractDigitalBlocks({
         items: [
           { str: 'Preface', width: 72, transform: [18, 0, 0, 18, 260, 520] },
@@ -707,7 +655,6 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.12 Frontier: PDF operator-list full-page image detection & CTM stack fidelity (12 pts)
   const detectFullPageImage = layoutMod.detectFullPageImage;
   const missingDetectMsg = 'detectFullPageImage not exported from layout.js';
   cases.push(await runCase('layout.detect-full-page-image', 'PDF CTM stack full-page scan image detection & extractDigitalBlocks integration', 12, (() => {
@@ -731,7 +678,6 @@ async function evalLayout() {
         for (const [name, opList] of mustBeTrue) {
           if (detectFullPageImage(opList, pageW, pageH) !== true) failed.push(name);
         }
-        // Custom OPS table override
         const customOps = {
           save: 1, restore: 2, transform: 3,
           paintImageXObject: 9, paintInlineImageXObject: 10, paintImageMaskXObject: 11, paintImageXObjectRepeat: 12,
@@ -826,14 +772,12 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.13 Frontier (Phase 5): Real-world ugly PDF archetypes (tables, footnotes, drop-caps, skewed OCR) (16 pts)
   cases.push(await runCase('layout.realworld-archetypes', 'Real-world ugly PDF archetypes (3x4 tables, footnotes, drop-caps & 3.5-deg skewed OCR)', 16, [
     ['3x4 digital table with narrow 14-18pt gaps keeps all 12 cells separate in strict row-major order', 4, () => {
       const fx = makeTable3x4Fixture();
       const res = extractDigitalBlocks(fx.textContent, fx.viewport);
       if (!res.isDigital) return { pass: false, detail: 'table page misclassified as scan' };
       const texts = res.blocks.map((b) => b.text);
-      // No block may merge two distinct table cells (horizontally across columns or vertically across rows)
       const mergedBlocks = res.blocks.filter((b) =>
         fx.expectedCells.filter((cell) => b.text.includes(cell)).length > 1
       );
@@ -951,7 +895,6 @@ async function evalLayout() {
     }],
   ]));
 
-  // 1.14 Phase 6 Real-Book Regressions (18 pts): 3 Tr invisible OCR, narrow justified cols, multi-choice/headline overlap, generous leading, OCR 3-col table, edge scanner-URL footer
   const detectInvisibleOcrLayer = layoutMod.detectInvisibleOcrLayer;
   cases.push(await runCase('layout.realbook-regressions', 'Real-book regressions (3 Tr OCR layer, narrow cols, overlap-free choices/headlines, leading, OCR tables, scanner URL)', 18, (() => {
     const invOps = makeInvisibleOcrOpLists(DEFAULT_PDF_OPS);
@@ -979,7 +922,6 @@ async function evalLayout() {
         if (detectInvisibleOcrLayer(invOps.noTextOps, DEFAULT_PDF_OPS) !== false) bad.push('noText!=false');
         if (detectInvisibleOcrLayer(null) !== false || detectInvisibleOcrLayer({}) !== false) bad.push('null/empty!=false');
 
-        // Full-page scan with invisible 3 Tr layer must route to OCR (isDigital: false) even with >=40 alpha chars
         const denseOcrTc = {
           styles: { f0: { fontFamily: 'monospace', fontName: 'GlyphLessFont' } },
           items: [
@@ -1069,7 +1011,6 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.15 Phase 6 Frontier 1: arXiv / Technical Paper Mode (Math & Code Preservation) (14 pts)
   const parseFontHints = layoutMod.parseFontHints;
   const classifyTechnicalLine = layoutMod.classifyTechnicalLine;
   const classifyTechnicalBlock = layoutMod.classifyTechnicalBlock;
@@ -1152,7 +1093,6 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.16 Phase 6 Frontier 2: Vertical CJK, Side-Margin Marginalia & Two-Up Spreads (13 pts)
   const isCjkVerticalText = layoutMod.isCjkVerticalText;
   const resolveOverlayWritingMode = layoutMod.resolveOverlayWritingMode;
   cases.push(await runCase('layout.vertical-cjk-marginalia-spreads', 'Vertical CJK (4 encodings), upright marginalia vs watermarks & two-up spreads', 13, (() => {
@@ -1166,7 +1106,6 @@ async function evalLayout() {
         if (!isCjkVerticalText('吾輩は猫である') || isCjkVerticalText('CONFIDENTIAL') || isCjkVerticalText('SIDEBAR')) {
           bad.push('isCjkVerticalText classification wrong');
         }
-        // 1. WMode=1
         const r1 = extractDigitalBlocks(cjk.wmode1.textContent, cjk.wmode1.viewport);
         const wmLeak = r1.blocks.some((b) => /CONFIDENTIAL|arXiv/i.test(b.text));
         const v1 = r1.blocks.filter((b) => b.writingMode === 'vertical-rl');
@@ -1175,13 +1114,11 @@ async function evalLayout() {
         if (!r1.isDigital || wmLeak || v1.length < 2 || !(iA >= 0 && iA < iB && iB < iC)) {
           bad.push(`wmode1(n=${v1.length},leak=${wmLeak},idx=${iA}/${iB}/${iC})`);
         }
-        // 2. 90-deg rotated CJK + Latin SIDEBAR drop
         const r2 = extractDigitalBlocks(cjk.rotated90Cjk.textContent, cjk.rotated90Cjk.viewport);
         const v2 = r2.blocks.filter((b) => b.writingMode === 'vertical-rl');
         if (!r2.isDigital || r2.blocks.some((b) => /SIDEBAR/i.test(b.text)) || !v2.some((b) => /東京の図書館/.test(b.text))) {
           bad.push(`rot90(n=${v2.length})`);
         }
-        // 3. Stacked single-glyph CJK columns + horizontal CJK negative control
         const r3 = extractDigitalBlocks(cjk.stackedSingleGlyphCjk.textContent, cjk.stackedSingleGlyphCjk.viewport);
         const v3 = r3.blocks.filter((b) => b.writingMode === 'vertical-rl');
         const t3 = v3.map((b) => b.text).join('|');
@@ -1192,7 +1129,6 @@ async function evalLayout() {
         if (rHoriz.blocks.some((b) => b.writingMode === 'vertical-rl')) {
           bad.push('horizontal CJK falsely marked vertical-rl');
         }
-        // 4. OCR vertical CJK + Latin VERTICAL drop
         const r4 = groupOcrItems(cjk.ocrVerticalCjk.items, cjk.ocrVerticalCjk.canvasW, cjk.ocrVerticalCjk.canvasH, cjk.ocrVerticalCjk.pageW, cjk.ocrVerticalCjk.pageH);
         const v4 = r4.filter((b) => b.writingMode === 'vertical-rl');
         if (r4.some((b) => /VERTICAL/.test(b.text)) || !v4.some((b) => /秋の夜長/.test(b.text))) {
@@ -1256,7 +1192,6 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.17 Phase 8B: Real-world LaTeX / arXiv fidelity (24 pts)
   cases.push(await runCase('layout.arxiv-latex-fidelity', 'Real-world LaTeX/arXiv fidelity (super/subscripts, tight booktabs tables, multi-fn equations, noise obstacles, font hints, digital tiers/align)', 24, (() => {
     const arx8 = makePhase8ArxivFixtures();
     const maxPairOverlap = (blocks) => {
@@ -1376,7 +1311,6 @@ async function evalLayout() {
         if (freeSlack < 5) {
           bad.push(`unobstructed control lost slack (${freeSlack})`);
         }
-        // Verify real exportPdf cover rects never paint over O(1) or 28.4
         const d = await PDFDocument.create();
         d.addPage([fx.viewport.width, fx.viewport.height]);
         const orig = await d.save();
@@ -1405,7 +1339,6 @@ async function evalLayout() {
       ['born-digital harmonizeTiers keeps 12pt headings, 10pt body & 9pt footnotes distinct and inferAlign rejects sub-4pt jitter as center', 4, () => {
         const fx = arx8.digitalTiersAndAlign;
         const bad = [];
-        // 1. Direct born-digital harmonizeTiers check
         const direct = harmonizeTiers(fx.directTierBlocks.map((b) => ({ ...b })));
         const [dHead, dBody1, dBody2, dFoot] = direct;
         if (dHead.tier === dBody1.tier || dBody1.tier !== dBody2.tier || dBody1.tier === dFoot.tier || dHead.tier === dFoot.tier) {
@@ -1414,7 +1347,6 @@ async function evalLayout() {
         if (!(dHead.size >= 11.5 && dBody1.size >= 9.5 && dBody1.size <= 10.5 && dFoot.size <= 9.3)) {
           bad.push(`direct digital sizes distorted: [${direct.map((b) => b.size).join(', ')}]`);
         }
-        // 2. End-to-end digital extraction: distinct tiers + inferAlign center floor
         const res = extractDigitalBlocks(fx.textContent, fx.viewport);
         const titleBlk = res.blocks.find((b) => /Attention Mechanisms/.test(b.text));
         const headBlk = res.blocks.find((b) => /3 Model Architecture/.test(b.text));
@@ -1438,7 +1370,6 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.18 Phase 8B+: Real-book OCR clustering, scanner-URL, dark brushstroke & narrow-justified 1-letter word regressions (12 pts)
   cases.push(await runCase('layout.realbook-ocr-regressions', 'Real-book OCR regressions (tight-leading para, h=14pt scanner URL, wide dark brushstroke & narrow-justified 1-letter OCR)', 12, (() => {
     const ocr8 = makePhase8RealBookOcrFixtures();
     const maxPairOverlap = (blocks) => {
@@ -1591,7 +1522,6 @@ async function evalLayout() {
     ];
   })()));
 
-  // 1.19 Phase 10: Narrow-column zero-gap OCR paragraphs, semicolon bullet lists & anti-false-split guards (12 pts)
   cases.push(await runCase('layout.narrow-ocr-zerogap-paragraphs', 'Narrow-column zero-gap OCR paragraph breaks, semicolon bullet separation & wrapped-line/abbreviation guards', 12, (() => {
     const canvasW = 900, canvasH = 1274, pageW = 595, pageH = 842;
     const toCx = (pt) => pt * (canvasW / pageW);
@@ -1689,14 +1619,9 @@ async function evalLayout() {
   return cases;
 }
 
-// ============================================================================
-// Category 2: Color & Contrast Safety (120 pts)
-// ============================================================================
-
 async function evalColor() {
   const cases = [];
 
-  // 2.1 Solid light/cream/dark banners & thin dark bar (11 pts)
   cases.push(await runCase('color.solid-paper-and-dark-banners', 'Light, cream, dark & thin-bar color recovery', 11, [
     ['recovers white & warm cream paper with dark ink and WCAG >= 4.5', 4, () => {
       const surfaces = [
@@ -1737,7 +1662,6 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.2 Noisy scan paper, gentle gradient & chaotic photo fallback (13 pts)
   cases.push(await runCase('color.noisy-and-gradient-surfaces', 'Noisy scan grain, gentle gradients & photo fallback', 13, [
     ['recovers cream paper accurately under realistic +-12 grain + 2% dust specks', 5, () => {
       const img = makeSolidRgba(100, 60, [240, 235, 224]);
@@ -1769,10 +1693,8 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.3 Bordered callout frames & tightly-cropped shaded/dark badges (11 pts)
   cases.push(await runCase('color.bordered-and-framed-callouts', 'Framed callout borders & tight highlight/dark badges', 11, [
     ['white callout box framed by 3px black border recovers light interior (never black border)', 4, () => {
-      // White page + 3px black frame directly hugging boxPx perimeter + white interior + dark text
       const img = makeSolidRgba(140, 70, [255, 255, 255]);
       paintBorder(img, 140, 70, { x: 17, y: 17, w: 106, h: 36 }, 3, [20, 20, 22]);
       paintStripes(img, 140, 70, { x: 24, y: 24, w: 92, h: 22 }, [30, 30, 32], 6, 1);
@@ -1783,7 +1705,6 @@ async function evalColor() {
       return { pass: ok, detail: ok ? '' : `border poisoned sampler: bg=${JSON.stringify(r.bg)} fg=${JSON.stringify(r.fg)} dark=${r.dark}` };
     }],
     ['tightly-cropped dark navy badge with white text on white paper recovers dark bg & white ink', 4, () => {
-      // White outer paper; dark navy pill [28,48,88] fills the tight box; 25% white text inside
       const img = makeSolidRgba(140, 60, [255, 255, 255]);
       paintRect(img, 140, 60, { x: 16, y: 20, w: 108, h: 20 }, [28, 48, 88]);
       paintStripes(img, 140, 60, { x: 20, y: 22, w: 100, h: 16 }, [250, 250, 250], 4, 1);
@@ -1805,7 +1726,6 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.4 Ink hue preservation, stroke weight, and faint-ink contrast boost (12 pts)
   cases.push(await runCase('color.ink-hue-and-stroke-weight', 'Foreground ink hue, boldness & faint-ink contrast repair', 12, [
     ['preserves slate-navy bold heading hue and detects bold=true', 3, () => {
       const img = makeSolidRgba(100, 60, [248, 247, 244]);
@@ -1836,7 +1756,6 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.5 Inverted polarity, bidirectional split banner seams & edge-of-image safety (13 pts)
   cases.push(await runCase('color.inverted-polarity-and-split-banner', 'Inverted mid-gray polarity, bidirectional split banners & image-edge bounds', 13, [
     ['preserves white-on-mid-gray inverted label polarity with >= 3.4 contrast', 3, () => {
       const img = makeSolidRgba(120, 60, [152, 155, 157]);
@@ -1887,7 +1806,6 @@ async function evalColor() {
         if (!r.splitBg.bottom.every((v) => v >= 235)) bad.push(`${tc.name}: bottom=${JSON.stringify(r.splitBg.bottom)}`);
         if (cr < 3.4 || r.fg[0] <= 220) bad.push(`${tc.name}: fg=${JSON.stringify(r.fg)} top=${JSON.stringify(r.splitBg.top)} cr=${cr.toFixed(2)}`);
       }
-      // Verify bottom-text split banner yields textRegion === 'bottom'
       const botImg = makeSolidRgba(160, 70, [255, 255, 255]);
       paintRect(botImg, 160, 70, { x: 0, y: 0, w: 160, h: 28 }, [156, 159, 161]);
       const botR = sampleBlockColors(botImg, 160, 70, { x: 40, y: 18, w: 80, h: 30 }, {
@@ -1897,7 +1815,6 @@ async function evalColor() {
       if (!botR.splitBg || botR.splitBg.textRegion !== 'bottom') {
         bad.push(`bottom-text textRegion=${botR.splitBg?.textRegion}`);
       }
-      // Guardrail: smooth multi-row gradient must NOT falsely trigger splitBg
       const gradImg = makeSolidRgba(180, 36, [0, 0, 0]);
       paintVerticalGradient(gradImg, 180, 36, [120, 120, 120], [250, 250, 250]);
       const gradR = sampleBlockColors(gradImg, 180, 36, { x: 30, y: 0, w: 120, h: 36 }, {
@@ -1918,7 +1835,6 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.6 Universal WCAG >= 4.5:1 prose sweep across full luminance spectrum including mid-tones (16 pts)
   cases.push(await runCase('color.wcag-universal-contrast-sweep', 'Universal WCAG >= 4.5:1 compliance across mid-tones & colors', 16, (() => {
     const swatches = [
       { name: 'pure-white', bg: [250, 248, 244], ink: [30, 30, 32] },
@@ -1979,7 +1895,6 @@ async function evalColor() {
     ];
   })()));
 
-  // 2.7 Frontier (Phase 5): Shadowed book-gutter gradients & verso bleed-through scans (15 pts)
   cases.push(await runCase('color.shadowed-scan-gradients', 'Book-gutter linear shadows, bleed-through speckle & local bg fidelity', 15, [
     ['horizontal book-gutter shadow (155->245) recovers accurate local block bg (MAE <= 18) & WCAG >= 4.5', 5, () => {
       const imgW = 360, imgH = 180;
@@ -2063,7 +1978,6 @@ async function evalColor() {
     }],
   ]));
 
-  // 2.8 Phase 6: HN Stage 0 OCR Preprocessing, Textured Dark Brushstrokes & Thin-Stroke Dark Ink (19 pts)
   const preprocessForOcr = backgroundMod.preprocessForOcr;
   cases.push(await runCase('color.ocr-preprocess-and-brushstroke', 'Adaptive OCR preprocessing, textured dark brushstroke recovery & thin-stroke ink saturation', 19, (() => {
     const fx = makeRealBookColorFixtures();
@@ -2097,7 +2011,6 @@ async function evalColor() {
           return { pass: false, detail: 'preprocessForOcr not exported from background.js' };
         }
         const bad = [];
-        // 1. Faded scan: boosts dynamic range, never mutates input
         const fadedSnap = fx.faded.rgba.slice();
         const rFaded = preprocessForOcr(fx.faded.rgba, fx.faded.w, fx.faded.h);
         const mutated = fx.faded.rgba.some((v, i) => v !== fadedSnap[i]);
@@ -2109,19 +2022,16 @@ async function evalColor() {
         } else if (rangeAfter <= rangeBefore + 25) {
           bad.push(`faded range barely improved (${rangeBefore.toFixed(1)} -> ${rangeAfter.toFixed(1)})`);
         }
-        // 2. Shadowed scan: flattens uneven left-to-right gutter illumination
         const spreadBefore = leftRightBgSpread(fx.shadowed.rgba, fx.shadowed.w, fx.shadowed.h);
         const rShad = preprocessForOcr(fx.shadowed.rgba, fx.shadowed.w, fx.shadowed.h);
         const spreadAfter = rShad?.data?.length ? leftRightBgSpread(rShad.data, fx.shadowed.w, fx.shadowed.h) : 999;
         if (!rShad?.applied || spreadAfter >= spreadBefore * 0.65) {
           bad.push(`shadowed spread not flattened (${spreadBefore.toFixed(1)} -> ${spreadAfter.toFixed(1)})`);
         }
-        // 3. Crisp scan: untouched pass-through (applied === false)
         const rCrisp = preprocessForOcr(fx.crisp.rgba, fx.crisp.w, fx.crisp.h);
         if (rCrisp?.applied !== false || !rCrisp?.data || rCrisp.data.length !== fx.crisp.rgba.length) {
           bad.push(`crisp scan modified (applied=${rCrisp?.applied})`);
         }
-        // 4. Empty/invalid input safety
         const rEmpty = preprocessForOcr(new Uint8ClampedArray(0), 0, 0);
         if (rEmpty?.applied !== false) bad.push('empty input did not return applied=false');
         return { pass: bad.length === 0, detail: bad.join('; ') };
@@ -2136,7 +2046,6 @@ async function evalColor() {
         if (!rMag.dark || !rMag.confident || rMag.bg[0] >= 175 || contrastRatio(rMag.bg, rMag.fg) < 4.5) {
           bad.push(`darkMagenta(dark=${rMag.dark},conf=${rMag.confident},bg=${JSON.stringify(rMag.bg)},cr=${contrastRatio(rMag.bg, rMag.fg).toFixed(2)})`);
         }
-        // Guardrail: chaotic checkerboard & bright photo gradient MUST still return confident=false
         const photo = makeSolidRgba(80, 80, [0, 0, 0]);
         paintCheckerboard(photo, 80, 80, [20, 120, 220], [235, 65, 30], 2);
         const rChk = sampleBlockColors(photo, 80, 80, { x: 16, y: 16, w: 48, h: 48 });
@@ -2165,7 +2074,6 @@ async function evalColor() {
     ];
   })()));
 
-  // 2.9 Phase 8B: Tall display headlines on mid-tone colored covers & photo-gradient guardrails (10 pts)
   cases.push(await runCase('color.tall-colored-cover', 'Tall white-ink headlines on mid-tone colored covers (no #fcfbf8 punch-out) & photo fallback guardrail', 10, (() => {
     const fx = makePhase8TallCoverColorFixture();
     return [
@@ -2205,14 +2113,9 @@ async function evalColor() {
   return cases;
 }
 
-// ============================================================================
-// Category 3: Prompt, Glossary & Output Sanitizer (115 pts)
-// ============================================================================
-
 async function evalPrompt() {
   const cases = [];
 
-  // 3.1 Glossary NFD, whole-word boundaries & OCR typo tolerance (12 pts)
   cases.push(await runCase('prompt.glossary-nfd-boundaries-and-typos', 'NFD glossary matching, boundaries & OCR typo tolerance', 12, (() => {
     const entries = parseGlossary([
       '# fitness glossary',
@@ -2256,7 +2159,6 @@ async function evalPrompt() {
     ];
   })()));
 
-  // 3.2 CJK & non-Latin language classification + spaceless CJK glossary matching (13 pts)
   cases.push(await runCase('prompt.glossary-cjk-and-nonlatin', 'CJK & non-Latin language handling and glossary matching', 13, [
     ['accurately classifies all 8 non-Latin and 8 Latin language codes', 4, () => {
       const nonLatin = ['ru', 'uk', 'el', 'ar', 'he', 'ja', 'zh-CN', 'ko'];
@@ -2293,7 +2195,6 @@ async function evalPrompt() {
     }],
   ]));
 
-  // 3.3 Adversarial LLM wrapper sanitization (15 pts)
   cases.push(await runCase('prompt.sanitizer-adversarial-wrappers', 'Adversarial LLM output wrapper sanitization', 15, [
     ['strips closed <think> tags, outer quotes & Translation: prefix while keeping apostrophes', 2, () => {
       const a = cleanOutput('<think>analyzing french</think> "Don\'t bend your knees."');
@@ -2347,7 +2248,6 @@ async function evalPrompt() {
     }],
   ]));
 
-  // 3.4 Refusals vs valid-prose false positives (15 pts)
   cases.push(await runCase('prompt.sanitizer-refusals-and-false-positives', 'Refusal suppression vs valid-translation preservation', 15, [
     ['suppresses NONE, N/A, standard apologies & nonsensical refusals', 3, () => {
       const inputs = [
@@ -2396,7 +2296,6 @@ async function evalPrompt() {
     }],
   ]));
 
-  // 3.5 Prompt builders & token budgeting including CJK (10 pts)
   cases.push(await runCase('prompt.builders-and-max-tokens', 'System/TranslateGemma prompt builders & token budgeting', 10, [
     ['buildSystemPrompt handles auto source, explicit source & conditional glossary', 3, () => {
       const sAuto = buildSystemPrompt({ sourceLang: 'auto', targetLang: 'en', glossaryNote: null });
@@ -2428,13 +2327,12 @@ async function evalPrompt() {
       return { pass: ok, detail: ok ? '' : `vals=${JSON.stringify(vals)}` };
     }],
     ['estimateMaxTokens allocates adequate English token budget (>=320) for 420-char CJK prose', 2, () => {
-      const cjk = '人工知能技術の発展により'.repeat(35); // 420 CJK chars -> ~320-450 English tokens
+      const cjk = '人工知能技術の発展により'.repeat(35);
       const budget = estimateMaxTokens(cjk);
       return { pass: budget >= 320 && budget <= 768, detail: budget >= 320 ? '' : `only allocated ${budget} tokens for ${cjk.length} CJK chars` };
     }],
   ]));
 
-  // 3.6 Parallel shard progress aggregation (10 pts)
   cases.push(await runCase('prompt.shard-progress-aggregation', 'Monotonic model-shard download progress aggregation', 10, [
     ['ignores invalid/unknown/zero-total events safely', 3, () => {
       const shards = new Map();
@@ -2454,7 +2352,7 @@ async function evalPrompt() {
         { status: 'progress', file: 's0', loaded: 500, total: 2000 },
         { status: 'progress', file: 's1', loaded: 100, total: 1000 },
         { status: 'progress', file: 's0', loaded: 1200, total: 2000 },
-        { status: 'progress', file: 's1', loaded: 1500, total: 1000 }, // over-reported loaded > total
+        { status: 'progress', file: 's1', loaded: 1500, total: 1000 },
         { status: 'done', file: 's1' },
         { status: 'done', file: 's0' },
       ];
@@ -2475,7 +2373,6 @@ async function evalPrompt() {
     }],
   ]));
 
-  // 3.7 Frontier (Phase 5): RTL detection & context-aware batch translation protocol (16 pts)
   const isRtlLang = promptMod.isRtlLang;
   const isRtlText = promptMod.isRtlText;
   const packTranslationBatches = promptMod.packTranslationBatches;
@@ -2533,7 +2430,6 @@ async function evalPrompt() {
         return { pass: false, detail: `empty input returned ${JSON.stringify(empty)}` };
       }
 
-      // 1. Default maxBlocks=6, maxChars=1400 on 10x100-char blocks -> [6, 4]
       const ten = Array.from({ length: 10 }, (_, i) => ({ id: i, text: `Block ${i}: ` + 'x'.repeat(90) }));
       const bTen = packTranslationBatches(ten);
       const flatTen = bTen.flat();
@@ -2541,7 +2437,6 @@ async function evalPrompt() {
         flatTen.length === ten.length && flatTen.every((b, i) => b === ten[i]);
       if (!tenOk) return { pass: false, detail: `default 10-block pack sizes=${JSON.stringify(bTen.map((b) => b.length))}` };
 
-      // 2. Char-budget splitting (5x500 chars with maxChars=1100 -> every multi-block batch <= 1100 chars)
       const five = Array.from({ length: 5 }, (_, i) => ({ id: i, text: 'a'.repeat(500) }));
       const bFive = packTranslationBatches(five, { maxBlocks: 6, maxChars: 1100 });
       const flatFive = bFive.flat();
@@ -2550,7 +2445,6 @@ async function evalPrompt() {
         flatFive.length === 5 && flatFive.every((b, i) => b === five[i]);
       if (!charOk) return { pass: false, detail: `char-budget pack sizes=${JSON.stringify(bFive.map((b) => b.length))}` };
 
-      // 3. Single oversized block (> maxChars) isolated in its own 1-element batch
       const mixed = [
         { id: 0, text: 'Short intro block.' },
         { id: 1, text: 'M'.repeat(2200) },
@@ -2561,7 +2455,6 @@ async function evalPrompt() {
         bMix[0][0] === mixed[0] && bMix[1][0] === mixed[1] && bMix[2][0] === mixed[2];
       if (!mixOk) return { pass: false, detail: `oversized pack sizes=${JSON.stringify(bMix.map((b) => b.length))}` };
 
-      // 4. Clamping maxBlocks <= 0 and maxChars <= 0 -> >= 1, disjoint exact partition
       const bClamp = packTranslationBatches(mixed, { maxBlocks: 0, maxChars: -50 });
       const flatClamp = bClamp.flat();
       const clampOk = bClamp.length === 3 && bClamp.every((b) => b.length === 1) &&
@@ -2613,14 +2506,12 @@ async function evalPrompt() {
       }
       const failures = [];
 
-      // 1. expectedCount <= 0 -> []
       const z0 = parseBatchOutput('<<<1>>> hi', 0);
       const zNeg = parseBatchOutput('<<<1>>> hi', -2);
       if (!Array.isArray(z0) || z0.length !== 0 || !Array.isArray(zNeg) || zNeg.length !== 0) {
         failures.push('expectedCount<=0 did not return []');
       }
 
-      // 2. Healthy batch + <think>/<thought>/<reasoning> + markdown code fence + literal <<<shift>>>
       const wrapped = '<think>planning order...</think>\n```text\n<<<1>>>\nUse <<<shift>>> carefully.\n<<<2>>>\n**Second block**\n<<<3>>>\n"Third block"\n```';
       const rWrap = parseBatchOutput(wrapped, 3);
       if (!Array.isArray(rWrap) || rWrap.length !== 3 ||
@@ -2632,21 +2523,18 @@ async function evalPrompt() {
         failures.push(`alt reasoning tags mismatch: ${JSON.stringify(rAltTags)}`);
       }
 
-      // 3. Partial missing slot (slot 2 omitted) -> exact length 4 with null at idx 1, zero shift!
       const rMissing = parseBatchOutput('<<<1>>> One\n<<<3>>> Three\n<<<4>>> Four', 4);
       if (!Array.isArray(rMissing) || rMissing.length !== 4 ||
         rMissing[0] !== 'One' || rMissing[1] !== null || rMissing[2] !== 'Three' || rMissing[3] !== 'Four') {
         failures.push(`missing slot shifted/corrupted: ${JSON.stringify(rMissing)}`);
       }
 
-      // 4. Refusal & empty slot inside batch -> null in that slot, siblings intact
       const rRefusal = parseBatchOutput("<<<1>>> First valid\n<<<2>>> I'm sorry, I cannot translate garbled text.\n<<<3>>> NONE\n<<<4>>> Fourth valid", 4);
       if (!Array.isArray(rRefusal) || rRefusal.length !== 4 ||
         rRefusal[0] !== 'First valid' || rRefusal[1] !== null || rRefusal[2] !== null || rRefusal[3] !== 'Fourth valid') {
         failures.push(`refusal slot mismatch: ${JSON.stringify(rRefusal)}`);
       }
 
-      // 5. Adversarial corruption MUST return null (duplicate, out-of-order, out-of-range, untagged, unclosed think)
       const mustBeNull = [
         ['duplicate', '<<<1>>> A\n<<<2>>> B\n<<<2>>> C', 3],
         ['out-of-order', '<<<1>>> A\n<<<3>>> C\n<<<2>>> B', 3],
@@ -2666,7 +2554,6 @@ async function evalPrompt() {
     }],
   ]));
 
-  // 3.8 Phase 7: Recurring-term auto-glossary miner (16 pts)
   const extractGlossaryCandidates = promptMod.extractGlossaryCandidates;
   const missingMinerMsg = 'extractGlossaryCandidates not exported from prompt.js';
   cases.push(await runCase('prompt.glossary-miner', 'Auto-glossary miner (labels/headings/terms, NFD dedup, stopword/existing exclusion & deterministic ranking)', 16, (() => {
@@ -2824,7 +2711,6 @@ async function evalPrompt() {
     ];
   })()));
 
-  // 3.9 Phase 8B: Auto-glossary OCR noise & quiz-fragment filter (8 pts)
   cases.push(await runCase('prompt.glossary-ocr-filter', 'Auto-glossary OCR typo (@/digit-letter) & quiz-option filter while preserving numbered terms', 8, (() => {
     const fx = makePhase8GlossaryOcrNoiseFixture();
     return [
@@ -2864,10 +2750,6 @@ async function evalPrompt() {
   return cases;
 }
 
-// ============================================================================
-// Category 4: Concurrency, Timeouts & OCR Queue (137 pts)
-// ============================================================================
-
 async function evalConcurrency() {
   const cases = [];
   const unhandled = [];
@@ -2875,7 +2757,6 @@ async function evalConcurrency() {
   process.on('unhandledRejection', onUnhandled);
 
   try {
-    // 4.1 Concurrency bound & exact-once execution across varied limits (10 pts)
     cases.push(await runCase('concurrency.pool-bound-and-exact-once', 'Bounded concurrency & exact-once dispatch', 10, [
       ['enforces peak active concurrency across limits 1, 2, 5, 12 and achieves full utilization', 5, async () => {
         const latencies = [17, 3, 29, 1, 11, 7, 23, 5, 13, 2, 19, 4, 8, 15, 6, 21, 9, 12, 3, 14, 18, 2, 10, 5];
@@ -2924,7 +2805,6 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.2 Mixed-latency ordering preservation (12 pts)
     cases.push(await runCase('concurrency.mixed-latency-ordering', 'Mixed-latency index & dispatch ordering preservation', 10, [
       ['preserves exact (item, idx) mapping under heavily inverted latencies', 6, async () => {
         const clock = new VirtualClock();
@@ -2953,7 +2833,6 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.3 Error isolation, concurrent failure settling & synchronous throw handling (12 pts)
     cases.push(await runCase('concurrency.error-isolation-and-propagation', 'Error propagation, isolation & zero unhandled rejections', 9, [
       ['stops queueing remaining items and propagates first async error cleanly', 3, async () => {
         const clock = new VirtualClock();
@@ -3016,7 +2895,6 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.4 AbortSignal cancellation (pool + API fetch) (12 pts)
     cases.push(await runCase('concurrency.abort-signal-cancellation', 'AbortSignal pre-abort, mid-flight pool & API fetch cancellation', 9, [
       ['pre-aborted AbortSignal dispatches 0 items', 3, async () => {
         const ac = new AbortController();
@@ -3047,7 +2925,6 @@ async function evalConcurrency() {
         const origFetch = globalThis.fetch;
         let calls = 0;
         try {
-          // 1. Pre-aborted signal -> 0 fetch calls
           globalThis.fetch = async () => { calls++; throw new Error('should not call fetch'); };
           const preAc = new AbortController();
           preAc.abort();
@@ -3059,7 +2936,6 @@ async function evalConcurrency() {
             }, [], { signal: preAc.signal });
           } catch (e) { err1 = e.message; }
 
-          // 2. Mid-flight signal abort
           let abortedFetchSignal = false;
           globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
             calls++;
@@ -3079,7 +2955,6 @@ async function evalConcurrency() {
           let err2 = '';
           try { await p2; } catch (e) { err2 = e.message; }
 
-          // 3. cancelActive()
           const p3 = translateText('Autre phrase', {
             provider: 'api', preset: 'openai', endpoint: 'https://api.openai.com/v1', model: 'gpt-4o-mini',
             apiKey: 'sk-test', sourceLang: 'fr', targetLang: 'en',
@@ -3096,7 +2971,6 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.5 API fault resilience, transient 429/503 retries & malformed body handling (16 pts)
     cases.push(await runCase('concurrency.api-fault-resilience-and-retries', 'API glossary bypass, fail-fast auth & transient 429/503 retries', 13, [
       ['exact glossary hit bypasses API fetch completely (0 network calls)', 3, async () => {
         const origFetch = globalThis.fetch;
@@ -3188,7 +3062,6 @@ async function evalConcurrency() {
             });
             detail.push('malformed JSON did not throw');
           } catch (e) {
-            // Expect clean domain error mentioning API / JSON / response, not raw SyntaxError
             okBadJson = e.name !== 'SyntaxError' && /api|json|response|invalid/i.test(e.message);
             if (!okBadJson) detail.push(`raw ${e.name}: ${e.message.slice(0, 50)}`);
           }
@@ -3203,7 +3076,6 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.6 Provider cache ID normalization & preset payload invariants (14 pts)
     cases.push(await runCase('concurrency.pool-and-cache-invariants', 'Provider cache IDs, key guards & thinking-mode payloads', 11, [
       ['providerCacheId normalizes trailing slashes and separates models/endpoints', 4, () => {
         const a = providerCacheId({ provider: 'local' });
@@ -3261,7 +3133,6 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.7 Frontier: Fail-fast pool sibling abort & per-request API timeout (15 pts)
     cases.push(await runCase('concurrency.failfast-pool-and-api-timeout', 'Fail-fast sibling poolSignal abort & API timeoutMs enforcement', 15, [
       ['runConcurrentPool passes per-run poolSignal as 3rd arg and aborts in-flight siblings immediately on firstErr', 5, async () => {
         const beforeUnhandled = unhandled.length;
@@ -3310,7 +3181,6 @@ async function evalConcurrency() {
       }],
       ['runConcurrentPool accepts external AbortSignal as 4th arg and propagates abort into poolSignal', 5, async () => {
         const beforeUnhandled = unhandled.length;
-        // 1. Pre-aborted AbortSignal -> 0 items dispatched
         const preAc = new AbortController();
         preAc.abort();
         let preRan = 0;
@@ -3323,7 +3193,6 @@ async function evalConcurrency() {
         }
         if (preRan !== 0) return { pass: false, detail: `pre-aborted signal dispatched ${preRan} item(s)` };
 
-        // 2. Mid-flight external signal abort wakes siblings via poolSignal before tick 100
         const clock = new VirtualClock();
         const midAc = new AbortController();
         let missingSignal = false;
@@ -3370,7 +3239,6 @@ async function evalConcurrency() {
           apiKey: 'sk-test', sourceLang: 'fr', targetLang: 'en',
         };
         try {
-          // A. Stalled fetch with timeoutMs=25 must abort fetch signal and reject with TimeoutError
           let fetchAborted = false;
           globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
             opts.signal.addEventListener('abort', () => {
@@ -3399,7 +3267,6 @@ async function evalConcurrency() {
             return { pass: false, detail: `expected TimeoutError + aborted fetch, got ok=${resA.ok} err=${resA.err?.name}:${resA.err?.message} fetchAborted=${fetchAborted}` };
           }
 
-          // B. timeoutMs=0 and timeoutMs=Infinity disable timeout cleanly
           globalThis.fetch = (_url, opts) => new Promise((resolve, reject) => {
             const t = setTimeout(() => {
               resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'Hello world' } }] }), { status: 200 }));
@@ -3417,7 +3284,6 @@ async function evalConcurrency() {
             return { pass: false, detail: `disabled timeout failed: zero=${JSON.stringify(outZero)} inf=${JSON.stringify(outInf)}` };
           }
 
-          // C. External signal abort before timeoutMs rejects as cancellation (not TimeoutError)
           globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
             opts.signal.addEventListener('abort', () => {
               const e = new Error('aborted');
@@ -3439,7 +3305,6 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.8 Frontier: Cancellable prioritized serial OCR queue (16 pts)
     const ocrMod = await import('../ocr.js').catch(() => null);
     const createOcrQueue = ocrMod?.createOcrQueue;
     cases.push(await runCase('concurrency.ocr-priority-queue', 'Cancellable prioritized serial OCR queue (createOcrQueue)', 16, [
@@ -3486,12 +3351,11 @@ async function evalConcurrency() {
           return 'L0';
         }, { priority: 'low' });
 
-        // Queue mixed low & high (including default priority === 'high') while L0 occupies the active slot
         const pL1 = q.enqueue(async () => { order.push('L1'); return 'L1'; }, { priority: 'low' });
         const pL2 = q.enqueue(async () => { order.push('L2'); return 'L2'; }, { priority: 'low' });
         const pH1 = q.enqueue(async () => { order.push('H1'); return 'H1'; }, { priority: 'high' });
         const pL3 = q.enqueue(async () => { order.push('L3'); return 'L3'; }, { priority: 'low' });
-        const pH2 = q.enqueue(async () => { order.push('H2'); return 'H2'; }); // default priority = 'high'
+        const pH2 = q.enqueue(async () => { order.push('H2'); return 'H2'; });
 
         releaseFirst();
         await Promise.all([p0, pL1, pL2, pH1, pL3, pH2]);
@@ -3506,7 +3370,6 @@ async function evalConcurrency() {
         const beforeUnhandled = unhandled.length;
         const q = createOcrQueue();
 
-        // 1. Pre-aborted signal
         const preAc = new AbortController();
         preAc.abort();
         let preCalled = 0;
@@ -3518,7 +3381,6 @@ async function evalConcurrency() {
           return { pass: false, detail: `pre-abort: called=${preCalled} err=${preErr?.name} pending=${q.pendingCount()}` };
         }
 
-        // 2. Abort while queued -> must reject immediately before active task releases, and never invoke fn
         let releaseBlock;
         const blockGate = new Promise((r) => { releaseBlock = r; });
         const pActive = q.enqueue(async () => { await blockGate; return 'active-done'; }, { priority: 'high' });
@@ -3585,7 +3447,6 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.9 Frontier (Phase 5): Context-aware batched API translation & automatic fallback resilience (32 pts)
     const translateBatch = translatorMod.translateBatch;
     const missingBatchMsg = 'translateBatch not exported from translator.js';
     const extractTaggedSegments = (userContent) => {
@@ -3634,7 +3495,6 @@ async function evalConcurrency() {
           });
           const objCalls = fetchCalls;
 
-          // Plain-string blocks & empty input
           fetchCalls = 0;
           const strBlocks = ['Premier texte court.', 'Deuxième texte court.', 'Troisième texte court.'];
           const strOut = await translateBatch(strBlocks, apiBatchCfg);
@@ -3695,7 +3555,6 @@ async function evalConcurrency() {
           });
           const mixedCalls = fetchCalls;
 
-          // All-glossary page must make 0 HTTP calls (even without API key)
           fetchCalls = 0;
           const allGloss = await translateBatch(
             [{ text: 'POSITION BASSE' }, { text: 'EXERCICES' }],
@@ -3729,7 +3588,6 @@ async function evalConcurrency() {
         if (typeof translateBatch !== 'function') return { pass: false, detail: missingBatchMsg };
         const origFetch = globalThis.fetch;
         try {
-          // A. Partial missing + refusal slots: only the 2 failed slots (indices 1 & 2) should be retried
           let batchCallsA = 0;
           const singleRetriesA = [];
           globalThis.fetch = async (_url, opts) => {
@@ -3738,7 +3596,6 @@ async function evalConcurrency() {
             const segs = extractTaggedSegments(userMsg);
             if (segs && segs.length > 1) {
               batchCallsA++;
-              // Slot 2 is refusal ('NONE'), slot 3 is omitted completely; slots 1, 4, 5 succeed!
               const reply = '<<<1>>>\nTR0\n<<<2>>>\nNONE\n<<<4>>>\nTR3\n<<<5>>>\nTR4';
               return new Response(JSON.stringify({ choices: [{ message: { content: reply } }] }), { status: 200 });
             }
@@ -3759,7 +3616,6 @@ async function evalConcurrency() {
             singleRetriesA.length === 2 &&
             singleRetriesA.includes('Beta one') && singleRetriesA.includes('Gamma two');
 
-          // B. Malformed untagged batch response -> full automatic per-block fallback with zero shift
           let batchCallsB = 0;
           let singleCallsB = 0;
           globalThis.fetch = async (_url, opts) => {
@@ -3798,7 +3654,6 @@ async function evalConcurrency() {
         const origFetch = globalThis.fetch;
         const beforeUnhandled = unhandled.length;
         try {
-          // A. Pre-aborted signal -> 0 fetch calls
           let preCalls = 0;
           globalThis.fetch = async () => { preCalls++; throw new Error('should not fetch'); };
           const preAc = new AbortController();
@@ -3811,7 +3666,6 @@ async function evalConcurrency() {
             return { pass: false, detail: `pre-abort: calls=${preCalls} err=${preErr?.message}` };
           }
 
-          // B. Mid-flight abort on 12-block page -> aborts fetch signal promptly & halts dispatch
           let midCalls = 0;
           let midAborted = false;
           globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
@@ -3833,7 +3687,6 @@ async function evalConcurrency() {
             return { pass: false, detail: `mid-abort: err=${midErr?.message} aborted=${midAborted} calls=${midCalls}` };
           }
 
-          // C. timeoutMs=25 aborts stalled batch fetch with TimeoutError
           let toAborted = false;
           globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
             opts.signal.addEventListener('abort', () => {
@@ -3870,7 +3723,6 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.10 Phase 6: Native PaddleOCR parameter sanitization & translateBatch preserve:true skip (13 pts)
     const sanitizeOcrPredictParams = ocrMod?.sanitizeOcrPredictParams;
     cases.push(await runCase('concurrency.ocr-params-and-preserve-skip', 'Native PaddleOCR param sanitization & preserve:true zero-token batch skip', 13, [
       ['sanitizeOcrPredictParams whitelists valid finite PaddleOCR keys and strips unknown/NaN/out-of-range values', 7, () => {
@@ -3893,11 +3745,11 @@ async function evalConcurrency() {
           bad.push(`valid filter wrong: ${JSON.stringify(clean)}`);
         }
         const hostile = sanitizeOcrPredictParams({
-          textDetLimitSideLen: 100,       // < 320
-          textDetBoxThresh: 0,            // <= 0
-          textDetThresh: 1.5,             // > 1
-          textDetUnclipRatio: NaN,        // NaN
-          textRecScoreThresh: -0.1,       // < 0
+          textDetLimitSideLen: 100,
+          textDetBoxThresh: 0,
+          textDetThresh: 1.5,
+          textDetUnclipRatio: NaN,
+          textRecScoreThresh: -0.1,
         });
         if (Object.keys(hostile).length !== 0) {
           bad.push(`hostile values leaked: ${JSON.stringify(hostile)}`);
@@ -3957,7 +3809,6 @@ async function evalConcurrency() {
             { id: 4, text: 'Deuxième paragraphe final.' },
           ];
           const res = await translateBatch(items, apiBatchCfg, glossary, { concurrency: 2 });
-          // All-preserved page must issue 0 fetch calls
           const beforeZero = fetchCalls;
           const resOnlyPres = await translateBatch([items[1], items[3]], apiBatchCfg, glossary);
           const zeroCalls = fetchCalls - beforeZero;
@@ -3982,7 +3833,6 @@ async function evalConcurrency() {
       }],
     ]));
 
-    // 4.11 Phase 7: translateBatch hidden:true zero-fetch/zero-glossary skip (12 pts)
     cases.push(await runCase('concurrency.hidden-block-skip', 'translateBatch hidden:true zero-fetch/zero-glossary skip & zero index shift', 12, [
       ['translateBatch skips hidden:true alongside preserve:true with 0 fetches, 0 glossary hits & zero index shift', 6, async () => {
         if (typeof translateBatch !== 'function') {
@@ -4100,15 +3950,10 @@ async function evalConcurrency() {
   return cases;
 }
 
-// ============================================================================
-// Category 5: Lossless PDF Export Quality & Efficiency (195 pts)
-// ============================================================================
-
 async function evalExport(diagnostics) {
   const cases = [];
   const varied = await buildVariedGeometryPdf();
 
-  // 5.1 Varied page geometries in-place (overlay) mode (17 pts)
   cases.push(await runCase('export.varied-page-geometries-inplace', 'In-place export across US Letter, A4, landscape & CropBox', 15, (() => {
     let outBytes = null;
     let outDoc = null;
@@ -4136,7 +3981,6 @@ async function evalExport(diagnostics) {
     ];
   })()));
 
-  // 5.2 Side-by-side spread mode fidelity (15 pts)
   cases.push(await runCase('export.spread-mode-fidelity', 'Side-by-side spread export geometry & efficiency', 15, (() => {
     let spreadBytes = null;
     let spreadDoc = null;
@@ -4167,7 +4011,7 @@ async function evalExport(diagnostics) {
         const f = await d.embedFont(StandardFonts.Helvetica);
         const p1 = d.addPage([595, 842]);
         p1.drawText('Title page', { x: 72, y: 740, size: 14, font: f });
-        d.addPage([595, 842]); // blank verso separator page (no /Contents stream)
+        d.addPage([595, 842]);
         const bytes = await d.save();
         const sp = await exportPdf(bytes, new Map(), { mode: 'spread' });
         const loaded = await PDFDocument.load(sp);
@@ -4182,7 +4026,6 @@ async function evalExport(diagnostics) {
     ];
   })()));
 
-  // 5.3 Dense 1p + 30p efficiency & byte-overhead ratio (17 pts)
   cases.push(await runCase('export.dense-30-page-efficiency', 'Dense 1-page & 30-page lossless overhead efficiency', 15, [
     ['1-page overlay overhead stays under 15 KB', 4, async () => {
       const p1 = await buildDenseMultiPagePdf(1);
@@ -4222,14 +4065,13 @@ async function evalExport(diagnostics) {
     }],
   ]));
 
-  // 5.4 WinAnsi / Unicode fidelity & StandardFonts crash-safety (22 pts)
   cases.push(await runCase('export.winansi-unicode-fidelity', 'WinAnsi sanitization, ligatures, Polish & control-char safety', 18, [
     ['preserves Western accents, smart quotes, em/en-dashes, guillemets & euro and encodes cleanly', 4, async () => {
       const sample = '«Café» — “l’été” … 10€ – naïve œuvre · VARIANT≡三 č';
       const clean = winAnsi(sample);
       const doc = await PDFDocument.create();
       const font = await doc.embedFont(StandardFonts.Helvetica);
-      font.widthOfTextAtSize(clean, 12); // must not throw
+      font.widthOfTextAtSize(clean, 12);
       const ok = clean === '«Café» — “l’été” … 10€ – naïve œuvre · VARIANTE3 c';
       return { pass: ok, detail: ok ? '' : `got "${clean}"` };
     }],
@@ -4240,12 +4082,10 @@ async function evalExport(diagnostics) {
       p.drawText('orig', { x: 20, y: 240, size: 12, font });
       const origBytes = await doc.save();
 
-      // 1. winAnsi output on tabs/newlines must be encodable by StandardFonts without throwing
       const labelText = 'POSITION\nBASSE\t(A)\r\nOK';
       const sanitized = winAnsi(labelText);
       font.widthOfTextAtSize(sanitized, 11);
 
-      // 2. exportPdf with a label containing \n and \t must succeed & reload cleanly
       const out = await exportPdf(origBytes, new Map([[1, [{
         id: 1, kind: 'label', box: { x: 20, y: 40, w: 180, h: 24 }, size: 11,
         tr: labelText, bg: { bg: [24, 24, 26], fg: [250, 250, 248] },
@@ -4271,7 +4111,6 @@ async function evalExport(diagnostics) {
     }],
   ]));
 
-  // 5.5 Non-Latin fallback safety & non-destructive blank-plate guard (18 pts)
   cases.push(await runCase('export.non-latin-fallback-safety', 'Non-Latin export crash safety & non-destructive blank-plate guard', 16, (() => {
     let basePdf = null;
     return [
@@ -4302,11 +4141,9 @@ async function evalExport(diagnostics) {
       ['does not paint blank cover rectangles erasing source text when winAnsi(tr) is empty', 12, async () => {
         if (!basePdf) return false;
         const pm = new Map([
-          // Page 1: ONLY purely non-Latin blocks -> 0 cover rects should be painted!
           [1, [
             { id: 1, kind: 'prose', box: { x: 40, y: 40, w: 300, h: 40 }, size: 12, tr: 'こんにちは世界', bg: { bg: [255, 255, 255], fg: [20, 20, 20] } },
           ]],
-          // Page 2: 1 purely non-Latin block + 1 Latin block -> exactly 1 cover rect (for Latin block only)!
           [2, [
             { id: 1, kind: 'prose', box: { x: 40, y: 40, w: 300, h: 40 }, size: 12, tr: 'Привет мир', bg: { bg: [255, 255, 255], fg: [20, 20, 20] } },
             { id: 2, kind: 'prose', box: { x: 40, y: 100, w: 300, h: 40 }, size: 12, tr: 'Chapter 1', bg: { bg: [255, 255, 255], fg: [20, 20, 20] } },
@@ -4315,7 +4152,6 @@ async function evalExport(diagnostics) {
         const out = await exportPdf(basePdf, pm, { mode: 'overlay' });
         const ops1 = await extractPdfPageOps(out, 0);
         const ops2 = await extractPdfPageOps(out, 1);
-        // Original basePdf has 0 fills and 1 textOp per page; non-Latin empty blocks must add 0 fills!
         const p1Clean = ops1.fillCount === 0 && ops1.textOps === 1;
         const p2Clean = ops2.fillCount === 1 && ops2.textOps >= 2;
         return {
@@ -4327,14 +4163,13 @@ async function evalExport(diagnostics) {
     ];
   })()));
 
-  // 5.6 PDF layout fit, horizontal long-word overflow guard & tier parity (15 pts)
   cases.push(await runCase('export.layout-fit-and-overflow-guards', 'PDF fit-to-box horizontal overflow guard & tier parity', 12, [
     ['shrinks font size (or wraps) so a long unbreakable word fits horizontally inside box width', 4, async () => {
       const d = await PDFDocument.create();
       d.addPage([400, 400]);
       const orig = await d.save();
       const word = 'Electroencephalography';
-      const boxW = 110; // innerW = 106; at 13pt TimesRoman word is ~128pt (>106), at <=10.5pt fits!
+      const boxW = 110;
       const out = await exportPdf(orig, new Map([[1, [{
         id: 1, kind: 'prose', box: { x: 20, y: 20, w: boxW, h: 48 }, size: 13, lineHeight: 1.24,
         family: 'serif', tr: word, bg: { bg: [252, 251, 248], fg: [22, 22, 24] },
@@ -4344,7 +4179,6 @@ async function evalExport(diagnostics) {
       const serif = await checkDoc.embedFont(StandardFonts.TimesRoman);
       const emittedSize = ops.fontSizes[0] || 0;
       const renderedW = emittedSize > 0 ? serif.widthOfTextAtSize(word, emittedSize) : Infinity;
-      // Passes either if shrunk so word fits inside innerW (+2pt tolerance) OR if word was split across >=2 Tj lines
       const fits = (ops.textOps >= 2) || (emittedSize > 0 && renderedW <= (boxW - 4) + 2);
       return {
         pass: fits,
@@ -4356,18 +4190,14 @@ async function evalExport(diagnostics) {
       d.addPage([595, 842]);
       const orig = await d.save();
       const out = await exportPdf(orig, new Map([[1, [
-        // Block 1: short text, naturally fits at 12pt
         { id: 1, kind: 'prose', tier: 0, box: { x: 50, y: 60, w: 200, h: 48 }, size: 12, lineHeight: 1.25, tr: 'Short calm paragraph in tier zero.', bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true } },
-        // Block 2: 0 slack (block 3 is 3pt below), needs modest shrink into [9.9, 11.6]pt band
         { id: 2, kind: 'prose', tier: 0, box: { x: 50, y: 120, w: 200, h: 42 }, size: 12, lineHeight: 1.25, tr: 'This translated paragraph needs a modest shrink so all four lines fit cleanly inside its tight box.', bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true } },
-        // Block 3: sits immediately below block 2 (gap=3pt -> 0 slack) and is extremely cramped (< 82% floor)
         { id: 3, kind: 'prose', tier: 0, box: { x: 50, y: 165, w: 120, h: 32 }, size: 12, lineHeight: 1.25, tr: 'Extreme dense footnote crammed inside a tiny caption box that must shrink far below normal body size to fit.', bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true } },
       ]]]));
       const ops = await extractPdfPageOps(out, 0);
       const uniq = [...new Set(ops.fontSizes.map((s) => +s.toFixed(2)))];
       const firstSize = ops.fontSizes[0];
       const lastSize = ops.fontSizes.at(-1);
-      // Block 1 harmonizes down from 12pt to match block 2 (~10-11.2pt), while block 3 stays isolated below 9pt
       const ok = firstSize < 12 && firstSize >= 9.6 && lastSize <= 9.0 && uniq.length === 2;
       return { pass: ok, detail: ok ? '' : `emitted Tf sizes=${JSON.stringify(uniq)}` };
     }],
@@ -4383,7 +4213,6 @@ async function evalExport(diagnostics) {
     }],
   ]));
 
-  // 5.7 Corrupt PDF error propagation & JPEG fallback (13 pts)
   cases.push(await runCase('export.corrupt-pdf-fallback', 'Corrupt PDF error propagation & JPEG raster fallback', 11, [
     ['re-throws error on corrupt PDF bytes when no fallback renderer is provided', 4, async () => {
       let threw = false;
@@ -4415,7 +4244,6 @@ async function evalExport(diagnostics) {
     }],
   ]));
 
-  // 5.8 Frontier: Non-Latin Unicode plate detection & PNG XObject export (26 pts)
   const needsUnicodePlate = exportMod.needsUnicodePlate;
   cases.push(await runCase('export.unicode-plate-rendering', 'Non-Latin Unicode plate detection & PNG XObject export', 26, [
     ['needsUnicodePlate distinguishes WinAnsi Latin from CJK, Arabic, Cyrillic, Greek, Hebrew, Devanagari & mixed text', 6, () => {
@@ -4575,7 +4403,6 @@ async function evalExport(diagnostics) {
     }],
   ]));
 
-  // 5.9 Phase 6 Frontier 3 + Preserve + Vertical-RL Export (35 pts)
   cases.push(await runCase('export.truetype-vector-and-frontiers', 'Pure-JS TrueType subsetting, selectable Unicode PDF roundtrip, preserve & vertical-rl export', 35, (() => {
     const jpLine = '日本語テスト：東京の図書館';
     const ruLine = 'Привет мир, проверка кириллицы';
@@ -4586,7 +4413,6 @@ async function evalExport(diagnostics) {
     const baseCps = [...new Set([...allChars].map((c) => c.codePointAt(0)))];
     const synthTtf = buildSyntheticTtf(baseCps, { hasComposite: true, postscriptName: 'SynthMulti' });
 
-    // >115 unique glyphs for ISO 32000-1 <=100 beginbfchar chunking test
     const chunkCps = Array.from({ length: 120 }, (_, i) => 0x4E00 + i);
     const chunkText = String.fromCodePoint(...chunkCps);
     const chunkTtf = buildSyntheticTtf([...chunkCps, 0x0045, 0x00C9], { hasComposite: true, postscriptName: 'ChunkFont' });
@@ -4640,7 +4466,6 @@ async function evalExport(diagnostics) {
         }
         const bad = [];
         if (isSupportedTrueType(synthTtf) !== true) bad.push('rejected valid synthetic TTF');
-        // Reject CFF 'OTTO', 'wOFF', 'wOF2', empty, random garbage
         const mkMagic = (s) => Uint8Array.from([...s].map((c) => c.charCodeAt(0)).concat(new Array(24).fill(0)));
         for (const tag of ['OTTO', 'wOFF', 'wOF2', 'RAND']) {
           if (isSupportedTrueType(mkMagic(tag)) !== false) bad.push(`accepted ${tag}`);
@@ -4648,7 +4473,6 @@ async function evalExport(diagnostics) {
         if (isSupportedTrueType(new Uint8Array(4)) !== false || isSupportedTrueType(null) !== false) {
           bad.push('accepted short/null buffer');
         }
-        // Node Buffer non-zero byteOffset subarray trap!
         const padded = Buffer.alloc(synthTtf.byteLength + 64, 0xAA);
         Buffer.from(synthTtf).copy(padded, 32);
         const subBuf = padded.subarray(32, 32 + synthTtf.byteLength);
@@ -4673,7 +4497,6 @@ async function evalExport(diagnostics) {
       ['embedSubsetTrueType subsets composite glyphs cleanly & chunks ToUnicode beginbfchar to <=100 entries per section', 8, async () => {
         if (!truetypeMod?.embedSubsetTrueType) return { pass: false, detail: 'truetype.js embedSubsetTrueType missing' };
         const bad = [];
-        // 1. Composite-only subset ('É' without explicitly drawing 'E'): must preserve composite components + valid loca/maxp
         const d1 = await PDFDocument.create();
         const padded = Buffer.alloc(synthTtf.byteLength + 48, 0x55);
         Buffer.from(synthTtf).copy(padded, 16);
@@ -4687,7 +4510,6 @@ async function evalExport(diagnostics) {
           bad.push(`composite É roundtrip failed: extracted=${JSON.stringify(extracted1)}`);
         }
 
-        // 2. >110 unique glyphs: verify EVERY beginbfchar section has count <= 100 (ISO 32000-1 §9.10.3)
         const d2 = await PDFDocument.create();
         const f2 = await truetypeMod.embedSubsetTrueType(d2, chunkTtf);
         const p2 = d2.addPage([595, 842]);
@@ -4771,7 +4593,6 @@ async function evalExport(diagnostics) {
         p.drawText('Formula and vertical page', { x: 40, y: 790, size: 11, font: f });
         const origBytes = await d.save();
 
-        // A. Page with ONLY preserved blocks (even if tr is populated!) must draw 0 fills, 0 extra textOps, 0 images
         const pmPres = new Map([[1, [
           { id: 1, kind: 'prose', preserve: true, preserveReason: 'math', box: { x: 40, y: 100, w: 300, h: 36 }, size: 11, tr: 'SHOULD NOT RENDER', bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true } },
           { id: 2, kind: 'prose', preserve: true, preserveReason: 'code', box: { x: 40, y: 160, w: 300, h: 48 }, size: 10, tr: 'def foo(): pass', bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true } },
@@ -4779,7 +4600,6 @@ async function evalExport(diagnostics) {
         const outPres = await exportPdf(origBytes, pmPres, { mode: 'overlay' });
         const opsPres = await extractPdfPageOps(outPres, 0);
 
-        // B. Vertical-rl CJK block passes spec.writingMode === 'vertical-rl' to renderUnicodeBlock
         const seenSpecs = [];
         const pmVert = new Map([[1, [
           { id: 10, kind: 'prose', writingMode: 'vertical-rl', box: { x: 440, y: 80, w: 60, h: 320 }, size: 12, tr: jpLine, bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true } },
@@ -4802,7 +4622,6 @@ async function evalExport(diagnostics) {
     ];
   })()));
 
-  // 5.10 Phase 7: Hidden-block preservation, slack-obstacle respect & pdf.js getTextContent() roundtrip parity (24 pts)
   const rtFx = await buildExportRoundtripFixture();
   const loadPdfJsPageItems = async (pdfBytes) => {
     const pdfjsLib = await import('../vendor/pdf.js');
@@ -4975,7 +4794,6 @@ async function evalExport(diagnostics) {
     }],
   ]));
 
-  // 5.11 Phase 8B: Exported label font-substitution margin & narrow-box right-edge safety (12 pts)
   const lblSafetyFx = await buildPhase8LabelSafetyFixture();
   const loadPdfJsViewportItems = async (pdfBytes) => {
     const pdfjsLib = await import('../vendor/pdf.js');
@@ -5087,10 +4905,6 @@ async function evalExport(diagnostics) {
   return cases;
 }
 
-// ============================================================================
-// Category 6: Content-Addressed Identity, State Machine & Page Cache (102 pts)
-// ============================================================================
-
 async function evalState() {
   const cases = [];
   const stateMod = await import('../state.js').catch(() => null);
@@ -5120,7 +4934,6 @@ async function evalState() {
 
   const freezeStep = (st, ev) => transition(Object.freeze({ ...st }), ev);
 
-  // 6.1 Content-addressed docId hashing (17 pts)
   cases.push(await runCase('state.content-addressed-doc-id', 'Content-addressed SHA-256 docId over length + head/mid/tail slices', 17, [
     ['computeDocId returns sync deterministic 64-char hex SHA-256 across Uint8Array, ArrayBuffer, subviews & empty input', 6, () => {
       if (typeof computeDocId !== 'function') return { pass: false, detail: missingStateMsg };
@@ -5159,7 +4972,7 @@ async function evalState() {
     }],
     ['computeDocId detects single-byte edits across head, centered middle & tail 16KB slices of large buffers', 6, () => {
       if (typeof computeDocId !== 'function') return { pass: false, detail: missingStateMsg };
-      const len = 131072; // 128 KB (> 3 * 16 KB)
+      const len = 131072;
       const baseBytes = new Uint8Array(len);
       for (let i = 0; i < len; i++) baseBytes[i] = ((i * 17) ^ (i >>> 5)) & 0xff;
       const baseId = computeDocId(baseBytes);
@@ -5174,7 +4987,6 @@ async function evalState() {
         if (!HEX64_RE.test(mutId) || seen.has(mutId)) missed.push(off);
         seen.add(mutId);
       }
-      // Small buffer (< 16KB) sensitivity
       const small = new Uint8Array(1024);
       const smallBase = computeDocId(small);
       for (const off of [0, 512, 1023]) {
@@ -5186,7 +4998,6 @@ async function evalState() {
     }],
   ]));
 
-  // 6.2 Core reader state lifecycle, clamping & mutual-exclusion guards (18 pts)
   cases.push(await runCase('state.reader-transitions-and-guards', 'Pure reader state transitions, clamping & batch/export exclusion guards', 18, [
     ['createReaderState returns exact initial shape and pure guards match initial & loaded states', 5, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function' ||
@@ -5295,7 +5106,6 @@ async function evalState() {
     }],
   ]));
 
-  // 6.3 Stale navSeq & race-condition resistance (16 pts)
   cases.push(await runCase('state.stale-nav-and-race-resistance', 'Stale navSeq rejection & adversarial interleaved event invariants', 16, [
     ['stale navSeq START_TRANSLATE and FINISH_TRANSLATE events are strictly ignored', 6, () => {
       if (typeof createReaderState !== 'function' || typeof transition !== 'function') {
@@ -5400,7 +5210,6 @@ async function evalState() {
     }],
   ]));
 
-  // 6.4 Frontier: Bounded LRU page cache with active-page pinning & eviction telemetry (18 pts)
   cases.push(await runCase('state.bounded-lru-page-cache', 'Bounded LRU page cache (500-page stream, touch-on-get, pin/unpin & stats)', 18, [
     ['500-page batch & reading simulation enforces size() <= 24 at every step with exact evictions & stats()', 5, () => {
       if (typeof createPageCache !== 'function') return { pass: false, detail: missingCacheMsg };
@@ -5437,7 +5246,6 @@ async function evalState() {
         return { pass: false, detail: `stats after stream=${JSON.stringify(st1)}` };
       }
 
-      // Touch oldest retained page 477 -> promotes to MRU; probe 2 evicted pages -> 2 misses; insert 501 -> must evict 478!
       const hit477 = cache.get(477);
       const miss10 = cache.get(10);
       const miss476 = cache.get(476);
@@ -5467,14 +5275,11 @@ async function evalState() {
       cache.set(2, 'v2');
       cache.set(3, 'v3');
       cache.set(4, 'v4');
-      // Touch 1 and 2 -> LRU order [3, 4, 1, 2]
       const g1 = cache.get(1);
       const g2 = cache.get(2);
-      // Update existing key 3 -> must NOT evict, promotes 3 to MRU -> LRU order [4, 1, 2, 3]
       cache.set(3, 'v3-updated');
       const evAfterUpdate = evicted.length;
       const szAfterUpdate = cache.size();
-      // Insert 5 (evicts 4) and 6 (evicts 1)
       cache.set(5, 'v5');
       cache.set(6, 'v6');
       const g3 = cache.get(3);
@@ -5493,7 +5298,6 @@ async function evalState() {
     }],
     ['pin/unpin protects active reader page across 50-page batch and falls back cleanly when all keys are pinned', 4, () => {
       if (typeof createPageCache !== 'function') return { pass: false, detail: missingCacheMsg };
-      // A. Active page 1 pinned across 50-page batch in cap-5 cache
       const evicted = [];
       const cache = createPageCache(5, { onEvict: (k, v) => evicted.push([k, v]) });
       for (let p = 1; p <= 5; p++) cache.set(p, `page-${p}`);
@@ -5509,14 +5313,12 @@ async function evalState() {
       if (p1Val !== 'page-1' || p1EvictedEarly || evicted.length !== 50 || cache.stats().evictions !== 50) {
         return { pass: false, detail: `pin hold failed: val=${p1Val} evictedEarly=${p1EvictedEarly} evLen=${evicted.length} stats=${JSON.stringify(cache.stats())}` };
       }
-      // Unpin 1 and insert 5 newer pages -> page 1 must now be evicted
       cache.unpin(1);
       for (let p = 56; p <= 60; p++) cache.set(p, `page-${p}`);
       if (cache.has(1) || cache.size() !== 5 || !evicted.some(([k]) => k === 1)) {
         return { pass: false, detail: `unpin did not release page 1: has1=${cache.has(1)} size=${cache.size()}` };
       }
 
-      // B. All-pinned capacity fallback: never exceeds maxEntries, evicts oldest non-current key
       const evAll = [];
       const cAll = createPageCache(3, { onEvict: (k, v) => evAll.push([k, v]) });
       cAll.set(1, 'a');
@@ -5576,7 +5378,6 @@ async function evalState() {
     }],
   ]));
 
-  // 6.5 Phase 7: Pure immutable per-block edit & hide overrides (17 pts)
   const freezeOv = (ov) => {
     if (!ov || typeof ov !== 'object') return ov;
     if (ov.edited && typeof ov.edited === 'object') Object.freeze(ov.edited);
@@ -5607,30 +5408,25 @@ async function evalState() {
       }
       const bad = [];
       let ov = freezeOv(createBlockOverrides());
-      // 1. Trimmed non-empty text edit
       const s1 = freezeOv(applyBlockOverride(ov, 1, 0, { text: '  Custom translation text  ' }));
       if (s1 === ov || s1.edited['1:0'] !== 'Custom translation text' || Object.keys(s1.hidden).length !== 0) {
         bad.push(`trim edit wrong: ${JSON.stringify(s1)}`);
       }
       if ('1:0' in ov.edited) bad.push('mutated initial overrides');
-      // 2. Partial hidden patch preserves existing edited text
       const s2 = freezeOv(applyBlockOverride(s1, 1, 0, { hidden: true }));
       if (s2.edited['1:0'] !== 'Custom translation text' || s2.hidden['1:0'] !== true) {
         bad.push(`partial hidden dropped edit: ${JSON.stringify(s2)}`);
       }
-      // 3. Whitespace-only text clears edited key while preserving hidden key
       const s3 = freezeOv(applyBlockOverride(s2, 1, 0, { text: '   \t\n  ' }));
       if ('1:0' in s3.edited || s3.hidden['1:0'] !== true) {
         bad.push(`whitespace clear failed: ${JSON.stringify(s3)}`);
       }
-      // 4. Null text clears edited key; empty string clears edited key; hidden:false deletes hidden key
       const s4a = freezeOv(applyBlockOverride(s3, 1, 0, { text: 'Restored edit' }));
       const s4b = freezeOv(applyBlockOverride(s4a, 1, 0, { text: null }));
       const s4c = freezeOv(applyBlockOverride(s4b, 1, 0, { hidden: false }));
       if ('1:0' in s4b.edited || '1:0' in s4c.hidden) {
         bad.push(`null/unhide delete failed: s4b=${JSON.stringify(s4b)} s4c=${JSON.stringify(s4c)}`);
       }
-      // 5. Combined patch + empty-string delete + null overrides input safety + JSON roundtrip
       const s5 = freezeOv(applyBlockOverride(s4c, 2, 3, { text: '  Both at once ', hidden: true }));
       const s6 = freezeOv(applyBlockOverride(s5, 2, 3, { text: '' }));
       const fromNull = applyBlockOverride(null, 1, 2, { text: 'Safe' });
@@ -5726,7 +5522,6 @@ async function evalState() {
     }],
   ]));
 
-  // 6.6 Phase 10: Per-document session resume & accent-insensitive local document search (16 pts)
   cases.push(await runCase('state.session-resume-and-search', 'Per-doc session resume (resolveInitialPage/resolveInitialView) & accent-insensitive searchDocumentPages', 16, [
     ['resolveInitialPage prioritizes valid explicit page over saved page, clamps bounds & rejects invalid inputs', 4, () => {
       if (typeof resolveInitialPage !== 'function') return { pass: false, detail: missingP10StateMsg };
@@ -5845,10 +5640,6 @@ async function evalState() {
   return cases;
 }
 
-// ============================================================================
-// Category 7: Static / CSP / Deploy Hygiene (85 pts)
-// ============================================================================
-
 function parseHeadersFile(text) {
   const sections = new Map();
   let cur = null;
@@ -5882,6 +5673,416 @@ function stripJsComments(src) {
     .replace(/(^|[^:\\])\/\/.*$/gm, '$1');
 }
 
+const JS_REGEX_BEFORE_KW = new Set([
+  'return', 'case', 'throw', 'typeof', 'void', 'delete',
+  'in', 'instanceof', 'of', 'new', 'yield', 'await', 'else', 'do', 'default',
+]);
+const JS_STMT_PAREN_KW = new Set(['if', 'while', 'for', 'with']);
+
+function findJsComments(src) {
+  const hits = [];
+  let line = 1;
+  let i = 0;
+  const n = src.length;
+  if (src.startsWith('#!')) {
+    while (i < n && src[i] !== '\n') i++;
+  }
+  let canStartRegex = true;
+  let prevWasDot = false;
+  let lastKeyword = null;
+  let braceDepth = 0;
+  const parenStack = [];
+  const templateStack = [];
+
+  const scanTemplateBody = () => {
+    while (i < n) {
+      const tc = src[i];
+      if (tc === '\\') {
+        if (i + 1 < n && src[i + 1] === '\n') line++;
+        i += 2;
+        continue;
+      }
+      if (tc === '\n') {
+        line++;
+        i++;
+        continue;
+      }
+      if (tc === '`') {
+        i++;
+        canStartRegex = false;
+        prevWasDot = false;
+        lastKeyword = null;
+        return;
+      }
+      if (tc === '$' && src[i + 1] === '{') {
+        i += 2;
+        braceDepth++;
+        templateStack.push(braceDepth);
+        canStartRegex = true;
+        prevWasDot = false;
+        lastKeyword = null;
+        return;
+      }
+      i++;
+    }
+  };
+
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '\n') {
+      line++;
+      i++;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\f' || ch === '\v') {
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      i++;
+      while (i < n) {
+        const sc = src[i];
+        if (sc === '\\') {
+          if (i + 1 < n && src[i + 1] === '\n') line++;
+          i += 2;
+          continue;
+        }
+        if (sc === '\n') {
+          line++;
+          i++;
+          break;
+        }
+        if (sc === q) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      canStartRegex = false;
+      prevWasDot = false;
+      lastKeyword = null;
+      continue;
+    }
+    if (ch === '`') {
+      i++;
+      scanTemplateBody();
+      continue;
+    }
+    if (ch === '/') {
+      if (src[i + 1] === '/') {
+        hits.push({ line, kind: '//' });
+        i += 2;
+        while (i < n && src[i] !== '\n') i++;
+        continue;
+      }
+      if (src[i + 1] === '*') {
+        hits.push({ line, kind: '/*' });
+        i += 2;
+        while (i < n) {
+          if (src[i] === '*' && src[i + 1] === '/') {
+            i += 2;
+            break;
+          }
+          if (src[i] === '\n') line++;
+          i++;
+        }
+        continue;
+      }
+      if (canStartRegex) {
+        i++;
+        let inClass = false;
+        while (i < n) {
+          const rc = src[i];
+          if (rc === '\\') {
+            i += 2;
+            continue;
+          }
+          if (rc === '\n') break;
+          if (rc === '[') {
+            inClass = true;
+            i++;
+            continue;
+          }
+          if (rc === ']') {
+            inClass = false;
+            i++;
+            continue;
+          }
+          if (rc === '/' && !inClass) {
+            i++;
+            while (i < n && /[a-z]/i.test(src[i])) i++;
+            break;
+          }
+          i++;
+        }
+        canStartRegex = false;
+        prevWasDot = false;
+        lastKeyword = null;
+        continue;
+      }
+      i += src[i + 1] === '=' ? 2 : 1;
+      canStartRegex = true;
+      prevWasDot = false;
+      lastKeyword = null;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      i++;
+      canStartRegex = true;
+      prevWasDot = false;
+      lastKeyword = null;
+      continue;
+    }
+    if (ch === '}') {
+      if (templateStack.length && templateStack[templateStack.length - 1] === braceDepth) {
+        templateStack.pop();
+        braceDepth--;
+        i++;
+        scanTemplateBody();
+      } else {
+        if (braceDepth > 0) braceDepth--;
+        i++;
+        canStartRegex = true;
+        prevWasDot = false;
+        lastKeyword = null;
+      }
+      continue;
+    }
+    if (ch === '(') {
+      parenStack.push(lastKeyword ? 'stmt' : 'expr');
+      i++;
+      canStartRegex = true;
+      prevWasDot = false;
+      lastKeyword = null;
+      continue;
+    }
+    if (ch === ')') {
+      const pk = parenStack.pop();
+      i++;
+      canStartRegex = pk === 'stmt';
+      prevWasDot = false;
+      lastKeyword = null;
+      continue;
+    }
+    if (ch === '[') {
+      i++;
+      canStartRegex = true;
+      prevWasDot = false;
+      lastKeyword = null;
+      continue;
+    }
+    if (ch === ']') {
+      i++;
+      canStartRegex = false;
+      prevWasDot = false;
+      lastKeyword = null;
+      continue;
+    }
+    if (ch === '?' && src[i + 1] === '.' && !/[0-9]/.test(src[i + 2] || '')) {
+      i += 2;
+      prevWasDot = true;
+      canStartRegex = false;
+      lastKeyword = null;
+      continue;
+    }
+    if (ch === '.' && src[i + 1] === '.' && src[i + 2] === '.') {
+      i += 3;
+      canStartRegex = true;
+      prevWasDot = false;
+      lastKeyword = null;
+      continue;
+    }
+    if (ch === '.' && /[0-9]/.test(src[i + 1] || '')) {
+      i++;
+      while (i < n && /[0-9_eE+-]/.test(src[i])) {
+        if ((src[i] === '+' || src[i] === '-') && src[i - 1] !== 'e' && src[i - 1] !== 'E') break;
+        i++;
+      }
+      canStartRegex = false;
+      prevWasDot = false;
+      lastKeyword = null;
+      continue;
+    }
+    if (ch === '.') {
+      i++;
+      prevWasDot = true;
+      canStartRegex = false;
+      lastKeyword = null;
+      continue;
+    }
+    if (ch >= '0' && ch <= '9') {
+      const isHex = ch === '0' && (src[i + 1] === 'x' || src[i + 1] === 'X');
+      i++;
+      while (i < n && /[0-9a-fA-FxXoObBn_.]/.test(src[i])) {
+        if (src[i] === '.' && src[i + 1] === '.') break;
+        i++;
+      }
+      if (!isHex && (src[i - 1] === 'e' || src[i - 1] === 'E') && (src[i] === '+' || src[i] === '-')) {
+        i++;
+        while (i < n && /[0-9_]/.test(src[i])) i++;
+      }
+      canStartRegex = false;
+      prevWasDot = false;
+      lastKeyword = null;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch) || (ch.charCodeAt(0) >= 128 && /\p{ID_Start}/u.test(ch))) {
+      const start = i;
+      i++;
+      while (i < n && (/[A-Za-z0-9_$]/.test(src[i]) || (src.charCodeAt(i) >= 128 && /\p{ID_Continue}/u.test(src[i])))) {
+        i++;
+      }
+      const word = src.slice(start, i);
+      const wasDot = prevWasDot;
+      prevWasDot = false;
+      if (wasDot) {
+        canStartRegex = false;
+        lastKeyword = null;
+      } else if (JS_STMT_PAREN_KW.has(word)) {
+        canStartRegex = true;
+        lastKeyword = word;
+      } else if (JS_REGEX_BEFORE_KW.has(word)) {
+        canStartRegex = true;
+        lastKeyword = null;
+      } else {
+        canStartRegex = false;
+        lastKeyword = null;
+      }
+      continue;
+    }
+    if ((ch === '+' && src[i + 1] === '+') || (ch === '-' && src[i + 1] === '-')) {
+      i += 2;
+      canStartRegex = false;
+      prevWasDot = false;
+      lastKeyword = null;
+      continue;
+    }
+    if (ch === '=' && src[i + 1] === '>') {
+      i += 2;
+      canStartRegex = true;
+      prevWasDot = false;
+      lastKeyword = null;
+      continue;
+    }
+    i++;
+    canStartRegex = true;
+    prevWasDot = false;
+    lastKeyword = null;
+  }
+  return hits;
+}
+
+function findCssComments(src) {
+  const hits = [];
+  let line = 1;
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '\n') {
+      line++;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i++;
+      while (i < n) {
+        if (src[i] === '\\') {
+          if (i + 1 < n && src[i + 1] === '\n') line++;
+          i += 2;
+          continue;
+        }
+        if (src[i] === '\n') {
+          line++;
+          i++;
+          break;
+        }
+        if (src[i] === q) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      hits.push({ line, kind: '/*' });
+      i += 2;
+      while (i < n) {
+        if (src[i] === '*' && src[i + 1] === '/') {
+          i += 2;
+          break;
+        }
+        if (src[i] === '\n') line++;
+        i++;
+      }
+      continue;
+    }
+    i++;
+  }
+  return hits;
+}
+
+function findHtmlComments(src) {
+  const hits = [];
+  let line = 1;
+  let i = 0;
+  let inTag = false;
+  const n = src.length;
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '\n') {
+      line++;
+      i++;
+      continue;
+    }
+    if (!inTag && ch === '<' && src.startsWith('<!--', i)) {
+      hits.push({ line, kind: '<!--' });
+      i += 4;
+      while (i < n) {
+        if (src.startsWith('-->', i)) {
+          i += 3;
+          break;
+        }
+        if (src[i] === '\n') line++;
+        i++;
+      }
+      continue;
+    }
+    if (!inTag && ch === '<' && /[A-Za-z/!]/.test(src[i + 1] || '')) {
+      inTag = true;
+      i++;
+      continue;
+    }
+    if (inTag) {
+      if (ch === '"' || ch === "'") {
+        const q = ch;
+        i++;
+        while (i < n && src[i] !== q) {
+          if (src[i] === '\n') line++;
+          i++;
+        }
+        if (i < n) i++;
+        continue;
+      }
+      if (ch === '>') inTag = false;
+      i++;
+      continue;
+    }
+    i++;
+  }
+  return hits;
+}
+
+function findSourceComments(relPath, src) {
+  if (relPath.endsWith('.css')) return findCssComments(src);
+  if (relPath.endsWith('.html')) return findHtmlComments(src);
+  return findJsComments(src);
+}
+
 function parseAssetsIgnore(text) {
   return text
     .split(/\r?\n/)
@@ -5901,7 +6102,6 @@ function matchesIgnorePattern(relPath, pattern) {
   const segs = normalized.split('/');
 
   if (dirOnly) {
-    // Matches if any directory prefix matches pattern
     if (anchored) return segs.length > 1 && globToRegex(pat).test(segs[0]);
     for (let i = 0; i < segs.length - 1; i++) {
       if (globToRegex(pat).test(segs[i])) return true;
@@ -5948,7 +6148,6 @@ function walkRepoFiles(rootDir, ignorePatterns) {
       const abs = resolve(absDir, ent.name);
       if (ent.isDirectory()) {
         if (SKIP_DEEP_DIRS.has(ent.name)) {
-          // Sample top-level entries inside VCS/package dirs without traversing thousands of objects.
           let kids = [];
           try {
             kids = readdirSync(abs, { withFileTypes: true })
@@ -5966,7 +6165,6 @@ function walkRepoFiles(rootDir, ignorePatterns) {
         }
         walk(abs, rel);
       } else {
-        // Regular files and symlinks (do not follow symlinks outside repo).
         allFiles.push(rel);
         if (!isIgnoredByAssetsIgnore(rel, ignorePatterns)) deployedFiles.push(rel);
       }
@@ -5982,8 +6180,7 @@ async function evalHygiene() {
   const aiPath = resolve(REPO_ROOT, '.assetsignore');
   const ignorePatterns = existsSync(aiPath) ? parseAssetsIgnore(readFileSync(aiPath, 'utf8')) : [];
 
-  // 7.1 _headers CSP & security headers (18 pts)
-  cases.push(await runCase('hygiene.csp-and-security-headers', '_headers CSP directives, security headers & vendor caching', 18, (() => {
+  cases.push(await runCase('hygiene.csp-and-security-headers', '_headers CSP directives, security headers & vendor caching', 12, (() => {
     const hdrPath = resolve(REPO_ROOT, '_headers');
     const text = existsSync(hdrPath) ? readFileSync(hdrPath, 'utf8') : '';
     const sections = parseHeadersFile(text);
@@ -5993,7 +6190,7 @@ async function evalHygiene() {
     const vendorHdrs = sections.get('/vendor/*') || [];
 
     return [
-      ['enforces strict CSP directives (default-src, object-src, frame-ancestors, base-uri, script-src, worker-src)', 9, () => {
+      ['enforces strict CSP directives (default-src, object-src, frame-ancestors, base-uri, script-src, worker-src)', 6, () => {
         const scriptSrc = csp.get('script-src') || [];
         const workerSrc = csp.get('worker-src') || [];
         const connectSrc = csp.get('connect-src') || [];
@@ -6009,14 +6206,14 @@ async function evalHygiene() {
         if (!imgSrc.includes("'self'")) issues.push('img-src');
         return { pass: issues.length === 0, detail: issues.length ? `CSP issues: ${issues.join(', ')}` : '' };
       }],
-      ['sets nosniff, X-Frame-Options DENY, no-referrer and omits COOP/COEP', 5, () => {
+      ['sets nosniff, X-Frame-Options DENY, no-referrer and omits COOP/COEP', 3, () => {
         const nosniff = getHdr(rootHdrs, 'X-Content-Type-Options').toLowerCase() === 'nosniff';
         const frame = getHdr(rootHdrs, 'X-Frame-Options').toUpperCase() === 'DENY';
         const ref = getHdr(rootHdrs, 'Referrer-Policy').toLowerCase() === 'no-referrer';
         const noCoop = !getHdr(rootHdrs, 'Cross-Origin-Opener-Policy') && !getHdr(rootHdrs, 'Cross-Origin-Embedder-Policy');
         return { pass: nosniff && frame && ref && noCoop, detail: `nosniff=${nosniff} frame=${frame} ref=${ref} noCoop=${noCoop}` };
       }],
-      ['caches /vendor/* assets with max-age >= 3600', 4, () => {
+      ['caches /vendor/* assets with max-age >= 3600', 3, () => {
         const cc = getHdr(vendorHdrs, 'Cache-Control');
         const m = cc.match(/max-age=(\d+)/i);
         const ok = Boolean(m && Number(m[1]) >= 3600);
@@ -6025,8 +6222,7 @@ async function evalHygiene() {
     ];
   })()));
 
-  // 7.2 Zero unvendored runtime imports & pure-core isolation (25 pts)
-  cases.push(await runCase('hygiene.zero-unvendored-runtime-imports', 'Zero unvendored imports, pinned lazy CDNs & pure-core boundaries', 25, (() => {
+  cases.push(await runCase('hygiene.zero-unvendored-runtime-imports', 'Zero unvendored imports, pinned lazy CDNs & pure-core boundaries', 15, (() => {
     const prodFiles = [
       'app.js', 'layout.js', 'background.js', 'prompt.js', 'ocr.js',
       'translator.js', 'cache.js', 'export.js', 'workers/translate.worker.js',
@@ -6036,7 +6232,7 @@ async function evalHygiene() {
     const pureCoreFiles = ['layout.js', 'background.js', 'prompt.js'];
 
     return [
-      ['every static import/export in production JS resolves to a local vendored/repo file', 5, () => {
+      ['every static import/export in production JS resolves to a local vendored/repo file', 3, () => {
         const bad = [];
         for (const rel of prodFiles) {
           const full = resolve(REPO_ROOT, rel);
@@ -6054,13 +6250,12 @@ async function evalHygiene() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['dynamic CDN imports are pinned to exact semver on allowed jsdelivr origin', 5, () => {
+      ['dynamic CDN imports are pinned to exact semver on allowed jsdelivr origin', 3, () => {
         const bad = [];
         for (const rel of prodFiles) {
           const full = resolve(REPO_ROOT, rel);
           if (!existsSync(full)) continue;
           const code = stripJsComments(readFileSync(full, 'utf8'));
-          // Collect string constants so `const FOO = 'https://...'; import(FOO)` is audited accurately.
           const constUrls = new Map();
           for (const m of code.matchAll(/\bconst\s+([A-Za-z0-9_$]+)\s*=\s*['"](https?:\/\/[^'"]+)['"]/g)) {
             constUrls.set(m[1], m[2]);
@@ -6081,7 +6276,7 @@ async function evalHygiene() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['pure core modules (layout, background, prompt) have zero DOM/browser/CDN coupling & index.html is local-only', 5, () => {
+      ['pure core modules (layout, background, prompt) have zero DOM/browser/CDN coupling & index.html is local-only', 3, () => {
         const bad = [];
         for (const rel of pureCoreFiles) {
           const code = stripJsComments(readFileSync(resolve(REPO_ROOT, rel), 'utf8'));
@@ -6101,7 +6296,7 @@ async function evalHygiene() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['state.js exists as Pure Core module (zero DOM/browser/network globals) and is deployable via .assetsignore', 5, () => {
+      ['state.js exists as Pure Core module (zero DOM/browser/network globals) and is deployable via .assetsignore', 3, () => {
         const statePath = resolve(REPO_ROOT, 'state.js');
         if (!existsSync(statePath)) return { pass: false, detail: 'state.js not present yet' };
         const code = stripJsComments(readFileSync(statePath, 'utf8'));
@@ -6120,7 +6315,7 @@ async function evalHygiene() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['truetype.js exists as Pure Core module (zero DOM/browser/Node-builtin/network globals) and is deployable via .assetsignore', 5, () => {
+      ['truetype.js exists as Pure Core module (zero DOM/browser/Node-builtin/network globals) and is deployable via .assetsignore', 3, () => {
         const ttfPath = resolve(REPO_ROOT, 'truetype.js');
         if (!existsSync(ttfPath)) return { pass: false, detail: 'truetype.js not present yet' };
         const code = stripJsComments(readFileSync(ttfPath, 'utf8'));
@@ -6145,11 +6340,10 @@ async function evalHygiene() {
     ];
   })()));
 
-  // 7.3 .assetsignore exclusions & runtime preservation (18 pts)
-  cases.push(await runCase('hygiene.assetsignore-exclusions', '.assetsignore excludes dev/eval/repo files without hiding runtime assets', 18, (() => {
+  cases.push(await runCase('hygiene.assetsignore-exclusions', '.assetsignore excludes dev/eval/repo files without hiding runtime assets', 12, (() => {
     const patterns = ignorePatterns;
     const mustExclude = [
-      'test/core.test.mjs',
+      'test/dst.test.mjs',
       'eval/scoreboard.mjs',
       'AGENTS.md',
       '.git/HEAD',
@@ -6169,16 +6363,16 @@ async function evalHygiene() {
       'vendor/pdf.js', 'vendor/pdf.worker.js', 'vendor/pdf-lib.esm.min.js',
     ];
     return [
-      ['excludes test/, eval/, AGENTS.md, .git/, .wrangler/, node_modules/, *.pdf, .env, README & config', 11, () => {
+      ['excludes test/, eval/, AGENTS.md, .git/, .wrangler/, node_modules/, *.pdf, .env, README & config', 7, () => {
         const leaked = mustExclude.filter((p) => !isIgnoredByAssetsIgnore(p, patterns));
-        const score = Math.round(11 * ((mustExclude.length - leaked.length) / mustExclude.length));
+        const score = Math.round(7 * ((mustExclude.length - leaked.length) / mustExclude.length));
         return {
           pass: leaked.length === 0,
           score,
           detail: leaked.length ? `NOT excluded by .assetsignore: ${leaked.join(', ')}` : '',
         };
       }],
-      ['never accidentally excludes any required runtime static asset', 7, () => {
+      ['never accidentally excludes any required runtime static asset', 5, () => {
         const hidden = mustInclude.filter((p) => isIgnoredByAssetsIgnore(p, patterns));
         return {
           pass: hidden.length === 0,
@@ -6188,9 +6382,8 @@ async function evalHygiene() {
     ];
   })()));
 
-  // 7.4 wrangler.toml static-assets-only & vendored runtime presence (9 pts)
-  cases.push(await runCase('hygiene.wrangler-assets-only', 'wrangler.toml static-assets config & vendored files present', 9, [
-    ['wrangler.toml deploys static assets only ([assets] directory = ".", no main worker script)', 5, () => {
+  cases.push(await runCase('hygiene.wrangler-assets-only', 'wrangler.toml static-assets config & vendored files present', 6, [
+    ['wrangler.toml deploys static assets only ([assets] directory = ".", no main worker script)', 3, () => {
       const wPath = resolve(REPO_ROOT, 'wrangler.toml');
       if (!existsSync(wPath)) return { pass: false, detail: 'wrangler.toml missing' };
       const text = readFileSync(wPath, 'utf8');
@@ -6198,15 +6391,14 @@ async function evalHygiene() {
       const hasMain = /^\s*main\s*=/m.test(text);
       return { pass: hasAssets && !hasMain, detail: !hasAssets ? 'missing [assets] directory="."' : (hasMain ? 'unexpected main worker script' : '') };
     }],
-    ['all vendored browser runtimes exist on disk (pdf.js, pdf.worker.js, pdf-lib.esm.min.js)', 4, () => {
+    ['all vendored browser runtimes exist on disk (pdf.js, pdf.worker.js, pdf-lib.esm.min.js)', 3, () => {
       const req = ['vendor/pdf.js', 'vendor/pdf.worker.js', 'vendor/pdf-lib.esm.min.js'];
       const missing = req.filter((p) => !existsSync(resolve(REPO_ROOT, p)));
       return { pass: missing.length === 0, detail: missing.length ? `missing: ${missing.join(', ')}` : '' };
     }],
   ]));
 
-  // 7.5 Frontier: Real-disk Cloudflare Workers Static Assets deploy manifest audit (15 pts)
-  cases.push(await runCase('hygiene.deploy-manifest-audit', 'Real-disk .assetsignore deploy manifest audit (100% runtime, 0 non-runtime leaks)', 15, (() => {
+  cases.push(await runCase('hygiene.deploy-manifest-audit', 'Real-disk .assetsignore deploy manifest audit (100% runtime, 0 non-runtime leaks)', 12, (() => {
     const requiredRuntime = [
       'index.html', 'style.css', 'app.js', 'state.js', 'layout.js',
       'background.js', 'prompt.js', 'ocr.js', 'translator.js', 'cache.js', 'truetype.js', 'export.js',
@@ -6227,7 +6419,7 @@ async function evalHygiene() {
     ];
 
     return [
-      ['100% of 17 required runtime assets exist on disk and are included in deploy manifest', 6, () => {
+      ['100% of 17 required runtime assets exist on disk and are included in deploy manifest', 4, () => {
         const missingDisk = requiredRuntime.filter((p) => !diskSet.has(p));
         const excluded = requiredRuntime.filter((p) => diskSet.has(p) && !deployedSet.has(p));
         const issues = [];
@@ -6235,7 +6427,7 @@ async function evalHygiene() {
         if (excluded.length) issues.push(`excluded by .assetsignore: ${excluded.join(', ')}`);
         return { pass: issues.length === 0, detail: issues.join('; ') };
       }],
-      ['0 non-runtime files (AGENTS.md, README.md, wrangler.toml, eval/*, test/*, .git/*, .jj/*, *.pdf, *.png) leak', 5, () => {
+      ['0 non-runtime files (AGENTS.md, README.md, wrangler.toml, eval/*, test/*, .git/*, .jj/*, *.pdf, *.png) leak', 4, () => {
         const diskLeaks = deployedFiles.filter((p) => forbiddenRe.test(p));
         const probeLeaks = nonRuntimeProbes.filter((p) => !isIgnoredByAssetsIgnore(p, ignorePatterns));
         const allLeaks = [...new Set([...diskLeaks, ...probeLeaks])];
@@ -6254,12 +6446,169 @@ async function evalHygiene() {
     ];
   })()));
 
+  cases.push(await runCase('hygiene.zero-comments', 'Zero code comments across all non-vendored source, eval & test files', 10, (() => {
+    const runtimeFiles = [
+      'layout.js', 'background.js', 'prompt.js', 'state.js', 'truetype.js',
+      'export.js', 'translator.js', 'ocr.js', 'app.js', 'cache.js',
+      'workers/translate.worker.js', 'index.html', 'style.css',
+    ];
+    const evalTestFiles = [
+      'eval/dst.mjs', 'eval/scoreboard.mjs', 'eval/corpus.mjs',
+      'test/dst.test.mjs', 'test/e2e.mjs',
+    ];
+    const scanFiles = (files) => {
+      const violations = [];
+      for (const rel of files) {
+        const full = resolve(REPO_ROOT, rel);
+        if (!existsSync(full)) {
+          violations.push(`${rel}:missing`);
+          continue;
+        }
+        const hits = findSourceComments(rel, readFileSync(full, 'utf8'));
+        for (const h of hits) violations.push(`${rel}:${h.line}`);
+      }
+      return violations;
+    };
+    return [
+      ['0 comments across all 13 non-vendored runtime source files (JS, CSS, HTML)', 6, () => {
+        const violations = scanFiles(runtimeFiles);
+        const sample = violations.slice(0, 12).join(', ');
+        return {
+          pass: violations.length === 0,
+          detail: violations.length ? `${violations.length} comment(s): ${sample}${violations.length > 12 ? ', ...' : ''}` : '',
+        };
+      }],
+      ['0 comments across all 5 eval & test source files (permitting line-1 shebangs)', 4, () => {
+        const violations = scanFiles(evalTestFiles);
+        const sample = violations.slice(0, 12).join(', ');
+        return {
+          pass: violations.length === 0,
+          detail: violations.length ? `${violations.length} comment(s): ${sample}${violations.length > 12 ? ', ...' : ''}` : '',
+        };
+      }],
+    ];
+  })()));
+
+  cases.push(await runCase('hygiene.no-agent-unit-tests', 'Ban agent-written unit tests (test/ holds only dst.test.mjs & e2e.mjs)', 5, [
+    ['test/core.test.mjs is absent and test/ contains only dst.test.mjs and e2e.mjs', 5, () => {
+      const bad = [];
+      if (existsSync(resolve(REPO_ROOT, 'test/core.test.mjs'))) {
+        bad.push('test/core.test.mjs exists');
+      }
+      const testDir = resolve(REPO_ROOT, 'test');
+      if (!existsSync(testDir)) {
+        bad.push('test/ directory missing');
+      } else {
+        const entries = readdirSync(testDir)
+          .filter((name) => name !== '.DS_Store')
+          .sort();
+        const expected = ['dst.test.mjs', 'e2e.mjs'];
+        if (entries.length !== expected.length || entries.some((name, idx) => name !== expected[idx])) {
+          bad.push(`test/ entries=${JSON.stringify(entries)} (expected ${JSON.stringify(expected)})`);
+        }
+      }
+      return { pass: bad.length === 0, detail: bad.join('; ') };
+    }],
+  ]));
+
+  cases.push(await runCase('hygiene.no-distraction-dirs', 'Zero distraction directories (.skills/, docs/, .github/) on disk', 5, [
+    ['.skills/, docs/, and .github/ directories do not exist on disk', 5, () => {
+      const forbiddenDirs = ['.skills', 'docs', '.github'];
+      const present = forbiddenDirs.filter((d) => existsSync(resolve(REPO_ROOT, d)));
+      return {
+        pass: present.length === 0,
+        detail: present.length ? `forbidden director(y/ies) present: ${present.join(', ')}` : '',
+      };
+    }],
+  ]));
+
+  cases.push(await runCase('hygiene.tigerstyle-guards', 'TigerStyle runtime invariant throws & explicit loop/recursion/eviction bounds', 8, [
+    ['prompt.js collectMinerBlocks enforces depth and cycle bounds without stack overflow', 2, () => {
+      const src = readFileSync(resolve(REPO_ROOT, 'prompt.js'), 'utf8');
+      const fnIdx = src.indexOf('function collectMinerBlocks');
+      if (fnIdx < 0) return { pass: false, detail: 'collectMinerBlocks not found in prompt.js' };
+      const rest = src.slice(fnIdx);
+      const nextFn = rest.slice(1).search(/\n(?:export\s+)?function\s+/);
+      const body = nextFn >= 0 ? rest.slice(0, nextFn + 1) : rest;
+      const hasCycleGuard = /\bWeakSet\b|\bSet\b/.test(body);
+      const hasDepthBound = /MAX_MINER_DEPTH|\bdepth\s*[><=]/.test(body);
+      const cyc = [];
+      cyc.push(cyc);
+      let deep = [{ text: 'POSITION BASSE', kind: 'label' }];
+      for (let d = 0; d < 100; d++) deep = [deep];
+      const rCyc = promptMod.extractGlossaryCandidates(cyc);
+      const rDeep = promptMod.extractGlossaryCandidates(deep);
+      const ok = hasCycleGuard && hasDepthBound && Array.isArray(rCyc) && Array.isArray(rDeep);
+      return {
+        pass: ok,
+        detail: ok ? '' : `cycleGuard=${hasCycleGuard} depthBound=${hasDepthBound}`,
+      };
+    }],
+    ['layout.js promoteAdjacentMonoCodeLines enforces an explicit fixpoint iteration cap', 2, () => {
+      const src = readFileSync(resolve(REPO_ROOT, 'layout.js'), 'utf8');
+      const fnIdx = src.indexOf('function promoteAdjacentMonoCodeLines');
+      if (fnIdx < 0) return { pass: false, detail: 'promoteAdjacentMonoCodeLines not found in layout.js' };
+      const rest = src.slice(fnIdx);
+      const nextFn = rest.slice(1).search(/\n(?:export\s+)?function\s+/);
+      const body = nextFn >= 0 ? rest.slice(0, nextFn + 1) : rest;
+      const hasUncappedWhile = /\bwhile\s*\(\s*changed\s*\)/.test(body);
+      const hasBoundedLoop = /\bfor\s*\([^;]*;[^;]*<[^;]*;|\bwhile\s*\([^)]*<[^)]*\)/.test(body);
+      const ok = !hasUncappedWhile && hasBoundedLoop;
+      return {
+        pass: ok,
+        detail: ok ? '' : `uncappedWhile=${hasUncappedWhile} boundedLoop=${hasBoundedLoop}`,
+      };
+    }],
+    ['state.js createPageCache enforces bounded eviction and re-entrancy guards', 2, async () => {
+      const src = readFileSync(resolve(REPO_ROOT, 'state.js'), 'utf8');
+      const fnIdx = src.indexOf('export function createPageCache');
+      if (fnIdx < 0) return { pass: false, detail: 'createPageCache not found in state.js' };
+      const rest = src.slice(fnIdx);
+      const nextFn = rest.slice(1).search(/\n(?:export\s+)?function\s+/);
+      const body = nextFn >= 0 ? rest.slice(0, nextFn + 1) : rest;
+      const hasUncappedWhile = /\bwhile\s*\(\s*map\.size\s*>\s*cap\s*\)/.test(body);
+      const stateMod = await import('../state.js');
+      let reCalls = 0;
+      const cache = stateMod.createPageCache(2, {
+        onEvict: () => {
+          if (reCalls < 2000) {
+            reCalls++;
+            cache.set(`re-${reCalls}`, reCalls);
+          }
+        },
+      });
+      cache.set('a', 1);
+      cache.set('b', 2);
+      cache.set('c', 3);
+      const ok = !hasUncappedWhile && reCalls < 200 && cache.size() <= 2;
+      return {
+        pass: ok,
+        detail: ok ? '' : `uncappedWhile=${hasUncappedWhile} reCalls=${reCalls} size=${cache.size()}`,
+      };
+    }],
+    ['all 8 pure-core modules contain explicit fail-fast invariant throws', 2, () => {
+      const coreFiles = [
+        'layout.js', 'background.js', 'prompt.js', 'state.js',
+        'truetype.js', 'export.js', 'translator.js', 'ocr.js',
+      ];
+      const missing = [];
+      for (const rel of coreFiles) {
+        const full = resolve(REPO_ROOT, rel);
+        if (!existsSync(full)) { missing.push(`${rel}(missing)`); continue; }
+        const src = readFileSync(full, 'utf8');
+        if (!/\bthrow\s+new\s+(?:Error|RangeError|TypeError)\b/.test(src)) {
+          missing.push(rel);
+        }
+      }
+      return {
+        pass: missing.length === 0,
+        detail: missing.length ? `missing fail-fast throws: ${missing.join(', ')}` : '',
+      };
+    }],
+  ]));
+
   return cases;
 }
-
-// ============================================================================
-// Runner, Formatter & CLI
-// ============================================================================
 
 export async function runScoreboard() {
   const diagnostics = { timingsMs: {} };
@@ -6283,7 +6632,6 @@ export async function runScoreboard() {
   }
   const total = categories.reduce((s, c) => s + c.score, 0);
 
-  // Collect failing / sub-optimal checks sorted by lost points descending (exact hillclimb headroom).
   const headroom = [];
   for (const cat of categories) {
     for (const c of cat.cases) {

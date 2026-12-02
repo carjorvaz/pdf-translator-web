@@ -1,5 +1,3 @@
-// Deterministic headless browser E2E invariant harness (zero copyrighted fixtures, zero npm deps).
-// Enforces the exact production _headers CSP against synthetic digital and image-only scan PDFs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -47,7 +45,6 @@ async function makeLetterDigitalPdf() {
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const bold = await doc.embedFont(StandardFonts.HelveticaBold);
   const p = doc.addPage([612, 792]);
-  // 90-degree rotated margin text (must be filtered out)
   p.drawText('MARGINHEAD', { x: 24, y: 320, size: 14, font: bold, rotate: degrees(90), color: rgb(0.4, 0.4, 0.4) });
   p.drawText('DOCUMENT NUMERIQUE LETTER', { x: 72, y: 740, size: 14, font: bold, color: rgb(0.1, 0.1, 0.1) });
   const left = [
@@ -91,8 +88,6 @@ async function makeScanWithStampPdf(jpgBytes) {
   const jpg = await doc.embedJpg(jpgBytes);
   const p = doc.addPage([595, 842]);
   p.drawImage(jpg, { x: 0, y: 0, width: 595, height: 842 });
-  // Tiny 8pt bottom-margin text stamp ("Scan 2026", 4 alpha chars) just above the 8% edge heuristic
-  // so raw getTextContent yields 4 substantive alpha chars and detectFullPageImage is required for OCR routing.
   p.drawText('Scan 2026', { x: 42, y: 74, size: 8, font, color: rgb(0.35, 0.35, 0.35) });
   return doc.save();
 }
@@ -103,7 +98,6 @@ async function makeMultiColumnExpandPdf() {
   const bold = await doc.embedFont(StandardFonts.HelveticaBold);
   const p = doc.addPage([612, 792]);
 
-  // Solid dark header banner with crisp white label
   p.drawRectangle({ x: 54, y: 716, width: 504, height: 36, color: rgb(0.11, 0.14, 0.19) });
   p.drawText('ANALYSE ARCHITECTURALE', { x: 204, y: 729, size: 13, font: bold, color: rgb(0.97, 0.97, 0.96) });
 
@@ -159,7 +153,6 @@ async function makeMultiColumnExpandPdf() {
     });
   });
 
-  // Lower warm-cream callout box with full-width summary paragraph
   p.drawRectangle({ x: 54, y: 365, width: 504, height: 74, color: rgb(0.95, 0.93, 0.88) });
   p.drawText('Résumé technique : tous les blocs traduits doivent éviter tout chevauchement,', {
     x: 70, y: 414, size: 11, font: bold, color: rgb(0.12, 0.14, 0.18),
@@ -238,13 +231,11 @@ async function makeArchetypesPdf() {
   const p = doc.addPage([612, 792]);
   const ink = rgb(0.1, 0.1, 0.12);
 
-  // 1) Drop-cap intro paragraph: 28pt "L" beside 11pt opening lines, line 3 wrapping beneath.
   p.drawText('L', { x: 64, y: 701, size: 28, font: bold, color: ink });
   p.drawText('es systèmes distribués modernes assurent la tolérance aux pannes.', { x: 86, y: 716, size: 11, font, color: ink });
   p.drawText('Ils répliquent chaque état critique sur plusieurs serveurs distants', { x: 86, y: 701, size: 11, font, color: ink });
   p.drawText('afin de maintenir une disponibilité continue face aux défaillances.', { x: 64, y: 686, size: 11, font, color: ink });
 
-  // 2) 3x3 table with aligned columns and narrow (~15-24pt, ~20pt typical) cell gutters.
   const colX = [64, 165, 269];
   const rowY = [580, 556, 532];
   for (let r = 0; r < 3; r++) {
@@ -255,7 +246,6 @@ async function makeArchetypesPdf() {
     }
   }
 
-  // 3) Lower body prose (11pt) immediately above a tight 8pt bottom footnote (15pt baseline pitch).
   p.drawText('Les protocoles de consensus maintiennent la cohérence globale des journaux distribués', {
     x: 64, y: 240, size: 11, font, color: ink,
   });
@@ -333,7 +323,6 @@ async function makeBatchSixBlockPdf() {
   return doc.save();
 }
 
-// Offline minimal valid TrueType (.ttf) builder (BMP cmap fmt 4, loca fmt 1, optional composite glyph).
 function buildSyntheticTtf(codePoints, { hasComposite = true, psName = 'SyntheticE2ETTF' } = {}) {
   const uniqueCps = [...new Set(codePoints.filter((cp) => cp > 0 && cp <= 0xFFFF))].sort((a, b) => a - b);
   const numGlyphs = 1 + uniqueCps.length;
@@ -609,10 +598,6 @@ function makeFixtureFontkit(ttfInfo) {
   };
 }
 
-// --- Phase 6B Synthetic Fixtures (zero copyrighted material) ---
-
-// 15a: Anonymized Real-Book Regressions (narrow justified col, generous leading, stacked headlines,
-// multi-choice a)/b)/c) row, textured dark-purple brushstroke banner, edge scanner-URL footer).
 async function makeRealBookRegressionPdf() {
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
@@ -620,11 +605,9 @@ async function makeRealBookRegressionPdf() {
   const p = doc.addPage([595, 842]);
   const ink = rgb(0.1, 0.1, 0.12);
 
-  // 1) Tightly stacked 24pt display headlines whose raw boxes overlap vertically by ~9.4pt (> 8pt)
   p.drawText('GUIDE PRATIQUE', { x: 54, y: 780, size: 24, font: bold, color: ink });
   p.drawText('ENTRAINEMENT', { x: 54, y: 763, size: 24, font: bold, color: ink });
 
-  // 2) Gray figure box beside a narrow 145pt justified prose column (11-17pt inter-word gaps)
   p.drawRectangle({ x: 54, y: 638, width: 300, height: 82, color: rgb(0.86, 0.86, 0.88) });
   const narrowLines = [
     { y: 700, words: [[390, 'Gardez'], [440, 'le'], [466, 'dos'], [498, 'bien']] },
@@ -638,7 +621,6 @@ async function makeRealBookRegressionPdf() {
     }
   }
 
-  // 3) Generous-leading 8.5pt paragraph (16pt baseline pitch -> gap/refH ~ 0.79 > 0.68)
   const looseLines = [
     'Cette méthode progressive permet de renforcer chaque groupe musculaire',
     'sans matériel coûteux tout en respectant les articulations et le souffle.',
@@ -649,7 +631,6 @@ async function makeRealBookRegressionPdf() {
     p.drawText(line, { x: 54, y: 560 - i * 16, size: 8.5, font, color: ink });
   });
 
-  // 4) Full-width question prompt immediately above 3-column inline a)/b)/c) choice row
   p.drawText('Question 2 : penchez le buste en avant, jambes tendues, vos doigts touchent :', {
     x: 54, y: 440, size: 10, font, color: ink,
   });
@@ -657,19 +638,14 @@ async function makeRealBookRegressionPdf() {
   p.drawText('b) la cheville ?', { x: 235, y: 424, size: 10, font, color: ink });
   p.drawText('c) le sol ?', { x: 405, y: 424, size: 10, font, color: ink });
 
-  // 5) Textured dark-purple brushstroke banner: ragged white/mauve edge across all 4 perimeter strips
-  // (defeating naive ring/side evalCluster just like scanned painted banners) with clean dark-purple interior & white text.
   p.drawRectangle({ x: 70, y: 274, width: 404, height: 22, color: rgb(0.22, 0.125, 0.196) });
   for (let x = 72; x < 470; x += 12) {
-    // Subtle dark-purple pigment grain inside the brushstroke (stays well within INLIER_DIST)
     p.drawRectangle({ x, y: 276, width: 6, height: 18, color: rgb(0.26, 0.155, 0.235) });
-    // Ragged white-paper & mauve edge notches along top and bottom perimeter strips
     p.drawRectangle({ x, y: 293, width: 6, height: 8, color: rgb(0.98, 0.97, 0.99) });
     p.drawRectangle({ x: x + 6, y: 293, width: 6, height: 8, color: rgb(0.46, 0.28, 0.42) });
     p.drawRectangle({ x: x + 2, y: 268, width: 6, height: 8, color: rgb(0.98, 0.97, 0.99) });
     p.drawRectangle({ x: x + 8, y: 268, width: 4, height: 8, color: rgb(0.46, 0.28, 0.42) });
   }
-  // Ragged white-paper & mauve brush tips along left and right side strips
   for (let y = 272; y < 296; y += 6) {
     p.drawRectangle({ x: 58, y, width: 14, height: 3, color: rgb(0.98, 0.97, 0.99) });
     p.drawRectangle({ x: 58, y: y + 3, width: 14, height: 3, color: rgb(0.46, 0.28, 0.42) });
@@ -680,7 +656,6 @@ async function makeRealBookRegressionPdf() {
     x: 74, y: 281, size: 11.5, font: bold, color: rgb(0.98, 0.98, 0.98),
   });
 
-  // 6) Tiny bottom-edge scanner URL footer (bottom 2% margin, must be dropped)
   p.drawText('www.scanpapyrus.com - Scan document to PDF', {
     x: 175, y: 14, size: 7.5, font, color: rgb(0.35, 0.35, 0.35),
   });
@@ -688,7 +663,6 @@ async function makeRealBookRegressionPdf() {
   return doc.save();
 }
 
-// 15b: Full-page scan JPEG with baked-in 3 Tr invisible Courier OCR layer (>= 50 alpha chars)
 async function makeInvisibleOcrScanPdf(jpgBytes) {
   const doc = await PDFDocument.create();
   const courier = await doc.embedFont(StandardFonts.Courier);
@@ -702,7 +676,6 @@ async function makeInvisibleOcrScanPdf(jpgBytes) {
   return doc.save();
 }
 
-// 16: Synthetic 2-column arXiv technical paper (prose + inline math + display math + Courier code block)
 async function makeArxivTechnicalPdf() {
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
@@ -713,36 +686,29 @@ async function makeArxivTechnicalPdf() {
 
   p.drawText('Architecture de calcul parallèle et attention efficace', { x: 54, y: 742, size: 14, font: bold, color: ink });
 
-  // Left column prose above equation (incl. inline math sentence that MUST still translate)
   p.drawText("Les réseaux d'attention transforment les séquences", { x: 54, y: 700, size: 10.5, font, color: ink });
   p.drawText("d'entrée en représentations contextuelles denses.", { x: 54, y: 685, size: 10.5, font, color: ink });
   p.drawText('Nous fixons x = 0.01 pour entraîner le modèle cent fois.', { x: 54, y: 670, size: 10.5, font, color: ink });
 
-  // Left column display math equation (y_pdf 598..628 -> MUST be preserved, 0 DOM overlay, 0 cover rect)
   p.drawText('L(x_i) = softmax(Q K^T / sqrt(d_k))', { x: 54, y: 620, size: 10.5, font, color: ink });
   p.drawText('P(y|x) = exp(w_i^T x) / Z(x)', { x: 54, y: 604, size: 10.5, font, color: ink });
 
-  // Left column prose below equation
   p.drawText("Chaque couche normalise les gradients afin d'assurer", { x: 54, y: 545, size: 10.5, font, color: ink });
   p.drawText('une convergence rapide sur de longs documents.', { x: 54, y: 530, size: 10.5, font, color: ink });
 
-  // Right column prose above code block
   p.drawText("L'implémentation suivante calcule les scores normalisés", { x: 325, y: 700, size: 10.5, font, color: ink });
   p.drawText('directement dans le navigateur sans serveur externe.', { x: 325, y: 685, size: 10.5, font, color: ink });
 
-  // Right column monospace code block (y_pdf 588..628 -> MUST be preserved, 0 DOM overlay, 0 cover rect)
   p.drawText('def forward(x, mask):', { x: 325, y: 620, size: 9.5, font: mono, color: ink });
   p.drawText('    scores = matmul(x, w_proj)', { x: 325, y: 606, size: 9.5, font: mono, color: ink });
   p.drawText('    return softmax(scores)', { x: 325, y: 592, size: 9.5, font: mono, color: ink });
 
-  // Right column prose below code block
   p.drawText('Cette fonction évite toute copie inutile de tenseurs', { x: 325, y: 545, size: 10.5, font, color: ink });
   p.drawText('et conserve une empreinte mémoire strictement bornée.', { x: 325, y: 530, size: 10.5, font, color: ink });
 
   return doc.save();
 }
 
-// 17a: Vertical Japanese CJK page (2 right-to-left vertical-rl paragraphs encoded via -90 deg runs)
 const VERTICAL_CJK_COLS = [
   '日本語縦書第一列本文',
   '日本語縦書第二列継続',
@@ -758,16 +724,13 @@ async function makeVerticalCjkPdf() {
   const p = doc.addPage([612, 792]);
   const ink = rgb(0.1, 0.1, 0.12);
 
-  // Rightmost vertical paragraph (2 adjacent columns x=486, x=460 -> gap 12pt <= 1.35*14)
   p.drawText(VERTICAL_CJK_COLS[0], { x: 486, y: 700, size: 14, font: cjkFont, rotate: degrees(-90), color: ink });
   p.drawText(VERTICAL_CJK_COLS[1], { x: 460, y: 700, size: 14, font: cjkFont, rotate: degrees(-90), color: ink });
-  // Separate left vertical paragraph (x=330, far left of rightmost paragraph)
   p.drawText(VERTICAL_CJK_COLS[2], { x: 330, y: 700, size: 14, font: cjkFont, rotate: degrees(-90), color: ink });
 
   return doc.save();
 }
 
-// 17b: Landscape two-up spread (1190x842) with outer left/right marginalia & 90-deg Latin watermark
 async function makeTwoUpSpreadPdf() {
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
@@ -775,10 +738,8 @@ async function makeTwoUpSpreadPdf() {
   const p = doc.addPage([1190, 842]);
   const ink = rgb(0.1, 0.1, 0.12);
 
-  // 90-degree rotated Latin watermark (MUST be dropped)
   p.drawText('DRAFT WATERMARK', { x: 20, y: 360, size: 14, font: bold, rotate: degrees(90), color: rgb(0.45, 0.45, 0.45) });
 
-  // Left half (x=45..545): outer left marginalia + wide main body column
   p.drawText('Note marginale gauche', { x: 45, y: 690, size: 9, font, color: ink });
   p.drawText('explique la page paire.', { x: 45, y: 677, size: 9, font, color: ink });
 
@@ -793,7 +754,6 @@ async function makeTwoUpSpreadPdf() {
     p.drawText(line, { x: 195, y: 700 - i * 16, size: 11, font, color: ink });
   });
 
-  // Right half (x=650..1145): wide main body column + outer right marginalia
   const rightBody = [
     'Page droite : la seconde moitié de la double page poursuit',
     "l'exposé technique après la gouttière centrale de reliure",
@@ -811,7 +771,6 @@ async function makeTwoUpSpreadPdf() {
   return doc.save();
 }
 
-// 18: 4-block Latin source PDF for Selectable Vector Non-Latin Export (JP + RU + GR+composite + AR plate)
 const VECTOR_NONLATIN_EXPECTED = {
   ja: '日本語の要約と基本原則',
   ru: 'Введение в архитектуру',
@@ -831,9 +790,6 @@ async function makeVectorNonLatinSourcePdf() {
   return doc.save();
 }
 
-// --- Phase 7A Synthetic Fixtures (zero copyrighted material) ---
-
-// 19: Exported-PDF Visual Roundtrip Parity page (dark navy header + 2-col prose + CMMI math + CJK/Cyrillic + Arabic RTL)
 const PARITY_EXPECTED = {
   header: 'ANNUAL TECHNICAL REPORT',
   leftProse: 'Modular design ensures reliable offline reader engine evolution in every browser.',
@@ -854,11 +810,9 @@ async function makeExportParityPdf() {
   const p = doc.addPage([612, 792]);
   const ink = rgb(0.1, 0.1, 0.12);
 
-  // 1) Dark navy header bar with crisp white bold title
   p.drawRectangle({ x: 54, y: 718, width: 504, height: 38, color: rgb(0.08, 0.14, 0.28) });
   p.drawText('RAPPORT TECHNIQUE ANNUEL', { x: 196, y: 732, size: 13, font: bold, color: rgb(0.97, 0.98, 0.99) });
 
-  // 2) Multi-column prose (left & right columns)
   const leftLines = [
     'La conception modulaire garantit une',
     'évolution fiable du moteur de lecture',
@@ -876,19 +830,15 @@ async function makeExportParityPdf() {
     p.drawText(line, { x: 322, y: 676 - i * 15, size: 11, font, color: ink });
   });
 
-  // 3) Preserved display math formula in CMMI10 math font (must stay untouched: 0 overlay, 0 API tokens, 0 covers)
   p.drawText(PARITY_EXPECTED.mathOrig, { x: 256, y: 575, size: 14, font: cmmiFont, color: rgb(0.08, 0.08, 0.1) });
 
-  // 4) Block that translates to selectable subsetted .ttf CJK + Cyrillic
   p.drawText('Bloc multilingue : principes clés et architecture locale.', { x: 54, y: 490, size: 12, font, color: ink });
 
-  // 5) Block that translates to Arabic RTL (2x PNG plate)
   p.drawText('Bloc arabe : rendu droite à gauche haute précision.', { x: 54, y: 410, size: 12, font, color: ink });
 
   return doc.save();
 }
 
-// 21: Multi-page French synthetic book with recurring labels/headings, pre-existing glossary term, and stopwords
 async function makeGlossaryMinerBookPdf() {
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
@@ -897,21 +847,15 @@ async function makeGlossaryMinerBookPdf() {
 
   for (let pageNo = 1; pageNo <= 3; pageNo++) {
     const p = doc.addPage([612, 792]);
-    // Recurring dark-bar label across all 3 pages (count = 3)
     p.drawRectangle({ x: 54, y: 716, width: 504, height: 36, color: rgb(0.12, 0.16, 0.22) });
     p.drawText('POSITION BASSE', { x: 245, y: 729, size: 13, font: bold, color: rgb(0.97, 0.97, 0.97) });
-    // Recurring bold heading across all 3 pages (count = 3)
     p.drawText('ÉCHAUFFEMENT', { x: 54, y: 650, size: 15, font: bold, color: ink });
-    // Recurring subheading on pages 1 & 2 (count = 2)
     if (pageNo <= 2) {
       p.drawText('VARIANTE 1', { x: 54, y: 585, size: 12, font: bold, color: ink });
     }
-    // Recurring term pre-populated in #glossaryText as "repetitions = reps" (must be excluded NFD-insensitively)
     p.drawText('RÉPÉTITIONS', { x: 54, y: 520, size: 12, font: bold, color: ink });
-    // Recurring French stopwords (must be excluded by stopword filter)
     p.drawText('Pour', { x: 54, y: 455, size: 11, font, color: ink });
     p.drawText('Dans', { x: 54, y: 400, size: 11, font, color: ink });
-    // Unique long prose paragraph (> 48 chars and > 5 words)
     const prose = [
       `Chapitre ${pageNo} : gardez le buste parfaitement stable et respirez calmement`,
       `tout au long de cette séquence technique prévue pour la séance numéro ${pageNo}`,
@@ -924,12 +868,9 @@ async function makeGlossaryMinerBookPdf() {
   return doc.save();
 }
 
-// 22a: Anonymized real-document arXiv + exported-book regressions (wrap-cliff fitText,
-// 1.15x booktabs table + O(1) obstacle, MultiHead display eq, 12/10/9pt distinct tiers,
-// narrow 45pt label & wide 85-char Helvetica-Bold label substitution safety).
 const ARXIV_REG_WIDE_LABEL_TR =
-  'Comprehensive technical architecture overview covering every single validation module'; // 85 chars
-const ARXIV_REG_NARROW_LABEL_TR = 'FLEXIBILITY GUIDE'; // 17 chars in ~45pt box
+  'Comprehensive technical architecture overview covering every single validation module';
+const ARXIV_REG_NARROW_LABEL_TR = 'FLEXIBILITY GUIDE';
 
 async function makeArxivRealDocRegressionPdf() {
   const doc = await PDFDocument.create();
@@ -938,11 +879,9 @@ async function makeArxivRealDocRegressionPdf() {
   const p = doc.addPage([612, 792]);
   const ink = rgb(0.1, 0.1, 0.12);
 
-  // 1) Wide bold uppercase header bar (h=22 >= 22 -> standalone label, box.w ~ 355pt)
   p.drawRectangle({ x: 54, y: 734, width: 504, height: 38, color: rgb(0.14, 0.12, 0.18) });
   p.drawText('SYNTHESE TECHNIQUE COMPLETE', { x: 112, y: 744, size: 22, font: bold, color: rgb(0.98, 0.98, 0.98) });
 
-  // 2) Distinct born-digital typographic hierarchy: 12pt section heading + 10pt body prose (pitch=13 -> lh=1.30)
   p.drawText('1 Introduction aux architectures modernes', { x: 54, y: 696, size: 12, font: bold, color: ink });
   const bodyLines = [
     'Les architectures modernes de calcul optimisent le traitement',
@@ -953,27 +892,22 @@ async function makeArxivRealDocRegressionPdf() {
     p.drawText(line, { x: 54, y: 672 - i * 13, size: 10, font, color: ink });
   });
 
-  // 3) Tight-width 0-slack prose blocks tuned to exact box.w = 140pt & 129pt (h = 28pt, lh = 1.30)
-  // to deterministically trigger fitText .toFixed(2) wrap-cliff rounding (8.968->8.97px & 8.136->8.14px).
   const drawExactWidthTwoLine = (x, y, targetBoxW, l1a, l1b, l2) => {
-    const rawW = targetBoxW - 4; // clusterHorizontalLines adds padX=2 on both sides
+    const rawW = targetBoxW - 4;
     const w1b = font.widthOfTextAtSize(l1b, 10);
     p.drawText(l1a, { x, y, size: 10, font, color: ink });
     p.drawText(l1b, { x: x + rawW - w1b, y, size: 10, font, color: ink });
     p.drawText(l2, { x, y: y - 13, size: 10, font, color: ink });
   };
   drawExactWidthTwoLine(54, 616, 140, 'Chaque bloc compact', 'ajuste', 'sa taille dans le cadre.');
-  // Directly below (tight gap -> computeSafeSlack = 0; short translation fits at full 10pt)
   p.drawText('Ligne de butée gauche fixe.', { x: 54, y: 586, size: 10, font, color: ink });
 
   drawExactWidthTwoLine(248, 616, 129, 'Le calcul borne', 'marge', 'précise et stable.');
   p.drawText('Ligne de butée droite fixe.', { x: 248, y: 586, size: 10, font, color: ink });
 
-  // 4) Multi-function centered display equation (must preserve: 0 DOM overlays, 0 cover rects)
   p.drawText('MultiHead(Q, K, V) = Concat(head1, ..., headh)W', { x: 176, y: 536, size: 10, font, color: ink });
   p.drawText('where headi = Attention(QWi, KWi, VWi)', { x: 196, y: 521, size: 10, font, color: ink });
 
-  // 5) Tight 1.15x 3-column booktabs table (size=10, row pitch = 11.5pt) with an O(1) cell
   p.drawRectangle({ x: 64, y: 452, width: 430, height: 0.8, color: ink });
   p.drawRectangle({ x: 64, y: 434, width: 430, height: 0.5, color: ink });
   p.drawRectangle({ x: 64, y: 392, width: 430, height: 0.8, color: ink });
@@ -990,10 +924,8 @@ async function makeArxivRealDocRegressionPdf() {
     }
   }
 
-  // 6) Narrow ~45pt uppercase label (box.w ~ 45pt; 17-char translation tests 5pt floor overflow)
   p.drawText('SOUPLESSE', { x: 54, y: 210, size: 6.8, font: bold, color: ink });
 
-  // 7) 9pt bottom footnote (must stay distinctly smaller than 10pt body prose in born-digital mode)
   p.drawText('1. Note méthodologique sur la hiérarchie typographique des titres et des notes.', {
     x: 54, y: 120, size: 9, font, color: ink,
   });
@@ -1004,9 +936,6 @@ async function makeArxivRealDocRegressionPdf() {
   return doc.save();
 }
 
-// 22b: 35-page synthetic PDF where pages 1..30 hold no recurring terms and pages 32 & 34 (> 30)
-// contain recurring valid terms ("POSITION BASSE", "VARIANTE 1") plus OCR noise ("@mphora",
-// "8O EXERCICES") and recurring quiz fragments ("a) très dur ?").
 async function makeGlossaryOver30BookPdf() {
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
@@ -1033,8 +962,6 @@ async function makeGlossaryOver30BookPdf() {
   return doc.save();
 }
 
-// 23: Synthetic 2-page PDF with real /Outlines bookmarks (including a long heading)
-// to verify #btnOutline height parity, wrapped #outlineList buttons, and Phase 9B UI/UX ergonomics.
 async function makeUiPolishOutlinePdf() {
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
@@ -1200,7 +1127,6 @@ async function extractPdfFilledRects(pdfBytes, pageIndex = 0) {
     const hasFilter = !!stream.dict.lookup(PDFName.of('Filter'));
     const data = hasFilter ? inflateSync(stream.contents) : stream.contents;
     const raw = Buffer.from(data).toString('latin1');
-    // Match pdf-lib drawRectangle: 1 0 0 1 x y cm ... 0 0 m 0 h l w h l w 0 l h f
     const cmRectRe = /1\s+0\s+0\s+1\s+(-?[\d.]+)\s+(-?[\d.]+)\s+cm[\s\S]{0,160}?0\s+0\s+m\s+0\s+(-?[\d.]+)\s+l\s+(-?[\d.]+)\s+(-?[\d.]+)\s+l\s+(-?[\d.]+)\s+0\s+l\s+h\s+f\*?/g;
     for (const m of raw.matchAll(cmRectRe)) {
       const x = Number(m[1]), y = Number(m[2]), h = Number(m[3]), w = Number(m[4]);
@@ -1221,7 +1147,6 @@ async function extractPdfOverlayTextRuns(pdfBytes, pageIndex = 0) {
   const contents = page.node.Contents();
   if (!contents) return [];
   const refs = contents instanceof PDFArray ? contents.asArray() : [contents];
-  // Overlay runs live in streams appended after stream 0 (original page content)
   const targetRefs = refs.length > 1 ? refs.slice(1) : refs;
   const helvBold = await doc.embedFont(StandardFonts.HelveticaBold);
   const runs = [];
@@ -1499,18 +1424,15 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     await cdp('DOM.enable');
     await cdp('Fetch.enable', { patterns: [{ urlPattern: 'https://paddle-model-ecology.bj.bcebos.com/*' }] });
 
-    // Generate deterministic 0-text-layer JPEG scan PDF using browser canvas (zero extra deps).
     const scanJpegB64 = await evalJs(`(() => {
       const c = document.createElement('canvas');
       c.width = 900; c.height = 1274;
       const g = c.getContext('2d');
       g.fillStyle = '#ffffff'; g.fillRect(0, 0, c.width, c.height);
-      // Thin horizontal dark bar with crisp white caption
       g.fillStyle = '#222224'; g.fillRect(60, 120, 780, 44);
       g.fillStyle = '#f6f6f4'; g.font = 'bold 26px Helvetica, Arial, sans-serif';
       g.textAlign = 'center'; g.textBaseline = 'middle';
       g.fillText('POSITION BASSE', 450, 142);
-      // French prose with diacritics below the bar
       g.fillStyle = '#141414'; g.font = '26px Georgia, serif'; g.textAlign = 'left';
       g.fillText('Pour protéger le dos, gardez le ventre', 90, 340);
       g.fillText('bien gainé et légèrement rentré durant', 90, 384);
@@ -1592,27 +1514,24 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     pageErrors.length = 0;
     mockTranslate = defaultMockTranslate;
     apiDelayMs = 70;
-    // --- 0. Corrupt/evicted IndexedDB regression (0 stores at current DB_VERSION) ---
     await cdp('Page.navigate', { url: `${base}/` });
     await waitFor(`document.getElementById('bootOverlay')?.hidden === true`);
     await evalJs(`new Promise((res, rej) => {
       const del = indexedDB.deleteDatabase('pdf-translator-v2');
       del.onsuccess = del.onerror = () => {
         const req = indexedDB.open('pdf-translator-v2', 2);
-        req.onupgradeneeded = () => { /* intentionally leave 0 object stores */ };
+        req.onupgradeneeded = () => {};
         req.onsuccess = () => { req.result.close(); res(true); };
         req.onerror = () => rej(req.error);
       };
     })`);
 
-    // --- 1. Real <input type="file"> upload of synthetic US Letter (612x792) 2-column digital PDF ---
     const letterUploadPath = path.join(userDataDir, 'long-sample-document-filename-check.pdf');
     fs.writeFileSync(letterUploadPath, fixtures['/fixtures/letter.pdf']);
     await cdp('Page.navigate', { url: `${base}/?source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock` });
     await waitFor(`document.getElementById('bootOverlay')?.hidden === true && document.getElementById('file')?.disabled === false && (document.getElementById('srcLang')?.options?.length || 0) > 0`);
     assert.equal(await evalJs(`document.getElementById('cfgPill').textContent`), 'FR→EN · Custom API');
 
-    // Slide-over Settings drawer opens and closes via Esc
     await evalJs(`document.getElementById('btnSettings').click()`);
     await waitFor(`document.getElementById('drawer')?.hidden === false`);
     await evalJs(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
@@ -1660,7 +1579,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     assert.equal(apiCalls.at(-1).thinking, undefined, '?api= must not leak DeepSeek thinking parameter');
     assert.deepEqual(apiCalls.at(-1).chat_template_kwargs, { enable_thinking: false });
 
-    // Overlay font selector switches prose blocks between sans and serif cleanly
     const fonts = await evalJs(`(() => {
       const sel = document.getElementById('fontPref');
       sel.value = 'sans'; sel.dispatchEvent(new Event('change'));
@@ -1673,7 +1591,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     assert.match(fonts.fSans, /Helvetica|Arial|sans-serif/i);
     assert.match(fonts.fSerif, /Georgia|Times|serif/i);
 
-    // Click block -> inspect popover (Original + Translation) -> Re-translate single block
     const callsBeforeRetr = apiCalls.length;
     await evalJs(`document.querySelector('#overlay .blk').click()`);
     await waitFor(`document.getElementById('popover')?.hidden === false`);
@@ -1683,7 +1600,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     await waitFor(`document.getElementById('status')?.textContent.includes('Re-translated') && !document.getElementById('btnTranslate').disabled`);
     assert.equal(apiCalls.length, callsBeforeRetr + 1, 'Re-translate block should make exactly 1 API call');
 
-    // Geometric zero-overlap topbar invariant across desktop, intermediate, and narrow viewports
     const sweepSizes = [[800, 700], [900, 700], [1120, 800], [1280, 800], [1440, 900]];
     for (const [vw, vh] of sweepSizes) {
       await cdp('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: 1, mobile: false });
@@ -1743,7 +1659,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     assert.deepEqual(expDigitalDoc.getPage(0).getSize(), { width: 612, height: 792 });
     assert.ok(expDigitalBytes.byteLength - fixtures['/fixtures/letter.pdf'].byteLength < 20000, 'digital vector export overhead must stay tiny');
 
-    // --- 2. Synthetic 0-text-layer JPEG scan PDF (PP-OCRv6 + dark bar + glossary + lossless export) ---
     apiCalls.length = 0;
     await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/scan.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock` });
     await waitFor(`document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`);
@@ -1778,7 +1693,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     assert.deepEqual(expScanDoc.getPage(0).getSize(), { width: 595, height: 842 });
     assert.ok(expScanBytes.byteLength - fixtures['/fixtures/scan.pdf'].byteLength < 25000, 'scan export must stay lossless without PNG bloat');
 
-    // --- 2b. Persistent PP-OCRv6 CacheStorage + hard-reload 0-network + engine language reuse ---
     const ocrCacheKeys = await evalJs(`(async () => {
       const cache = await caches.open('paddleocr-cache-v1');
       return (await cache.keys()).map((r) => r.url);
@@ -1792,7 +1706,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       `paddleocr-cache-v1 must contain PP-OCRv6 rec entry after scan OCR, got: ${JSON.stringify(ocrCacheKeys)}`
     );
 
-    // Clear IndexedDB 'pages' store so warm reload genuinely re-runs PP-OCRv6 instead of reusing IDB layout cache
     await evalJs(`new Promise((res, rej) => {
       const req = indexedDB.open('pdf-translator-v2');
       req.onsuccess = () => {
@@ -1848,7 +1761,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         `warm-cached PP-OCRv6 must not display misleading downloading copy, saw: ${JSON.stringify(warmReloadCheck.activityMsgs)}`
       );
 
-      // Same-session language switch (fr -> en) changes modeCacheKey() -> forces OCR pass with 0 network calls (engine reused)
       await evalJs(`(() => { const s = document.getElementById('srcLang'); s.value = 'en'; s.dispatchEvent(new Event('change')); })()`);
       await waitFor(
         `document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('status')?.textContent.includes('(OCR)') && !document.getElementById('btnTranslate').disabled`,
@@ -1869,7 +1781,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       await cdp('Network.disable').catch(() => {});
     }
 
-    // --- 3. Settings invalidation & lastPage resume ---
     await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/two.pdf&api=${encodeURIComponent(base + '/mock/v1')}&model=mock` });
     await waitFor(`document.getElementById('status')?.textContent.includes('Page 1 / 2') && !document.getElementById('btnTranslate').disabled`);
     await evalJs(`document.getElementById('btnTranslate').click()`);
@@ -1890,7 +1801,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     await waitFor(`document.getElementById('status')?.textContent.includes('Page 2 / 2')`);
     assert.equal(await evalJs(`document.getElementById('pageInput').value`), '2', 'reopening PDF without ?page= must resume meta.lastPage');
 
-    // --- 4. Actionable error banner on HTTP 500 (includes Open API Settings + Retry) ---
     failNextApi = true;
     await evalJs(`document.getElementById('btnTranslate').click()`);
     await waitFor(`document.getElementById('noticeBar')?.hidden === false && document.getElementById('noticeBar').classList.contains('error') && !document.getElementById('btnTranslate').disabled`);
@@ -1900,13 +1810,11 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     await evalJs(`document.querySelector('#noticeActions button.primary').click()`);
     await waitFor(`document.getElementById('noticeBar')?.hidden === true && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
 
-    // --- 5. PDF Load error must NOT show Open API Settings ---
     await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/missing.pdf` });
     await waitFor(`document.getElementById('noticeBar')?.hidden === false && document.getElementById('noticeBar').classList.contains('error')`);
     const loadErrBtns = await evalJs(`[...document.querySelectorAll('#noticeActions button')].map((b) => b.textContent)`);
     assert.ok(!loadErrBtns.includes('Open API Settings'), `PDF load error must not show Open API Settings, got ${JSON.stringify(loadErrBtns)}`);
 
-    // --- 6. First-time local WebGPU download notice -> 1-click switch to API ---
     await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/letter.pdf` });
     await waitFor(`document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`);
     await evalJs(`document.getElementById('btnTranslate').click()`);
@@ -1919,7 +1827,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    // --- 7. DOM Visual Layout Invariants (#overlay .blk): zero overlap, bounded overflow, WCAG >= 4.5:1 ---
     await t.test('7. DOM visual layout invariants (#overlay .blk zero-overlap, bounded overflow, WCAG >= 4.5:1)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -1940,10 +1847,8 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       await evalJs(`document.getElementById('btnTranslate').click()`);
       await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
       assert.ok(maxConcurrentApi >= 2, `API pool must execute multi-batch/block requests concurrently, observed maxConcurrent=${maxConcurrentApi}`);
-      // Let layout/paint settle before DOM measurement and CDP screenshot capture.
       await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
 
-      // Capture full-window screenshot via CDP (always verify valid PNG; write to disk if E2E_SCREENSHOT_PATH is set).
       const shot = await cdp('Page.captureScreenshot', { format: 'png' });
       const shotBuf = Buffer.from(shot.data, 'base64');
       assert.ok(shotBuf.byteLength > 5000 && shotBuf.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])), 'CDP Page.captureScreenshot must return a valid PNG');
@@ -1984,11 +1889,9 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         })()`);
 
         assert.ok(domBlocks.length >= 7, `[${zoomLabel}] expected >= 7 visible multi-column blocks, got ${domBlocks.length}`);
-        // Verify translations actually expanded (~+40%) to exercise fitText + harmonizeOverlayTiers
         const avgRatio = domBlocks.reduce((s, b) => s + (b.trLen / Math.max(1, b.srcLen)), 0) / domBlocks.length;
         assert.ok(avgRatio >= 1.35, `[${zoomLabel}] expected ~+40% expanded translations (avg >= 1.35x), got ${avgRatio.toFixed(2)}x`);
 
-        // 1) Zero pairwise overlap (overlapW <= 1 || overlapH <= 1)
         const overlaps = [];
         for (let i = 0; i < domBlocks.length; i++) {
           for (let j = i + 1; j < domBlocks.length; j++) {
@@ -2003,7 +1906,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         }
         assert.deepEqual(overlaps, [], `[${zoomLabel}] visible #overlay .blk pairwise collisions detected: ${JSON.stringify(overlaps)}`);
 
-        // 2) Bounded text overflow (scrollHeight <= clientHeight + 2 && scrollWidth <= clientWidth + 2)
         const overflows = [];
         for (const b of domBlocks) {
           if (b.scrollHeight > b.clientHeight + 2 || b.scrollWidth > b.clientWidth + 2) {
@@ -2017,7 +1919,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         }
         assert.deepEqual(overflows, [], `[${zoomLabel}] visible #overlay .blk text overflow detected: ${JSON.stringify(overflows)}`);
 
-        // 3) Computed WCAG >= 4.5:1 contrast between computed backgroundColor and color
         const lowContrast = [];
         for (const b of domBlocks) {
           const bg = parseCssRgb(b.backgroundColor);
@@ -2035,14 +1936,12 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       };
 
       await assertDomLayoutInvariants('fit-width');
-      // Also verify after zooming to fit-page (re-triggers drawOverlay + harmonizeOverlayTiers at smaller scale)
       await evalJs(`(() => { const z = document.getElementById('zoomSel'); z.value = 'fit-page'; z.dispatchEvent(new Event('change')); })()`);
       await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
       await assertDomLayoutInvariants('fit-page');
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    // --- 8. Real Browser Non-Latin PNG Plate PDF Export (Japanese, Arabic, Cyrillic) ---
     await t.test('8. non-Latin PNG plate PDF export (Japanese, Arabic, Cyrillic -> Image XObjects + Do ops)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -2085,7 +1984,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    // --- 9. Rename-Invariant computeDocId IndexedDB Cache Reuse ---
     await t.test('9. rename-invariant computeDocId IndexedDB cache reuse (0 new API calls on renamed copy)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -2105,7 +2003,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       const firstTexts = await evalJs(`[...document.querySelectorAll('#overlay .blk')].map((el) => el.textContent).sort()`);
       assert.ok(firstTexts.length >= 2 && firstTexts.every((s) => s.startsWith('[EN] ')), `expected translated overlays on initial load, got ${JSON.stringify(firstTexts)}`);
 
-      // Load the EXACT SAME PDF bytes served under a different filename.
       const callsBeforeRenamed = apiCalls.length;
       await navigateAndWait(
         `${base}/?pdf=/fixtures/letter-renamed-copy.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
@@ -2115,14 +2012,12 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(renamedTexts, firstTexts, 'renamed copy must restore identical translated overlays from IndexedDB');
       assert.equal(apiCalls.length - callsBeforeRenamed, 0, 'renamed copy must make 0 new mock API calls on load');
 
-      // Re-clicking Translate must also hit cache with 0 new API calls.
       await evalJs(`document.getElementById('btnTranslate').click()`);
       await waitFor(`document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
       assert.equal(apiCalls.length - callsBeforeRenamed, 0, 'renamed copy must make 0 new mock API calls on Translate');
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    // --- 10a. Sparse Born-Digital Chapter Page (digital extraction, 0 OCR execution) ---
     await t.test('10a. sparse born-digital chapter page renders via digital PDF with 0 OCR execution', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -2149,7 +2044,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    // --- 10b. Full-Page Scan With Stray 8pt Stamp (detectFullPageImage -> OCR) ---
     await t.test('10b. full-page scan with stray 8pt text stamp routes to OCR via detectFullPageImage', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -2168,7 +2062,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         blks: [...document.querySelectorAll('#overlay .blk')].map((el) => ({ src: el.title, tr: el.textContent })),
       })`);
 
-      // Verify live pdf.js operator-list detection via layout.js detectFullPageImage export
       const opCheck = await evalJs(`(async () => {
         const layout = await import('./layout.js');
         const pdfjsLib = await import('./vendor/pdf.js');
@@ -2211,7 +2104,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    // --- 11. Bounded Memory Batch Invariant (30-Page Book + Export + window.__pdfTranslatorDiag) ---
     await t.test('11. bounded memory 30-page batch translates, exports all 30 pages, and satisfies window.__pdfTranslatorDiag() bounds', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -2236,7 +2128,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.match(await evalJs(`document.getElementById('batchInfo').textContent`), /Done: pages 1–30/);
       assert.ok(apiCalls.length >= 30, `30-page batch should translate all 30 unique pages, observed ${apiCalls.length} API calls`);
 
-      // Export all 30 pages (must still include early pages evicted from bounded in-memory LRU via IndexedDB)
       await evalJs(`document.getElementById('btnExport').click()`);
       await waitFor(`window.__lastExportB64 !== null && document.getElementById('status')?.textContent.includes('Exported 30 page(s)') && !document.getElementById('btnExport').disabled`, 60000);
       const expThirtyBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
@@ -2247,7 +2138,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.ok(p1Ops.fillCount > 0 && p1Ops.textOps > 0, `page 1 (evicted early from LRU) must export translated vector overlay: ${JSON.stringify(p1Ops)}`);
       assert.ok(p30Ops.fillCount > 0 && p30Ops.textOps > 0, `page 30 must export translated vector overlay: ${JSON.stringify(p30Ops)}`);
 
-      // Inspect bounded-memory diagnostics hook
       const diag = await evalJs(`typeof window.__pdfTranslatorDiag === 'function' ? window.__pdfTranslatorDiag() : null`);
       assert.ok(diag && typeof diag === 'object', `window.__pdfTranslatorDiag() must return diagnostics object, got ${JSON.stringify(diag)}`);
       assert.ok(
@@ -2269,7 +2159,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    // --- 12. Real-World Ugly PDF Archetypes (Drop-Cap, 3x3 Table, Tight 8pt Footnote) ---
     await t.test('12. real-world ugly PDF archetypes (drop-cap merge, 3x3 table distinct cells, tight 8pt footnote, DOM invariants)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -2309,14 +2198,12 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       );
       await evalJs(`document.getElementById('btnTranslate').click()`);
       await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
-      // Re-trigger drawOverlay via resize at identical viewport so DOM order matches exact layout.js reading order.
       await evalJs(`window.dispatchEvent(new Event('resize'))`);
       await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
 
       const domBlocks = await collectOverlayBlocks();
       const failures = [];
 
-      // (1) Drop-cap merged into opening word, zero orphan 1-char block
       const orphanSingleChar = domBlocks.filter((b) => b.src.trim().length <= 1);
       if (orphanSingleChar.length > 0) {
         failures.push(`drop-cap orphan 1-char block(s): ${JSON.stringify(orphanSingleChar.map((b) => b.src))}`);
@@ -2330,7 +2217,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         failures.push(`broken drop-cap split detected: ${JSON.stringify(brokenDropCap.src)}`);
       }
 
-      // (2) 3x3 table cells distinct (>= 9 cell blocks, never merged into 3 row/col blobs, row-major order)
       const cellMatches = ARCHETYPES_TABLE_CELLS.map(([srcCell]) => ({
         srcCell,
         domIdx: domBlocks.findIndex((b) => b.src.includes(srcCell)),
@@ -2357,7 +2243,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         }
       }
 
-      // (3) Tight 8pt footnote kept separate from 11pt body prose
       const bodyBlk = domBlocks.find((b) => b.src.includes('protocoles de consensus'));
       const footnoteBlk = domBlocks.find((b) => b.src.includes('Lamport (1998)'));
       if (!bodyBlk || !footnoteBlk) {
@@ -2366,7 +2251,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         failures.push(`tight 8pt footnote merged into 11pt body prose (id=${bodyBlk.id}): ${JSON.stringify(bodyBlk.src)}`);
       }
 
-      // (4) DOM visual layout invariants: zero pairwise overlap <= 1px, bounded overflow <= 2px, WCAG >= 4.5:1
       const vis = checkDomVisualInvariants(domBlocks);
       if (vis.overlaps.length > 0) {
         failures.push(`#overlay .blk pairwise collisions: ${JSON.stringify(vis.overlaps)}`);
@@ -2382,7 +2266,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `archetypes.pdf E2E invariant failures:\n- ${failures.join('\n- ')}`);
     });
 
-    // --- 13. Arabic RTL DOM Layout & RTL PNG Plate PDF Export ---
     await t.test('13. Arabic RTL DOM layout (dir="rtl", computed direction="rtl", visual invariants) & RTL PNG plate PDF export', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -2404,7 +2287,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled && !document.getElementById('btnExport').disabled`);
       await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
 
-      // Capture full-window screenshot via CDP BEFORE RTL assertions so baseline PNG is always saved when requested.
       const shot = await cdp('Page.captureScreenshot', { format: 'png' });
       const shotBuf = Buffer.from(shot.data, 'base64');
       assert.ok(
@@ -2425,13 +2307,11 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         );
       }
 
-      // Verify zero pairwise overlap, bounded overflow, and computed WCAG >= 4.5:1
       const vis = checkDomVisualInvariants(domBlocks);
       assert.deepEqual(vis.overlaps, [], `[rtl-ar] visible #overlay .blk pairwise collisions: ${JSON.stringify(vis.overlaps)}`);
       assert.deepEqual(vis.overflows, [], `[rtl-ar] visible #overlay .blk text overflow: ${JSON.stringify(vis.overflows)}`);
       assert.deepEqual(vis.lowContrast, [], `[rtl-ar] visible #overlay .blk WCAG < 4.5:1 failures: ${JSON.stringify(vis.lowContrast)}`);
 
-      // Export PDF and verify embedded Arabic RTL PNG plates reload cleanly in pdf-lib
       await evalJs(`document.getElementById('btnExport').click()`);
       await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`);
       const expRtlBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
@@ -2444,7 +2324,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
 
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
 
-      // Verify every visible Arabic block sets dir="rtl" and computes CSS direction === "rtl"
       const arabicBlocks = domBlocks.filter((b) => /[\u0600-\u06FF]/.test(b.text));
       assert.ok(arabicBlocks.length >= 2, `expected >= 2 Arabic blocks in DOM, got ${arabicBlocks.length}`);
       const rtlFailures = arabicBlocks
@@ -2457,7 +2336,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       );
     });
 
-    // --- 14. Context-Aware Batched API Translation & Malformed-Batch Fallback ---
     await t.test('14. context-aware batched API translation (<= 2 HTTP calls) & malformed-batch per-block fallback (zero shift)', async () => {
       pageErrors.length = 0;
       apiDelayMs = 15;
@@ -2488,7 +2366,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
 
       await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
 
-      // (A) Healthy <<<1>>>..<<<N>>> batched API response -> all 6 blocks accurate in <= 2 HTTP calls
       await clearIdb();
       apiCalls.length = 0;
       let partABatchRequests = 0;
@@ -2505,7 +2382,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assertAllSixAccurate(domA, 'Part A healthy batch');
       const partACallCount = apiCalls.length;
 
-      // (B) Malformed/untagged batch response on fresh load -> automatic per-block fallback with zero shift
       await clearIdb();
       apiCalls.length = 0;
       let partBMalformedBatchRequests = 0;
@@ -2546,7 +2422,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(batchFailures, [], `batched API translation E2E failures:\n- ${batchFailures.join('\n- ')}`);
     });
 
-    // --- 15. Anonymized Real-Book Regressions (Narrow Justified Col, Generous Leading, Multi-Choice, Dark Brushstroke, 3 Tr Scan) ---
     await t.test('15. anonymized real-book regressions (0 overlap, narrow col, generous leading, brushstroke bg, scanner URL, 3 Tr -> OCR)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -2573,7 +2448,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
       await clearIdb();
 
-      // Part A: Anonymized real-book layout + background regression sheet
       await navigateAndWait(
         `${base}/?pdf=/fixtures/realbook-reg.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
         `document.getElementById('docTitle')?.textContent === 'realbook-reg.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
@@ -2586,27 +2460,23 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       const domA = await collectOverlayBlocks();
       const failures = [];
 
-      // (1) Scanner URL footer must be dropped
       const leakedFooter = domA.filter((b) => /scanpapyrus/i.test(b.src) || /scanpapyrus/i.test(b.text));
       if (leakedFooter.length > 0) {
         failures.push(`bottom-edge scanner URL footer leaked into overlay: ${JSON.stringify(leakedFooter.map((b) => b.src))}`);
       }
 
-      // (2) Narrow 145pt justified column stays ONE coherent paragraph (not shredded word salad)
       const narrowBlk = domA.find((b) => b.src.includes('Gardez') && b.src.includes('série'));
       if (!narrowBlk) {
         const fragments = domA.filter((b) => /Gardez|droit|cuisses|durant|série/.test(b.src)).map((b) => b.src);
         failures.push(`narrow justified column shredded into ${fragments.length} fragment(s): ${JSON.stringify(fragments)}`);
       }
 
-      // (3) Generous-leading 8.5pt paragraph stays ONE coherent block (not shattered into 4 single lines)
       const looseBlk = domA.find((b) => b.src.includes('méthode progressive') && b.src.includes('récupération nerveuse'));
       if (!looseBlk) {
         const fragments = domA.filter((b) => /méthode progressive|articulations|souplesse|récupération nerveuse/.test(b.src)).map((b) => b.src);
         failures.push(`generous-leading paragraph shattered into ${fragments.length} block(s): ${JSON.stringify(fragments)}`);
       }
 
-      // (4) Multi-choice prompt & a)/b)/c) row remain distinct blocks (prompt must NOT swallow a))
       const promptBlk = domA.find((b) => b.src.includes('Question 2'));
       const choiceA = domA.find((b) => b.src.includes('le tibia'));
       const choiceB = domA.find((b) => b.src.includes('la cheville'));
@@ -2623,7 +2493,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         }
       }
 
-      // (5) Textured dark-purple brushstroke banner recovers dark background (NO bright-white punch-out!)
       const brushBlk = domA.find((b) => b.src.includes('Remarque essentielle'));
       if (!brushBlk) {
         failures.push('missing dark-purple brushstroke banner block');
@@ -2656,14 +2525,12 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         }
       }
 
-      // (6) Strict DOM visual invariants across all Part A blocks (incl. stacked 24pt display headlines)
       const visA = checkDomVisualInvariants(domA);
       if (visA.overlaps.length > 0) failures.push(`Part A pairwise overlaps: ${JSON.stringify(visA.overlaps)}`);
       if (visA.overflows.length > 0) failures.push(`Part A text overflows: ${JSON.stringify(visA.overflows)}`);
       const realLowCrA = visA.lowContrast.filter((c) => !(c.reason === 'non-opaque-color' && /linear-gradient/i.test(c.bgImg || '')));
       if (realLowCrA.length > 0) failures.push(`Part A WCAG < 4.5:1 failures: ${JSON.stringify(realLowCrA)}`);
 
-      // Part B: Full-page scan with baked-in 3 Tr invisible Courier OCR layer -> must route to (OCR)
       mockTranslate = makeBatchAwareMock((seg) => {
         const s = String(seg || '').trim();
         if (/position\s+basse/i.test(s)) return 'BOTTOM POSITION';
@@ -2698,7 +2565,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `real-book regression E2E failures:\n- ${failures.join('\n- ')}`);
     });
 
-    // --- 16. arXiv Technical Paper Mode (Math & Code Preservation in DOM, API & Export) ---
     await t.test('16. arXiv technical paper mode preserves math equations & code blocks (0 DOM overlay, 0 API tokens, 0 export covers)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -2728,7 +2594,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
 
       const domBlocks = await collectOverlayBlocks();
 
-      // Prose blocks (including inline math sentence!) must translate cleanly
       const mustTranslate = [
         'Architecture de calcul',
         'réseaux',
@@ -2743,7 +2608,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         }
       }
 
-      // Math equation and monospace code block must have ZERO DOM overlays
       const coveredMath = domBlocks.filter((b) => /L\(x_i\)|P\(y\|x\)|sqrt\(d_k\)/.test(b.src));
       const coveredCode = domBlocks.filter((b) => /def forward|matmul\(x,\s*w_proj\)|return softmax/.test(b.src));
       if (coveredMath.length > 0) {
@@ -2753,7 +2617,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         failures.push(`monospace code block was overlaid in DOM instead of preserved: ${JSON.stringify(coveredCode.map((b) => b.src))}`);
       }
 
-      // Zero API tokens spent on math or code blocks
       const allPromptText = apiCalls.map((c) => (c.messages || []).map((m) => m.content || '').join('\n')).join('\n');
       if (/L\(x_i\)|P\(y\|x\)/.test(allPromptText)) {
         failures.push('display math equation text was sent to translation API (must spend 0 tokens)');
@@ -2767,7 +2630,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       if (vis.overflows.length > 0) failures.push(`DOM text overflows: ${JSON.stringify(vis.overflows)}`);
       if (vis.lowContrast.length > 0) failures.push(`WCAG < 4.5:1 failures: ${JSON.stringify(vis.lowContrast)}`);
 
-      // Export PDF and verify 0 cover rects intersect math equation or code block regions
       await evalJs(`document.getElementById('btnExport').click()`);
       await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`);
       const expBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
@@ -2795,7 +2657,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `arXiv technical mode E2E failures:\n- ${failures.join('\n- ')}`);
     });
 
-    // --- 17. Vertical CJK (vertical-rl), Outer Marginalia & Landscape Two-Up Spread ---
     await t.test('17. vertical CJK (writing-mode: vertical-rl), outer marginalia & landscape two-up spread reading order', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -2805,7 +2666,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
       await clearIdb();
 
-      // Part A: Vertical Japanese CJK -> Chinese (vertical-rl DOM rendering + RTL column reading order)
       mockTranslate = makeBatchAwareMock((seg) => {
         const s = String(seg || '').trim();
         if (s.includes('第一列')) return '日语竖排第一列正文第二列继续';
@@ -2841,7 +2701,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         if (visVert.lowContrast.length > 0) failures.push(`vertical CJK WCAG failures: ${JSON.stringify(visVert.lowContrast)}`);
       }
 
-      // Part B: Landscape two-up spread with outer left/right marginalia & 90-deg Latin watermark
       mockTranslate = makeBatchAwareMock((seg) => {
         const s = String(seg || '').trim();
         if (s.includes('Page gauche')) return 'Left page: the main body presents the full chapter layout and formatting principles for open two-page printed spreads while outer margins hold concise notes without breaking flow.';
@@ -2881,7 +2740,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `vertical CJK / spread E2E failures:\n- ${failures.join('\n- ')}`);
     });
 
-    // --- 18. Client-Side Selectable Vector Non-Latin PDF Export (Subsetted TrueType + Arabic PNG Plate Fallback) ---
     await t.test('18. client-side selectable vector non-Latin PDF export via #exportFontFile (.ttf subset + pdf.js Unicode recovery + Arabic PNG plate)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -2895,10 +2753,9 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         return VECTOR_NONLATIN_EXPECTED.ja;
       });
 
-      // Build offline synthetic TrueType covering ASCII + JP + RU + EL + composite 'É' (NOT Arabic!)
       const fontCps = [];
       for (let cp = 0x20; cp <= 0x7E; cp++) fontCps.push(cp);
-      fontCps.push(0x00C9); // composite glyph 'É' referencing 'E'
+      fontCps.push(0x00C9);
       for (const s of [VECTOR_NONLATIN_EXPECTED.ja, VECTOR_NONLATIN_EXPECTED.ru, VECTOR_NONLATIN_EXPECTED.el]) {
         for (const ch of s) fontCps.push(ch.codePointAt(0));
       }
@@ -2914,7 +2771,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       );
       await evalJs(installExportSpy);
 
-      // Open Settings drawer and upload local synthetic .ttf via #exportFontFile
       await evalJs(`document.getElementById('btnSettings').click()`);
       await waitFor(`document.getElementById('drawer')?.hidden === false`);
       const docNode = await cdp('DOM.getDocument');
@@ -2934,7 +2790,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(vis.overflows, [], `[vector-export] DOM overflows: ${JSON.stringify(vis.overflows)}`);
       assert.deepEqual(vis.lowContrast, [], `[vector-export] WCAG failures: ${JSON.stringify(vis.lowContrast)}`);
 
-      // Export PDF and verify selectable Unicode recovery + Arabic PNG plate fallback
       await evalJs(`document.getElementById('btnExport').click()`);
       await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`);
       const expBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
@@ -2954,7 +2809,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    // --- 19. Exported-PDF Visual Roundtrip Parity (vendor/pdf.js Re-Render Audit) ---
     await t.test('19. exported-PDF visual roundtrip parity (vendor/pdf.js re-render, selectable text + untouched math + dark header/light paper pixel audit)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -2969,7 +2823,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         return `[EN] ${s}`;
       });
 
-      // Build offline synthetic .ttf covering ASCII + CJK/Cyrillic translation (NOT Arabic -> PNG plate)
       const fontCps = [];
       for (let cp = 0x20; cp <= 0x7E; cp++) fontCps.push(cp);
       for (const ch of PARITY_EXPECTED.cjkCyr) fontCps.push(ch.codePointAt(0));
@@ -2985,7 +2838,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       );
       await evalJs(installExportSpy);
 
-      // Upload local synthetic .ttf via #exportFontFile
       await evalJs(`document.getElementById('btnSettings').click()`);
       await waitFor(`document.getElementById('drawer')?.hidden === false`);
       const docNode19 = await cdp('DOM.getDocument');
@@ -3011,7 +2863,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(vis.overflows, [], `[export-parity] DOM overflows: ${JSON.stringify(vis.overflows)}`);
       assert.deepEqual(vis.lowContrast, [], `[export-parity] DOM WCAG failures: ${JSON.stringify(vis.lowContrast)}`);
 
-      // Export PDF in-browser
       await evalJs(`document.getElementById('btnExport').click()`);
       await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`);
       const expBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
@@ -3019,7 +2870,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.ok(expOps.imageXObjectCount >= 1 && expOps.imageXObjectCount < 5, `expected Arabic block as PNG plate while Latin & CJK/Cyrillic stay vector, got ${JSON.stringify(expOps)}`);
       assert.ok(expOps.textOps >= 4, `expected >= 4 vector text draw ops, got ${JSON.stringify(expOps)}`);
 
-      // Re-load exported PDF bytes directly through vendor/pdf.js in Brave to audit geometry & text recovery
       const pdfJsAudit = await evalJs(`(async () => {
         const bin = atob(window.__lastExportB64);
         const bytes = new Uint8Array(bin.length);
@@ -3055,7 +2905,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.ok(compactText.includes('多言語要約') && compactText.includes('Архитектура'), `exported PDF must recover selectable CJK/Cyrillic text, got "${pdfJsAudit.text}"`);
       assert.ok(compactText.includes('E=mc²') || compactText.includes('E=mc2'), `exported PDF must retain untouched original math formula "E = mc²", got "${pdfJsAudit.text}"`);
 
-      // Re-load the exported PDF into the Brave reader canvas (#page) via vendor/pdf.js for visual pixel audit & screenshot
       const exportedPath = path.join(userDataDir, 'exported-parity-roundtrip.pdf');
       fs.writeFileSync(exportedPath, expBytes);
       const reloadDocNode = await cdp('DOM.getDocument');
@@ -3064,7 +2913,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       await waitFor(`document.getElementById('docTitle')?.textContent === 'exported-parity-roundtrip.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && document.getElementById('page').width > 0`);
       await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
 
-      // Pixel-audit the re-rendered exported PDF canvas: dark header stays dark (not punched white), body paper stays light
       const pixelAudit = await evalJs(`(() => {
         const c = document.getElementById('page');
         const ctx = c.getContext('2d', { willReadFrequently: true });
@@ -3090,13 +2938,9 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         return {
           canvasW: c.width,
           canvasH: c.height,
-          // Header cover center (x=196..415, PDF y=724..748 -> topY=44..68)
           headerCenter: sampleRegion(196, 44, 415, 68),
-          // Left prose cover area (x=54..285, PDF y=635..688 -> topY=104..157)
           prosePaper: sampleRegion(54, 104, 285, 157),
-          // Open body paper below content (x=120..490, topY=520..680)
           openPaper: sampleRegion(120, 520, 490, 680),
-          // Arabic RTL PNG plate region (x=54..320, PDF y=402..428 -> topY=364..390)
           arabicPlate: sampleRegion(54, 364, 320, 390),
         };
       })()`);
@@ -3106,7 +2950,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.ok(pixelAudit.openPaper.medianLum > 235, `re-rendered open body paper must stay light (medianLum > 235), got ${JSON.stringify(pixelAudit.openPaper)}`);
       assert.ok(pixelAudit.arabicPlate.darkRatio > 0.004, `re-rendered Arabic RTL PNG plate must draw visible dark ink pixels, got ${JSON.stringify(pixelAudit.arabicPlate)}`);
 
-      // Capture full-window screenshot of the re-rendered exported PDF
       const parityShot = await cdp('Page.captureScreenshot', { format: 'png' });
       const parityShotBuf = Buffer.from(parityShot.data, 'base64');
       assert.ok(
@@ -3121,7 +2964,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/pdf.js/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    // --- 20. Inline Block Edit & Hide/Restore Persistence + Export Respect ---
     await t.test('20. inline block edit (#popEditTr/#btnPopSaveEdit) & hide/restore (#btnPopHide/#btnShowHidden) persistence + export respect', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -3147,7 +2989,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       const block0 = initialBlocks[0];
       const block1 = initialBlocks[1];
 
-      // Record block 1's PDF-point bounding box (bottom-left origin) before hiding so we can verify 0 cover rects on export
       const block1PdfBox = await evalJs(`(() => {
         const c = document.getElementById('page').getBoundingClientRect();
         const el = document.querySelector('#overlay .blk[data-block-id="${block1.id}"]');
@@ -3161,7 +3002,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         return { x, y: 792 - (topY + h), w, h };
       })()`);
 
-      // Click block 0 to open #popover and verify Phase 7 inline edit & hide controls exist
       await evalJs(`document.querySelector('#overlay .blk[data-block-id="${block0.id}"]').click()`);
       await waitFor(`document.getElementById('popover')?.hidden === false`);
       const popControls = await evalJs(`(() => {
@@ -3178,7 +3018,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.equal(popControls.hasSaveBtn, true, '#popover must contain #btnPopSaveEdit button');
       assert.equal(popControls.hasHideBtn, true, '#popover must contain #btnPopHide button');
 
-      // Edit block 0's translation to "Custom user edited paragraph" via #popEditTr + #btnPopSaveEdit
       await evalJs(`(() => {
         const ta = document.getElementById('popEditTr');
         ta.value = ${JSON.stringify(CUSTOM_EDIT)};
@@ -3189,7 +3028,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       await waitFor(`document.querySelector('#overlay .blk[data-block-id="${block0.id}"]')?.textContent?.trim() === ${JSON.stringify(CUSTOM_EDIT)}`, 5000);
       await new Promise((r) => setTimeout(r, 250));
 
-      // Verify edit survives full page reload from IndexedDB with 0 new API calls
       const callsBeforeEditReload = apiCalls.length;
       await navigateAndWait(
         letterUrl,
@@ -3201,7 +3039,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       const reloadedBlock0 = reloadedAfterEdit.find((b) => b.id === block0.id);
       assert.equal(reloadedBlock0?.text?.trim(), CUSTOM_EDIT, `block 0 must preserve edited text "${CUSTOM_EDIT}" after reload, got ${JSON.stringify(reloadedBlock0)}`);
 
-      // Export PDF and verify "Custom user edited paragraph" is embedded via pdf.js getTextContent()
       await evalJs(`document.getElementById('btnExport').click()`);
       await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`);
       const expEditBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
@@ -3211,7 +3048,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         `exported PDF must embed edited translation "${CUSTOM_EDIT}", got "${expEditText.text}"`
       );
 
-      // Click block 1 -> click #btnPopHide -> verify block 1 disappears from #overlay
       await evalJs(`document.querySelector('#overlay .blk[data-block-id="${block1.id}"]').click()`);
       await waitFor(`document.getElementById('popover')?.hidden === false`);
       await evalJs(`document.getElementById('btnPopHide').click()`);
@@ -3228,7 +3064,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.ok(!afterHide.some((b) => b.id === block1.id), `hidden block ${block1.id} must disappear from #overlay`);
       assert.equal(afterHide.find((b) => b.id === block0.id)?.text?.trim(), CUSTOM_EDIT, 'edited block 0 must remain visible after hiding block 1');
 
-      // Verify hidden state survives full page reload with 0 new API calls
       const callsBeforeHideReload = apiCalls.length;
       await navigateAndWait(
         letterUrl,
@@ -3240,7 +3075,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.ok(!reloadedAfterHide.some((b) => b.id === block1.id), `hidden block ${block1.id} must remain hidden after reload`);
       assert.equal(reloadedAfterHide.find((b) => b.id === block0.id)?.text?.trim(), CUSTOM_EDIT, 'edited block 0 must survive reload alongside hidden block 1');
 
-      // Export PDF while block 1 is hidden: verify 0 cover rects over block 1 & untouched original text preserved
       await evalJs(`document.getElementById('btnExport').click()`);
       await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`);
       const expHideBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
@@ -3259,7 +3093,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.ok(coverRects.length >= 2, `expected >= 2 cover rects for remaining visible blocks, got ${coverRects.length}`);
       assert.deepEqual(hiddenHits, [], `exported PDF must paint 0 cover rects over hidden block 1 (${JSON.stringify(block1PdfBox)}), found ${JSON.stringify(hiddenHits)}`);
 
-      // Click #btnShowHidden and verify block 1 is restored visibly in #overlay
       const showHiddenState = await evalJs(`(() => {
         const btn = document.getElementById('btnShowHidden');
         if (!btn) return { exists: false };
@@ -3299,7 +3132,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    // --- 21. One-Click Auto-Glossary Miner ---
     await t.test('21. one-click auto-glossary miner (#btnSuggestGlossary -> #glossarySuggestions chips -> clean non-duplicating #glossaryText append)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -3313,7 +3145,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         `document.getElementById('docTitle')?.textContent === 'glossary-miner.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 3') && !document.getElementById('btnTranslate').disabled`
       );
 
-      // Open Settings/Glossary drawer and pre-enter an accented term in unaccented lowercase to verify NFD exclusion
       await evalJs(`document.getElementById('btnSettings').click()`);
       await waitFor(`document.getElementById('drawer')?.hidden === false`);
       await evalJs(`(() => {
@@ -3322,7 +3153,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         ta.dispatchEvent(new Event('input', { bubbles: true }));
       })()`);
 
-      // Verify #btnSuggestGlossary and #glossarySuggestions exist in the Glossary card
       const minerControls = await evalJs(`(() => ({
         hasSuggestBtn: Boolean(document.getElementById('btnSuggestGlossary')),
         hasSuggestionsBox: Boolean(document.getElementById('glossarySuggestions')),
@@ -3330,7 +3160,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.equal(minerControls.hasSuggestBtn, true, 'Settings/Glossary drawer must contain #btnSuggestGlossary button');
       assert.equal(minerControls.hasSuggestionsBox, true, 'Settings/Glossary drawer must contain #glossarySuggestions container');
 
-      // Click #btnSuggestGlossary and wait for candidate chips/buttons to render
       await evalJs(`document.getElementById('btnSuggestGlossary').click()`);
       await waitFor(`(() => {
         const btn = document.getElementById('btnSuggestGlossary');
@@ -3354,7 +3183,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       const chipTermOf = (c) => (c.term || c.text.replace(/\s*[([×x]\s*\d+\s*[\])]?\s*$/i, '').replace(/^\+\s*/, '').trim());
       const chipNorms = chips.map((c) => normNfd(chipTermOf(c)));
 
-      // Assert all 3 recurring French labels/headings are suggested
       for (const expectedTerm of ['POSITION BASSE', 'ÉCHAUFFEMENT', 'VARIANTE 1']) {
         const expectedNorm = normNfd(expectedTerm);
         assert.ok(
@@ -3363,7 +3191,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         );
       }
 
-      // Assert already-entered glossary term (NFD-insensitively) and stopwords are excluded
       assert.ok(
         !chipNorms.some((n) => n === 'repetitions'),
         `#glossarySuggestions must exclude already-entered glossary term "RÉPÉTITIONS" (matches "repetitions = reps"), got ${JSON.stringify(chips)}`
@@ -3375,7 +3202,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         );
       }
 
-      // Click the "POSITION BASSE" suggestion chip -> must append "<term> = " cleanly into #glossaryText
       const posChipIdx = chips.findIndex((c) => normNfd(chipTermOf(c)) === 'position basse');
       assert.ok(posChipIdx >= 0, `expected clickable chip for "POSITION BASSE", got ${JSON.stringify(chips)}`);
       await evalJs(`(() => {
@@ -3392,7 +3218,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.match(posMatches1[0], /^\s*position basse\s*=\s*$/i, `appended line must follow "<term> = " format, got ${JSON.stringify(posMatches1[0])}`);
       assert.ok(afterFirstClick.includes(' = '), `appended glossary entry must include " = ", got ${JSON.stringify(afterFirstClick)}`);
 
-      // Clicking the same suggestion again (if still present/enabled) must NOT duplicate the entry
       await evalJs(`(() => {
         const box = document.getElementById('glossarySuggestions');
         const norm = (s) => String(s || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -3406,7 +3231,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       const posMatches2 = afterSecondClick.split(/\r?\n/).filter((l) => normNfd(l.split('=')[0]) === 'position basse');
       assert.equal(posMatches2.length, 1, `re-clicking same suggestion must NOT duplicate "POSITION BASSE = ", got ${JSON.stringify(afterSecondClick)}`);
 
-      // Click a second distinct suggestion ("ÉCHAUFFEMENT") -> must append cleanly on its own line
       await evalJs(`(() => {
         const box = document.getElementById('glossarySuggestions');
         const norm = (s) => String(s || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -3425,14 +3249,12 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    // --- 22. Phase 8B Real-Document arXiv + Exported-Book Regressions ---
     await t.test('22. real-document arXiv & exported-book regressions (fitText wrap-cliff, 1.15x table + O(1) obstacle, MultiHead preserve, 12/10/9pt tiers, label substitution safety, >30p glossary & OCR noise filter)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
       const failures = [];
 
-      // Part 1: /fixtures/arxiv-regression.pdf
       mockTranslate = makeBatchAwareMock((seg) => {
         const s = String(seg || '').trim();
         if (/SYNTHESE TECHNIQUE COMPLETE/i.test(s)) return ARXIV_REG_WIDE_LABEL_TR;
@@ -3470,7 +3292,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled && !document.getElementById('btnExport').disabled`);
       await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
 
-      // Collect DOM blocks with underlying block geometry + computed sizes
       const collectRichDom = () => evalJs(`(() => {
         const c = document.getElementById('page').getBoundingClientRect();
         return [...document.querySelectorAll('#overlay .blk')].map((el, idx) => {
@@ -3508,13 +3329,11 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
 
       const domBlocks = await collectRichDom();
 
-      // 1a) Check DOM visual invariants across default fit-width AND a wrap-cliff sweep of tight zoom scales
       const visDefault = checkDomVisualInvariants(domBlocks);
       if (visDefault.overlaps.length > 0) failures.push(`arxiv-regression DOM overlaps: ${JSON.stringify(visDefault.overlaps)}`);
       if (visDefault.overflows.length > 0) failures.push(`arxiv-regression DOM overflows: ${JSON.stringify(visDefault.overflows)}`);
       if (visDefault.lowContrast.length > 0) failures.push(`arxiv-regression DOM WCAG failures: ${JSON.stringify(visDefault.lowContrast)}`);
 
-      // Sweep realistic zoom widths (>= 100%) to deterministically exercise fitText .toFixed(2) wrap-cliff rounding on prose
       for (const zVal of ['1', '1.25', '1.5']) {
         await evalJs(`(() => {
           const z = document.getElementById('zoomSel');
@@ -3529,7 +3348,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
           break;
         }
       }
-      // Restore fit-width zoom
       await evalJs(`(() => {
         const z = document.getElementById('zoomSel');
         z.value = 'fit-width';
@@ -3537,7 +3355,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       })()`);
       await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
 
-      // 1b) MultiHead display equation MUST be preserved (0 DOM overlays, 0 API tokens)
       if (domBlocks.some((b) => /MultiHead|Concat|where\s+headi/i.test(b.src))) {
         failures.push(`MultiHead display equation must be preserved (0 DOM overlays), found: ${JSON.stringify(domBlocks.filter((b) => /MultiHead|Concat|where\s+headi/i.test(b.src)).map((b) => b.src))}`);
       }
@@ -3546,7 +3363,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         failures.push('MultiHead display equation must spend 0 API tokens');
       }
 
-      // 1c) Tight 1.15x 3-col booktabs table: per-cell separation (not merged column prose, not promoted to label)
       const findCell = (re) => domBlocks.find((b) => re.test(`${b.src} ${b.text}`));
       const selfAttnBlk = findCell(/Auto-attention|Self-Attention/i);
       const recurrentBlk = findCell(/R[eé]currente|Recurrent/i);
@@ -3562,7 +3378,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         }
       }
 
-      // 1d) Distinct born-digital typographic hierarchy: 12pt heading > 10pt body > 9pt footnote
       const headBlk = domBlocks.find((b) => b.src.includes('1 Introduction aux architectures'));
       const bodyBlk = domBlocks.find((b) => b.src.includes('Les architectures modernes'));
       const footBlk = domBlocks.find((b) => b.src.includes('Note méthodologique'));
@@ -3577,7 +3392,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         }
       }
 
-      // 1e) Export PDF and audit: O(1) obstacle protection, MultiHead 0 covers, and label substitution safety!
       await evalJs(`document.getElementById('btnExport').click()`);
       await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`);
       const expBytes22 = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
@@ -3587,24 +3401,20 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 1;
 
       const allRects22 = await extractPdfFilledRects(expBytes22, 0);
-      // Exclude original 0.5-0.8pt booktabs rules and the full-width top dark background bar (w=504, y=734)
       const overlayCovers22 = allRects22.filter((r) => r.h > 2 && !(r.w > 495 && r.y > 725));
 
-      // O(1) cell PDF bottom-left box: drawn at x=360, y=426.5, size=10 -> [360, 424.5, 19, 9.5]
       const o1Box = { x: 360, y: 424.5, w: 19, h: 9.5 };
       const o1Hits = overlayCovers22.filter((r) => intersectsRect(r, o1Box));
       if (o1Hits.length > 0) {
         failures.push(`cover rect above O(1) table cell must NOT intersect O(1) (${JSON.stringify(o1Box)}), hits: ${JSON.stringify(o1Hits)}`);
       }
 
-      // MultiHead equation PDF bottom-left box: drawn at y=536 & y=521 -> [172, 518, 250, 28]
       const mhBox = { x: 172, y: 518, w: 250, h: 28 };
       const mhHits = overlayCovers22.filter((r) => intersectsRect(r, mhBox));
       if (mhHits.length > 0) {
         failures.push(`MultiHead display equation must have 0 cover rects, hits: ${JSON.stringify(mhHits)}`);
       }
 
-      // Verify O(1) and MultiHead are still intact in pdf.js getTextContent()
       const expText22 = await extractPdfTextWithPdfJs(expBytes22, 1);
       if (!expText22.rawJoined.replace(/\s+/g, '').includes('O(1)')) {
         failures.push(`exported PDF must preserve untouched O(1) cell text, got "${expText22.text}"`);
@@ -3613,7 +3423,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         failures.push(`exported PDF must preserve untouched MultiHead equation text, got "${expText22.text}"`);
       }
 
-      // Audit exported wide 85-char label & narrow 45pt label: tw <= (w - 4) * 0.94 AND x + tw <= box.x + box.w
       const drawnRuns22 = await extractPdfOverlayTextRuns(expBytes22, 0);
       const wideLabelDom = domBlocks.find((b) => b.src.includes('SYNTHESE TECHNIQUE'));
       const narrowLabelDom = domBlocks.find((b) => /^SOUPLESSE$/i.test(b.src.trim()));
@@ -3654,7 +3463,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         }
       }
 
-      // Part 2: #btnSuggestGlossary Cached Pages > 30 + OCR Noise Filtering (/fixtures/glossary-over30.pdf)
       mockTranslate = defaultMockTranslate;
       await clearIdb();
       await navigateAndWait(
@@ -3662,7 +3470,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         `document.getElementById('docTitle')?.textContent === 'glossary-over30.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 35') && !document.getElementById('btnTranslate').disabled`
       );
 
-      // Jump to & translate pages 32 and 34 (> 30) so they are cached in pageState & IndexedDB
       for (const pn of [32, 34]) {
         await evalJs(`(() => {
           const inp = document.getElementById('pageInput');
@@ -3674,7 +3481,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
       }
 
-      // Open Settings drawer and run #btnSuggestGlossary
       await evalJs(`document.getElementById('btnSettings').click()`);
       await waitFor(`document.getElementById('drawer')?.hidden === false`);
       await evalJs(`document.getElementById('btnSuggestGlossary').click()`);
@@ -3708,7 +3514,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `Phase 8B real-document E2E regressions:\n- ${failures.join('\n- ')}`);
     });
 
-    // --- 23. Phase 9B UI/UX Polish & Visual Ergonomics Invariants ---
     await t.test('23. UI/UX polish & visual ergonomics invariants (custom selects, dark color-scheme, uniform topbar, floating viewerMeta/activityBar, compact popover, drawer overflow & wrapped outline)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -3727,7 +3532,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       );
       await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
 
-      // 2. Dark color-scheme & uniform topbar action button heights (<= 2px spread)
       const themeAndTopbar = await evalJs(`(() => {
         const rootColorScheme = getComputedStyle(document.documentElement).colorScheme || '';
         const btnSelectors = ['.file-btn', '#btnOutline', '#btnTranslate', '#btnView', '#btnPeek', '#btnExport', '#btnSettings', '#btnSearch', '#btnHelp'];
@@ -3756,7 +3560,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         }
       }
 
-      // 2b. Every visible child inside every .seg-group sits strictly inside its parent rect, and #pageInput height <= 26px
       const segAudit = await evalJs(`(() => {
         const groups = [...document.querySelectorAll('#topbar .seg-group')].map((grp, idx) => {
           const gr = grp.getBoundingClientRect();
@@ -3825,7 +3628,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         }
       }
 
-      // 3a. Idle layout: #viewerMeta is position: fixed & #stageWrap sits close below #topbar (<= 28px gap)
       const idleLayout = await evalJs(`(() => {
         const vm = document.getElementById('viewerMeta');
         const st = document.getElementById('status');
@@ -3850,7 +3652,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         failures.push(`idle #stageWrap must sit within <= 28px below #topbar (proving reclaimed vertical band), got gap=${idleLayout.stageGap}px (${JSON.stringify(idleLayout)})`);
       }
 
-      // 3b. Active slow mock API translation: #activityBar is fixed in bottom-right HUD, #stageWrap.top shifts <= 1px, #status visually hidden
       let activeActRect = null;
       let releaseApi = null;
       apiGate = new Promise((r) => { releaseApi = r; });
@@ -3858,7 +3659,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       try {
         await evalJs(`document.getElementById('btnTranslate').click()`);
         await waitFor(`document.getElementById('activityBar')?.hidden === false`, 10000);
-        // Allow short CSS opacity/visibility transitions on #status to settle deterministically
         try {
           await waitFor(`(() => {
             const st = document.getElementById('status');
@@ -3945,7 +3745,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         failures.push(`post-translation #status must share the same bottom-right HUD anchor as #activityBar: status=(${postIdleStatus.right},${postIdleStatus.bottom}) vs activity=(${activeActRect.right},${activeActRect.bottom})`);
       }
 
-      // 4. Compact single-translation #popover & click-outside dismiss
       await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
       const translatedBlocks = await collectOverlayBlocks();
       assert.ok(translatedBlocks.length >= 2, `ui-polish-outline.pdf must yield >= 2 translated blocks, got ${translatedBlocks.length}`);
@@ -3981,7 +3780,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         failures.push(`#popover must stay strictly inside ${vw}x${vh} viewport, got ${JSON.stringify(pr)}`);
       }
 
-      // Click outside #popover using real CDP mouse event (covers pointerdown/mousedown/click handlers)
       const outsidePt = await evalJs(`(() => {
         const pop = document.getElementById('popover').getBoundingClientRect();
         const bar = document.getElementById('topbar').getBoundingClientRect();
@@ -4005,7 +3803,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         await evalJs(`document.getElementById('btnClosePop')?.click()`);
       }
 
-      // 4b. Zero collision when #btnShowHidden and active #activityBar are both visible in bottom-right HUD
       await evalJs(`document.querySelector('#overlay .blk')?.click()`);
       await waitFor(`document.getElementById('popover')?.hidden === false`, 5000);
       await evalJs(`document.getElementById('btnPopHide').click()`);
@@ -4055,7 +3852,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       await evalJs(`document.getElementById('btnShowHidden').click()`);
       await waitFor(`document.getElementById('btnShowHidden')?.hidden === true`, 5000);
 
-      // 1 & 5a. Open #drawer at 1280x860: zero horizontal overflow + custom <select> polish on all 7 selects
       await evalJs(`document.getElementById('btnSettings').click()`);
       await waitFor(`document.getElementById('drawer')?.hidden === false`, 5000);
       await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
@@ -4115,7 +3911,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       await evalJs(`document.getElementById('btnCloseDrawer').click()`);
       await waitFor(`document.getElementById('drawer')?.hidden === true`, 5000);
 
-      // 5b. Open #outlinePane and verify #outlineList button items wrap (whiteSpace !== 'nowrap')
       await evalJs(`document.getElementById('btnOutline').click()`);
       await waitFor(`document.getElementById('outlinePane')?.hidden === false`, 5000);
       await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
@@ -4150,7 +3945,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `Phase 9B UI/UX ergonomics regressions:\n- ${failures.join('\n- ')}`);
     });
 
-    // --- 24. Phase 10 Per-Doc Session Resume & Local Translated-Page Search (Cmd/Ctrl+F) ---
     await t.test('24. per-doc session resume & local translated-page search (Cmd/Ctrl+F)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
@@ -4174,7 +3968,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         await cdp('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: 1, mobile: false });
         await clearIdb();
 
-        // 1. Open 2-page PDF, translate page 1 & page 2, set zoom='1.25' and sideBySide=true on page 2
         await navigateAndWait(
           docUrlBase,
           `document.getElementById('docTitle')?.textContent === 'ui-polish-outline.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 2') && !document.getElementById('btnTranslate').disabled`
@@ -4195,7 +3988,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         await evalJs(`document.getElementById('btnView').click()`);
         await waitFor(`document.getElementById('origPane')?.hidden === false`, 5000);
 
-        // Wait until IndexedDB docs metadata reflects lastPage=2, zoomMode='1.25', sideBySide=true
         const tMeta0 = Date.now();
         let metaSaved = false;
         while (Date.now() - tMeta0 < 8000) {
@@ -4221,7 +4013,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
           failures.push('IndexedDB docs metadata did not persist lastPage=2, zoomMode="1.25", sideBySide=true');
         }
 
-        // 2. Re-open same PDF WITHOUT ?page= -> must resume automatically at page 2, zoom '1.25', sideBySide=true
         await navigateAndWait(
           docUrlBase,
           `document.getElementById('docTitle')?.textContent === 'ui-polish-outline.pdf' && document.getElementById('status')?.textContent.includes('Page 2 / 2') && !document.getElementById('btnTranslate').disabled`
@@ -4242,7 +4033,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
           failures.push(`re-opening PDF must restore sideBySide=true (#origPane visible), got ${JSON.stringify(resumed)}`);
         }
 
-        // 3. Re-open same PDF WITH explicit ?page=1 -> must override saved page 2
         await navigateAndWait(
           `${docUrlBase}&page=1`,
           `document.getElementById('docTitle')?.textContent === 'ui-polish-outline.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 2') && !document.getElementById('btnTranslate').disabled`
@@ -4257,7 +4047,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
           failures.push(`explicit ?page=1 must override saved page 2, got ${JSON.stringify(explicitP1)}`);
         }
 
-        // 4. Open #searchModal via real Ctrl+F keydown -> assert fixed positioning, <= 1px shift & viewport containment
         await evalJs(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }))`);
         await waitFor(`document.getElementById('searchModal')?.hidden === false`, 5000);
         await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
@@ -4285,7 +4074,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
           failures.push(`#searchModal must stay strictly contained inside ${vw}x${vh} viewport, got ${JSON.stringify(mr)}`);
         }
 
-        // 5a. Accent-insensitive search matching original French text ("demonstration" -> "démonstration")
         await evalJs(`(() => {
           const inp = document.getElementById('searchInput');
           inp.focus();
@@ -4303,7 +4091,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
           failures.push(`accent-insensitive query "demonstration" must match and <mark> original French "démonstration", got ${JSON.stringify(accentHits)}`);
         }
 
-        // 5b. Translated page-2 search ("appendix") -> click / Enter jumps to Page 2 & highlights .blk.search-hit
         await evalJs(`(() => {
           window.__seenSearchHit = null;
           const ov = document.getElementById('overlay');
@@ -4337,7 +4124,6 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
           failures.push(`translated page-2 query "appendix" must return >= 1 hit with <mark>, got ${JSON.stringify(trHits)}`);
         }
 
-        // Click the first page-2 hit (or press Enter) -> must jump to Page 2 and highlight .blk.search-hit
         await evalJs(`(() => {
           const items = [...document.querySelectorAll('#searchResults .search-hit-item')];
           const p2 = items.find((el) => /2/.test(el.textContent || '')) || items[0];
@@ -4356,13 +4142,11 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
           failures.push(`jumping to page-2 search hit must highlight .blk.search-hit with data-block-id and matching text, got ${JSON.stringify(jumpedHit)}`);
         }
 
-        // 6. Re-open via #btnSearch -> Escape closes #searchModal
         await evalJs(`document.getElementById('btnSearch').click()`);
         await waitFor(`document.getElementById('searchModal')?.hidden === false`, 5000);
         await evalJs(`document.getElementById('searchInput').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
         await waitFor(`document.getElementById('searchModal')?.hidden === true`, 5000);
 
-        // 7. Re-open via #btnSearch -> outside click closes #searchModal
         await evalJs(`document.getElementById('btnSearch').click()`);
         await waitFor(`document.getElementById('searchModal')?.hidden === false`, 5000);
         await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);

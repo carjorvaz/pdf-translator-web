@@ -1,9 +1,12 @@
-// Lazy full-page PP-OCRv6 wrapper (48 Latin languages + CJK/JP, WebGPU/WASM auto).
-// Passes HTMLCanvasElement directly to predict() (avoids 1-3 MB PNG encode/decode roundtrip).
 import { langInfo } from './prompt.js';
 
 const PADDLE_CDN = 'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm';
 export const OCR_MODEL_CACHE_NAME = 'paddleocr-cache-v1';
+const MAX_OCR_QUEUE = 4096;
+
+function invariant(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
 
 let enginePromise = null;
 let engineLang = null;
@@ -23,25 +26,32 @@ const OCR_PREDICT_PARAM_LIMITS = Object.freeze({
   textRecScoreThresh: Object.freeze({ min: 0, max: 1, minInclusive: true }),
 });
 
-// Pure, Node-importable whitelist sanitizer for @paddleocr/paddleocr-js predict() runtime overrides.
 export function sanitizeOcrPredictParams(raw) {
   const out = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-  for (const key of Object.keys(OCR_PREDICT_PARAM_LIMITS)) {
+  const allowedKeys = Object.keys(OCR_PREDICT_PARAM_LIMITS);
+  for (const key of allowedKeys) {
+    const spec = OCR_PREDICT_PARAM_LIMITS[key];
+    invariant(
+      spec && Number.isFinite(spec.min) && Number.isFinite(spec.max) && spec.min <= spec.max,
+      `Invalid OCR param limit spec for ${key}`
+    );
     if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
     const val = raw[key];
     if (typeof val !== 'number' || !Number.isFinite(val)) continue;
-    const { min, max, minInclusive } = OCR_PREDICT_PARAM_LIMITS[key];
+    const { min, max, minInclusive } = spec;
     if ((minInclusive ? val >= min : val > min) && val <= max) {
       out[key] = val;
+      invariant(
+        Number.isFinite(out[key]) && out[key] <= max && (minInclusive ? out[key] >= min : out[key] > min),
+        `Sanitized OCR param ${key} out of bounds`
+      );
     }
   }
+  invariant(Object.keys(out).length <= allowedKeys.length, 'Sanitized OCR params exceeded whitelist');
   return out;
 }
 
-// Pure, Node-importable, strictly serial (activeCount <= 1) prioritized & cancellable OCR queue.
-// Queued 'high' priority jobs preempt queued 'low' priority jobs (FIFO within each priority).
-// Pre-aborted or mid-queue aborted AbortSignals reject immediately with AbortError without invoking fn.
 export function createOcrQueue() {
   const highQueue = [];
   const lowQueue = [];
@@ -65,7 +75,9 @@ export function createOcrQueue() {
     if (pumping) return;
     pumping = true;
     try {
-      while (active === 0) {
+      let drained = 0;
+      while (active === 0 && drained <= MAX_OCR_QUEUE) {
+        drained++;
         const entry = highQueue.length > 0 ? highQueue.shift() : lowQueue.shift();
         if (!entry) break;
         if (entry.cancelled) continue;
@@ -78,6 +90,7 @@ export function createOcrQueue() {
         cleanupEntry(entry);
         entry.started = true;
         active = 1;
+        invariant(active === 1, 'OCR queue active count must be 1');
         let result;
         let threw = false;
         let syncErr;
@@ -94,11 +107,13 @@ export function createOcrQueue() {
         }
         Promise.resolve(result).then(
           (val) => {
+            invariant(active === 1, 'OCR queue settled while inactive');
             active = 0;
             entry.resolve(val);
             pump();
           },
           (err) => {
+            invariant(active === 1, 'OCR queue settled while inactive');
             active = 0;
             entry.reject(err);
             pump();
@@ -112,10 +127,14 @@ export function createOcrQueue() {
   }
 
   function enqueue(fn, opts) {
+    invariant(typeof fn === 'function', 'OCR queue task must be a function');
     const priority = opts?.priority === 'low' ? 'low' : 'high';
     const signal = opts?.signal;
     if (signal?.aborted) {
       return Promise.reject(makeAbortError());
+    }
+    if (highQueue.length + lowQueue.length >= MAX_OCR_QUEUE) {
+      return Promise.reject(new Error(`OCR queue capacity exceeded (${MAX_OCR_QUEUE})`));
     }
     return new Promise((resolve, reject) => {
       const entry = {
@@ -141,6 +160,7 @@ export function createOcrQueue() {
       }
       if (priority === 'low') lowQueue.push(entry);
       else highQueue.push(entry);
+      invariant(highQueue.length + lowQueue.length <= MAX_OCR_QUEUE, 'OCR queue exceeded capacity');
       pump();
     });
   }
@@ -154,8 +174,6 @@ export function createOcrQueue() {
 
 const defaultOcrQueue = createOcrQueue();
 
-// Pure, Node-importable check: PP-OCRv6 maps all 51 supported languages to the exact same
-// PP-OCRv6_small_{det,rec} models, so switching languages never needs to reload the engine.
 export function shouldReuseOcrEngine(prevLang, nextLang, ocrVersion = 'PP-OCRv6') {
   return Boolean(prevLang && nextLang && (prevLang === nextLang || ocrVersion === 'PP-OCRv6'));
 }
@@ -257,7 +275,6 @@ export function createCachedOcrFetch({
       try {
         await cache.put(url, new Response(buf, { status: 200, statusText, headers }));
       } catch {
-        // Ignore QuotaExceededError or transient CacheStorage failures.
       }
       return new Response(buf, { status: 200, statusText, headers });
     }
@@ -360,10 +377,6 @@ function extractOcrBox(item) {
   return null;
 }
 
-// Strictly serialize predict() calls so background page+1 prefetch never overlaps
-// foreground OCR on the same ONNX Runtime session ("Session mismatch"), while
-// letting foreground ('high') OCR preempt queued background ('low') prefetch and
-// allowing AbortSignal cancellation of queued OCR jobs.
 export function ocrCanvas(canvas, sourceLang = 'fr', opts = {}, extraOpts = null) {
   const isFn = typeof opts === 'function';
   const options = !isFn && opts && typeof opts === 'object'

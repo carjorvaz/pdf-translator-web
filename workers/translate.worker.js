@@ -1,15 +1,23 @@
-// Local WebGPU translation worker (TranslateGemma-4B q4 via Transformers.js v4).
-// Streams partial tokens via TextStreamer (~90 ms throttle) for <1-2s perceived latency,
-// uses dynamic max_new_tokens, and forwards unhandled rejections cleanly.
 import { LOCAL_MODEL, buildTranslateGemmaMessages, cleanOutput, estimateMaxTokens } from '../prompt.js';
 
 const TRANSFORMERS_CDN = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/+esm';
+const MAX_CANCELLED_IDS = 2048;
 
 let pipePromise = null;
 let TextStreamerCtor = null;
 let activeId = null;
 let queue = Promise.resolve();
 const cancelledIds = new Set();
+
+function recordCancelledId(id) {
+  if (typeof id !== 'number' || !Number.isFinite(id)) return;
+  cancelledIds.delete(id);
+  cancelledIds.add(id);
+  if (cancelledIds.size > MAX_CANCELLED_IDS) {
+    const oldest = cancelledIds.values().next().value;
+    cancelledIds.delete(oldest);
+  }
+}
 
 function postPhase(phase, text, extra = null) {
   self.postMessage({ type: 'phase', phase, text, ...(extra || {}) });
@@ -70,8 +78,6 @@ self.addEventListener('error', (ev) => {
   }
 });
 
-// Always use q4 (4-bit weights, FP32 activations): Gemma 3 / TranslateGemma overflows FP16
-// activations to NaN -> <pad> -> "" under q4f16 on Apple Metal WebGPU.
 async function loadPipeline(pipeline) {
   const shards = new Map();
   let announcedCompile = false;
@@ -138,8 +144,6 @@ async function getPipe() {
   return pipePromise;
 }
 
-// Strictly serialize inference calls so overlapping prefetch / rapid page-flip requests
-// never invoke ORT WebGPU gen() concurrently on the same session or clobber activeId.
 async function handleMessage(data) {
   const { id, text, sourceLang, targetLang, glossaryNote } = data;
   if (cancelledIds.delete(id)) return;
@@ -194,10 +198,10 @@ async function handleMessage(data) {
 self.onmessage = (e) => {
   const d = e.data;
   if (d?.type === 'cancel') {
-    if (typeof d.id === 'number') cancelledIds.add(d.id);
+    if (typeof d.id === 'number') recordCancelledId(d.id);
     if (Array.isArray(d.ids)) {
       for (const cid of d.ids) {
-        if (typeof cid === 'number') cancelledIds.add(cid);
+        if (typeof cid === 'number') recordCancelledId(cid);
       }
     }
     return;

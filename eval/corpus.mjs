@@ -1,12 +1,9 @@
-// Deterministic fixtures, synthetic image/PDF builders, virtual clock, and PDF operator inspector
-// for eval/scoreboard.mjs. Pure Node.js ESM with zero npm dependencies.
 import { inflateSync, deflateSync } from 'node:zlib';
 import {
   PDFDocument, StandardFonts, rgb, degrees,
   PDFName, PDFArray, PDFDict, PDFRawStream,
 } from '../vendor/pdf-lib.esm.min.js';
 
-// Deterministic Mulberry32 PRNG (never uses Math.random).
 export function createRng(seed = 0x5eed1234) {
   let s = seed >>> 0;
   return () => {
@@ -17,7 +14,6 @@ export function createRng(seed = 0x5eed1234) {
   };
 }
 
-// Deterministic virtual-clock scheduler for concurrency evals (0 real timer jitter, <1ms runtime).
 export class VirtualClock {
   constructor() {
     this.now = 0;
@@ -77,7 +73,6 @@ export class VirtualClock {
   _schedulePump() {
     if (this.pumping) return;
     this.pumping = true;
-    // Drain full microtask queue before advancing virtual time so all ready workers enqueue first.
     setImmediate(() => this._pump());
   }
 
@@ -97,22 +92,15 @@ export class VirtualClock {
     for (const e of ready) {
       if (!e.cancelled) e.resolve();
     }
-    // Drain full microtask chains (including async throws -> caller catch -> AbortSignal.abort)
-    // before advancing virtual time to the next event.
     setImmediate(() => this._pump());
   }
 }
-
-// --- Viewport helpers for layout.js ---
 
 export function topLeftViewport(w, h, scale = 1) {
   return { width: w * scale, height: h * scale, scale, transform: [scale, 0, 0, -scale, 0, h * scale] };
 }
 
-// Viewport for a PDF page with /Rotate 90 where raw PDF text has upright orientation after rotation.
-// Maps PDF (x_pdf, y_pdf) -> viewport (y_pdf, x_pdf) so rotated-page upright text has tx[0] > 0, tx[1] = 0.
 export function rotated90Viewport(rawW, rawH) {
-  // Viewport displays rawH wide x rawW tall; transform rotates 90 deg CCW from PDF bottom-left.
   return {
     width: rawH,
     height: rawW,
@@ -120,8 +108,6 @@ export function rotated90Viewport(rawW, rawH) {
     transform: [0, -1, 1, 0, 0, rawW],
   };
 }
-
-// --- Synthetic RGBA patch builders for background.js ---
 
 export function makeSolidRgba(w, h, [r, g, b]) {
   const buf = new Uint8ClampedArray(w * h * 4);
@@ -207,7 +193,6 @@ export function paintHorizontalGradient(buf, imgW, imgH, leftRgb, rightRgb) {
   }
 }
 
-// Overlay deterministic paper grain + verso bleed-through speckle patches on top of an existing RGBA buffer.
 export function paintBleedThroughNoise(buf, imgW, imgH, {
   grain = 6,
   coverage = 0.09,
@@ -307,15 +292,11 @@ export function channelMaxDiff(a, b) {
   return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
 }
 
-// --- Synthetic PDF builders & content stream inspector for export.js ---
-
-// Valid minimal 1x1 white baseline JPEG (standard JFIF, verified with pdf-lib embedJpg).
 export const MINIMAL_1X1_JPEG = Uint8Array.from(Buffer.from(
   '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=',
   'base64'
 ));
 
-// Deterministic IEEE 802.3 CRC-32 table for valid PNG chunks.
 const CRC32_TABLE = (() => {
   const tbl = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
@@ -342,7 +323,6 @@ function pngChunk(type, data) {
   return Buffer.concat([lenBuf, crcInput, crcBuf]);
 }
 
-// Programmatic valid RGBA PNG generator (pure Node zlib.deflateSync, zero external deps).
 export function makeSolidPng(width = 4, height = 4, rgba = [240, 240, 240, 255]) {
   const w = Math.max(1, Math.floor(width));
   const h = Math.max(1, Math.floor(height));
@@ -352,17 +332,17 @@ export function makeSolidPng(width = 4, height = 4, rgba = [240, 240, 240, 255])
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(w, 0);
   ihdr.writeUInt32BE(h, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // color type RGBA
-  ihdr[10] = 0; // compression
-  ihdr[11] = 0; // filter
-  ihdr[12] = 0; // interlace
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
 
   const stride = 1 + w * 4;
   const raw = Buffer.alloc(stride * h);
   for (let y = 0; y < h; y++) {
     const rowOff = y * stride;
-    raw[rowOff] = 0; // filter type None
+    raw[rowOff] = 0;
     for (let x = 0; x < w; x++) {
       const px = rowOff + 1 + x * 4;
       raw[px] = r;
@@ -386,19 +366,15 @@ export async function buildVariedGeometryPdf() {
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
 
-  // Page 1: US Letter portrait (612 x 792)
   const p1 = doc.addPage([612, 792]);
   p1.drawText('Page 1 US Letter portrait source text', { x: 54, y: 720, size: 12, font, color: rgb(0, 0, 0) });
 
-  // Page 2: A4 portrait (595 x 842)
   const p2 = doc.addPage([595, 842]);
   p2.drawText('Page 2 A4 portrait source text', { x: 50, y: 770, size: 12, font, color: rgb(0, 0, 0) });
 
-  // Page 3: US Letter landscape (792 x 612)
   const p3 = doc.addPage([792, 612]);
   p3.drawText('Page 3 landscape source text', { x: 60, y: 540, size: 12, font, color: rgb(0, 0, 0) });
 
-  // Page 4: Compact trade book trim (432 x 648) with inset CropBox
   const p4 = doc.addPage([432, 648]);
   p4.setCropBox(18, 18, 396, 612);
   p4.drawText('Page 4 compact cropbox text', { x: 40, y: 580, size: 11, font, color: rgb(0, 0, 0) });
@@ -502,7 +478,6 @@ export async function buildDenseMultiPagePdf(pageCount = 30) {
   return { bytes, pageMap };
 }
 
-// Inspect real PDF page content streams (decompressing Flate streams) to verify rendered operators.
 export async function extractPdfPageOps(pdfBytes, pageIndex = 0) {
   const doc = await PDFDocument.load(pdfBytes);
   const page = doc.getPage(pageIndex);
@@ -526,9 +501,7 @@ export async function extractPdfPageOps(pdfBytes, pageIndex = 0) {
   }
   const raw = chunks.join('\n');
 
-  // Count filled rectangle/path operators (`h\nf` or `re\nf` or standalone `f` / `f*` fill ops)
   const fillMatches = raw.match(/(?:^|\s)(?:h\s+f\*?|re\s+f\*?)(?=\s|$)/gm) || [];
-  // Extract filled rectangle bounds in PDF bottom-left coordinates (pdf-lib drawRectangle path + `re f`)
   const fillRects = [];
   const numRe = '(-?(?:\\d+\\.?\\d*|\\.\\d+))';
   const pdfLibRectRe = new RegExp(
@@ -542,15 +515,12 @@ export async function extractPdfPageOps(pdfBytes, pageIndex = 0) {
   for (const m of raw.matchAll(rawRectRe)) {
     fillRects.push({ x: Number(m[1]), y: Number(m[2]), w: Number(m[3]), h: Number(m[4]) });
   }
-  // Extract Tf font sizes: `/FontName <size> Tf`
   const fontSizes = [];
   for (const m of raw.matchAll(/\/\S+\s+([0-9]+(?:\.[0-9]+)?)\s+Tf\b/g)) {
     fontSizes.push(Number(m[1]));
   }
-  // Count Tj / TJ text draw operators
   const textOps = (raw.match(/(?:>|\]|\))\s*T[jJ]\b/g) || []).length;
 
-  // Extract XObject Do invocations and distinguish Image XObjects (/Subtype /Image) from Form XObjects.
   const doNames = [];
   for (const m of raw.matchAll(/\/([^\s/[\]()<>]+)\s+Do\b/g)) {
     doNames.push(m[1]);
@@ -576,9 +546,6 @@ export async function extractPdfPageOps(pdfBytes, pageIndex = 0) {
   return { raw, fillCount: fillMatches.length, fillRects, fontSizes, textOps, doOps, doNames, imageXObjectCount, imageDoOps };
 }
 
-// --- PDF operator-list fixtures for layout.js detectFullPageImage ---
-
-// Default pdfjs-dist OPS codes (verified against vendor/pdf.js).
 export const DEFAULT_PDF_OPS = Object.freeze({
   save: 10,
   restore: 11,
@@ -606,8 +573,6 @@ export function buildOpList(ops) {
   return { fnArray, argsArray };
 }
 
-// Deterministic PDF operator-list suite exercising nested save/restore CTM stacks,
-// rotations, alternative image paint ops, multi-figure layouts & threshold boundaries.
 export function makeFullPageImageOpLists(pageW = 612, pageH = 792, OPS = DEFAULT_PDF_OPS) {
   const {
     save, restore, transform,
@@ -615,14 +580,12 @@ export function makeFullPageImageOpLists(pageW = 612, pageH = 792, OPS = DEFAULT
   } = OPS;
 
   return {
-    // 100% scaled full-page scan
     fullScaled: buildOpList([
       [save],
       [transform, [pageW, 0, 0, pageH, 0, 0]],
       [paintImageXObject, ['img_full', pageW, pageH]],
       [restore],
     ]),
-    // Nested CTM composition: 2x2 outer * (280x360) inner => 560x720 (~83.2% of US Letter)
     nestedComposed: buildOpList([
       [save],
       [transform, [2, 0, 0, 2, 12, 18]],
@@ -632,14 +595,12 @@ export function makeFullPageImageOpLists(pageW = 612, pageH = 792, OPS = DEFAULT
       [restore],
       [restore],
     ]),
-    // 90-degree rotated full-page scan: [0, pageH, -pageW, 0, pageW, 0] -> |det| = 100%
     rotated90: buildOpList([
       [save],
       [transform, [0, pageH, -pageW, 0, pageW, 0]],
       [paintImageXObject, ['img_rot90']],
       [restore],
     ]),
-    // Composed 270-degree rotation + scale painted via inline image op (~80.2% area)
     rotated270Inline: buildOpList([
       [save],
       [transform, [0, -1, 1, 0, 0, pageH]],
@@ -647,21 +608,18 @@ export function makeFullPageImageOpLists(pageW = 612, pageH = 792, OPS = DEFAULT
       [paintInlineImageXObject, [{ width: 100, height: 100 }]],
       [restore],
     ]),
-    // Image mask covering ~67.2% (>= 65%)
     maskFull: buildOpList([
       [save],
       [transform, [pageW * 0.82, 0, 0, pageH * 0.82, 50, 60]],
       [paintImageMaskXObject, ['img_mask']],
       [restore],
     ]),
-    // Repeated image XObject covering ~67.2% (>= 65%)
     repeatFull: buildOpList([
       [save],
       [transform, [pageW * 0.82, 0, 0, pageH * 0.82, 0, 0]],
       [paintImageXObjectRepeat, ['img_repeat', 1, 1]],
       [restore],
     ]),
-    // Nested parent CTM preserved after inner save/restore: inner 3.2% logo, then outer 81% scan
     nestedParentPreserved: buildOpList([
       [save],
       [transform, [pageW * 0.9, 0, 0, pageH * 0.9, 10, 10]],
@@ -672,35 +630,30 @@ export function makeFullPageImageOpLists(pageW = 612, pageH = 792, OPS = DEFAULT
       [paintImageXObject, ['img_full_outer']],
       [restore],
     ]),
-    // Just above 65% threshold: 0.82 * 0.81 = 66.42%
     justAboveThreshold: buildOpList([
       [save],
       [transform, [pageW * 0.82, 0, 0, pageH * 0.81, 0, 0]],
       [paintImageXObject, ['img_66pct']],
       [restore],
     ]),
-    // Just below 65% threshold: 0.80 * 0.80 = 64.0%
     justBelowThreshold: buildOpList([
       [save],
       [transform, [pageW * 0.8, 0, 0, pageH * 0.8, 0, 0]],
       [paintImageXObject, ['img_64pct']],
       [restore],
     ]),
-    // Small 20% figure logo
     smallLogo20Pct: buildOpList([
       [save],
       [transform, [pageW * 0.5, 0, 0, pageH * 0.4, 40, 400]],
       [paintImageXObject, ['img_logo']],
       [restore],
     ]),
-    // Four 22% quadrant figures (sum = 88%, but NO single image >= 65%)
     fourQuadrants: buildOpList([
       [save], [transform, [pageW * 0.48, 0, 0, pageH * 0.46, 10, 10]], [paintImageXObject, ['q1']], [restore],
       [save], [transform, [pageW * 0.48, 0, 0, pageH * 0.46, pageW * 0.5, 10]], [paintImageXObject, ['q2']], [restore],
       [save], [transform, [pageW * 0.48, 0, 0, pageH * 0.46, 10, pageH * 0.5]], [paintImageXObject, ['q3']], [restore],
       [save], [transform, [pageW * 0.48, 0, 0, pageH * 0.46, pageW * 0.5, pageH * 0.5]], [paintImageXObject, ['q4']], [restore],
     ]),
-    // Large outer transform popped before painting a 9% thumbnail
     restoredLargeThenSmall: buildOpList([
       [save],
       [transform, [pageW, 0, 0, pageH, 0, 0]],
@@ -710,7 +663,6 @@ export function makeFullPageImageOpLists(pageW = 612, pageH = 792, OPS = DEFAULT
       [paintImageXObject, ['img_thumb']],
       [restore],
     ]),
-    // Nested inner 2x2 scale popped before painting under 0.5x0.5 parent -> 25% (< 65%)
     nestedInnerRestore: buildOpList([
       [save],
       [transform, [pageW * 0.5, 0, 0, pageH * 0.5, 0, 0]],
@@ -720,13 +672,11 @@ export function makeFullPageImageOpLists(pageW = 612, pageH = 792, OPS = DEFAULT
       [paintImageXObject, ['img_quarter']],
       [restore],
     ]),
-    // Large transform with zero image paint operations
     textOnlyLargeTransform: buildOpList([
       [save],
       [transform, [pageW, 0, 0, pageH, 0, 0]],
       [restore],
     ]),
-    // Extra unmatched restores before a valid 81% full-page scan
     unmatchedRestoreThenFull: buildOpList([
       [restore],
       [restore],
@@ -735,7 +685,6 @@ export function makeFullPageImageOpLists(pageW = 612, pageH = 792, OPS = DEFAULT
       [paintImageXObject, ['img_after_restore']],
       [restore],
     ]),
-    // Extra unmatched restores before a tiny 2% icon
     unmatchedRestoreThenSmall: buildOpList([
       [restore],
       [restore],
@@ -745,9 +694,6 @@ export function makeFullPageImageOpLists(pageW = 612, pageH = 792, OPS = DEFAULT
   };
 }
 
-// --- Phase 5 Real-World Ugly PDF Archetype Fixtures (layout.js) ---
-
-// 3x4 digital table with narrow aligned column gaps (14pt, 16pt, 18pt) and compact 18pt row pitch.
 export function makeTable3x4Fixture() {
   const viewport = topLeftViewport(612, 792);
   const rows = [
@@ -755,8 +701,8 @@ export function makeTable3x4Fixture() {
     ['Throughput', 'Fast 42ms', 'Steady 51ms', 'Peak 38ms'],
     ['Reliability', 'High 99pct', 'Stable 98pct', 'Solid 99pct'],
   ];
-  const colStarts = [60, 170, 282, 396]; // cell width 96pt -> exact gaps 14pt, 16pt, 18pt
-  const rowBaselines = [656, 638, 620];  // 18pt row pitch on 10.5pt text
+  const colStarts = [60, 170, 282, 396];
+  const rowBaselines = [656, 638, 620];
   const items = [
     { str: 'Table 1: Quarterly Regional Metrics', width: 280, fontName: 'Helvetica-Bold', transform: [13, 0, 0, 13, 60, 700] },
   ];
@@ -779,7 +725,6 @@ export function makeTable3x4Fixture() {
   };
 }
 
-// Dense small-font footnotes (8.0pt and 8.5pt) tightly positioned below an 11pt body column (<= 1.6x line height).
 export function makeDenseFootnoteFixture() {
   const viewport = topLeftViewport(612, 792);
   const bodyLines = [
@@ -824,7 +769,6 @@ export function makeDenseFootnoteFixture() {
   return { viewport, tight8pt, tight85pt };
 }
 
-// Classic 2-line and 3-line ornamental drop-caps positioned immediately left of indented opening lines.
 export function makeDropCapFixture() {
   const viewport = topLeftViewport(612, 792);
   const twoLine = {
@@ -880,7 +824,6 @@ function rotateOcrBox(text, ux0, uy0, ux1, uy1, angleDeg, cx, cy, score = 0.98) 
   };
 }
 
-// 3.5-degree skewed OCR scan fixtures: (+3.5 deg multi-chunk 2-paragraph scan & -3.5 deg full-line scan).
 export function makeSkewedOcrScanFixture(angleDeg = 3.5) {
   const canvasW = 900;
   const canvasH = 1274;
@@ -942,10 +885,6 @@ export function makeSkewedOcrScanFixture(angleDeg = 3.5) {
   };
 }
 
-// ============================================================================
-// Phase 6 Offline Synthetic TrueType Builder, Real-Book Regressions & Frontiers
-// ============================================================================
-
 function ttfChecksum(bytes) {
   let sum = 0;
   const nLongs = Math.ceil(bytes.length / 4);
@@ -960,14 +899,14 @@ function ttfChecksum(bytes) {
 function makeSimpleBoxGlyph(xMax = 500, yMax = 700) {
   const buf = new Uint8Array(36);
   const dv = new DataView(buf.buffer);
-  dv.setInt16(0, 1);     // numberOfContours = 1
-  dv.setInt16(2, 50);    // xMin
-  dv.setInt16(4, 0);     // yMin
-  dv.setInt16(6, xMax);  // xMax
-  dv.setInt16(8, yMax);  // yMax
-  dv.setUint16(10, 3);   // endPtsOfContours[0] = 3
-  dv.setUint16(12, 0);   // instructionLength = 0
-  buf[14] = 1; buf[15] = 1; buf[16] = 1; buf[17] = 1; // 4 on-curve points, 16-bit deltas
+  dv.setInt16(0, 1);
+  dv.setInt16(2, 50);
+  dv.setInt16(4, 0);
+  dv.setInt16(6, xMax);
+  dv.setInt16(8, yMax);
+  dv.setUint16(10, 3);
+  dv.setUint16(12, 0);
+  buf[14] = 1; buf[15] = 1; buf[16] = 1; buf[17] = 1;
   const dx = xMax - 50;
   dv.setInt16(18, 50); dv.setInt16(20, dx); dv.setInt16(22, 0); dv.setInt16(24, -dx);
   dv.setInt16(26, 0); dv.setInt16(28, 0); dv.setInt16(30, yMax); dv.setInt16(32, 0);
@@ -977,17 +916,15 @@ function makeSimpleBoxGlyph(xMax = 500, yMax = 700) {
 function makeCompositeGlyph(baseGid, accentGid) {
   const buf = new Uint8Array(24);
   const dv = new DataView(buf.buffer);
-  dv.setInt16(0, -1);     // numberOfContours = -1 (composite)
+  dv.setInt16(0, -1);
   dv.setInt16(2, 50);
   dv.setInt16(4, 0);
   dv.setInt16(6, 500);
   dv.setInt16(8, 800);
-  // Component 1: MORE_COMPONENTS (0x0020) | ARGS_ARE_XY_VALUES (0x0002)
   dv.setUint16(10, 0x0022);
   dv.setUint16(12, baseGid);
   dv.setInt8(14, 0);
   dv.setInt8(15, 0);
-  // Component 2: ARGS_ARE_XY_VALUES (0x0002)
   dv.setUint16(16, 0x0002);
   dv.setUint16(18, accentGid);
   dv.setInt8(20, 0);
@@ -995,9 +932,6 @@ function makeCompositeGlyph(baseGid, accentGid) {
   return buf;
 }
 
-// Offline, zero-dependency, TrueType-spec-compliant synthetic .ttf builder.
-// Covers caller-supplied Unicode code points (BMP + SMP via cmap format 4 & 12) and optionally
-// encodes U+00C9 ('É') as a real composite glyph referencing 'E' (U+0045) + an unmapped accent glyph.
 export function buildSyntheticTtf(codePoints = [], {
   hasComposite = true,
   unitsPerEm = 1000,
@@ -1010,12 +944,11 @@ export function buildSyntheticTtf(codePoints = [], {
     }
   }
   if (hasComposite) {
-    cpSet.add(0x0045); // 'E' base component
-    cpSet.add(0x00C9); // 'É' composite glyph
+    cpSet.add(0x0045);
+    cpSet.add(0x00C9);
   }
   const sortedCps = [...cpSet].sort((a, b) => a - b);
 
-  // GID 0 = .notdef, GID 1..sortedCps.length = mapped code points, optional extra unmapped accent component glyph.
   const cpToGid = new Map();
   for (let i = 0; i < sortedCps.length; i++) cpToGid.set(sortedCps[i], i + 1);
   const accentGid = hasComposite ? sortedCps.length + 1 : -1;
@@ -1025,7 +958,6 @@ export function buildSyntheticTtf(codePoints = [], {
   const advWidths = new Uint16Array(numGlyphs);
   const lsbs = new Int16Array(numGlyphs);
 
-  // GID 0 (.notdef)
   glyphBlobs.push(makeSimpleBoxGlyph(520, 700));
   advWidths[0] = 600;
   lsbs[0] = 50;
@@ -1057,7 +989,6 @@ export function buildSyntheticTtf(codePoints = [], {
     lsbs[accentGid] = 100;
   }
 
-  // glyf + loca (format 1 = 32-bit offsets) + hmtx
   let totalGlyf = 0;
   const loca = new Uint8Array((numGlyphs + 1) * 4);
   const locaDv = new DataView(loca.buffer);
@@ -1074,7 +1005,6 @@ export function buildSyntheticTtf(codePoints = [], {
   let gp = 0;
   for (const b of glyphBlobs) { glyf.set(b, gp); gp += b.length; }
 
-  // Build contiguous runs for cmap format 4 (BMP) and format 12 (all)
   const makeRuns = (cps) => {
     const runs = [];
     for (const cp of cps) {
@@ -1141,7 +1071,6 @@ export function buildSyntheticTtf(codePoints = [], {
   cmap.set(fmt4, 20);
   cmap.set(fmt12, 20 + fmt4Len);
 
-  // head (54 bytes)
   const head = new Uint8Array(54);
   const hdv = new DataView(head.buffer);
   hdv.setUint32(0, 0x00010000);
@@ -1157,9 +1086,8 @@ export function buildSyntheticTtf(codePoints = [], {
   hdv.setUint16(44, 0);
   hdv.setUint16(46, 8);
   hdv.setInt16(48, 2);
-  hdv.setInt16(50, 1); // indexToLocFormat = 1 (long 32-bit offsets)
+  hdv.setInt16(50, 1);
 
-  // hhea (36 bytes)
   const hhea = new Uint8Array(36);
   const hh = new DataView(hhea.buffer);
   hh.setUint32(0, 0x00010000);
@@ -1169,7 +1097,6 @@ export function buildSyntheticTtf(codePoints = [], {
   hh.setUint16(10, 1000);
   hh.setUint16(34, numGlyphs);
 
-  // maxp v1.0 (32 bytes)
   const maxp = new Uint8Array(32);
   const mp = new DataView(maxp.buffer);
   mp.setUint32(0, 0x00010000);
@@ -1182,7 +1109,6 @@ export function buildSyntheticTtf(codePoints = [], {
   mp.setUint16(26, 2);
   mp.setUint16(28, 1);
 
-  // OS/2 v2 (96 bytes)
   const os2 = new Uint8Array(96);
   const odv = new DataView(os2.buffer);
   odv.setUint16(0, 2);
@@ -1197,14 +1123,12 @@ export function buildSyntheticTtf(codePoints = [], {
   odv.setInt16(70, -200);
   odv.setUint16(74, 800);
   odv.setUint16(76, 200);
-  odv.setInt16(86, 500); // sxHeight
-  odv.setInt16(88, 700); // sCapHeight
+  odv.setInt16(86, 500);
+  odv.setInt16(88, 700);
 
-  // post v3.0 (32 bytes)
   const post = new Uint8Array(32);
   new DataView(post.buffer).setUint32(0, 0x00030000);
 
-  // name table (platform 3 encoding 1 UTF-16BE, nameID 6 PostScript name)
   const psClean = String(postscriptName || 'SynthUnicode').replace(/[^A-Za-z0-9_-]/g, '') || 'SynthUnicode';
   const nameStr = new Uint8Array(psClean.length * 2);
   const nsdv = new DataView(nameStr.buffer);
@@ -1214,10 +1138,10 @@ export function buildSyntheticTtf(codePoints = [], {
   ndv.setUint16(0, 0);
   ndv.setUint16(2, 1);
   ndv.setUint16(4, 18);
-  ndv.setUint16(6, 3);  // platformID = Windows
-  ndv.setUint16(8, 1);  // encodingID = Unicode BMP
+  ndv.setUint16(6, 3);
+  ndv.setUint16(8, 1);
   ndv.setUint16(10, 0x0409);
-  ndv.setUint16(12, 6); // nameID = PostScript name
+  ndv.setUint16(12, 6);
   ndv.setUint16(14, nameStr.length);
   ndv.setUint16(16, 0);
   nameTbl.set(nameStr, 18);
@@ -1266,12 +1190,9 @@ export function buildSyntheticTtf(codePoints = [], {
   return out;
 }
 
-// --- Phase 6A Real-Book Defect Fixtures (anonymized, zero-copyright) ---
-
 export function makeInvisibleOcrOpLists(OPS = DEFAULT_PDF_OPS) {
   const { save, restore, setTextRenderingMode, showText, showSpacedText, nextLineShowText, nextLineSetSpacingShowText } = OPS;
   return {
-    // 100% invisible 3 Tr text layer (typical OCRmyPDF/Tesseract PDF)
     pureInvisible3Tr: buildOpList([
       [save],
       [setTextRenderingMode, [3]],
@@ -1281,7 +1202,6 @@ export function makeInvisibleOcrOpLists(OPS = DEFAULT_PDF_OPS) {
       [nextLineSetSpacingShowText, [0, 0, 'Line four']],
       [restore],
     ]),
-    // Nested save/restore pushes mode=0 inside inner block then restores back to mode=3
     nestedSaveRestoreInvisible: buildOpList([
       [save],
       [setTextRenderingMode, [3]],
@@ -1295,7 +1215,6 @@ export function makeInvisibleOcrOpLists(OPS = DEFAULT_PDF_OPS) {
       [showText, ['E']],
       [restore],
     ]),
-    // Inner 3 Tr popped by restore before painting visible text -> false
     nestedSaveRestoreVisible: buildOpList([
       [save],
       [setTextRenderingMode, [3]],
@@ -1305,7 +1224,6 @@ export function makeInvisibleOcrOpLists(OPS = DEFAULT_PDF_OPS) {
       [showText, ['Visible 3']],
       [showText, ['Visible 4']],
     ]),
-    // 90% invisible (9 of 10 text ops) -> true (>= 85%)
     mixedMostlyInvisible: buildOpList([
       [save],
       [setTextRenderingMode, [0]],
@@ -1314,7 +1232,6 @@ export function makeInvisibleOcrOpLists(OPS = DEFAULT_PDF_OPS) {
       ...Array.from({ length: 9 }, (_, i) => [showText, [`OCR line ${i}`]]),
       [restore],
     ]),
-    // 20% invisible (1 of 5 text ops) -> false
     mixedMostlyVisible: buildOpList([
       [save],
       [setTextRenderingMode, [3]],
@@ -1323,7 +1240,6 @@ export function makeInvisibleOcrOpLists(OPS = DEFAULT_PDF_OPS) {
       ...Array.from({ length: 4 }, (_, i) => [showText, [`Body ${i}`]]),
       [restore],
     ]),
-    // 3 Tr set with zero text-paint ops -> false
     noTextOps: buildOpList([
       [save],
       [setTextRenderingMode, [3]],
@@ -1335,42 +1251,31 @@ export function makeInvisibleOcrOpLists(OPS = DEFAULT_PDF_OPS) {
 export function makeRealBookLayoutFixtures() {
   const viewport = topLeftViewport(595, 842);
 
-  // 1. Narrow 140pt justified column beside an illustration where ordinary inter-word gaps (9-11pt)
-  // align on 2 adjacent lines (previously shredded by minAlignedGap into overlapping word-salad fragments).
   const narrowJustified = {
     viewport,
     textContent: {
       items: [
-        // Line 1: two words with a 10pt justified word space at x=104..114
         { str: 'Gardez', width: 44, fontName: 'Times-Roman', transform: [10, 0, 0, 10, 60, 700] },
         { str: 'toujours le dos', width: 86, fontName: 'Times-Roman', transform: [10, 0, 0, 10, 114, 700] },
-        // Line 2: aligned 10pt justified word space at x=103..113 (only 2 lines align!)
         { str: 'droit', width: 43, fontName: 'Times-Roman', transform: [10, 0, 0, 10, 60, 686] },
         { str: 'pendant toute', width: 87, fontName: 'Times-Roman', transform: [10, 0, 0, 10, 113, 686] },
-        // Line 3: continuous justified line across full 140pt column (no gap at x=104..114)
         { str: 'la descente contrôlée', width: 140, fontName: 'Times-Roman', transform: [10, 0, 0, 10, 60, 672] },
-        // Line 4: another continuous justified line across full 140pt column
         { str: 'puis remontez lentement', width: 140, fontName: 'Times-Roman', transform: [10, 0, 0, 10, 60, 658] },
-        // Line 5: closing line
         { str: 'sans cambrer la nuque.', width: 112, fontName: 'Times-Roman', transform: [10, 0, 0, 10, 60, 644] },
       ],
     },
   };
 
-  // 2. Multi-choice a)/b)/c) row + tightly stacked display headlines + single-char gutter noise (OCR).
   const multiChoiceAndHeadlines = {
     canvasW: 900,
     canvasH: 1274,
     pageW: 595,
     pageH: 842,
     items: [
-      // Tightly stacked cover headlines whose raw OCR boxes overlap vertically by 14px (>8pt)
       { text: 'METHODE COMPLETE', score: 0.98, x0: 110, y0: 90, x1: 790, y1: 162 },
       { text: 'GUIDE PRATIQUE ILLUSTRE', score: 0.98, x0: 140, y0: 148, x1: 760, y1: 214 },
-      // Single-char gutter noise that must be dropped before clustering
       { text: '|', score: 0.95, x0: 42, y0: 360, x1: 48, y1: 382 },
       { text: '\\', score: 0.94, x0: 855, y0: 390, x1: 862, y1: 412 },
-      // Full-width question prompt immediately above a)/b)/c) choices on the same Y row
       { text: '1. Quel est votre objectif principal pour cette première phase ?', score: 0.97, x0: 80, y0: 420, x1: 810, y1: 446 },
       { text: 'a) Renforcer la posture', score: 0.97, x0: 80, y0: 454, x1: 290, y1: 480 },
       { text: 'b) Améliorer le souffle', score: 0.97, x0: 340, y0: 454, x1: 550, y1: 480 },
@@ -1378,7 +1283,6 @@ export function makeRealBookLayoutFixtures() {
     ],
   };
 
-  // 3. Generous-leading body paragraphs (h=8.25pt, dy=15.8pt -> gap=7.55pt ≈ 0.91*h, blank gap=31pt).
   const generousLeading = {
     viewport,
     textContent: {
@@ -1387,7 +1291,6 @@ export function makeRealBookLayoutFixtures() {
         { str: 'chaque répétition et limite la fatigue prématurée des épaules', width: 392, fontName: 'Times-Roman', transform: [8.25, 0, 0, 8.25, 64, 704.2] },
         { str: 'lorsque le rythme augmente au fil des séances hebdomadaires', width: 388, fontName: 'Times-Roman', transform: [8.25, 0, 0, 8.25, 64, 688.4] },
         { str: 'prévues dans le cycle de reprise progressive.', width: 290, fontName: 'Times-Roman', transform: [8.25, 0, 0, 8.25, 64, 672.6] },
-        // Distinct second paragraph separated by ~31pt jump
         { str: 'Conservez une amplitude constante sans brusquer les appuis', width: 385, fontName: 'Times-Roman', transform: [8.25, 0, 0, 8.25, 64, 641.6] },
         { str: 'ni bloquer votre souffle pendant la phase descendante lente', width: 388, fontName: 'Times-Roman', transform: [8.25, 0, 0, 8.25, 64, 625.8] },
         { str: 'afin de préserver durablement les articulations sollicitées.', width: 365, fontName: 'Times-Roman', transform: [8.25, 0, 0, 8.25, 64, 610.0] },
@@ -1395,7 +1298,6 @@ export function makeRealBookLayoutFixtures() {
     },
   };
 
-  // 4. OCR 3-column x 4-row nutrition/data table (must stay tabular row-major, not 3 run-on blobs).
   const ocrThreeColRows = [
     ['Aliment', 'Protéines', 'Glucides'],
     ['Lentilles vertes', 'Neuf grammes', 'Vingt-deux grammes'],
@@ -1426,7 +1328,6 @@ export function makeRealBookLayoutFixtures() {
     items: ocrTableItems,
   };
 
-  // 5. Edge scanner-URL footer (bottom 3% strip: y_pdf=12 on 842pt page -> cy_vp=830 >= 0.97*842).
   const edgeScannerUrlWithBody = {
     viewport,
     footerNeedle: 'scanpapyrus',
@@ -1458,8 +1359,6 @@ export function makeRealBookLayoutFixtures() {
   };
 }
 
-// --- Phase 6 Frontier 1: arXiv / Technical Paper Mode Fixtures ---
-
 export function makeArxivTechnicalFixtures() {
   const viewport = topLeftViewport(612, 792);
   const styles = {
@@ -1476,26 +1375,20 @@ export function makeArxivTechnicalFixtures() {
     textContent: {
       styles,
       items: [
-        // Left column: intro prose -> tight display equation (gap ~5pt) -> inline-math continuation prose
         { str: 'We optimize the regularized negative log-likelihood', width: 225, fontName: 'f_rm', transform: [10, 0, 0, 10, 50, 710] },
         { str: 'objective across all training batches as follows:', width: 215, fontName: 'f_rm', transform: [10, 0, 0, 10, 50, 697] },
-        // Display equation with math font spans (tightly spaced 15pt below baseline 697 -> gap ~5pt)
         { str: 'L(θ) = - ∑', width: 58, fontName: 'f_mi', transform: [10, 0, 0, 10, 72, 682] },
         { str: 'log P(y_t | x; θ) + λ ||θ||_2^2', width: 145, fontName: 'f_sy', transform: [10, 0, 0, 10, 134, 682] },
         { str: '(1)', width: 14, fontName: 'f_rm', transform: [10, 0, 0, 10, 272, 682] },
-        // Continuation prose containing inline math (must NOT be preserved!)
         { str: 'where λ = 0.01 controls the L2 regularization weight', width: 228, fontName: 'f_rm', transform: [10, 0, 0, 10, 50, 667] },
         { str: 'while training the transformer model for 100 epochs.', width: 225, fontName: 'f_rm', transform: [10, 0, 0, 10, 50, 654] },
-        // Greek natural-language prose (anti-false-positive: must NOT be flagged as math!)
         { str: 'Ελληνικά: Καλημέρα κόσμε, θεωρία αριθμών και', width: 224, fontName: 'f_sym_prose', transform: [10, 0, 0, 10, 50, 620] },
         { str: 'σύγχρονες εφαρμογές στη μηχανική μάθηση.', width: 212, fontName: 'f_sym_prose', transform: [10, 0, 0, 10, 50, 607] },
 
-        // Right column: prose intro -> monospace Python code listing (with comment line!) -> Courier prose control
         { str: 'Listing 1 shows the minimal scaled attention layer:', width: 226, fontName: 'f_rm', transform: [10, 0, 0, 10, 330, 710] },
         { str: 'def forward(self, q, k, v):', width: 175, fontName: 'f_tt', transform: [9.5, 0, 0, 9.5, 338, 692] },
         { str: '# compute scaled dot-product scores', width: 215, fontName: 'f_tt', transform: [9.5, 0, 0, 9.5, 348, 679] },
         { str: 'return torch.softmax(q @ k.T, dim=-1) @ v', width: 232, fontName: 'f_tt', transform: [9.5, 0, 0, 9.5, 348, 666] },
-        // Courier-Bold natural prose (anti-false-positive matching eval/dst.mjs: must NOT be flagged as code!)
         { str: 'Maintenez le dos droit pendant toute la durée', width: 228, fontName: 'f_cour', transform: [10, 0, 0, 10, 330, 620] },
         { str: 'de cet exercice quotidien avec calme et contrôle.', width: 230, fontName: 'f_cour', transform: [10, 0, 0, 10, 330, 607] },
       ],
@@ -1505,12 +1398,9 @@ export function makeArxivTechnicalFixtures() {
   return { paperPage };
 }
 
-// --- Phase 6 Frontier 2: Vertical CJK, Marginalia & Two-Up Spread Fixtures ---
-
 export function makeVerticalCjkAndSpreadFixtures() {
   const vp = topLeftViewport(595, 842);
 
-  // 1. Native WMode=1 (style.vertical=true, dir='ttb') 3-column Japanese passage + rotated Latin watermarks
   const wmode1 = {
     viewport: vp,
     textContent: {
@@ -1519,33 +1409,26 @@ export function makeVerticalCjkAndSpreadFixtures() {
         wm: { fontFamily: 'sans-serif', vertical: false },
       },
       items: [
-        // Rotated Latin watermarks that must stay dropped
         { str: 'CONFIDENTIAL DRAFT', width: 220, fontName: 'wm', transform: [24, 24, -24, 24, 100, 260] },
         { str: 'arXiv:2401.12345v1 [cs.CL]', width: 180, fontName: 'wm', transform: [0, 11, -11, 0, 22, 420] },
-        // Rightmost column (read 1st in vertical-rl): x=480, top y_vp=100 (y_pdf=742)
         { str: '吾輩は猫である名前はまだ無い', dir: 'ttb', width: 14, height: 196, fontName: 'jpV', transform: [14, 0, 0, 14, 480, 742] },
-        // Middle column (read 2nd): x=456
         { str: 'どこで生れたかとんと見当がつかぬ', dir: 'ttb', width: 14, height: 224, fontName: 'jpV', transform: [14, 0, 0, 14, 456, 742] },
-        // Left column (read 3rd, separate paragraph via 1-em top indent y_pdf=722): x=432
         { str: '何でも薄暗いじめじめした所だった', dir: 'ttb', width: 14, height: 224, fontName: 'jpV', transform: [14, 0, 0, 14, 432, 722] },
       ],
     },
   };
 
-  // 2. 90-deg rotated CJK spans + rotated Latin SIDEBAR stamp
   const rotated90Cjk = {
     viewport: vp,
     textContent: {
       items: [
         { str: 'SIDEBAR', width: 70, fontName: 'Helvetica', transform: [0, 12, -12, 0, 20, 420] },
-        // Right column advancing downward in viewport (tx[1] = +14 -> transform [0, -14, 14, 0] under top-left [1,0,0,-1,0,H]!)
         { str: '東京の図書館で古い本を読みます', width: 210, fontName: 'Mincho', transform: [0, -14, 14, 0, 460, 740] },
         { str: '静かな午後に歴史を学びました', width: 196, fontName: 'Mincho', transform: [0, -14, 14, 0, 436, 740] },
       ],
     },
   };
 
-  // 3. Upright single-glyph stacked CJK columns + horizontal single-glyph CJK negative control
   const colRight = [...'春の風が吹く'];
   const colLeft = [...'花の香りがする'];
   const stackedItems = [];
@@ -1568,7 +1451,6 @@ export function makeVerticalCjkAndSpreadFixtures() {
     },
   };
 
-  // 4. OCR vertical CJK boxes + vertical Latin VERTICAL noise
   const ocrVerticalCjk = {
     canvasW: 900,
     canvasH: 1274,
@@ -1581,7 +1463,6 @@ export function makeVerticalCjkAndSpreadFixtures() {
     ],
   };
 
-  // 5. Genuine upright side-margin marginalia (right 1-line note + left outer gloss)
   const rightMarginalia = {
     viewport: vp,
     textContent: {
@@ -1592,7 +1473,6 @@ export function makeVerticalCjkAndSpreadFixtures() {
         { str: 'opening chapter of this critical annotated edition.', width: 310, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 60, 672] },
         { str: 'Main second paragraph continues smoothly beneath', width: 320, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 60, 642] },
         { str: 'without ever colliding with marginal commentary.', width: 312, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 60, 626] },
-        // Single-line right outer marginalia note (previously failed findBestGutter rightCount < 2!)
         { str: 'Note: see Appendix B.', width: 112, fontName: 'Times-Italic', transform: [9, 0, 0, 9, 438, 704] },
       ],
     },
@@ -1602,10 +1482,8 @@ export function makeVerticalCjkAndSpreadFixtures() {
     viewport: vp,
     textContent: {
       items: [
-        // Narrow left-margin gloss
         { str: 'Gloss 1: early', width: 92, fontName: 'Times-Italic', transform: [9, 0, 0, 9, 32, 720] },
         { str: 'manuscript draft.', width: 95, fontName: 'Times-Italic', transform: [9, 0, 0, 9, 32, 707] },
-        // Wide main body column on the right
         { str: 'The primary narrative opens in the main text block', width: 340, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 188, 720] },
         { str: 'and must be read before the outer left gloss note', width: 340, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 188, 704] },
         { str: 'so translation preserves reading continuity cleanly', width: 340, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 188, 688] },
@@ -1614,16 +1492,13 @@ export function makeVerticalCjkAndSpreadFixtures() {
     },
   };
 
-  // 6. Landscape two-up spreads (1190 x 842): LTR spread + Vertical-RL Japanese spread
   const spreadVp = topLeftViewport(1190, 842);
   const twoUpSpreadLtr = {
     viewport: spreadVp,
     textContent: {
       items: [
-        // Left page (x=70..520)
         { str: 'Left page opening paragraph introduces the expedition.', width: 420, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 70, 720] },
         { str: 'It continues across the verso page before the spine.', width: 410, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 70, 704] },
-        // Right page (x=670..1120)
         { str: 'Right page recto paragraph resumes after the spine.', width: 420, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 670, 720] },
         { str: 'Both halves share a clean central book spine gutter.', width: 410, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 670, 704] },
       ],
@@ -1634,10 +1509,8 @@ export function makeVerticalCjkAndSpreadFixtures() {
     textContent: {
       styles: { jpV: { fontFamily: 'serif', vertical: true, ascent: 0.88, descent: -0.12 } },
       items: [
-        // Right page (read FIRST in vertical-rl Japanese spread!)
         { str: '右ページ第一行の本文が始まります', dir: 'ttb', width: 14, height: 224, fontName: 'jpV', transform: [14, 0, 0, 14, 1080, 740] },
         { str: '右ページ第二行の文章が続きます', dir: 'ttb', width: 14, height: 210, fontName: 'jpV', transform: [14, 0, 0, 14, 1054, 740] },
-        // Left page (read SECOND!)
         { str: '左ページ第一行へ自然に続きます', dir: 'ttb', width: 14, height: 210, fontName: 'jpV', transform: [14, 0, 0, 14, 480, 740] },
         { str: '左ページ第二行で章が結びます', dir: 'ttb', width: 14, height: 196, fontName: 'jpV', transform: [14, 0, 0, 14, 454, 740] },
       ],
@@ -1657,27 +1530,21 @@ export function makeVerticalCjkAndSpreadFixtures() {
   };
 }
 
-// --- Phase 6 Color & OCR Preprocessing Fixtures ---
-
 export function makeRealBookColorFixtures() {
-  // 1. Faded low-contrast scan (bg ~186, faint ink ~142 -> dynamicRange ~44)
   const w = 160, h = 100;
   const faded = makeSolidRgba(w, h, [186, 183, 177]);
   paintStripes(faded, w, h, { x: 16, y: 20, w: 128, h: 18 }, [142, 139, 134], 4, 1);
   paintStripes(faded, w, h, { x: 16, y: 56, w: 128, h: 18 }, [144, 141, 136], 4, 1);
 
-  // 2. Unevenly lit / heavily gutter-shadowed scan (left 118 -> right 240, illumSpread > 50)
   const shadowed = makeSolidRgba(w, h, [180, 176, 170]);
   paintHorizontalGradient(shadowed, w, h, [118, 114, 108], [240, 236, 230]);
   paintStripes(shadowed, w, h, { x: 14, y: 24, w: 132, h: 20 }, [35, 34, 32], 5, 1);
   paintStripes(shadowed, w, h, { x: 14, y: 58, w: 132, h: 20 }, [35, 34, 32], 5, 1);
 
-  // 3. Crisp evenly-lit clean scan (must pass through untouched: applied === false)
   const crisp = makeSolidRgba(w, h, [252, 251, 248]);
   paintStripes(crisp, w, h, { x: 14, y: 20, w: 132, h: 20 }, [18, 18, 20], 4, 1);
   paintStripes(crisp, w, h, { x: 14, y: 56, w: 132, h: 20 }, [18, 18, 20], 4, 1);
 
-  // 4. Textured dark teal brushstroke cover with crisp white lettering (simulating fem-clean p.1)
   const bw = 200, bh = 90;
   const darkTeal = makeSolidRgba(bw, bh, [28, 66, 76]);
   const rng1 = createRng(601);
@@ -1697,7 +1564,6 @@ export function makeRealBookColorFixtures() {
   const tealLine = { x: 30, y: 30, w: 140, h: 30 };
   paintStripes(darkTeal, bw, bh, tealLine, [248, 248, 246], 5, 2);
 
-  // 5. Dark magenta brushstroke banner with ragged bright-white top edge & white text (simulating fem-clean p.21/p.45)
   const darkMagenta = makeSolidRgba(bw, bh, [250, 248, 245]);
   const rng2 = createRng(602);
   for (let py = 24; py < bh; py++) {
@@ -1716,12 +1582,10 @@ export function makeRealBookColorFixtures() {
   const magentaLine = { x: 28, y: 32, w: 144, h: 28 };
   paintStripes(darkMagenta, bw, bh, magentaLine, [250, 250, 248], 5, 2);
 
-  // 6. Thin-stroke anti-aliased gray ink on light paper (simulating 1.5x OCR scan on fem-clean p.45/p.58)
   const thinW = 160, thinH = 70;
   const thinNeutral = makeSolidRgba(thinW, thinH, [248, 246, 242]);
   const thinBox = { x: 16, y: 14, w: 128, h: 42 };
   const thinLine = { x: 20, y: 22, w: 120, h: 26 };
-  // Thin 1.5x anti-aliased neutral strokes (mostly [112..116] fringe with sparse [96] core -> washed-out ~[108,106,108] today)
   paintStripes(thinNeutral, thinW, thinH, thinLine, [114, 112, 114], 4, 2);
   paintStripes(thinNeutral, thinW, thinH, thinLine, [96, 95, 97], 16, 1);
 
@@ -1739,10 +1603,6 @@ export function makeRealBookColorFixtures() {
   };
 }
 
-// ============================================================================
-// Phase 7 Fixtures: Auto-Glossary Miner & Exported-PDF Roundtrip Parity
-// ============================================================================
-
 export function makeGlossaryMinerFixtures() {
   let seq = 0;
   const mkBlk = (text, extra = {}) => ({
@@ -1756,7 +1616,7 @@ export function makeGlossaryMinerFixtures() {
   });
 
   const longProse = 'Maintenez toujours le dos parfaitement droit pendant toute la descente lente et contrôlée.';
-  const overWordLimit = 'un deux trois quatre cinq six sept'; // 34 chars, 7 words (> 5 words)
+  const overWordLimit = 'un deux trois quatre cinq six sept';
 
   const pages = [
     {
@@ -1788,7 +1648,7 @@ export function makeGlossaryMinerFixtures() {
       page: 2,
       blocks: [
         mkBlk('Position basse', { kind: 'label', size: 12, bold: true }),
-        mkBlk('E\u0301chauffement', { kind: 'label', size: 12, bold: true }), // NFD combining accent
+        mkBlk('E\u0301chauffement', { kind: 'label', size: 12, bold: true }),
         mkBlk('Tractions pronation'),
         mkBlk('Gainage abdominal'),
         mkBlk(longProse, { lines: [{}, {}, {}] }),
@@ -1822,7 +1682,7 @@ export function makeGlossaryMinerFixtures() {
         mkBlk('VARIANTE 1', { kind: 'label', size: 12, bold: true }),
         mkBlk('Entraînement fractionné', { kind: 'prose', size: 20, bold: true, tier: 1 }),
         mkBlk('Gainage abdominal'),
-        mkBlk('Remarque isolée'), // count=1 prose -> must NOT pass default minCount=2
+        mkBlk('Remarque isolée'),
         mkBlk(longProse, { lines: [{}, {}, {}] }),
         mkBlk(overWordLimit),
         mkBlk('E = mc^2', { kind: 'label', size: 12, preserve: true, preserveReason: 'math' }),
@@ -1972,7 +1832,7 @@ export async function buildExportRoundtripFixture() {
     id: 7,
     kind: 'prose',
     hidden: true,
-    box: { x: 330, y: 259, w: 220, h: 24 }, // 4pt below blockTightAbove (215+40=255) -> slack MUST stay 0!
+    box: { x: 330, y: 259, w: 220, h: 24 },
     size: 11,
     tr: 'SUPPRESSED_OBSTACLE_HIDDEN',
     bg: { bg: [255, 255, 255], fg: [20, 20, 22], confident: true },
@@ -2060,14 +1920,9 @@ export async function buildExportRoundtripFixture() {
   };
 }
 
-// ============================================================================
-// Phase 8B: Anonymized Real-World arXiv & Real-Book Regression Fixtures
-// ============================================================================
-
 export function makePhase8ArxivFixtures() {
   const pageW = 612, pageH = 792;
   const vp = topLeftViewport(pageW, pageH);
-  // Real pdf.js output on LaTeX Type1 fonts frequently sets generic style.fontFamily = 'sans-serif'.
   const styles = {
     fReg: { fontName: 'ABCDEF+NimbusRomNo9L-Regu', fontFamily: 'sans-serif' },
     fBold: { fontName: 'ABCDEF+NimbusRomNo9L-Medi', fontFamily: 'sans-serif' },
@@ -2086,34 +1941,29 @@ export function makePhase8ArxivFixtures() {
     transform: [h, 0, 0, h, x, pageH - by],
   });
 
-  // 1. LaTeX prose with -3.6pt lifted 0.7x superscripts (d^2, 10^{-9}), +2pt subscript (d_k), and -7.5pt \surd (√).
   const inlineScriptsProse = {
     viewport: vp,
     textContent: {
       styles,
       items: [
-        // Line 1 (by=120): 1 / √d_k
         sp('We scale the dot products by 1/', 108, 120, 10, 138, 'fReg'),
-        sp('√', 246.5, 112.5, 10, 8.3, 'fCmsy'), // -7.5pt lifted \surd
+        sp('√', 246.5, 112.5, 10, 8.3, 'fCmsy'),
         sp('d', 255.2, 120, 10, 5.2, 'fCmmi'),
-        sp('k', 260.4, 122.0, 7, 3.8, 'fCmmi'), // +2.0pt 0.7x subscript
+        sp('k', 260.4, 122.0, 7, 3.8, 'fCmmi'),
         sp(' to keep variance bounded when projecting', 265, 120, 10, 239, 'fReg'),
-        // Line 2 (by=132): d^2 and 10^{-9}
         sp('inputs with complexity ', 108, 132, 10, 102, 'fReg'),
         sp('d', 211, 132, 10, 5.2, 'fCmmi'),
-        sp('2', 216.2, 128.4, 7, 3.6, 'fCmr'), // -3.6pt 0.7x superscript
+        sp('2', 216.2, 128.4, 7, 3.6, 'fCmr'),
         sp(' and numerical epsilon ', 221, 132, 10, 100, 'fReg'),
         sp('10', 322, 132, 10, 10, 'fCmr'),
-        sp('−9', 332, 128.4, 7, 8.5, 'fCmsy'), // -3.6pt 0.7x superscript
+        sp('−9', 332, 128.4, 7, 8.5, 'fCmsy'),
         sp(' during optimization of layers.', 341.5, 132, 10, 162, 'fReg'),
-        // Lines 3-4: continuing body prose
         sp('Across every training epoch the normalized gradients remain stable without exploding', 108, 144, 10, 396, 'fReg'),
         sp('even when sequence lengths double across multi-head attention sublayers.', 108, 156, 10, 340, 'fReg'),
       ],
     },
   };
 
-  // 2. Tight 1.15x 4-col booktabs table with n^2 / 10^{20} superscript cells, 2-line headers & following heading.
   const tightBooktabsTable = {
     viewport: vp,
     headingNeedle: '4 Why Self-Attention',
@@ -2125,7 +1975,6 @@ export function makePhase8ArxivFixtures() {
     textContent: {
       styles,
       items: [
-        // 2-line bold column headers (h=9pt, pitch=10.4pt = 1.155x)
         sp('Layer', 80, 140, 9, 26, 'fBold'),
         sp('Complexity', 206, 140, 9, 48, 'fBold'),
         sp('Sequential', 318, 140, 9, 46, 'fBold'),
@@ -2134,9 +1983,8 @@ export function makePhase8ArxivFixtures() {
         sp('Type', 80, 150.4, 9, 22, 'fBold'),
         sp('per Layer', 206, 150.4, 9, 42, 'fBold'),
         sp('Operations', 318, 150.4, 9, 46, 'fBold'),
-        sp('FLOPS', 426, 150.4, 9, 32, 'fBold'), // ALL-CAPS header cell: must NOT become kind='label'
+        sp('FLOPS', 426, 150.4, 9, 32, 'fBold'),
 
-        // Data row 0 (by=165.0)
         sp('Self-Attention', 80, 165.0, 9, 58, 'fReg'),
         sp('O(n', 206, 165.0, 9, 18, 'fCmmi'),
         sp('2', 224.2, 161.8, 6.3, 3.2, 'fCmr'),
@@ -2146,7 +1994,6 @@ export function makePhase8ArxivFixtures() {
         sp('20', 435.2, 161.8, 6.3, 6.4, 'fCmr'),
         sp(' FLOPs', 442.0, 165.0, 9, 30, 'fReg'),
 
-        // Data row 1 (by=175.5, pitch=10.5pt = 1.167x)
         sp('Recurrent', 80, 175.5, 9, 42, 'fReg'),
         sp('O(n · d', 206, 175.5, 9, 28, 'fCmmi'),
         sp('2', 234.2, 172.3, 6.3, 3.2, 'fCmr'),
@@ -2156,7 +2003,6 @@ export function makePhase8ArxivFixtures() {
         sp('19', 435.2, 172.3, 6.3, 6.4, 'fCmr'),
         sp(' FLOPs', 442.0, 175.5, 9, 30, 'fReg'),
 
-        // Data row 2 (by=186.0, pitch=10.5pt = 1.167x)
         sp('Convolutional', 80, 186.0, 9, 56, 'fReg'),
         sp('O(k · n · d', 206, 186.0, 9, 40, 'fCmmi'),
         sp('2', 246.2, 182.8, 6.3, 3.2, 'fCmr'),
@@ -2166,24 +2012,20 @@ export function makePhase8ArxivFixtures() {
         sp('18', 435.2, 182.8, 6.3, 6.4, 'fCmr'),
         sp(' FLOPs', 442.0, 186.0, 9, 30, 'fReg'),
 
-        // Following section heading & body prose strictly below table
         sp('4 Why Self-Attention', 80, 218, 12, 120, 'fBold'),
         sp('In this section we compare various aspects of self-attention layers to recurrent layers.', 80, 236, 10, 390, 'fReg'),
       ],
     },
   };
 
-  // 3. Multi-function display equations (MultiHead + where head_i), split exponent PE, and flush-left inline-math tail.
   const equationsAndInlineTail = {
     viewport: vp,
     textContent: {
       styles,
       items: [
-        // Lead-in prose
         sp('Multi-head attention allows the model to jointly attend to information from different', 108, 110, 10, 390, 'fReg'),
         sp('representation subspaces at different positions:', 108, 122, 10, 210, 'fReg'),
 
-        // Multi-function display equation 1 (centered)
         sp('MultiHead(Q, K, V ) = Concat(head', 176, 148, 10, 142, 'fCmr'),
         sp('1', 318.2, 150, 7, 3.6, 'fCmr'),
         sp(', ..., head', 322, 148, 10, 40, 'fCmr'),
@@ -2191,7 +2033,6 @@ export function makePhase8ArxivFixtures() {
         sp(')W', 366.8, 148, 10, 13, 'fCmmi'),
         sp('O', 380, 144.4, 7, 5.2, 'fCmmi'),
 
-        // Continuation line: where head_i = Attention(...)
         sp('where head', 188, 164, 10, 48, 'fCmr'),
         sp('i', 236.2, 166, 7, 2.8, 'fCmmi'),
         sp(' = Attention(QW', 240, 164, 10, 72, 'fCmr'),
@@ -2205,18 +2046,16 @@ export function makePhase8ArxivFixtures() {
         sp('i', 374.2, 166, 7, 2.8, 'fCmmi'),
         sp(')', 380, 164, 10, 4, 'fCmr'),
 
-        // Display equation 2 with elevated split exponent 2i/d_model (Roman 2, /, model as in real LaTeX \mathrm{model})
         sp('PE', 196, 200, 10, 13, 'fCmr'),
         sp('(pos,2i)', 209.2, 202, 7, 28, 'fCmmi'),
         sp(' = sin(pos / 10000', 238, 200, 10, 82, 'fCmr'),
-        sp('2', 320.2, 194.5, 7, 3.6, 'fCmr'), // -5.5pt elevated exponent
+        sp('2', 320.2, 194.5, 7, 3.6, 'fCmr'),
         sp('i', 323.8, 194.5, 7, 2.8, 'fCmmi'),
         sp('/', 326.8, 194.5, 7, 3.6, 'fCmr'),
         sp('d', 330.4, 194.5, 7, 4.0, 'fCmmi'),
         sp('model', 334.6, 196.0, 5.5, 18, 'fCmr'),
         sp(')', 355, 200, 10, 4, 'fCmr'),
 
-        // Flush-left prose paragraph ending in an inline math tail below a non-terminal line
         sp('We varied the learning rate over the course of training according to the schedule, increasing', 108, 238, 10, 396, 'fReg'),
         sp('the learning rate linearly for the first warmup steps and decreasing it proportionally using', 108, 250, 10, 394, 'fReg'),
         sp('warmup_steps = 4000.', 108, 262, 10, 96, 'fReg'),
@@ -2224,31 +2063,25 @@ export function makePhase8ArxivFixtures() {
     },
   };
 
-  // 4. Dropped isNoiseText cells (O(1), 28.4) sitting right below prose/header blocks as invisible slack obstacles.
   const droppedNoiseObstacles = {
     viewport: vp,
-    o1TopY: 128 - 8.8, // 119.2
-    numTopY: 128 - 8.8, // 119.2
+    o1TopY: 128 - 8.8,
+    numTopY: 128 - 8.8,
     o1Box: { x: 120, y: 128 - 8.8, w: 22, h: 11 },
     numBox: { x: 262, y: 128 - 8.8, w: 20, h: 11 },
     textContent: {
       styles,
       items: [
-        // Column 1: header above dropped O(1)
         sp('Sequential Operations', 90, 110, 10, 105, 'fBold'),
         sp('O(1)', 120, 128, 10, 22, 'fCmmi'),
-        // Column 2: header above dropped numeric cell 28.4
         sp('BLEU Score', 250, 110, 10, 68, 'fBold'),
         sp('28.4', 262, 128, 10, 20, 'fCmr'),
-        // Column 3: unobstructed control block (empty space down to y=320)
         sp('Unobstructed Summary', 400, 110, 10, 110, 'fReg'),
-        // Lower body paragraph far below so page is solidly born-digital
         sp('Lower section body paragraph describing evaluation protocol across translation benchmarks.', 90, 340, 10, 410, 'fReg'),
       ],
     },
   };
 
-  // 5. Font hint cases under generic pdf.js style.fontFamily === 'sans-serif'.
   const fontHintCases = [
     { name: 'NimbusRomNo9L-Regu', fontName: 'g_d0_f1', style: styles.fReg, exp: { family: 'serif', bold: false, italic: false, isMathFont: false } },
     { name: 'NimbusRomNo9L-Medi', fontName: 'g_d0_f2', style: styles.fBold, exp: { family: 'serif', bold: true, italic: false, isMathFont: false } },
@@ -2259,23 +2092,18 @@ export function makePhase8ArxivFixtures() {
     { name: 'CMBSY10', fontName: 'g_d0_f7', style: styles.fCmbsy, exp: { family: 'serif', bold: true, italic: false, isMathFont: true } },
   ];
 
-  // 6. Born-digital tier preservation (12pt heading, 10pt body, 9pt footnote) + inferAlign center floor.
   const digitalTiersAndAlign = {
     viewport: vp,
     textContent: {
       styles,
       items: [
-        // Genuinely centered 2-line 14pt title (lSpread=56, rSpread=56, cSpread=0 -> MUST stay align='center')
         sp('Attention Mechanisms for Neural Sequence Modeling', 180, 56, 14, 252, 'fBold'),
         sp('An Empirical Architecture Study', 236, 74, 14, 140, 'fBold'),
-        // 12pt section heading
         sp('3 Model Architecture', 108, 114, 12, 128, 'fBold'),
-        // 10pt full-width 4-line justified prose with tiny sub-point overhang jitter (lSpread=0.8pt, rSpread=0.8pt, cSpread=0.1pt)
         sp('Most competitive neural sequence transduction models have an encoder-decoder structure.', 107.6, 138, 10, 396.8, 'fReg'),
         sp('Here the encoder maps an input sequence of symbol representations to continuous vectors.', 108.0, 150, 10, 396.0, 'fReg'),
         sp('Given the continuous representations, the decoder generates an output sequence one step', 108.4, 162, 10, 395.2, 'fReg'),
         sp('at a time while consuming the previously generated symbols as additional model input.', 108.0, 174, 10, 396.0, 'fReg'),
-        // 9pt 2-line footnote far below
         sp('1Equal contribution. Author ordering was determined randomly; both authors designed the', 108, 690, 9, 360, 'fReg'),
         sp('core experiments and verified all ablation results on standard benchmarks.', 108, 701, 9, 310, 'fReg'),
       ],
@@ -2299,9 +2127,8 @@ export function makePhase8ArxivFixtures() {
 }
 
 export function makePhase8RealBookOcrFixtures() {
-  // 1. Tightly-leaded 10-line OCR paragraph (h=18pt, pitch=15pt -> 3pt raw overlap) + a)/b)/c) guard.
   const pageW = 595, pageH = 842;
-  const canvasW = 1190, canvasH = 1684; // 2x scale (sx = sy = 0.5)
+  const canvasW = 1190, canvasH = 1684;
   const ptToPx = (x0, y0, x1, y1, text, score = 0.98) => ({
     text,
     score,
@@ -2324,12 +2151,11 @@ export function makePhase8RealBookOcrFixtures() {
     'calme et régulière du début à la fin.',
   ];
   const tightItems = tightTexts.map((t, idx) => {
-    const y0 = 120 + idx * 15; // pitch = 15pt
-    const y1 = y0 + 18;        // h = 18pt -> 3pt raw overlap with next line!
+    const y0 = 120 + idx * 15;
+    const y1 = y0 + 18;
     const x1 = idx === tightTexts.length - 1 ? 330 : 518;
     return ptToPx(72, y0, x1, y1, t);
   });
-  // Add a wide multi-choice prompt + a)/b)/c) row lower on the page to guard against swallowing regressions.
   const multiChoiceItems = [
     ptToPx(72, 420, 518, 438, 'Comment évaluez-vous la difficulté globale de cette série ?'),
     ptToPx(72, 444, 196, 462, 'a) très difficile'),
@@ -2337,9 +2163,8 @@ export function makePhase8RealBookOcrFixtures() {
     ptToPx(394, 444, 496, 462, 'c) facile'),
   ];
 
-  // 2. OCR extreme-edge scanner-URL footer (h=14pt, cy=0.989*H) with body + standalone.
-  const footerCy = pageH * 0.989; // 832.738
-  const footerY0 = footerCy - 7;  // h = 14pt -> >11pt digital cutoff!
+  const footerCy = pageH * 0.989;
+  const footerY0 = footerCy - 7;
   const footerY1 = footerCy + 7;
   const ocrScannerUrlWithBody = {
     canvasW,
@@ -2359,12 +2184,11 @@ export function makePhase8RealBookOcrFixtures() {
     pageW,
     pageH,
     items: [
-      ptToPx(140, 5.0, 450, 18.5, 'https://www.scanpapyrus.com - Trial Edition'), // h=13.5pt, cy=0.014*H
+      ptToPx(140, 5.0, 450, 18.5, 'https://www.scanpapyrus.com - Trial Edition'),
       ptToPx(130, footerY0, 465, footerY1, 'www.scanpapyrus.com - Scan document to PDF'),
     ],
   };
 
-  // 3. Wide (w > 0.45*pageW) 4-line stacked dark brushstroke OCR callout vs narrow POSITION BASSE label.
   const brushPageW = 594, brushPageH = 841;
   const brushCanvasW = 1188, brushCanvasH = 1682;
   const bPt = (x0, y0, x1, y1, text) => ({
@@ -2381,12 +2205,9 @@ export function makePhase8RealBookOcrFixtures() {
     pageW: brushPageW,
     pageH: brushPageH,
     items: [
-      // Narrow dark badge (w=110pt = 18.5% pageW) -> MUST stay kind='label'
       bPt(60, 120, 170, 136, 'POSITION BASSE'),
-      // White-paper body prose above
       bPt(72, 220, 510, 234, 'Descendez lentement en contrôlant la phase excentrique du mouvement.'),
       bPt(72, 238, 492, 252, 'Remontez ensuite sans à-coup tout en conservant le gainage abdominal.'),
-      // Wide 4-line stacked dark brushstroke callout (w=310..405pt > 0.45*594=267.3pt) -> MUST cluster into 1 prose block!
       bPt(80, 560, 485, 574, 'Maintenez toujours le buste droit et les épaules basses'),
       bPt(80, 578, 482, 592, 'pendant toute la durée du mouvement pour protéger le dos'),
       bPt(80, 596, 484, 610, 'et favoriser une contraction régulière des muscles profonds'),
@@ -2394,7 +2215,6 @@ export function makePhase8RealBookOcrFixtures() {
     ],
     isDarkFn: (rectPx) => {
       const yPt = rectPx.y / 2;
-      // Dark on narrow badge (y ~120..136) and on the 4-line wide brushstroke callout (y ~560..628)
       return (yPt >= 115 && yPt <= 145) || (yPt >= 555 && yPt <= 635);
     },
   };
@@ -2418,7 +2238,6 @@ export function makePhase8TallCoverColorFixture() {
   const buildTallCover = (coverRgb, seed) => {
     const w = 420, h = 320;
     const rgba = makeSolidRgba(w, h, [238, 222, 206]);
-    // Heterogeneous cover artwork above (y < 118) and below (y >= 209) so outer perimeter ring fails evalCluster.
     paintRect(rgba, w, h, { x: 0, y: 0, w: 140, h: 118 }, [246, 244, 240]);
     paintRect(rgba, w, h, { x: 140, y: 0, w: 140, h: 118 }, [206, 98, 122]);
     paintRect(rgba, w, h, { x: 280, y: 0, w: 140, h: 118 }, [232, 212, 186]);
@@ -2426,7 +2245,6 @@ export function makePhase8TallCoverColorFixture() {
     paintRect(rgba, w, h, { x: 160, y: 209, w: 120, h: 111 }, [248, 246, 242]);
     paintRect(rgba, w, h, { x: 280, y: 209, w: 140, h: 111 }, [192, 86, 108]);
 
-    // Mid-tone colored cover band behind the tall h=87px display headline (including side margins).
     paintRect(rgba, w, h, { x: 0, y: 118, w, h: 91 }, coverRgb);
     const rng = createRng(seed);
     for (let y = 118; y < 209; y++) {
@@ -2440,12 +2258,10 @@ export function makePhase8TallCoverColorFixture() {
     }
     const box = { x: 40, y: 120, w: 340, h: 87 };
     const lineBoxesPx = [{ x: 44, y: 124, w: 332, h: 79 }];
-    // Crisp white display headline strokes (~20% coverage)
     paintStripes(rgba, w, h, { x: 46, y: 132, w: 328, h: 64 }, [250, 250, 248], 5, 1);
     return { rgba, w, h, box, lineBoxesPx, targetRgb: coverRgb };
   };
 
-  // Guardrail fixtures: tall h=87px boxes on chaotic checkerboard & bright steep photo gradient.
   const chkW = 200, chkH = 180;
   const tallChecker = makeSolidRgba(chkW, chkH, [0, 0, 0]);
   paintCheckerboard(tallChecker, chkW, chkH, [20, 120, 220], [235, 65, 30], 2);
@@ -2455,8 +2271,8 @@ export function makePhase8TallCoverColorFixture() {
   paintVerticalGradient(tallSteepGrad, gradW, gradH, [25, 55, 175], [240, 195, 45]);
 
   return {
-    tallTealCover: buildTallCover([36, 134, 128], 8081),  // rgbLum=104.0 (mid-tone teal, lum 85..110)
-    tallSlateCover: buildTallCover([48, 112, 138], 8082), // rgbLum=95.8 (mid-tone steel-teal, lum 85..110)
+    tallTealCover: buildTallCover([36, 134, 128], 8081),
+    tallSlateCover: buildTallCover([48, 112, 138], 8082),
     tallChecker: {
       rgba: tallChecker,
       w: chkW,

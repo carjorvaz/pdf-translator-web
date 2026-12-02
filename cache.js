@@ -1,6 +1,3 @@
-// Self-healing IndexedDB cache for translations, extracted page blocks, and per-document state.
-// Replaces localStorage OCR caching (no 5 MB origin limit) and degrades gracefully if browser
-// storage is evicted, corrupted, or blocked so PDF viewing/translation never aborts.
 const DB_NAME = 'pdf-translator-v2';
 const DB_VERSION = 2;
 const STORES = ['translations', 'pages', 'docs'];
@@ -107,7 +104,6 @@ async function idbSet(store, key, value) {
   }
 }
 
-// Pure-JS FIPS 180-4 SHA-256 fallback for insecure HTTP LAN origins where crypto.subtle is absent.
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -166,7 +162,6 @@ export async function hashKey(s) {
       const buf = await crypto.subtle.digest('SHA-256', bytes);
       return [...new Uint8Array(buf)].slice(0, 16).map((b) => b.toString(16).padStart(2, '0')).join('');
     } catch {
-      // Fall through to pure-JS SHA-256 on restricted/insecure origins.
     }
   }
   return sha256FallbackHex16(bytes);

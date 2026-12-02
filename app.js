@@ -1,6 +1,3 @@
-// Main reader controller: vendored pdf.js, scale-1.5 direct-canvas PP-OCRv6,
-// 5x concurrent API pool, live WebGPU TextStreamer, non-blocking page navigation,
-// smart page+1 prefetch, native book typography matching, and lossless export.
 import * as pdfjsLib from './vendor/pdf.js';
 import {
   extractDigitalBlocks, groupOcrItems, computeSafeSlack, coordinateTierSizes,
@@ -78,7 +75,7 @@ let ocrReleases = 0;
 let pageCleanups = 0;
 let pinnedPage = null;
 let hasTranslatedPages = false;
-let customExportFont = null; // { name: string, bytes: Uint8Array } | null
+let customExportFont = null;
 let blockOverrides = createBlockOverrides();
 let suggestingGlossary = false;
 let metaSaveChain = Promise.resolve();
@@ -136,7 +133,6 @@ function releaseCanvas(canvas, { countOcr = false } = {}) {
   } catch {}
 }
 
-// Bounded LRU cache: pageNo -> { mode: 'pdf'|'ocr', blocks: [...] }
 const pageState = createPageCache(PAGE_CACHE_MAX, {
   onEvict: () => {},
 });
@@ -354,7 +350,6 @@ function updateChrome() {
   $('btnExport').hidden = !loaded;
   $('transTag').hidden = !sideBySide;
 
-  // Non-blocking page navigation: user can flip pages even during single-page translation.
   const navLocked = !loaded || !canLoadDoc(reader);
   $('pageInput').disabled = navLocked;
   $('pageInput').value = loaded ? String(reader.currentPage) : '1';
@@ -421,7 +416,6 @@ function saveDocMetaNow(extra = {}) {
   return next;
 }
 
-// Book-wide cache key (page-agnostic) so repeated headers/captions/labels reuse instantly across pages.
 async function translationKey(text) {
   const gHash = glossaryEntries.length ? await hashKey(glossaryRaw) : '0';
   return hashKey(`${reader.docId}|${providerCacheId(cfg)}|${cfg.sourceLang}|${cfg.targetLang}|${gHash}|${PROMPT_VERSION}|${text}`);
@@ -472,8 +466,6 @@ async function renderCanvas(pdfPage, canvas) {
   return vp;
 }
 
-// Render offscreen canvas at optimal scale 1.5 (~893x1263 on A4) for PP-OCRv6 + pixel sampling:
-// 32-48% faster OCR, 3x smaller getImageData readback, and higher diacritic accuracy than 2.6x Retina.
 async function renderOcrCanvas(pdfPage) {
   const vp1 = pdfPage.getViewport({ scale: 1 });
   const maxDim = Math.max(vp1.width, vp1.height);
@@ -511,7 +503,6 @@ function fitText(el, start, min, oneLine, lineHeight, maxH = null, { vertical = 
   const hiStart = Math.max(min, start);
   el.style.fontSize = `${hiStart}px`;
   if (!oneLine) el.style.lineHeight = String(lineHeight || 1.24);
-  // Before shrinking a horizontal prose block, allow safe empty vertical slack below it if text overflows slightly.
   if (!oneLine && !vertical && maxH && el.scrollHeight > el.clientHeight + 1) {
     const needed = Math.min(maxH, el.scrollHeight + 1);
     el.style.height = `${needed}px`;
@@ -546,7 +537,6 @@ function isBlockRtl(text) {
   return isRtlLang(cfg.targetLang) || isRtlText(text);
 }
 
-// Incremental single-block DOM update (avoids tearing down #overlay during live token streaming).
 function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = null } = {}) {
   const layer = $('overlay');
   layer.lang = cfg.targetLang || 'en';
@@ -619,8 +609,6 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
   return fittedPx / k;
 }
 
-// Coordinate fitted font sizes across siblings in the same typographic tier so all
-// same-size paragraphs/items on a page render at one calm, uniform English font size.
 function harmonizeOverlayTiers(blocks, k) {
   const translated = (blocks || []).filter((b) => !b.preserve && !b.hidden && b.tr);
   if (!translated.length) return;
@@ -845,7 +833,6 @@ function refreshSearchIndex() {
   const seq = ++searchBuildSeq;
   searchIndexing = true;
 
-  // Immediately seed from in-memory pageState so active pages match on frame 0.
   const seed = new Map();
   for (const p of [...pageState.keys()]) {
     const mem = pageState.get(p);
@@ -976,8 +963,6 @@ async function ensureLocalModelReady() {
     localModelConfirmed = true;
     return;
   }
-  // Never trust storage.estimate().quota alone (Chromium reports 10 GiB even on nearly-full disks).
-  // Ask once inline before triggering the ~3.0 GB first-time model download.
   stopActivity();
   setStatus('Confirm local model download');
   const choice = await new Promise((resolve) => {
@@ -1165,7 +1150,6 @@ async function translateBlocksForPage(n, { forceSingleBlock = null, silent = fal
     return { mode: extracted.mode, blocks: [], hits: 0, translated: 0 };
   }
 
-  // Phase 1: Instant cache hits + exact glossary fast-path + in-page identical-text grouping.
   let hits = 0;
   let translated = 0;
   const workGroups = [];
@@ -1213,14 +1197,11 @@ async function translateBlocksForPage(n, { forceSingleBlock = null, silent = fal
 
   if (!silent && n === reader.currentPage) drawOverlay(blocks);
 
-  // Confirm first-time ~3.0 GB WebGPU download once before starting uncached local work.
   if (workGroups.length && cfg.provider === 'local') {
     if (silent && !isLocalWorkerReady()) return { mode: extracted.mode, blocks, hits, translated };
     if (!silent) await ensureLocalModelReady();
   }
 
-  // Phase 2: Context-aware batched API translation for multi-block pages (reducing HTTP calls with
-  // automatic per-block fallback), or single-block API / local WebGPU streaming pool.
   let doneGroups = 0;
   const totalGroups = workGroups.length;
 
@@ -1343,7 +1324,6 @@ function schedulePrefetch(nextPage, expectedNav) {
         shouldStop: () => prefetchCancel || !isNavCurrent(reader, expectedNav) || reader.translating || !canLoadDoc(reader),
       });
     } catch {
-      // Background prefetch failures and aborts are intentionally silent.
     } finally {
       if (prefetchCtrl === ctrl) prefetchCtrl = null;
       dispatch({ type: 'FINISH_PREFETCH', page: nextPage, navSeq: expectedNav });
@@ -1424,7 +1404,6 @@ async function showPage(n, { allowAuto = true } = {}) {
   if (reader.translating) {
     pageCancel = true;
     abortActiveTranslate();
-    // Abort API fetches immediately, but keep warm local WebGPU worker alive across page flips.
     cancelActive('Cancelled', { keepWorker: true });
     stopActivity();
   }
@@ -1526,8 +1505,17 @@ async function buildOutline() {
     return;
   }
 
+  const MAX_OUTLINE_DEPTH = 32;
+  const MAX_OUTLINE_ITEMS = 4096;
+  let renderedCount = 0;
+  const seenArrays = new WeakSet();
   const addItems = (arr, depth = 0) => {
+    if (!Array.isArray(arr) || depth >= MAX_OUTLINE_DEPTH || seenArrays.has(arr)) return;
+    seenArrays.add(arr);
     for (const it of arr) {
+      if (renderedCount >= MAX_OUTLINE_ITEMS) return;
+      if (!it || typeof it !== 'object') continue;
+      renderedCount++;
       const li = document.createElement('li');
       const btn = document.createElement('button');
       const title = it.title || '(section)';
@@ -1546,7 +1534,7 @@ async function buildOutline() {
       };
       li.appendChild(btn);
       list.appendChild(li);
-      if (it.items?.length) addItems(it.items, depth + 1);
+      if (it.items?.length && depth + 1 < MAX_OUTLINE_DEPTH) addItems(it.items, depth + 1);
     }
   };
   addItems(items);
@@ -1597,7 +1585,6 @@ async function loadPdfBytes(bytes, name, startPage = null) {
 
   let nextTask = null;
   try {
-    // Copy buffer before handing to pdf.js so worker transfer never detaches originalBytes.
     nextTask = pdfjsLib.getDocument({ data: originalBytes.slice(), fontExtraProperties: true });
     const loadedDoc = await nextTask.promise;
     if (!isNavCurrent(reader, loadNav)) {
@@ -1730,7 +1717,6 @@ function wrapCanvasLines(ctx, text, maxW, firstIndent = 0) {
         if (ctx.measureText(word).width <= nextAvail) {
           cur = word;
         } else {
-          // Wrap CJK and long unspaced tokens cleanly by Unicode code points.
           let part = '';
           for (const ch of Array.from(word)) {
             const pCand = part + ch;
@@ -1754,6 +1740,8 @@ function wrapCanvasLines(ctx, text, maxW, firstIndent = 0) {
   return lines;
 }
 
+const MAX_CANVAS_FIT_ITERS = 512;
+
 function drawVerticalCanvasText(ctx, text, { widthPt, heightPt, topOffset, size: initSize, lh, pad, makeFont }) {
   const innerW = Math.max(8, widthPt - pad * 2);
   const innerH = Math.max(8, heightPt - topOffset - pad * 2);
@@ -1774,9 +1762,11 @@ function drawVerticalCanvasText(ctx, text, { widthPt, heightPt, topOffset, size:
   };
   let size = Math.max(5.5, Math.min(48, Number.isFinite(initSize) && initSize > 0 ? initSize : 11));
   let laid = layoutCols(size);
-  while (size > 5.5 && laid.cols.length * size * lh > innerW + 1) {
+  let fitIters = 0;
+  while (size > 5.5 && laid.cols.length * size * lh > innerW + 1 && fitIters < MAX_CANVAS_FIT_ITERS) {
     size = Math.max(5.5, +(size - 0.4).toFixed(2));
     laid = layoutCols(size);
+    fitIters++;
   }
   ctx.font = makeFont(size);
   ctx.textAlign = 'center';
@@ -1804,8 +1794,6 @@ function drawVerticalCanvasText(ctx, text, { widthPt, heightPt, topOffset, size:
   }
 }
 
-// Render non-Latin Unicode blocks on a crisp 2x offscreen canvas using local system fonts
-// (zero external font downloads / zero CSP changes); returns PNG Uint8Array or null.
 async function renderUnicodeBlockCanvas(block, spec = {}) {
   if (typeof document === 'undefined' || !block?.tr || !block?.box) return null;
   const widthPt = Number.isFinite(spec?.width) && spec.width > 0 ? spec.width : block.box.w;
@@ -1871,11 +1859,14 @@ async function renderUnicodeBlockCanvas(block, spec = {}) {
       const bandH = Math.max(0, textY1 - textY0);
       const availH = Math.max(6, bandH);
       const availW = Math.max(8, widthPt - 4);
-      let size = Math.max(5.5, Math.min((block.size || 10) * 1.05, availH * 0.84));
+      const rawLabelSize = Number.isFinite(block.size) && block.size > 0 ? block.size : 10;
+      let size = Math.max(5.5, Math.min(144, rawLabelSize * 1.05, availH * 0.84));
       ctx.font = makeFont(size);
-      while (size > 5 && ctx.measureText(text).width > availW) {
+      let fitIters = 0;
+      while (size > 5 && ctx.measureText(text).width > availW && fitIters < MAX_CANVAS_FIT_ITERS) {
         size = Math.max(5, +(size - 0.4).toFixed(2));
         ctx.font = makeFont(size);
+        fitIters++;
       }
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -1889,10 +1880,12 @@ async function renderUnicodeBlockCanvas(block, spec = {}) {
       let size = Math.max(5.5, Math.min(48, Number.isFinite(block.size) && block.size > 0 ? block.size : 10.5));
       ctx.font = makeFont(size);
       let lines = wrapCanvasLines(ctx, block.tr, innerW, indent);
-      while (size > 5.5 && lines.length * size * lh > availH + 1) {
+      let fitIters = 0;
+      while (size > 5.5 && lines.length * size * lh > availH + 1 && fitIters < MAX_CANVAS_FIT_ITERS) {
         size = Math.max(5.5, +(size - 0.4).toFixed(2));
         ctx.font = makeFont(size);
         lines = wrapCanvasLines(ctx, block.tr, innerW, indent);
+        fitIters++;
       }
       ctx.textBaseline = 'top';
       const align = isRtl
@@ -2088,7 +2081,6 @@ async function runSuggestGlossary() {
     const modeKey = modeCacheKey();
     const pagesByNum = new Map();
 
-    // Union ALL IndexedDB cached pages & in-memory pageState pages (including pages > 30 and OCR scans).
     const storedPages = await getAllPageBlocks(activeDocId, modeKey).catch(() => null);
     if (reader.docId !== activeDocId || !doc) return;
     if (storedPages instanceof Map) {
@@ -2105,7 +2097,6 @@ async function runSuggestGlossary() {
       }
     }
 
-    // Also scan uncached born-digital pages 1..Math.min(totalPages, 30) without triggering OCR.
     for (let p = 1; p <= total; p++) {
       if (reader.docId !== activeDocId || !doc) return;
       if (pagesByNum.has(p)) continue;

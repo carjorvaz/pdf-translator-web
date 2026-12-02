@@ -1,5 +1,8 @@
-// Languages, provider presets, NFD glossary matching, prompts, and output sanitization.
 export const PROMPT_VERSION = 'v2';
+
+function invariant(cond, msg) {
+  if (!cond) throw new Error(`prompt invariant failed: ${msg}`);
+}
 
 export const LANGUAGES = [
   { code: 'fr', name: 'French', tg: 'fr_FR', ocr: 'fr' },
@@ -150,7 +153,6 @@ function matchCase(source, target) {
   return target;
 }
 
-// Fast-path for exact (or 1-edit fuzzy on >= 7-char labels) short glossary hits.
 export function lookupGlossaryExact(text, entries) {
   if (!entries?.length) return null;
   const key = normText(text);
@@ -171,6 +173,7 @@ export function lookupGlossaryExact(text, entries) {
 }
 
 function matchesGlossaryEntry(padded, key) {
+  if (!key) return false;
   if (!SPACELESS_CHAR_RE.test(key)) return padded.includes(` ${key} `);
   const chars = [...key];
   const needLeftBound = !SPACELESS_CHAR_RE.test(chars[0]);
@@ -188,7 +191,6 @@ function matchesGlossaryEntry(padded, key) {
   return false;
 }
 
-// Conditional terminology note using NFD accent-normalized whole-word matching (and spaceless CJK).
 export function glossaryNoteFor(text, entries) {
   if (!entries?.length) return null;
   const padded = ` ${normText(text)} `;
@@ -218,14 +220,14 @@ export function estimateMaxTokens(text) {
   const s = String(text || '').trim();
   const cjk = (s.match(CJK_CHAR_RE) || []).length;
   const other = s.length - cjk;
-  return Math.min(768, Math.max(48, Math.ceil(other * 0.45 + cjk * 0.95) + 48));
+  const tokens = Math.min(768, Math.max(48, Math.ceil(other * 0.45 + cjk * 0.95) + 48));
+  invariant(Number.isInteger(tokens) && tokens > 0, 'estimateMaxTokens must return a positive finite integer');
+  return tokens;
 }
 
 export function buildTranslateGemmaMessages(text, { sourceLang, targetLang, glossaryNote }) {
   const src = langInfo(sourceLang === 'auto' ? 'fr' : sourceLang).tg;
   const dst = langInfo(targetLang).tg;
-  // Only append Terminology hints on multi-word prose (>= 36 chars); on short phrases TranslateGemma
-  // echoes the Terminology line verbatim (short exact hits already fast-path before reaching the LLM).
   const body = glossaryNote && String(text || '').trim().length >= 36
     ? `${text}\n\nTerminology: ${glossaryNote}`
     : text;
@@ -272,8 +274,6 @@ function stripMarkdownEmphasis(t) {
     .replace(/(?<![\w*])\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*(?![\w*])/g, '$1');
 }
 
-// Idempotently strip reasoning tags, code fences, echoed terminology/notes, preambles,
-// markdown emphasis, outer wrapper quotes, and meta-commentary; suppress refusals.
 export function cleanOutput(raw) {
   let t = String(raw || '').trim();
   for (let pass = 0; pass < 8; pass++) {
@@ -307,8 +307,6 @@ function blockTextOf(block) {
   return String(block?.text ?? '');
 }
 
-// Pack page blocks into order-preserving disjoint translation batches bounded by maxBlocks & maxChars.
-// Oversized single blocks (> maxChars) are isolated into their own 1-element batch without truncation.
 export function packTranslationBatches(blocks, opts = {}) {
   const list = Array.isArray(blocks) ? blocks : [];
   if (!list.length) return [];
@@ -348,7 +346,6 @@ export function packTranslationBatches(blocks, opts = {}) {
   return batches;
 }
 
-// Build system + user messages for multi-block numbered translation (`<<<1>>>`..`<<<N>>>`).
 export function buildBatchPrompt(blocks, opts = {}) {
   const list = Array.isArray(blocks) ? blocks : [];
   const sourceLang = opts?.sourceLang;
@@ -370,9 +367,6 @@ export function buildBatchPrompt(blocks, opts = {}) {
   return { system, user };
 }
 
-// Strict zero-shift parser for numbered `<<<1>>>`..`<<<N>>>` batch outputs.
-// Returns [] for expectedCount <= 0, null on structural corruption (duplicates, out-of-order,
-// out-of-range, or zero valid markers), or an exact length-expectedCount array of cleaned strings / null.
 export function parseBatchOutput(raw, expectedCount) {
   if (!Number.isFinite(expectedCount) || expectedCount <= 0) return [];
   if (raw == null) return null;
@@ -421,7 +415,6 @@ export function parseBatchOutput(raw, expectedCount) {
   return out;
 }
 
-// Aggregate parallel model-shard download progress monotonically across files.
 export function aggregateShardProgress(shards, ev, prevPct = 0) {
   if (!ev || typeof ev !== 'object') return null;
   let prevTotal = 0;
@@ -437,17 +430,18 @@ export function aggregateShardProgress(shards, ev, prevPct = 0) {
   }
   let loaded = 0, total = 0;
   for (const s of shards.values()) { loaded += s.loaded; total += s.total; }
-  if (total <= 0) return null;
+  if (!Number.isFinite(total) || total <= 0) return null;
+  const safeLoadedTotal = Number.isFinite(loaded) ? Math.max(0, loaded) : 0;
   const safePrev = Number.isFinite(prevPct) ? Math.max(0, Math.min(100, prevPct)) : 0;
-  const rawPct = Math.max(0, Math.min(100, Math.round((100 * loaded) / total)));
-  // Reset monotonic floor when a huge weight shard joins after small config/tokenizer files finished.
+  const scaled = 100 * safeLoadedTotal;
+  const ratioPct = Number.isFinite(scaled) ? Math.round(scaled / total) : Math.round((safeLoadedTotal / total) * 100);
+  const rawPct = Math.max(0, Math.min(100, ratioPct));
   const pct = prevTotal > 0 && total >= prevTotal * 4 ? rawPct : Math.max(safePrev, rawPct);
-  return { pct, loaded, total };
+  invariant(Number.isFinite(pct) && pct >= 0 && pct <= 100, `aggregateShardProgress pct out of [0, 100]: ${pct}`);
+  return { pct, loaded: safeLoadedTotal, total };
 }
 
-// Common EN/FR/DE/ES/IT stopwords (NFD-normalized lowercase keys) excluded from auto-glossary mining.
 const GLOSSARY_STOPWORDS = new Set([
-  // English
   'a', 'an', 'the', 'and', 'or', 'but', 'nor', 'for', 'with', 'from', 'that', 'this',
   'these', 'those', 'into', 'onto', 'about', 'above', 'after', 'again', 'all', 'also',
   'am', 'any', 'are', 'as', 'at', 'be', 'been', 'being', 'between', 'both', 'by', 'can',
@@ -458,7 +452,6 @@ const GLOSSARY_STOPWORDS = new Set([
   'them', 'then', 'there', 'they', 'through', 'to', 'too', 'under', 'until', 'up', 'very',
   'was', 'we', 'were', 'what', 'when', 'where', 'which', 'while', 'who', 'whom', 'why',
   'will', 'would', 'you', 'your',
-  // French
   'le', 'la', 'les', 'un', 'une', 'des', 'du', 'de', 'au', 'aux', 'et', 'ou', 'mais',
   'donc', 'ni', 'car', 'pour', 'avec', 'dans', 'sur', 'sous', 'par', 'sans', 'chez',
   'entre', 'vers', 'contre', 'avant', 'apres', 'pendant', 'depuis', 'comme', 'que', 'qui',
@@ -467,7 +460,6 @@ const GLOSSARY_STOPWORDS = new Set([
   'elle', 'on', 'nous', 'vous', 'ils', 'elles', 'se', 'ne', 'pas', 'plus', 'tout', 'tous',
   'toute', 'toutes', 'est', 'sont', 'etre', 'avoir', 'fait', 'aussi', 'bien', 'tres',
   'ici', 'oui', 'non',
-  // German
   'der', 'die', 'das', 'den', 'dem', 'ein', 'eine', 'einem', 'einen', 'einer', 'eines',
   'und', 'oder', 'aber', 'denn', 'doch', 'mit', 'von', 'vom', 'zu', 'zum', 'zur', 'fur',
   'auf', 'aus', 'bei', 'nach', 'seit', 'uber', 'unter', 'vor', 'zwischen', 'durch',
@@ -475,14 +467,12 @@ const GLOSSARY_STOPWORDS = new Set([
   'haben', 'nicht', 'kein', 'keine', 'auch', 'als', 'wie', 'wenn', 'weil', 'dass', 'ich',
   'er', 'sie', 'es', 'wir', 'ihr', 'sich', 'man', 'sehr', 'nur', 'noch', 'schon', 'hier',
   'dort',
-  // Spanish
   'el', 'los', 'las', 'una', 'unos', 'unas', 'del', 'al', 'y', 'o', 'pero', 'sino', 'para',
   'por', 'con', 'sin', 'en', 'sobre', 'bajo', 'hacia', 'desde', 'hasta', 'segun', 'como',
   'quien', 'cual', 'este', 'esta', 'estos', 'estas', 'ese', 'esa', 'esos', 'esas', 'aquel',
   'su', 'sus', 'mi', 'mis', 'nuestro', 'nuestra', 'yo', 'nosotros', 'vosotros', 'ellos',
   'ellas', 'si', 'mas', 'muy', 'ya', 'tambien', 'todo', 'toda', 'todos', 'todas', 'ser',
   'estar', 'hay', 'fue',
-  // Italian
   'lo', 'gli', 'uno', 'di', 'da', 'per', 'tra', 'fra', 'dello', 'della', 'dei', 'degli',
   'delle', 'allo', 'alla', 'ai', 'agli', 'alle', 'dal', 'dallo', 'dalla', 'nel', 'nello',
   'nella', 'sul', 'sullo', 'sulla', 'e', 'che', 'chi', 'cui', 'come', 'dove', 'quando',
@@ -524,32 +514,70 @@ function isMinerNoise(text) {
   return true;
 }
 
+const MAX_MINER_DEPTH = 32;
+const MAX_MINER_NODES = 100000;
+
 function collectMinerBlocks(input) {
   const out = [];
   if (!input || typeof input !== 'object') return out;
-  const pushItem = (item) => {
+  const visited = new WeakSet();
+  let nodes = 0;
+  const pushItem = (item, depth) => {
     if (!item || typeof item !== 'object') return;
+    if (depth > MAX_MINER_DEPTH || nodes >= MAX_MINER_NODES) return;
     if (Array.isArray(item)) {
-      for (const sub of item) pushItem(sub);
+      if (visited.has(item)) return;
+      visited.add(item);
+      nodes++;
+      try {
+        for (const sub of item) {
+          if (nodes >= MAX_MINER_NODES) break;
+          pushItem(sub, depth + 1);
+        }
+      } finally {
+        visited.delete(item);
+      }
+    } else if (item instanceof Map) {
+      if (visited.has(item)) return;
+      visited.add(item);
+      nodes++;
+      try {
+        for (const v of item.values()) {
+          if (nodes >= MAX_MINER_NODES) break;
+          pushItem(v, depth + 1);
+        }
+      } finally {
+        visited.delete(item);
+      }
     } else if (Array.isArray(item.blocks)) {
-      for (const b of item.blocks) {
-        if (b && typeof b === 'object') out.push(b);
+      if (visited.has(item)) return;
+      visited.add(item);
+      nodes++;
+      try {
+        for (const b of item.blocks) {
+          if (b && typeof b === 'object') out.push(b);
+        }
+      } finally {
+        visited.delete(item);
       }
     } else if (typeof item.text === 'string') {
+      nodes++;
       out.push(item);
+    } else if (typeof item[Symbol.iterator] === 'function') {
+      if (visited.has(item)) return;
+      visited.add(item);
+      nodes++;
+      try {
+        for (const sub of item) {
+          if (nodes >= MAX_MINER_NODES) break;
+          pushItem(sub, depth + 1);
+        }
+      } finally {
+        visited.delete(item);
+      }
     }
   };
-  if (input instanceof Map) {
-    for (const v of input.values()) pushItem(v);
-  } else if (Array.isArray(input)) {
-    for (const item of input) pushItem(item);
-  } else if (Array.isArray(input.blocks)) {
-    for (const b of input.blocks) {
-      if (b && typeof b === 'object') out.push(b);
-    }
-  } else if (typeof input[Symbol.iterator] === 'function') {
-    for (const item of input) pushItem(item);
-  }
+  pushItem(input, 0);
   return out;
 }
 
@@ -621,7 +649,6 @@ function pickCleanestDisplay(variantCounts) {
   return best;
 }
 
-// Pure, non-mutating recurring-term auto-glossary miner over blocks, pages, Maps, or iterables.
 export function extractGlossaryCandidates(blocksOrPages, opts = {}) {
   const rawMax = opts?.maxCandidates;
   const maxCandidates = rawMax == null

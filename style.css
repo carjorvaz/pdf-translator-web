@@ -65,7 +65,6 @@ body.dragging::after {
   pointer-events: none;
 }
 
-/* Boot overlay */
 #bootOverlay {
   position: fixed;
   inset: 0;
@@ -87,7 +86,6 @@ body.dragging::after {
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5);
 }
 
-/* Spinner */
 .spinner {
   width: 14px;
   height: 14px;
@@ -100,14 +98,12 @@ body.dragging::after {
 .spinner.lg { width: 26px; height: 26px; border-width: 3px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* Sticky top chrome */
 #chromeTop {
   position: sticky;
   top: 0;
   z-index: 30;
 }
 
-/* Topbar */
 #topbar {
   position: relative;
   display: flex;
@@ -153,7 +149,6 @@ body.dragging::after {
   border-radius: 999px;
 }
 
-/* Segmented groups (pager & zoom) */
 .seg-group {
   display: inline-flex;
   align-items: center;
@@ -205,7 +200,6 @@ body.dragging::after {
   white-space: nowrap;
 }
 
-/* Buttons */
 button, .btn {
   display: inline-flex;
   align-items: center;
@@ -310,7 +304,6 @@ input[type="checkbox"]:focus-visible {
   padding: 3px 6px;
 }
 
-/* Floating bottom-right status HUD (zero vertical space stolen above canvas) */
 #viewerMeta {
   position: fixed;
   right: 16px;
@@ -378,7 +371,6 @@ body.has-notice #status {
   border-color: var(--accent);
 }
 
-/* Top 3px viewport progress bar */
 #progressTrack {
   position: absolute;
   left: 0;
@@ -403,7 +395,6 @@ body.has-notice #status {
   100% { transform: translateX(310%); }
 }
 
-/* Floating bottom-right activity pill (unified HUD corner, 0px PDF layout shift) */
 #activityBar {
   position: fixed;
   top: auto;
@@ -445,7 +436,6 @@ body.has-notice #status {
   border-radius: 999px;
 }
 
-/* Actionable notice / error banner */
 #noticeBar {
   display: flex;
   flex-wrap: wrap;
@@ -464,7 +454,6 @@ body.has-notice #status {
 .notice-text { max-width: 720px; color: var(--text); line-height: 1.4; }
 .notice-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 
-/* Slide-over Settings Drawer */
 #drawerBackdrop {
   position: fixed;
   inset: 0;
@@ -560,7 +549,6 @@ body.has-notice #status {
 .batch-range { gap: 8px; }
 .batch-info { margin-left: auto; }
 
-/* Form controls */
 input, select, textarea {
   min-width: 0;
   max-width: 100%;
@@ -591,7 +579,6 @@ input:focus, select:focus, textarea:focus {
   box-shadow: 0 0 0 2px rgba(79, 142, 247, 0.25);
 }
 
-/* Custom crisp dark selects across all 7 dropdowns */
 select {
   appearance: none;
   -webkit-appearance: none;
@@ -615,7 +602,6 @@ select option {
   color: var(--text);
 }
 
-/* Compact topbar zoom select */
 .seg-group select {
   width: auto;
   height: 24px;
@@ -634,7 +620,6 @@ select option {
   box-shadow: inset 0 0 0 1.5px var(--accent);
 }
 
-/* Number inputs without browser spin buttons */
 input[type="number"]::-webkit-outer-spin-button,
 input[type="number"]::-webkit-inner-spin-button {
   -webkit-appearance: none;
@@ -663,7 +648,6 @@ textarea {
   font-variant-numeric: tabular-nums;
 }
 
-/* Dark custom checkboxes */
 input[type="checkbox"] {
   appearance: none;
   -webkit-appearance: none;
@@ -701,7 +685,6 @@ input[type="checkbox"]:focus { box-shadow: none; }
 .hint a:hover { text-decoration: underline; }
 .probe { display: block; margin-top: 4px; }
 
-/* Workspace & Outline Sidebar */
 #workspace {
   display: flex;
   min-height: calc(100vh - var(--chrome-top-h, 48px));
@@ -753,7 +736,6 @@ input[type="checkbox"]:focus { box-shadow: none; }
 }
 #outlineList button:hover { background: var(--panel); }
 
-/* Reader Viewport */
 #viewer {
   flex: 1;
   min-width: 0;
@@ -764,7 +746,6 @@ input[type="checkbox"]:focus { box-shadow: none; }
   overflow-x: auto;
 }
 
-/* Landing / Welcome Dropzone */
 #empty {
   width: 100%;
   max-width: 640px;
@@ -866,7 +847,6 @@ kbd {
   color: var(--text);
 }
 
-/* Book Stage & Overlays */
 #stageWrap { display: flex; gap: 18px; align-items: flex-start; justify-content: center; }
 .page-pane {
   position: relative;
@@ -952,7 +932,6 @@ kbd {
   }
 }
 
-/* Floating Local Document Search Modal (0px layout shift on #stageWrap) */
 #searchModal {
   position: fixed;
   top: calc(var(--chrome-top-h, 48px) + 10px);
@@ -1088,7 +1067,6 @@ kbd {
   font-weight: 600;
 }
 
-/* Popover & Shortcuts Dialog */
 #popover, #helpModal {
   position: fixed;
   z-index: 55;

@@ -1,12 +1,8 @@
 #!/usr/bin/env node
-// Deterministic Simulation Testing (DST) harness for pdf-translator-web.
-// Zero npm dependencies — pure Node.js ESM.
-//
-// Usage:
-//   node eval/dst.mjs [--seeds 100] [--seed <S>] [--only <suite>] [--json]
-//   Suites: layout, background, prompt, pool, export, ocr, state
 
 import { pathToFileURL } from 'node:url';
+import { availableParallelism } from 'node:os';
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { deflateSync, inflateSync } from 'node:zlib';
 import {
   PDFDocument, StandardFonts, rgb, degrees,
@@ -23,26 +19,20 @@ import {
 } from '../background.js';
 import * as promptMod from '../prompt.js';
 import {
-  LANGUAGES, normText, parseGlossary, lookupGlossaryExact, glossaryNoteFor,
+  LANGUAGES, isNonLatinLang, normText, parseGlossary, lookupGlossaryExact, glossaryNoteFor,
   buildSystemPrompt, estimateMaxTokens, buildTranslateGemmaMessages,
   isRefusal, cleanOutput, aggregateShardProgress,
 } from '../prompt.js';
 import * as translatorMod from '../translator.js';
-import { runConcurrentPool, translateText } from '../translator.js';
+import { runConcurrentPool, translateText, cancelActive, isLocalWorkerReady, resetWorker } from '../translator.js';
 import * as exportMod from '../export.js';
 import { exportPdf, winAnsi } from '../export.js';
 
-// Defensively load optional frontier modules so DST runs cleanly before implementation.
 const ocrMod = await import('../ocr.js').catch(() => null);
 const stateMod = await import('../state.js').catch(() => null);
 const truetypeMod = await import('../truetype.js').catch(() => null);
 
 export const SUITES = ['layout', 'background', 'prompt', 'pool', 'export', 'ocr', 'state'];
-
-// ---------------------------------------------------------------------------
-// Deterministic PRNG: FNV-1a suite hash + SplitMix32 seeding -> xoshiro128**
-// Each (suite, seed) pair produces an independent, 100% reproducible stream.
-// ---------------------------------------------------------------------------
 
 function hashString32(str) {
   let h = 0x811c9dc5;
@@ -101,11 +91,6 @@ export function createRng(suiteName, seed) {
 
   return { nextU32, next, int, float, bool, pick, shuffle };
 }
-
-// ---------------------------------------------------------------------------
-// Structured invariant checking (collects violations per independent sub-part
-// so one known bug never shadows other invariants on the same seed)
-// ---------------------------------------------------------------------------
 
 class DstFailure extends Error {
   constructor(invariant, message, payload = null) {
@@ -187,10 +172,6 @@ function compactPayload(payload) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Shared text pools
-// ---------------------------------------------------------------------------
-
 const LATIN_WORDS = [
   'bonjour', 'monde', 'exercice', 'mouvement', 'respiration', 'colonne', 'posture',
   'musculation', 'répétition', 'série', 'entraînement', 'progression', 'méthode',
@@ -228,17 +209,13 @@ const FONT_NAMES = [
 ];
 
 const PAGE_PRESETS = [
-  [612, 792], // US Letter
-  [595, 842], // A4
-  [792, 612], // Landscape Letter
-  [842, 595], // Landscape A4
-  [420, 620], // Trade paperback
-  [792, 1224], // Tabloid
+  [612, 792],
+  [595, 842],
+  [792, 612],
+  [842, 595],
+  [420, 620],
+  [792, 1224],
 ];
-
-// ---------------------------------------------------------------------------
-// Suite 1: layout
-// ---------------------------------------------------------------------------
 
 function makeSentence(rng, wordCount, tag = '') {
   const words = [];
@@ -536,7 +513,6 @@ function generateRandomInvisibleOcrOpList(rng, ops, mode) {
   }
 
   const totalGroups = rng.int(10, 22);
-  // mode === 'invisible' -> >= 90% invisible; mode === 'visible' -> <= 70% invisible
   const targetInvis = mode === 'invisible'
     ? rng.int(Math.ceil(totalGroups * 0.90), totalGroups)
     : rng.int(0, Math.floor(totalGroups * 0.70));
@@ -550,7 +526,6 @@ function generateRandomInvisibleOcrOpList(rng, ops, mode) {
       for (let d = 0; d < depth; d++) emit(ops.save, []);
       emit(ops.setTextRenderingMode, [3]);
       if (rng.bool(0.35)) {
-        // Nested visible override that restores back to 3 before text
         emit(ops.save, []);
         emit(ops.setTextRenderingMode, [rng.pick([0, 1, 2])]);
         emitBenign();
@@ -559,7 +534,6 @@ function generateRandomInvisibleOcrOpList(rng, ops, mode) {
       emitText();
       for (let d = 0; d < depth; d++) emit(ops.restore, []);
     } else {
-      // Visible text, sometimes preceded by a decoy save(3 Tr) -> restore
       if (rng.bool(0.45)) {
         emit(ops.save, []);
         emit(ops.setTextRenderingMode, [3]);
@@ -639,12 +613,10 @@ function makeChainedTransformsForArea(rng, targetArea, pageW, pageH) {
   const sySign = rng.bool(0.35) ? -1 : 1;
   const mats = [];
 
-  // Optional translation (det = 1)
   if (rng.bool(0.75)) {
     mats.push([1, 0, 0, 1, +rng.float(-30, pageW * 0.4).toFixed(2), +rng.float(-30, pageH * 0.4).toFixed(2)]);
   }
 
-  // Optional rotation (90 / 180 / 270 / arbitrary angle; det = 1)
   const rotMode = rng.int(0, 4);
   if (rotMode === 1) {
     mats.push([0, 1, -1, 0, +rng.float(0, pageW).toFixed(2), +rng.float(0, pageH).toFixed(2)]);
@@ -659,7 +631,6 @@ function makeChainedTransformsForArea(rng, targetArea, pageW, pageH) {
     mats.push([c, s, -s, c, +rng.float(-20, 40).toFixed(2), +rng.float(-20, 40).toFixed(2)]);
   }
 
-  // Optional skew / shear (pure or 2-axis area-compensated)
   const skewMode = rng.int(0, 2);
   if (skewMode === 1) {
     const k = rng.float(-0.55, 0.55);
@@ -673,7 +644,6 @@ function makeChainedTransformsForArea(rng, targetArea, pageW, pageH) {
     mats.push([1, shY, shX, 1, 0, 0]);
   }
 
-  // Scale (single or split into 2 factors so chained CTMs are always exercised)
   if (rng.bool(0.55)) {
     const kX = rng.float(0.25, 3.5);
     const kY = rng.float(0.25, 3.5);
@@ -723,7 +693,6 @@ function generateRandomOpList(rng, pageW, pageH, ops, wantFullPage) {
     for (let d = 0; d < depth; d++) emit(ops.restore, []);
   };
 
-  // Extra unmatched restore ops at start (depth 0, CTM = identity)
   if (rng.bool(0.75)) {
     const extra = rng.int(1, 3);
     for (let i = 0; i < extra; i++) emit(ops.restore, []);
@@ -735,7 +704,6 @@ function generateRandomOpList(rng, pageW, pageH, ops, wantFullPage) {
 
   for (let bi = 0; bi < numBlocks; bi++) {
     if (rng.bool(0.45)) emitBenign();
-    // Occasional unmatched restore between balanced top-level blocks (CTM is identity)
     if (rng.bool(0.35)) emit(ops.restore, []);
 
     if (bi === fullBlockIdx) {
@@ -745,17 +713,14 @@ function generateRandomOpList(rng, pageW, pageH, ops, wantFullPage) {
     } else {
       const pattern = rng.int(0, 2);
       if (pattern === 0) {
-        // Small figure (well below 0.65 threshold)
         const mats = makeChainedTransformsForArea(rng, pageArea * rng.float(0.01, 0.56), pageW, pageH);
         emitNestedTransformsAndPaint(mats, rng.int(1, 3), true);
       } else if (pattern === 1) {
-        // Decoy: full-page CTM restored BEFORE any image is painted, followed by a small figure
         const decoyMats = makeChainedTransformsForArea(rng, pageArea * rng.float(0.82, 1.28), pageW, pageH);
         emitNestedTransformsAndPaint(decoyMats, rng.int(1, 2), false);
         const smallMats = makeChainedTransformsForArea(rng, pageArea * rng.float(0.03, 0.38), pageW, pageH);
         emitNestedTransformsAndPaint(smallMats, 1, true);
       } else {
-        // Nested shrink inside full-page CTM: outer >= 0.85, inner scales down so painted area <= 0.38
         const outerMats = makeChainedTransformsForArea(rng, pageArea * rng.float(0.85, 1.25), pageW, pageH);
         emit(ops.save, []);
         for (const m of outerMats) emit(ops.transform, m);
@@ -769,13 +734,11 @@ function generateRandomOpList(rng, pageW, pageH, ops, wantFullPage) {
     }
   }
 
-  // Extra unmatched restore ops at end of balanced section
   if (rng.bool(0.55)) {
     const extra = rng.int(1, 2);
     for (let i = 0; i < extra; i++) emit(ops.restore, []);
   }
 
-  // Optional root-level (depth 0, unwrapped) transform block with no subsequent unmatched restore
   if (useRootFull) {
     const mats = makeChainedTransformsForArea(rng, pageArea * rng.float(0.72, 1.12), pageW, pageH);
     for (const m of mats) emit(ops.transform, m);
@@ -790,7 +753,6 @@ function generateRandomOpList(rng, pageW, pageH, ops, wantFullPage) {
 }
 
 async function runLayoutSeed(seed, rng, violations) {
-  // --- Part A: Synthetic born-digital PDF page ---
   const numCols = rng.int(1, 3);
   const validPresets = PAGE_PRESETS.filter(([w]) => (numCols === 3 ? w >= 595 : numCols === 2 ? w >= 480 : true));
   const [rawW, rawH] = rng.bool(0.75)
@@ -803,7 +765,6 @@ async function runLayoutSeed(seed, rng, violations) {
 
   const baseSize = numCols >= 2 ? rng.float(9.0, 11.5) : rng.float(9.5, 13.5);
   const marginX = Math.max(24, Math.floor(rawW * 0.05));
-  // Ensure realistic multi-column gutter strictly exceeds 2.6em so distinct columns are unambiguous
   const gutter = Math.max(30, Math.ceil(baseSize * 2.8));
   const colW = Math.floor((rawW - marginX * 2 - gutter * (numCols - 1)) / numCols);
 
@@ -822,7 +783,6 @@ async function runLayoutSeed(seed, rng, violations) {
     for (let p = 0; p < numParas; p++) {
       const fIdx = rng.int(0, FONT_NAMES.length - 1);
       const fontName = FONT_NAMES[fIdx].name;
-      // Keep multi-column sizes realistic for the gutter; single-column pages can use large headings
       const paraSize = (numCols === 1 && p === 0 && rng.bool(0.4))
         ? rng.float(16, 22)
         : baseSize * rng.float(0.96, 1.04);
@@ -901,7 +861,6 @@ async function runLayoutSeed(seed, rng, violations) {
     transform: [8, 0, 0, 8, rawW * 0.3, 14],
   });
 
-  // Realistic CropBox off-margin outlier span on 25% of seeds
   let injectedOutlier = false;
   if (rng.bool(0.25)) {
     injectedOutlier = true;
@@ -951,7 +910,6 @@ async function runLayoutSeed(seed, rng, violations) {
     checkSlackAndTierCoordination(digBlocks, pageH, rng, digCtx);
   });
 
-  // --- Part B: URL-only + digits scan trigger check ---
   await runPart(violations, () => {
     const scanTc = {
       items: [
@@ -963,7 +921,6 @@ async function runLayoutSeed(seed, rng, violations) {
     check(scanRes.isDigital === false && scanRes.blocks.length === 0, 'layout.url-scan-fallback', 'URL+page-number page should trigger OCR fallback', { seed, scanRes });
   });
 
-  // --- Part C: Synthetic OCR item cloud ---
   await runPart(violations, () => {
     const ocrPageW = rng.pick([595, 612, 792, 480]);
     const ocrPageH = rng.pick([842, 792, 612, 700]);
@@ -1065,16 +1022,56 @@ async function runLayoutSeed(seed, rng, violations) {
     checkSlackAndTierCoordination(ocr1, ocrPageH, rng, ocrCtx);
   });
 
-  // --- Part D: dehyphenate & measureTypography invariants ---
   await runPart(violations, () => {
     const [hPre, hSuf] = rng.pick(HYPHEN_PAIRS);
     const joined = dehyphenate([`prefix ${hPre}`, `${hSuf} suffix`]);
     const expectedJoin = `prefix ${hPre.slice(0, -1)}${hSuf} suffix`;
     check(joined === expectedJoin, 'layout.dehyphenate-join', `expected "${expectedJoin}", got "${joined}"`, { hPre, hSuf, joined });
 
+    const [sPre, sSuf] = rng.pick([['ni-', 'veau'], ['de-', 'puis'], ['re-', 'tour'], ['po-', 'sition']]);
+    const shortJoined = dehyphenate([`marre de ce ${sPre}`, `${sSuf} entier.`]);
+    const expectedShortJoin = `marre de ce ${sPre.slice(0, -1)}${sSuf} entier.`;
+    check(shortJoined === expectedShortJoin, 'layout.dehyphenate-short-stem', `expected "${expectedShortJoin}", got "${shortJoined}"`, { sPre, sSuf, shortJoined });
+
     const [nPre, nSuf] = rng.pick(NON_JOIN_PAIRS);
     const kept = dehyphenate([nPre, nSuf]);
     check(kept === `${nPre} ${nSuf}`, 'layout.dehyphenate-preserve', `expected "${nPre} ${nSuf}", got "${kept}"`, { nPre, nSuf, kept });
+
+    const noiseTrueCases = [
+      ['=[8', 0.99],
+      [String(rng.int(100, 99999)), 0.99],
+      [`www.scanner-${seed}.example`, 0.99],
+      [`https://scan-${seed}.invalid/p1`, 0.99],
+      ['Low score prose text', rng.float(0.05, 0.52)],
+    ];
+    for (const [txt, sc] of noiseTrueCases) {
+      check(isNoiseText(txt, sc) === true, 'layout.isNoiseText-true', `isNoiseText(${JSON.stringify(txt)}, ${sc}) returned false`, { seed, txt, sc });
+    }
+    const validProse = makeSentence(rng, rng.int(3, 6));
+    check(isNoiseText(validProse, rng.float(0.80, 0.99)) === false, 'layout.isNoiseText-false', `isNoiseText falsely rejected "${validProse}"`, { seed, validProse });
+
+    const optH = rng.int(14, 22);
+    const optPitch = optH + 3;
+    const optTypo = measureTypography([
+      { y0: 100, y1: 100 + optH, h: optH },
+      { y0: 100 + optPitch, y1: 100 + optPitch + optH, h: optH },
+      { y0: 100 + optPitch * 2, y1: 100 + optPitch * 2 + optH, h: optH },
+    ], 'ocr');
+    check(optTypo.pitch === optPitch, 'layout.measure-ocr-pitch', `expected pitch=${optPitch}, got ${optTypo.pitch}`, { seed, optH, optPitch, optTypo });
+    check(
+      optTypo.fontSize >= Math.min(optPitch * 0.82, optH * 0.96) - 0.05 && optTypo.fontSize <= Math.min(optPitch * 0.90, optH * 1.08) + 0.05,
+      'layout.measure-ocr-optical',
+      `optical OCR fontSize ${optTypo.fontSize} outside calibrated band for h=${optH}, pitch=${optPitch}`,
+      { seed, optH, optPitch, optTypo }
+    );
+    check(optTypo.lineHeight >= 1.12 && optTypo.lineHeight <= 1.35, 'layout.measure-ocr-lh', `expected lineHeight in [1.12, 1.35], got ${optTypo.lineHeight}`, { seed, optTypo });
+
+    const looseH = rng.int(13, 20);
+    const looseTypo = measureTypography([
+      { y0: 100, y1: 100 + looseH, h: looseH },
+      { y0: 100 + looseH * 2, y1: 100 + looseH * 3, h: looseH },
+    ], 'ocr');
+    check(looseTypo.fontSize <= looseH + 0.6, 'layout.loose-pitch-no-inflate', `double-spaced pitch inflated fontSize ${looseTypo.fontSize} above h=${looseH}`, { seed, looseH, looseTypo });
 
     const lineCount = rng.int(0, 6);
     const synthLines = [];
@@ -1092,7 +1089,6 @@ async function runLayoutSeed(seed, rng, violations) {
       check(isFiniteNum(m.pitch) && m.pitch > 0, 'layout.measure-pitch', `invalid pitch ${m.pitch}`, { src, m });
     }
 
-    // Empty-input resilience across all layout exports
     const emptyDig = extractDigitalBlocks({ items: [] }, viewport);
     check(emptyDig.isDigital === false && emptyDig.blocks.length === 0, 'layout.empty-digital', 'empty digital input failed', { emptyDig });
     check(groupOcrItems([], 800, 1000, 595, 842).length === 0, 'layout.empty-ocr', 'empty OCR input failed');
@@ -1102,7 +1098,6 @@ async function runLayoutSeed(seed, rng, violations) {
     check(harmonizeBlockWeights([]).length === 0, 'layout.empty-weights', 'empty harmonizeBlockWeights failed');
   });
 
-  // --- Part E: Frontier sparse born-digital cover/chapter pages vs scan-only stamps ---
   const SPARSE_HEADINGS = [
     'Chapter 1', 'CHAPTER IV', 'Introduction', 'Prologue', 'Épilogue', 'Part Two',
     'Notes', 'Index', 'Preface', 'Première partie', 'Méthode rapide', 'Avant-propos',
@@ -1175,7 +1170,6 @@ async function runLayoutSeed(seed, rng, violations) {
   });
 
   await runPart(violations, () => {
-    // E2a: Scan-only page with tiny (<=10pt) top/bottom 8% edge margin stamp + URL + page num
     const stampText = rng.pick(SCAN_STAMPS);
     const stampSize = rng.float(6.0, 9.5);
     const topEdge = rng.bool(0.5);
@@ -1211,7 +1205,6 @@ async function runLayoutSeed(seed, rng, violations) {
       { sW, sH, sScale, stampText, stampSize: +stampSize.toFixed(2), topEdge, res: stampRes }
     );
 
-    // E2b: Same sparse interior heading with hasFullPageImage: true (<40 alpha chars) must trigger OCR
     const fullImgSparse = extractDigitalBlocks(sparseTc, sVp, { hasFullPageImage: true });
     check(
       fullImgSparse.isDigital === false && fullImgSparse.blocks.length === 0,
@@ -1220,7 +1213,6 @@ async function runLayoutSeed(seed, rng, violations) {
       { ...sparseCtx, fullImgSparse }
     );
 
-    // E2c: Dense born-digital page (>=40 alpha chars) remains digital even with hasFullPageImage: true
     if (digAlphaChars >= 40) {
       const fullImgDense = extractDigitalBlocks(tc, viewport, { hasFullPageImage: true });
       check(
@@ -1232,7 +1224,6 @@ async function runLayoutSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part F: Phase 4 detectFullPageImage CTM stack & operator-list invariants ---
   await runPart(violations, () => {
     const detectFullPageImage = layoutMod?.detectFullPageImage;
     check(
@@ -1247,7 +1238,6 @@ async function runLayoutSeed(seed, rng, violations) {
     const fullOpList = generateRandomOpList(rng, opW, opH, DEFAULT_PDF_OPS, true);
     const smallOpList = generateRandomOpList(rng, opW, opH, DEFAULT_PDF_OPS, false);
 
-    // Verify both full-page and small-figure opLists against independent ground-truth CTM evaluator
     for (const [label, opList] of [['full-page', fullOpList], ['small-figures', smallOpList]]) {
       const snap = structuredClone(opList);
       const ref = refEvalFullPageImage(opList, opW, opH, DEFAULT_PDF_OPS);
@@ -1266,7 +1256,6 @@ async function runLayoutSeed(seed, rng, violations) {
       );
     }
 
-    // Custom OPS mapping (4th argument)
     const customOps = {
       save: 201,
       restore: 202,
@@ -1288,7 +1277,6 @@ async function runLayoutSeed(seed, rng, violations) {
       { seed, wantCustomFull, customGot, expected: customRef.hasFullPage }
     );
 
-    // Exact integer threshold boundary (200x100 => 20000; 0.65 * 20000 === 13000 exact in IEEE-754)
     const imgOp = rng.pick([
       DEFAULT_PDF_OPS.paintImageXObject,
       DEFAULT_PDF_OPS.paintInlineImageXObject,
@@ -1323,7 +1311,6 @@ async function runLayoutSeed(seed, rng, violations) {
       { seed, imgOp, rotIdx }
     );
 
-    // Malformed, empty, unmatched-restore-only, and non-positive inputs must never throw and must return false
     const malformedCases = [
       ['null-oplist', null, opW, opH],
       ['undef-oplist', undefined, opW, opH],
@@ -1352,7 +1339,6 @@ async function runLayoutSeed(seed, rng, violations) {
       );
     }
 
-    // End-to-end integration with extractDigitalBlocks on sparse chapter page
     const scanRouted = extractDigitalBlocks(sparseTc, sVp, {
       hasFullPageImage: detectFullPageImage(fullOpList, opW, opH),
     });
@@ -1373,7 +1359,6 @@ async function runLayoutSeed(seed, rng, violations) {
     );
   });
 
-  // --- Part G1: Phase 5 Real-World R×C Digital Tables (narrow 14-28pt gaps, row-major order) ---
   await runPart(violations, () => {
     const r = createRng('layout:p5-table', seed);
     const rows = r.int(2, 5);
@@ -1472,7 +1457,6 @@ async function runLayoutSeed(seed, rng, violations) {
     check(dig1.isDigital === true && dig1.blocks.length > 0, 'layout.table-detected-digital', 'digital table misclassified as non-digital', ctx);
     checkBlockInvariants(dig1.blocks, tVp.width, tVp.height, ctx);
 
-    // Every cell tag must be preserved in a block, and no block may merge across columns or rows.
     const ownerIdxByKey = new Map();
     for (let bi = 0; bi < dig1.blocks.length; bi++) {
       const b = dig1.blocks[bi];
@@ -1507,7 +1491,6 @@ async function runLayoutSeed(seed, rng, violations) {
       );
     }
 
-    // Strict row-major reading order: (0,0), (0,1), ..., (0,C-1), (1,0), ..., (R-1,C-1)
     let prevIdx = -1;
     let prevCell = null;
     for (let row = 0; row < rows; row++) {
@@ -1525,7 +1508,6 @@ async function runLayoutSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part G2: Phase 5 Dense Footnotes (7.5-8.5pt below 11-12pt body -> separate block) ---
   await runPart(violations, () => {
     const r = createRng('layout:p5-footnote', seed);
     const [rawW, rawH] = r.pick([[595, 842], [612, 792]]);
@@ -1618,7 +1600,6 @@ async function runLayoutSeed(seed, rng, violations) {
     );
   });
 
-  // --- Part G3: Phase 5 Drop-Caps (>= 2x body size beside top 2 lines -> merged into opening word) ---
   await runPart(violations, () => {
     const r = createRng('layout:p5-dropcap', seed);
     const [rawW, rawH] = r.pick([[595, 842], [612, 792]]);
@@ -1760,7 +1741,6 @@ async function runLayoutSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part G4: Phase 5 Skewed (2-5 deg) OCR Prose Clouds ---
   await runPart(violations, () => {
     const r = createRng('layout:p5-skew-ocr', seed);
     const [ocrPageW, ocrPageH] = r.pick([[595, 842], [612, 792]]);
@@ -1790,7 +1770,7 @@ async function runLayoutSeed(seed, rng, violations) {
     const numParas = r.int(2, 3);
 
     const skewedItems = [];
-    const paraTokens = []; // per paragraph: array of lines, each line is array of tokens left-to-right
+    const paraTokens = [];
     let curV = canvasH * 0.15;
 
     for (let p = 0; p < numParas; p++) {
@@ -1891,7 +1871,6 @@ async function runLayoutSeed(seed, rng, violations) {
       const bi = [...owners][0];
       paraBlockIndices.push(bi);
 
-      // Verify left-to-right chunk ordering within every line and top-to-bottom line order
       const lowerText = res1[bi].text.toLowerCase();
       let prevPos = -1;
       for (const lineToks of paraTokens[p]) {
@@ -1931,7 +1910,6 @@ async function runLayoutSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part H1: Phase 6 Invisible OCR Layer Detection (detectInvisibleOcrLayer) ---
   await runPart(violations, () => {
     const detectInvisibleOcrLayer = layoutMod?.detectInvisibleOcrLayer;
     check(
@@ -1955,7 +1933,6 @@ async function runLayoutSeed(seed, rng, violations) {
       check(got1 === ref.isInvisible, 'layout.invis-ocr-matches-oracle', `detectInvisibleOcrLayer(${mode}) returned ${got1}, expected ${ref.isInvisible}`, ctx);
     }
 
-    // Custom OPS mapping as 2nd argument
     const customOps = {
       save: 210,
       restore: 211,
@@ -1976,7 +1953,6 @@ async function runLayoutSeed(seed, rng, violations) {
       { seed, customMode, customGot, expected: customRef.isInvisible }
     );
 
-    // Exact 0.85 boundary: 17/20 === 0.85 -> true, 16/20 === 0.80 -> false
     const makeBoundaryOpList = (invisN, visN) => {
       const fnArray = [10, 38];
       const argsArray = [[], [3]];
@@ -1988,12 +1964,10 @@ async function runLayoutSeed(seed, rng, violations) {
     check(detectInvisibleOcrLayer(makeBoundaryOpList(17, 3)) === true, 'layout.invis-ocr-threshold-inclusive', '17/20 (0.85) invisible text ops must return true', { seed });
     check(detectInvisibleOcrLayer(makeBoundaryOpList(16, 4)) === false, 'layout.invis-ocr-threshold-below', '16/20 (0.80) invisible text ops must return false', { seed });
 
-    // Malformed / empty safety
     for (const bad of [null, undefined, {}, { fnArray: [], argsArray: [] }, { fnArray: null, argsArray: null }, { fnArray: [38, 44], argsArray: [null, null] }, { fnArray: [11, 11, 44], argsArray: [[], [], [['x']]] }]) {
       check(detectInvisibleOcrLayer(bad) === false, 'layout.invis-ocr-malformed-safe', `malformed opList returned non-false`, { seed, bad });
     }
 
-    // End-to-end routing with extractDigitalBlocks
     if (digAlphaChars >= 40) {
       const routedOcr = extractDigitalBlocks(tc, viewport, { hasFullPageImage: true, hasInvisibleOcrLayer: true });
       check(
@@ -2019,7 +1993,6 @@ async function runLayoutSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part H2a: Phase 6 Real-Book Narrow Justified Column (0 overlap, no word-salad shred) ---
   await runPart(violations, () => {
     const r = createRng('layout:p6-narrow-just', seed);
     const rawW = 595, rawH = 842;
@@ -2043,8 +2016,6 @@ async function runLayoutSeed(seed, rng, violations) {
         r.pick(LATIN_WORDS),
         li === lineCount - 1 ? `${r.pick(LATIN_WORDS)}.` : r.pick(LATIN_WORDS),
       ];
-      // Deliberately distribute justified inter-word gaps (0.90..1.25 * sz) across the narrow column,
-      // aligning gap #1 on lines 1 and 2 to replicate the 1-neighbor false column-split defect.
       const yPdf = rawH - (yTop + sz * 0.88);
       const gapAlignX = colX + colW * 0.34;
       const gapW = (li === 1 || li === 2) ? sz * r.float(0.95, 1.22) : sz * r.float(0.45, 1.15);
@@ -2087,16 +2058,14 @@ async function runLayoutSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part H2b: Phase 6 Real-Book OCR Multi-Choice Row + Stacked Display Headlines (HN Stage 3) ---
   await runPart(violations, () => {
     const r = createRng('layout:p6-realbook-ocr', seed);
     const canvasW = 900, canvasH = 1274, pW = 595, pH = 842;
     const raw = [];
 
-    // 1. Stacked overlapping display cover headlines (raw polygons overlap by > 8pt on both X and Y!)
     const h1Y0 = r.int(56, 84);
     const h1H = r.int(52, 66);
-    const overlapY = r.int(18, 28); // ~11.9..18.5 pt (> 8pt!)
+    const overlapY = r.int(18, 28);
     const h2Y0 = h1Y0 + h1H - overlapY;
     const h2H = r.int(48, 62);
     const hl1 = `METHODE RAPIDE ${seed}`;
@@ -2104,10 +2073,9 @@ async function runLayoutSeed(seed, rng, violations) {
     raw.push({ text: hl1, score: 0.97, x0: 255, y0: h1Y0, x1: 635, y1: h1Y0 + h1H });
     raw.push({ text: hl2, score: 0.96, x0: 270, y0: h2Y0, x1: 620, y1: h2Y0 + h2H });
 
-    // 2. Full-width question prompt directly above a 3-choice inline row a) / b) / c)
     const qY0 = r.int(340, 420);
     const lineH = r.int(22, 26);
-    const rowGap = r.int(8, 12); // ~5.3..7.9 pt (< 0.50*h)
+    const rowGap = r.int(8, 12);
     const qText = `Quelle posture choisissez vous pour ce mouvement numero ${seed} ?`;
     const cA = `a) Dos bien droit`;
     const cB = `b) Genoux flechis`;
@@ -2118,7 +2086,6 @@ async function runLayoutSeed(seed, rng, violations) {
     raw.push({ text: cB, score: 0.95, x0: 332, y0: cY0, x1: 540, y1: cY0 + lineH });
     raw.push({ text: cC, score: 0.95, x0: 598, y0: cY0, x1: 816, y1: cY0 + lineH });
 
-    // 3. Single-punctuation gutter noise
     raw.push({ text: '\\', score: 0.92, x0: 40, y0: qY0 + 10, x1: 50, y1: qY0 + 32 });
     raw.push({ text: '|', score: 0.91, x0: 42, y0: cY0 + 40, x1: 50, y1: cY0 + 62 });
 
@@ -2151,14 +2118,12 @@ async function runLayoutSeed(seed, rng, violations) {
     );
   });
 
-  // --- Part H2c: Phase 6 Real-Book Generous Leading (No 1-Line Shatter) ---
   await runPart(violations, () => {
     const r = createRng('layout:p6-generous-leading', seed);
     const rawW = 595, rawH = 842;
     const sc = r.pick([1, 1.5]);
     const vp = { width: rawW * sc, height: rawH * sc, scale: sc, transform: [sc, 0, 0, -sc, 0, rawH * sc] };
     const sz = r.float(8.2, 9.2);
-    // Intra-paragraph visual gap = 0.76..0.92 * sz (above legacy 0.68 threshold!)
     const intraGap = sz * r.float(0.76, 0.92);
     const intraPitch = sz * 1.10 + intraGap;
     const paraBreakPitch = sz * 1.10 + sz * r.float(2.15, 2.65);
@@ -2212,7 +2177,6 @@ async function runLayoutSeed(seed, rng, violations) {
     check(idx1 !== idx2 && idx1 < idx2, 'layout.generous-leading-para-break', `distinct generous-leading paragraphs merged or misordered (${idx1}, ${idx2})`, { ...ctx, idx1, idx2 });
   });
 
-  // --- Part H2d: Phase 6 Real-Book Edge Scanner-URL Footer Stripped ---
   await runPart(violations, () => {
     const r = createRng('layout:p6-scanner-url', seed);
     const rawW = 595, rawH = 842;
@@ -2232,7 +2196,6 @@ async function runLayoutSeed(seed, rng, violations) {
       transform: [footSize, 0, 0, footSize, 180, rawH - (footYTop + footSize * 0.85)],
     };
 
-    // 1. Body page with edge scanner-URL footer -> body preserved, footer stripped
     const bodyItems = [
       { str: `Corps principal page ${seed} avec texte authentique et complet.`, width: 390, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 65, rawH - 120] },
       { str: 'La respiration reste fluide pendant chaque mouvement naturel.', width: 375, fontName: 'Times-Roman', transform: [11, 0, 0, 11, 65, rawH - 135] },
@@ -2243,7 +2206,6 @@ async function runLayoutSeed(seed, rng, violations) {
     const leaked = bodyRes.blocks.some((b) => /(?:scanpapyrus|scan-utility|pdfscanner)/i.test(b.text));
     check(!leaked, 'layout.scanner-url-footer-filtered', `edge scanner-URL footer leaked into blocks: "${footerText}"`, { seed, footerText, isBottom });
 
-    // 2. Figure-only page whose ONLY text is edge scanner-URL footer + page number -> triggers OCR
     const scanOnly = extractDigitalBlocks({
       items: [
         footerItem,
@@ -2259,7 +2221,6 @@ async function runLayoutSeed(seed, rng, violations) {
     );
   });
 
-  // --- Part H2e: Phase 6 Real-Book OCR 3-Column Table Kept Tabular ---
   await runPart(violations, () => {
     const r = createRng('layout:p6-ocr-table', seed);
     const canvasW = 900, canvasH = 1274, pW = 595, pH = 842;
@@ -2319,7 +2280,6 @@ async function runLayoutSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part H3: Phase 6 Frontier 1 — arXiv Technical Paper Mode (Math & Code Preservation) ---
   await runPart(violations, () => {
     const parseFontHints = layoutMod?.parseFontHints;
     const classifyTechnicalLine = layoutMod?.classifyTechnicalLine;
@@ -2336,7 +2296,6 @@ async function runLayoutSeed(seed, rng, violations) {
     const r = createRng('layout:p6-tech', seed);
     const prefix = () => Array.from({ length: 6 }, () => String.fromCharCode(65 + r.int(0, 25))).join('') + '+';
 
-    // 1. parseFontHints contract
     const mathFontName = r.pick(['CMMI10', 'CMSY10', 'STIXTwoMath-Regular', 'CambriaMath', 'LatinModernMath-Regular', 'MSBM10']);
     const mh = parseFontHints(`${prefix()}${mathFontName}`, { fontFamily: 'serif' });
     check(mh && mh.isMathFont === true, 'layout.tech-parseFontHints-math', `math font ${mathFontName} not detected`, { seed, mathFontName, mh });
@@ -2351,7 +2310,6 @@ async function runLayoutSeed(seed, rng, violations) {
     const vertHint = parseFontHints('Ryumin-Light', { fontFamily: 'serif', vertical: true });
     check(vertHint && vertHint.vertical === true, 'layout.tech-parseFontHints-vertical', 'vertical style flag lost in parseFontHints', { seed, vertHint });
 
-    // 2. End-to-end arXiv technical page with math, code, inline math, Greek prose, and Courier prose
     const rawW = 595, rawH = 842;
     const sc = r.pick([1, 1.5]);
     const vp = { width: rawW * sc, height: rawH * sc, scale: sc, transform: [sc, 0, 0, -sc, 0, rawH * sc] };
@@ -2384,30 +2342,24 @@ async function runLayoutSeed(seed, rng, violations) {
       y += sz * 1.30;
     };
 
-    // Prose with inline math (MUST remain translatable)
     pushLine(`IntroTag${seed} ${inlineMathProse}`, 'fSerif', 10.5, 56, 460);
     pushLine('The convergence remains smooth across diverse evaluation benchmarks.', 'fSerif', 10.5, 56, 440);
-    y += 4; // Tight display skip — pre-clustering barrier must still isolate math!
+    y += 4;
 
-    // Display math equation (MUST be preserved as 'math')
     pushLine(mathExpr, 'fMath', 11.0, 96, 360);
     y += 4;
 
-    // Following prose (MUST stay separate & translatable)
     pushLine(`AfterMath${seed} Each layer applies residual normalization before projection.`, 'fSerif', 10.5, 56, 450);
     pushLine('This architecture scales efficiently to long multi-column manuscripts.', 'fSerif', 10.5, 56, 445);
     y += 14;
 
-    // Code block (MUST be preserved as 'code', joined with '\n')
     for (const cl of codeLines) pushLine(cl, 'fMono', 9.5, 64, 380);
     y += 16;
 
-    // Greek prose (anti-false-positive guard: NEVER math!)
     pushLine(greekProse, 'fSerif', 10.5, 56, 450);
     pushLine('Οι παράγραφοι διατηρούν τη φυσική ροή του κειμένου στη σελίδα.', 'fSerif', 10.5, 56, 445);
     y += 18;
 
-    // Courier prose (anti-false-positive guard: NEVER code!)
     pushLine(`CourierProse${seed} ${courierProse}`, 'fCourierProse', 10.5, 56, 460);
     pushLine('La respiration reste lente et régulière durant toute la séance.', 'fCourierProse', 10.5, 56, 445);
 
@@ -2439,19 +2391,16 @@ async function runLayoutSeed(seed, rng, violations) {
     const courBlk = res1.blocks.find((b) => b.text.includes(`CourierProse${seed}`));
     check(courBlk && !courBlk.preserve, 'layout.tech-courier-prose-not-code', 'Courier French/English prose falsely flagged as code!', { ...ctx, courBlk });
 
-    // Slack isolation: preserve blocks get slack=0 and block prose above from expanding onto them
     const withBg = res1.blocks.map((b) => ({ ...b, bg: { confident: true, inkRatio: 0.25 } }));
     const slack = computeSafeSlack(withBg, vp.height);
     check(slack.get(mathBlk.id) === 0 && slack.get(codeBlk.id) === 0, 'layout.tech-preserve-zero-slack', 'preserved technical block received non-zero slack', { ...ctx, mathSlack: slack.get(mathBlk.id), codeSlack: slack.get(codeBlk.id) });
     const aboveBottom = inlineBlk.box.y + inlineBlk.box.h + (slack.get(inlineBlk.id) || 0);
     check(aboveBottom <= mathBlk.box.y + 1e-6, 'layout.tech-slack-respects-preserve-obstacle', 'prose above display math expanded into preserved equation', { ...ctx, aboveBottom, mathTop: mathBlk.box.y });
 
-    // preserveTechnical: false disables preservation
     const resOff = extractDigitalBlocks(techTc, vp, { preserveTechnical: false });
     check(resOff.blocks.every((b) => !b.preserve), 'layout.tech-toggle-off', 'preserveTechnical:false still marked blocks as preserve', { seed });
   });
 
-  // --- Part H4: Phase 6 Frontier 2 — Vertical CJK (4 Encodings), Marginalia & Two-Up Spreads ---
   await runPart(violations, () => {
     const isCjkVerticalText = layoutMod?.isCjkVerticalText;
     const resolveOverlayWritingMode = layoutMod?.resolveOverlayWritingMode;
@@ -2464,7 +2413,6 @@ async function runLayoutSeed(seed, rng, violations) {
 
     const r = createRng('layout:p6-frontier2', seed);
 
-    // H4a: Direct helper invariants
     check(isCjkVerticalText('吾輩は猫である。') === true && isCjkVerticalText('東京の春は美しい。') === true, 'layout.vcjk-helper-true', 'isCjkVerticalText missed CJK text', { seed });
     check(isCjkVerticalText('SIDEBAR') === false && isCjkVerticalText('12345') === false && isCjkVerticalText('مرحبا') === false, 'layout.vcjk-helper-false', 'isCjkVerticalText false positive on non-CJK', { seed });
     check(resolveOverlayWritingMode({ writingMode: 'vertical-rl', box: { w: 120, h: 200 }, size: 12 }, 'ja') === 'vertical-rl', 'layout.vcjk-resolve-ja', 'vertical-rl -> ja should stay vertical-rl', { seed });
@@ -2473,7 +2421,6 @@ async function runLayoutSeed(seed, rng, violations) {
     check(resolveOverlayWritingMode({ writingMode: 'vertical-rl', box: { w: 22, h: 180 }, size: 12 }, 'en') === 'vertical-rl', 'layout.vcjk-resolve-en-strip', 'narrow vertical strip -> en should stay vertical-rl', { seed });
     check(resolveOverlayWritingMode({ box: { w: 22, h: 180 }, size: 12 }, 'ja') === 'horizontal-tb', 'layout.vcjk-resolve-horiz', 'horizontal block must stay horizontal-tb', { seed });
 
-    // H4b: Rotate across all 4 vertical CJK encodings deterministically every seed
     const enc = (seed - 1) % 4;
     const rawW = 595, rawH = 842;
     const sc = r.pick([1, 1.5]);
@@ -2481,7 +2428,6 @@ async function runLayoutSeed(seed, rng, violations) {
     const colTexts = ['東風が静かに吹く朝。', '京の町に光が差す。', '春の花が穏やかに咲く。'];
 
     if (enc === 0) {
-      // Encoding 1: Native PDF WMode = 1 (style.vertical = true, dir = 'ttb')
       const vStyles = { fVert: { fontFamily: 'serif', vertical: true, ascent: 0.85, descent: -0.15 }, fLat: { fontFamily: 'sans-serif' } };
       const colW = 14, colPitch = 22;
       const vItems = [
@@ -2501,7 +2447,6 @@ async function runLayoutSeed(seed, rng, violations) {
       check(allTxt.indexOf('東風') >= 0 && allTxt.indexOf('京の町') > allTxt.indexOf('東風') && allTxt.indexOf('春の花') > allTxt.indexOf('京の町'), 'layout.vcjk-enc1-rtl-order', 'WMode=1 vertical CJK not in right-to-left column order', { seed, allTxt });
       check(!allTxt.includes(`VERTLATIN${seed}`), 'layout.vcjk-rotated-latin-dropped', 'rotated Latin watermark leaked into vertical CJK page', { seed, allTxt });
     } else if (enc === 1) {
-      // Encoding 2: ±90°-rotated CJK spans alongside rotated Latin watermark
       const downward = r.bool(0.5);
       const colW = 14, colPitch = 22;
       const vItems = [
@@ -2525,7 +2470,6 @@ async function runLayoutSeed(seed, rng, violations) {
       check(allTxt.indexOf('東風') >= 0 && allTxt.indexOf('京の町') > allTxt.indexOf('東風') && allTxt.indexOf('春の花') > allTxt.indexOf('京の町'), 'layout.vcjk-enc2-rtl-order', '±90°-rotated vertical CJK not in right-to-left order', { seed, downward, allTxt });
       check(!allTxt.includes(`ROTATEDSTAMP${seed}`), 'layout.vcjk-rotated-latin-dropped', 'rotated Latin watermark leaked alongside rotated CJK', { seed, allTxt });
     } else if (enc === 2) {
-      // Encoding 3: Upright single-glyph stacked CJK columns + horizontal CJK control block
       const colW = 14, colPitch = 26;
       const vItems = [];
       for (let c = 0; c < 2; c++) {
@@ -2536,7 +2480,6 @@ async function runLayoutSeed(seed, rng, violations) {
           vItems.push({ str: chars[i], width: colW, fontName: 'Times-Roman', transform: [colW, 0, 0, colW, x, rawH - (yTop + colW * 0.88)] });
         }
       }
-      // Horizontal CJK control at bottom (adjacent chars with 0.5pt gap -> MUST stay horizontal-tb!)
       const hChars = [...'水平日本語の文章です。'];
       for (let i = 0; i < hChars.length; i++) {
         vItems.push({ str: hChars[i], width: colW, fontName: 'Times-Roman', transform: [colW, 0, 0, colW, 70 + i * (colW + 0.5), rawH - 680] });
@@ -2549,7 +2492,6 @@ async function runLayoutSeed(seed, rng, violations) {
       check(vBlk && vBlk.writingMode === 'vertical-rl', 'layout.vcjk-enc3-stacked-vertical', 'stacked single-glyph CJK not tagged vertical-rl', { seed, vBlk });
       check(hBlk && hBlk.writingMode !== 'vertical-rl', 'layout.vcjk-enc3-horiz-control', 'horizontal CJK falsely tagged vertical-rl', { seed, hBlk });
     } else {
-      // Encoding 4: OCR vertical CJK boxes + vertical Latin noise stamp
       const canvasW = 900, canvasH = 1274;
       const ocrRaw = [
         { text: colTexts[0], score: 0.96, x0: 740, y0: 120, x1: 768, y1: 440, poly: [[740, 120], [740, 440], [768, 440], [768, 120]] },
@@ -2565,7 +2507,6 @@ async function runLayoutSeed(seed, rng, violations) {
       check(!allTxt.includes(`OCRLATINVERT${seed}`), 'layout.vcjk-rotated-latin-dropped', 'OCR vertical Latin stamp leaked alongside vertical CJK', { seed, allTxt });
     }
 
-    // H4c: Upright outer-left marginalia (incl. 1-line singleton) vs rotated/diagonal/180° Latin watermarks
     const margLines = r.bool(0.5) ? 1 : r.int(2, 3);
     const margItems = [];
     let my = 120;
@@ -2588,7 +2529,6 @@ async function runLayoutSeed(seed, rng, violations) {
       });
       mNoteY += 12;
     }
-    // Rotated 90° / 45° / 180° Latin watermarks (MUST all be dropped!)
     margItems.push({ str: `ARXIVSTAMP${seed}`, width: 95, fontName: 'Helvetica', transform: [0, 11, -11, 0, 10, 340] });
     margItems.push({ str: `DIAGWATERMARK${seed}`, width: 120, fontName: 'Helvetica', transform: [12, 12, -12, 12, 140, 360] });
     margItems.push({ str: `UPSIDEDOWN${seed}`, width: 100, fontName: 'Helvetica', transform: [-10, 0, 0, -10, 360, 790] });
@@ -2611,7 +2551,6 @@ async function runLayoutSeed(seed, rng, violations) {
       { ...margCtx, margJoined: margJoined.slice(0, 120) }
     );
 
-    // H4d: Landscape two-up spread (LTR left->right vs RTL right->left)
     const [spW, spH] = r.pick([[842, 595], [792, 612]]);
     const spVp = { width: spW, height: spH, scale: 1, transform: [1, 0, 0, -1, 0, spH] };
     const isRtlSpread = r.bool(0.5);
@@ -2664,9 +2603,6 @@ async function runLayoutSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part H (Phase 8): Real-Document arXiv + Exported-Book DST Invariants (layout:p8-realdoc) ---
-
-  // H-P8.1: LaTeX prose with -3.4..-4.2pt lifted 0.65-0.75x superscripts & +1.8..+2.5pt subscripts
   await runPart(violations, () => {
     const r = createRng('layout:p8-realdoc:sup-sub', seed);
     const rawW = 612, rawH = 792;
@@ -2687,7 +2623,6 @@ async function runLayoutSeed(seed, rng, violations) {
     const sup2 = r.pick(['dmodel', '2i/dk', 'k+1', 'n+1']);
     const sup1W = Math.max(5.5, sup1.length * supH * 0.62);
     const sub1W = Math.max(5.5, sub1.length * subH * 0.56);
-    // Wide superscript (>= 27pt) whose detachment leaves a >= hardColGap (25pt) hole on host line
     const sup2W = +r.float(27.0, 32.0).toFixed(1);
 
     const p8Styles = {
@@ -2700,12 +2635,10 @@ async function runLayoutSeed(seed, rng, violations) {
       items.push({ str, width: w, fontName: 'fRom', transform: [sz, 0, 0, sz, x, rawH - byTop] });
     };
 
-    // Line 0: host prose opening line
     const by0 = yTop + bodyH * 0.88;
     addSpan(`LtxL0${seed} Standard residual layers project contextual representations across each encoder stage`, colX, 438, bodyH, by0);
     yTop += pitch;
 
-    // Line 1: host prose with lifted superscript (sup1) and lowered subscript (sub1)
     const by1 = yTop + bodyH * 0.88;
     let cx = colX;
     const p1a = `LtxL1${seed} Each projection maps states into space R`;
@@ -2723,7 +2656,6 @@ async function runLayoutSeed(seed, rng, violations) {
     addSpan('with stable gradients', cx, 102, bodyH, by1);
     yTop += pitch;
 
-    // Line 2: host prose with wide lifted superscript (sup2 >= 27pt) testing no fake column split
     const by2 = yTop + bodyH * 0.88;
     cx = colX;
     const p2a = `LtxL2${seed} Residual scaling over domain R`;
@@ -2735,7 +2667,6 @@ async function runLayoutSeed(seed, rng, violations) {
     addSpan('preserves numerical convergence throughout training', cx, 232, bodyH, by2);
     yTop += pitch;
 
-    // Line 3: closing line of the same paragraph
     const by3 = yTop + bodyH * 0.88;
     addSpan(`LtxL3${seed} without fragmenting sentences across neighboring baselines.`, colX, 310, bodyH, by3);
 
@@ -2767,14 +2698,13 @@ async function runLayoutSeed(seed, rng, violations) {
     check(t.includes(sub1), 'layout.p8-sub-token-preserved', `subscript token "${sub1}" dropped from host baseline`, { ...ctx, t });
   });
 
-  // H-P8.2: 3-4 col LaTeX booktabs tables at tight 1.10-1.25x row pitch (with superscript cells)
   await runPart(violations, () => {
     const r = createRng('layout:p8-realdoc:booktabs-table', seed);
     const rawW = 612, rawH = 792;
     const sc = r.pick([1, 1.5]);
     const vp = { width: rawW * sc, height: rawH * sc, scale: sc, transform: [sc, 0, 0, -sc, 0, rawH * sc] };
     const numCols = r.pick([3, 4]);
-    const numRows = r.int(4, 5); // row 0 header + 3..4 data rows
+    const numRows = r.int(4, 5);
     const cellSize = +r.float(8.6, 9.5).toFixed(2);
     const rowPitch = +(cellSize * r.float(1.10, 1.25)).toFixed(2);
     const boldHeader = r.bool(0.5);
@@ -2847,7 +2777,6 @@ async function runLayoutSeed(seed, rng, violations) {
       yTop += rowPitch;
     }
 
-    // Following section heading + prose below the booktabs table (must appear AFTER all table cells)
     const afterHeadY = yTop + cellSize * 2.3;
     const afterHeading = `3.5 Positional Encoding ${seed}`;
     items.push({ str: afterHeading, width: 175, fontName: 'fBold', transform: [12, 0, 0, 12, marginX, rawH - (afterHeadY + 12 * 0.88)] });
@@ -2899,7 +2828,6 @@ async function runLayoutSeed(seed, rng, violations) {
     check(headIdx > prevIdx, 'layout.p8-booktabs-before-next-section', `following heading (idx=${headIdx}) interleaved before booktabs table end (idx=${prevIdx})`, { ...ctx, headIdx, prevIdx });
   });
 
-  // H-P8.3: Multi-function centered display equations (preserve:true) vs flush-left inline math tails (preserve:false)
   await runPart(violations, async () => {
     const r = createRng('layout:p8-realdoc:display-vs-tail', seed);
     const rawW = 612, rawH = 792;
@@ -2930,11 +2858,9 @@ async function runLayoutSeed(seed, rng, violations) {
       items.push({ str, width: w, fontName, transform: [s, 0, 0, s, x, rawH - (yTop + s * 0.88)] });
     };
 
-    // Prose above centered display equation
     pushLine(`AboveEq${seed} Multi-head projections allow the model to attend jointly to information`, 'fRom', 72, 464, 78);
     pushLine('from different representation subspaces across positions in parallel layers:', 'fRom', 72, 442, 90.5);
 
-    // Centered 2-line multi-function display equation (real arXiv p.5 geometry & mixed roman/math spans)
     const eq1Y = 114;
     const eq1Parts = [
       { s: `${fnA}(`, f: 'fRom', w: 54 },
@@ -2960,7 +2886,6 @@ async function runLayoutSeed(seed, rng, violations) {
       ex += part.w + 0.5;
     }
 
-    // Prose paragraph below display equation ending in a flush-left inline math tail
     const p2Y = 156;
     const p2Pitch = 12.2;
     pushLine(`BelowEq${seed} We increase the learning rate linearly during early training steps and select`, 'fRom', 72, 466, p2Y);
@@ -3015,7 +2940,6 @@ async function runLayoutSeed(seed, rng, violations) {
     });
   });
 
-  // H-P8.4: Dropped isNoiseText cells (O(1), numeric cells) respected as computeSafeSlack obstacles
   await runPart(violations, () => {
     const r = createRng('layout:p8-realdoc:dropped-obstacle', seed);
     const rawW = 612, rawH = 792;
@@ -3056,7 +2980,6 @@ async function runLayoutSeed(seed, rng, violations) {
     );
   });
 
-  // H-P8.5: parseFontHints on LaTeX Type1 fonts with pdf.js fallback style.fontFamily === 'sans-serif'
   await runPart(violations, async () => {
     const parseFontHints = layoutMod?.parseFontHints;
     check(typeof parseFontHints === 'function', 'layout.p8-parseFontHints-exported', 'parseFontHints not exported', { seed });
@@ -3107,7 +3030,6 @@ async function runLayoutSeed(seed, rng, violations) {
       }
     });
     await runPart(violations, () => {
-      // Anti-regression: genuine sans-serif and monospace fonts retain sans/mono
       const sansGot = invoke(r.pick(['Helvetica', 'ArialMT', 'NimbusSanL-Regu']));
       check(sansGot.family === 'sans' && sansGot.isMathFont === false, 'layout.p8-font-sans-preserved', 'genuine sans-serif font misclassified', { seed, sansGot });
       const monoGot = parseFontHints(`${mkPrefix()}CMTT10`, { fontFamily: 'sans-serif' });
@@ -3115,7 +3037,6 @@ async function runLayoutSeed(seed, rng, violations) {
     });
   });
 
-  // H-P8.6: Born-digital harmonizeTiers (12pt heading / 10pt body / 9pt footnote) + inferAlign sub-point overhang
   await runPart(violations, async () => {
     const r = createRng('layout:p8-realdoc:tiers-align', seed);
     const rawW = 612, rawH = 792;
@@ -3135,25 +3056,20 @@ async function runLayoutSeed(seed, rng, violations) {
       items.push({ str, width: w, fontName, transform: [sz, 0, 0, sz, x, rawH - (yTop + sz * 0.88)] });
     };
 
-    // Centered 2-line title control (genuine center: lSpread/rSpread >= 50pt)
     push(`CenteredTitle${seed} Sequence Models`, 'fBold', 15, 176, 260, 56);
     push('Architecture Study', 'fBold', 15, 231, 150, 75);
 
-    // 12pt section heading
     push(`1 Introduction Overview ${seed}`, 'fBold', headSz, 72, 185, 122);
 
-    // 10pt body paragraph 1 (3 full-width lines with tiny symmetric sub-point overhang)
     const p1Y = 152;
     push(`BodyOne${seed} Recurrent neural networks have been firmly established as state of the art`, 'fReg', bodySz, 72, 468, p1Y);
     push('approaches in sequence modeling and transduction problems such as language modeling', 'fReg', bodySz, 72 + overhang, 468 - 2 * overhang, p1Y + 12.2);
     push('and machine translation across standard benchmarks and multilingual evaluation sets.', 'fReg', bodySz, 72 + overhang * 0.5, 468 - overhang, p1Y + 24.4);
 
-    // 10pt body paragraph 2 (2 full-width reference lines with tiny symmetric sub-point overhang)
     const p2Y = 212;
     push(`BodyTwo${seed} Attention mechanisms allow modeling of dependencies without regard to`, 'fReg', bodySz, 72, 468, p2Y);
     push('their distance in the input or output sequences across every evaluation split today.', 'fReg', bodySz, 72 + overhang, 468 - 2 * overhang, p2Y + 12.2);
 
-    // 9pt footnote at bottom
     const fnY = 690;
     push(`FootNote${seed} Equal contribution. Listing order is random and work performed while visiting.`, 'fReg', footSz, 72, 445, fnY);
     push('Supplementary ablation tables appear in the appendix with full training schedules.', 'fReg', footSz, 72, 410, fnY + 11.0);
@@ -3211,7 +3127,6 @@ async function runLayoutSeed(seed, rng, violations) {
         `genuinely centered 2-line title lost center alignment (got ${titleBlk.align})`,
         { ...ctx, titleAlign: titleBlk.align }
       );
-      // Anti-regression: OCR blocks with modest jitter (10.8pt vs 11.9pt) still harmonize to one tier
       const ocrHarm = harmonizeTiers([
         { id: 0, kind: 'prose', source: 'ocr', size: 10.8, lineHeight: 1.24, pitch: 13.39, hasPitch: true, lines: [{}, {}, {}] },
         { id: 1, kind: 'prose', source: 'ocr', size: 11.9, lineHeight: 1.24, pitch: 14.76, hasPitch: false, lines: [{}] },
@@ -3220,7 +3135,6 @@ async function runLayoutSeed(seed, rng, violations) {
     });
   });
 
-  // H-P8.7: Tightly-leaded OCR prose (h=17..19pt, pitch=14.5..15.8pt, raw overlap 2.2..3.5pt) + a)/b)/c) guard
   await runPart(violations, async () => {
     const r = createRng('layout:p8-realdoc:ocr-tight-prose', seed);
     const canvasW = 900, canvasH = 1274, pW = 595, pH = 842;
@@ -3261,7 +3175,6 @@ async function runLayoutSeed(seed, rng, violations) {
       yPt += pitch;
     }
 
-    // Anti-regression multi-choice row below (prompt must NOT swallow a)/b)/c))
     const qY = yPt + 44;
     const mcH = 15.5;
     const mcGap = 6.5;
@@ -3309,7 +3222,6 @@ async function runLayoutSeed(seed, rng, violations) {
     });
   });
 
-  // H-P8.8: OCR extreme-edge (cy >= 0.965*H or <= 0.035*H, h=12..17pt) scanner-URL footers dropped
   await runPart(violations, () => {
     const r = createRng('layout:p8-realdoc:ocr-scanner-url', seed);
     const canvasW = 900, canvasH = 1274, pW = 595, pH = 842;
@@ -3348,7 +3260,6 @@ async function runLayoutSeed(seed, rng, violations) {
     );
   });
 
-  // H-P8.9: Wide (w > 0.45*pageW) 3-4 line stacked dark OCR callouts -> 1 prose block (narrow badges stay label)
   await runPart(violations, async () => {
     const r = createRng('layout:p8-realdoc:ocr-dark-callout', seed);
     const canvasW = 900, canvasH = 1274, pW = 595, pH = 842;
@@ -3369,9 +3280,7 @@ async function runLayoutSeed(seed, rng, violations) {
     const calloutY1 = calloutY0 + (numCalloutLines - 1) * calloutPitch + calloutH;
 
     const raw = [
-      // Narrow dark badge at top (must remain kind:'label')
       { text: badgeText, score: 0.97, x0: toCx(62), y0: toCy(badgeY), x1: toCx(62 + badgeW), y1: toCy(badgeY + badgeH) },
-      // Light-paper body prose in middle
       { text: `LightMid${seed} Gardez les epaules relachees pendant toute la phase de descente`, score: 0.96, x0: toCx(62), y0: toCy(240), x1: toCx(510), y1: toCy(255) },
       { text: 'puis poussez de maniere reguliere sans bloquer les coudes en haut.', score: 0.96, x0: toCx(62), y0: toCy(259), x1: toCx(470), y1: toCy(274) },
     ];
@@ -3443,7 +3352,6 @@ async function runLayoutSeed(seed, rng, violations) {
     });
   });
 
-  // H-P8.10: Narrow-justified OCR with inline 1-letter words (1.15x–1.48x refH gaps) vs standalone ornaments & tables/choices
   await runPart(violations, async () => {
     const r = createRng('layout:p8-realdoc:ocr-narrow-oneletter', seed);
     const pW = 595, pH = 842;
@@ -3476,7 +3384,7 @@ async function runLayoutSeed(seed, rng, violations) {
 
     const colX = +r.float(60, 110).toFixed(1);
     const w1 = +r.float(86, 108).toFixed(1);
-    const wOne = +(refH * r.float(0.85, 1.08)).toFixed(1); // realistic DBNet unclipped width so h/w <= 1.35
+    const wOne = +(refH * r.float(0.85, 1.08)).toFixed(1);
     const wRight = +r.float(16, 26).toFixed(1);
     const xOne = +(colX + w1 + gap1).toFixed(2);
     const xRight = +(xOne + wOne + gap2).toFixed(2);
@@ -3502,7 +3410,6 @@ async function runLayoutSeed(seed, rng, violations) {
       { text: `Gardez bien les coudes`, score: r.float(0.95, 0.99), x0: toCx(colX), y0: toCy(line1Y + linePitch * 2), x1: toCx(colX + colW), y1: toCy(line1Y + linePitch * 2 + refH) },
       { text: `alignes sous vos epaules.`, score: r.float(0.95, 0.99), x0: toCx(colX), y0: toCy(line1Y + linePitch * 3), x1: toCx(colX + colW), y1: toCy(line1Y + linePitch * 3 + refH) },
       { text: pageNum, score: r.float(0.95, 0.99), x0: toCx(colX), y0: toCy(pgY), x1: toCx(colX + 26), y1: toCy(pgY + 14) },
-      // Low-confidence single-letter ghost at far right margin must still drop
       { text: 'x', score: r.float(0.35, 0.55), x0: toCx(520), y0: toCy(300), x1: toCx(534), y1: toCy(314) },
     ];
 
@@ -3558,7 +3465,6 @@ async function runLayoutSeed(seed, rng, violations) {
       );
     });
 
-    // Anti-regression guard: 3-column OCR table (aligned gutters in 1.55x–2.20x refH band) & a)/b)/c) row stay separated
     await runPart(violations, () => {
       const tblH = +r.float(13.5, 16.0).toFixed(2);
       const tblGap = +(tblH * r.float(1.55, 2.20)).toFixed(2);
@@ -3613,7 +3519,6 @@ async function runLayoutSeed(seed, rng, violations) {
     });
   });
 
-  // H-P10: Narrow-column zero-gap OCR paragraphs + semicolon bullets + wrapped-line & abbreviation anti-split
   await runPart(violations, async () => {
     const r = createRng('layout:p10-zerogap-ocr', seed);
     const pW = 595, pH = 842;
@@ -3631,7 +3536,6 @@ async function runLayoutSeed(seed, rng, violations) {
       y1: toCy(y0 + h),
     });
 
-    // 1. Narrow-column (w=164..182pt, refH=15.5..17.4pt) zero-gap OCR paragraphs split cleanly when next first word fits
     await runPart(violations, () => {
       const colX = +r.float(64, 110).toFixed(1);
       const colW = +r.float(164, 182).toFixed(1);
@@ -3693,7 +3597,6 @@ async function runLayoutSeed(seed, rng, violations) {
       );
     });
 
-    // 2. Semicolon-terminated OCR bullet items (omitted bullet glyph, lowercase starts, zero gap) split cleanly
     await runPart(violations, () => {
       const colX = +r.float(68, 112).toFixed(1);
       const colW = +r.float(185, 240).toFixed(1);
@@ -3740,7 +3643,6 @@ async function runLayoutSeed(seed, rng, violations) {
       );
     });
 
-    // 3. Anti-false-split guard 1: wrapped mid-paragraph line whose first word does NOT fit in rightGap stays unified
     await runPart(violations, () => {
       const colX = +r.float(68, 108).toFixed(1);
       const colW = +r.float(165, 210).toFixed(1);
@@ -3770,7 +3672,6 @@ async function runLayoutSeed(seed, rng, violations) {
       );
     });
 
-    // 4. Anti-false-split guard 2: common abbreviations (p., cf., Dr., M., pp., Fig.) + lowercase/digit continuation stay unified
     await runPart(violations, () => {
       const colX = +r.float(68, 108).toFixed(1);
       const colW = +r.float(180, 230).toFixed(1);
@@ -3804,11 +3705,176 @@ async function runLayoutSeed(seed, rng, violations) {
       );
     });
   });
-}
 
-// ---------------------------------------------------------------------------
-// Suite 2: background
-// ---------------------------------------------------------------------------
+  await runPart(violations, async () => {
+    const r = createRng('layout:core-migration', seed);
+
+    await runPart(violations, () => {
+      const w = 612, h = 792;
+      const sc = r.pick([1, 1.25, 1.5]);
+      const vp = { width: w * sc, height: h * sc, scale: sc, transform: [sc, 0, 0, -sc, 0, h * sc] };
+      const baseSz = +r.float(10.0, 12.5).toFixed(1);
+      const y1 = 700;
+      const y2 = y1 - +(baseSz * 1.45).toFixed(1);
+      const ySub = 520;
+      const tcOutlier = {
+        styles: { f1: { fontFamily: 'sans-serif' } },
+        items: [
+          { str: 'SIDEBAR', width: 60, transform: [0, 14, -14, 0, 20, 400] },
+          { str: 'First paragraph demon-', width: 185, transform: [baseSz, 0, 0, baseSz, 72, y1] },
+          { str: 'strates proper width.', width: 170, transform: [baseSz, 0, 0, baseSz, 72, y2] },
+          { str: 'A', width: 10, transform: [baseSz, 0, 0, baseSz * 2, 246, y2] },
+          { str: 'Second column text line one.', width: 190, transform: [baseSz, 0, 0, baseSz, 340, y1] },
+          { str: 'Second column text line two.', width: 190, transform: [baseSz, 0, 0, baseSz, 340, y2] },
+          { str: 'Ceci est un sous-titre en gras italique sans empattement.', width: 380, fontName: 'Helvetica-BoldOblique', transform: [12, 0, 0, 12, 72, ySub] },
+        ],
+      };
+      const res = extractDigitalBlocks(tcOutlier, vp);
+      const ctx = { stage: 'outlier-and-oblique', seed, sc, baseSz, blockCount: res.blocks.length };
+      check(res.isDigital === true && res.blocks.length === 3, 'layout.outlier-blocks-count', `expected 3 blocks, got ${res.blocks.length}`, ctx);
+      check(!res.blocks.some((b) => b.text.includes('SIDEBAR')), 'layout.outlier-rotated-dropped', 'rotated SIDEBAR leaked', ctx);
+      const col1 = res.blocks.find((b) => b.text.includes('demonstrates proper width'));
+      const col2 = res.blocks.find((b) => b.text.includes('Second column'));
+      const sub = res.blocks.find((b) => b.text.includes('gras italique'));
+      check(Boolean(col1) && col1.box.w >= 168 * sc, 'layout.outlier-width-honored', `col1 missing or width too narrow: ${col1?.box?.w}`, { ...ctx, col1 });
+      check(
+        Boolean(col1) && col1.size <= baseSz * sc * 1.18,
+        'layout.outlier-glyph-no-inflate',
+        `2x tall outlier glyph inflated block size to ${col1?.size} (base=${baseSz * sc})`,
+        { ...ctx, size: col1?.size, expectedMax: +(baseSz * sc * 1.18).toFixed(2) }
+      );
+      check(Boolean(col2) && col2.box.x >= 330 * sc, 'layout.outlier-col2-separated', `col2 box.x=${col2?.box?.x}`, { ...ctx, col2 });
+      check(
+        Boolean(sub) && sub.family === 'sans' && sub.bold === true && sub.italic === true,
+        'layout.digital-bold-oblique-hints',
+        `Helvetica-BoldOblique hints mismatch: ${JSON.stringify(sub && { family: sub.family, bold: sub.bold, italic: sub.italic })}`,
+        { ...ctx, sub }
+      );
+    });
+
+    await runPart(violations, () => {
+      const canvasW = 900, canvasH = 1274, pageW = 595, pageH = 842;
+      const lh = r.int(20, 24);
+      const ind = Math.round(lh * r.float(1.50, 2.15));
+      const step = lh + r.int(5, 7);
+      const y0 = 100;
+      const raw = [
+        { text: 'Premier paragraphe avec un retrait initial clair', score: 0.98, x0: 100 + ind, y0, x1: 760, y1: y0 + lh },
+        { text: 'qui continue sur toute la largeur de la colonne', score: 0.98, x0: 100, y0: y0 + step, x1: 762, y1: y0 + step + lh },
+        { text: 'exactement alignée sur la marge droite du livre', score: 0.98, x0: 100, y0: y0 + step * 2, x1: 758, y1: y0 + step * 2 + lh },
+        { text: 'et se termine par une ligne courte.', score: 0.98, x0: 100, y0: y0 + step * 3, x1: 420, y1: y0 + step * 3 + lh },
+        { text: 'Deuxième paragraphe distinct qui ne doit jamais', score: 0.98, x0: 100 + ind, y0: y0 + step * 4 + 2, x1: 760, y1: y0 + step * 4 + 2 + lh },
+        { text: 'être fusionné dans un seul bloc monolithique.', score: 0.98, x0: 100, y0: y0 + step * 5 + 2, x1: 520, y1: y0 + step * 5 + 2 + lh },
+      ];
+      const blocks = groupOcrItems(r.shuffle(raw), canvasW, canvasH, pageW, pageH);
+      const ctx = { stage: 'justify-indent-split', seed, ind, lh, step, blockCount: blocks.length };
+      check(blocks.length === 2, 'layout.ocr-justify-indent-split', `expected 2 indented justified paragraphs, got ${blocks.length}`, ctx);
+      check(blocks[0].align === 'justify', 'layout.ocr-justify-align', `expected align="justify", got ${blocks[0]?.align}`, { ...ctx, align: blocks[0]?.align });
+      check(blocks[0].indent > 12, 'layout.ocr-justify-indent', `expected positive indent > 12pt, got ${blocks[0]?.indent}`, { ...ctx, indent: blocks[0]?.indent });
+      check(blocks[0].lines.length === 4, 'layout.ocr-justify-line-count', `expected 4 lines in first paragraph, got ${blocks[0]?.lines?.length}`, ctx);
+    });
+
+    await runPart(violations, () => {
+      const headingSz = +r.float(19.8, 24.5).toFixed(1);
+      const tierInput = [
+        { id: 0, kind: 'prose', source: 'ocr', lines: [{ h: 15 }, { h: 14 }, { h: 15 }], size: 10.8, lineHeight: 1.42, pitch: 15.6, hasPitch: true },
+        { id: 1, kind: 'prose', source: 'ocr', lines: [{ h: 13 }, { h: 13 }, { h: 14 }, { h: 13 }], size: 9.8, lineHeight: 1.48, pitch: 15.5, hasPitch: true },
+        { id: 2, kind: 'prose', source: 'ocr', lines: [{ h: 16 }, { h: 13 }, { h: 17 }], size: 11.6, lineHeight: 1.38, pitch: 16.0, hasPitch: true },
+        { id: 3, kind: 'prose', source: 'ocr', lines: [{ h: 14 }], size: 10.4, lineHeight: 1.24, pitch: 12.9, hasPitch: false },
+        { id: 4, kind: 'prose', source: 'ocr', lines: [{ h: 28 }], size: headingSz, lineHeight: 1.24, pitch: +(headingSz * 1.24).toFixed(1), hasPitch: false },
+      ];
+      const tiers = harmonizeTiers(tierInput);
+      check(
+        tiers[0].tier === tiers[1].tier && tiers[0].tier === tiers[2].tier && tiers[0].tier === tiers[3].tier &&
+        tiers[0].size === tiers[1].size && tiers[0].size === tiers[2].size && tiers[0].size === tiers[3].size &&
+        tiers[0].lineHeight === tiers[3].lineHeight,
+        'layout.ocr-body-tier-unified',
+        'sibling OCR body paragraphs did not harmonize to identical tier/size/lineHeight',
+        { seed, tiers: tiers.map((b) => ({ id: b.id, tier: b.tier, size: b.size, lh: b.lineHeight })) }
+      );
+      check(
+        tiers[4].tier !== tiers[0].tier && tiers[4].size > 19,
+        'layout.ocr-heading-tier-separation',
+        `large OCR heading (${headingSz}pt) collapsed into body tier`,
+        { seed, heading: tiers[4], body: tiers[0] }
+      );
+
+      const gap = r.int(12, 18);
+      const slackBlocks = [
+        { id: 1, kind: 'prose', size: 11, lineHeight: 1.35, box: { x: 50, y: 100, w: 450, h: 80 }, bg: { confident: true } },
+        { id: 2, kind: 'prose', size: 11, lineHeight: 1.35, box: { x: 50, y: 180 + gap, w: 450, h: 80 }, bg: { confident: true } },
+      ];
+      const slack = computeSafeSlack(slackBlocks, 842);
+      const s1 = slack.get(1);
+      const expMax = Math.min(gap - 4, 11 * 1.35 * 0.95);
+      check(
+        s1 > 0 && s1 >= expMax - 0.5 && s1 <= expMax + 0.05,
+        'layout.slack-positive-lower-bound',
+        `expected positive safe slack ~${expMax.toFixed(2)}pt for gap=${gap}, got ${s1}`,
+        { seed, gap, s1, expMax }
+      );
+    });
+
+    await runPart(violations, () => {
+      const nLines = r.int(18, 24);
+      const lh = r.int(19, 21);
+      const pitch = lh + r.int(3, 5);
+      const longPara = Array.from({ length: nLines }, (_, i) => ({
+        text: i === nLines - 1
+          ? `ligne numéro ${String(i + 1).padStart(2, '0')} qui conclut ce long paragraphe continu dans le livre.`
+          : `ligne numéro ${String(i + 1).padStart(2, '0')} d'un long paragraphe continu et bien justifié dans le livre,`,
+        score: r.float(0.95, 0.99),
+        x0: 100 + r.int(-1, 1),
+        y0: 80 + i * pitch,
+        x1: i === nLines - 1 ? r.int(460, 540) : 760 + r.int(-2, 2),
+        y1: 80 + i * pitch + lh,
+      }));
+      const longBlocks = groupOcrItems(r.shuffle(longPara), 900, 1274, 595, 842);
+      const longBlocks2 = groupOcrItems(structuredClone(longPara), 900, 1274, 595, 842);
+      const ctx = { stage: 'long-para-cohesion', seed, nLines, blockCount: longBlocks.length };
+      check(deepEqual(longBlocks, longBlocks2), 'layout.long-para-deterministic', 'long OCR paragraph grouping not deterministic', ctx);
+      checkBlockInvariants(longBlocks, 595, 842, ctx);
+      check(
+        longBlocks.length === 1 && longBlocks[0].lines.length === nLines && longBlocks[0].text.length >= 1350,
+        'layout.long-para-cohesion',
+        `${nLines}-line (~1,400+ char) continuous OCR paragraph split into ${longBlocks.length} blocks`,
+        { ...ctx, textLen: longBlocks[0]?.text?.length, lineCount: longBlocks[0]?.lines?.length }
+      );
+    });
+
+    await runPart(violations, () => {
+      const canvasW = 900, canvasH = 1274, pageW = 595, pageH = 842;
+      const x1Wide = r.int(720, 760);
+      const blankGap = r.int(24, 30);
+      const progRaw = [
+        { text: 'Fréquence : Quatre fois la première semaine. Trois fois par la suite.', score: 0.99, x0: 90, y0: 274, x1: x1Wide, y1: 294 },
+        { text: 'Principe de progression : À chaque séance, essayez d’ajouter une', score: 0.99, x0: 88, y0: 294 + blankGap, x1: 752, y1: 294 + blankGap + 24 },
+        { text: 'répétition à chaque série de chaque exercice.', score: 0.99, x0: 88, y0: 294 + blankGap + 27, x1: 520, y1: 294 + blankGap + 48 },
+      ];
+      const progBlocks = groupOcrItems(r.shuffle(progRaw), canvasW, canvasH, pageW, pageH);
+      const ctx = { stage: 'wide-oneline-split', seed, x1Wide, blankGap, blockCount: progBlocks.length };
+      checkBlockInvariants(progBlocks, pageW, pageH, ctx);
+      check(progBlocks.length === 2, 'layout.wide-oneline-para-split', `wide 1-line OCR paragraph (>=62% W) merged across blank-line gap (got ${progBlocks.length})`, ctx);
+      check(progBlocks[0].size === progBlocks[1].size, 'layout.wide-oneline-tier-parity', `sibling body paragraphs mismatched sizes ${progBlocks[0]?.size} vs ${progBlocks[1]?.size}`, ctx);
+
+      const tocRaw = [
+        { text: 'SOMMAIRE', score: 0.99, x0: 380, y0: 40, x1: 580, y1: 72 },
+        { text: 'Introduction..', score: 0.99, x0: 170, y0: 300, x1: 360, y1: 325 },
+        { text: 'Le B.A. BA...', score: 0.99, x0: 170, y0: 410, x1: 340, y1: 438 },
+      ];
+      const tocBlocks = groupOcrItems(r.shuffle(tocRaw), canvasW, canvasH, pageW, pageH);
+      const tocHead = tocBlocks.find((b) => b.text === 'SOMMAIRE');
+      const tocIntro = tocBlocks.find((b) => b.text.includes('Introduction'));
+      const tocAcronym = tocBlocks.find((b) => b.text.includes('B.A. BA'));
+      check(
+        tocHead?.kind === 'label' && tocIntro?.kind === 'prose' && tocAcronym?.kind === 'prose' && tocIntro.size === tocAcronym.size,
+        'layout.toc-acronym-prose',
+        `TOC classification/harmonization mismatch: ${JSON.stringify(tocBlocks.map((b) => ({ text: b.text, kind: b.kind, size: b.size })))}`,
+        { seed, tocBlocks: tocBlocks.map((b) => ({ text: b.text, kind: b.kind, size: b.size })) }
+      );
+    });
+  });
+}
 
 function makeSolidBuf(w, h, [r, g, b]) {
   const buf = new Uint8ClampedArray(w * h * 4);
@@ -3834,7 +3900,6 @@ function randomColor(rng, mode = 'any') {
 }
 
 async function runBackgroundSeed(seed, rng, violations) {
-  // --- Part A: Pure color math & pickInk WCAG AA contrast ---
   await runPart(violations, () => {
     const testColors = [
       [0, 0, 0],
@@ -3870,7 +3935,6 @@ async function runBackgroundSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part B & C: Synthetic RGBA buffer + random block rect + sampleInkAndWeight ---
   const imgW = rng.int(36, 150);
   const imgH = rng.int(36, 150);
   const archetype = rng.pick(['uniform', 'noisy', 'dualtone', 'splitbanner', 'gradient', 'extreme', 'inkstrokes']);
@@ -4051,14 +4115,13 @@ async function runBackgroundSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part D: Phase 5 Directional Book-Gutter Shadows (deltaL 50..110) + Bleed-Through Speckles ---
   await runPart(violations, () => {
     const r = createRng('background:p5-shadow', seed);
     const sImgW = r.int(160, 240);
     const sImgH = r.int(130, 200);
     const deltaL = r.int(50, 110);
     const brightL = r.int(228, 248);
-    const darkL = brightL - deltaL; // guaranteed >= 118
+    const darkL = brightL - deltaL;
     const tint = [r.int(-3, 3), r.int(-3, 2), r.int(-9, 0)];
     const dir = r.pick(['left-gutter', 'right-gutter', 'top-gutter', 'bottom-gutter', 'diag-tl', 'diag-br']);
     const clampByte = (v) => Math.max(0, Math.min(255, Math.round(v)));
@@ -4092,7 +4155,6 @@ async function runBackgroundSeed(seed, rng, violations) {
       }
     }
 
-    // Bleed-through reverse-side ghost-ink speckle blobs across the scanned page
     const speckleRate = r.float(0.06, 0.13);
     const numSpeckles = Math.round((sImgW * sImgH * speckleRate) / 2.2);
     for (let k = 0; k < numSpeckles; k++) {
@@ -4111,7 +4173,6 @@ async function runBackgroundSeed(seed, rng, violations) {
       }
     }
 
-    // Place interior block spanning 64..78% along gradient axis, biased toward the shadowed gutter side
     const spanFracX = r.float(0.64, 0.78);
     const spanFracY = r.float(0.58, 0.74);
     const sbw = Math.min(sImgW - 22, Math.max(48, Math.round(sImgW * spanFracX)));
@@ -4129,7 +4190,6 @@ async function runBackgroundSeed(seed, rng, violations) {
     }
     const sBoxPx = { x: sbx, y: sby, w: sbw, h: sbh };
 
-    // Ground-truth local patch background (exact noiseless underlying paper mean over the block)
     let sumR = 0, sumG = 0, sumB = 0, nPx = 0;
     for (let y = sby; y < sby + sbh; y++) {
       for (let x = sbx; x < sbx + sbw; x++) {
@@ -4139,7 +4199,6 @@ async function runBackgroundSeed(seed, rng, violations) {
     }
     const trueBg = [Math.round(sumR / nPx), Math.round(sumG / nPx), Math.round(sumB / nPx)];
 
-    // Paint realistic dark text strokes inside tight lineBoxesPx
     const nLines = r.int(2, 4);
     const linePitch = Math.floor(sbh / nLines);
     const sLineBoxes = [];
@@ -4201,7 +4260,6 @@ async function runBackgroundSeed(seed, rng, violations) {
     );
   });
 
-  // --- Part E1: Phase 6 HN Stage 0 Adaptive OCR Scan Preprocessing (preprocessForOcr) ---
   await runPart(violations, () => {
     const preprocessForOcr = backgroundMod?.preprocessForOcr;
     check(
@@ -4250,7 +4308,6 @@ async function runBackgroundSeed(seed, rng, violations) {
     const pw = r.int(80, 120);
     const ph = r.int(64, 96);
 
-    // 1. Faded low-contrast scan
     const paperL = r.int(168, 194);
     const fadedInkL = paperL - r.int(42, 66);
     const faded = new Uint8ClampedArray(pw * ph * 4);
@@ -4293,7 +4350,6 @@ async function runBackgroundSeed(seed, rng, violations) {
       check(fRes1.data[i] === 255, 'bg.preprocess-preserves-alpha', 'preprocessForOcr altered alpha channel', { seed, i, a: fRes1.data[i] });
     }
 
-    // 2. Uneven directional gutter-shadowed scan
     const sDelta = r.int(72, 112);
     const sBright = r.int(232, 248);
     const horiz = r.bool(0.5);
@@ -4322,7 +4378,6 @@ async function runBackgroundSeed(seed, rng, violations) {
       { seed, sDelta, inSpread: +inSpread.toFixed(1), outSpread: +outSpread.toFixed(1) }
     );
 
-    // 3. Crisp high-contrast clean page -> pass-through (applied: false)
     const crisp = new Uint8ClampedArray(pw * ph * 4);
     for (let y = 0; y < ph; y++) {
       for (let x = 0; x < pw; x++) {
@@ -4336,26 +4391,22 @@ async function runBackgroundSeed(seed, rng, violations) {
     check(cRes.applied === false, 'bg.preprocess-skips-crisp', `preprocessForOcr needlessly mutated crisp page`, { seed, metrics: cRes.metrics });
     check(deepEqual(cRes.data, crisp), 'bg.preprocess-crisp-passthrough', 'crisp page bytes altered when applied=false', { seed });
 
-    // 4. Empty / zero-dim resilience
     const emptyRes = preprocessForOcr(new Uint8ClampedArray(0), 0, 0);
     check(emptyRes && emptyRes.applied === false, 'bg.preprocess-empty-safe', 'empty buffer preprocessForOcr failed', { seed });
   });
 
-  // --- Part E2: Phase 6 Real-Book Textured Dark Brushstroke Recovery + Checkerboard/Photo-Gradient Guards ---
   await runPart(violations, () => {
     const r = createRng('background:p6-brushstroke', seed);
     const clampByte = (v) => Math.max(0, Math.min(255, Math.round(v)));
     const w = 148, h = 112;
     const outerPaper = [r.int(240, 252), r.int(238, 250), r.int(234, 248)];
     const darkPalette = r.pick([
-      [r.int(16, 38), r.int(66, 94), r.int(80, 108)],  // dark teal cover
-      [r.int(74, 102), r.int(18, 38), r.int(68, 98)],  // dark purple/magenta brushstroke
-      [r.int(24, 46), r.int(34, 58), r.int(72, 102)],  // deep navy cover
+      [r.int(16, 38), r.int(66, 94), r.int(80, 108)],
+      [r.int(74, 102), r.int(18, 38), r.int(68, 98)],
+      [r.int(24, 46), r.int(34, 58), r.int(72, 102)],
     ]);
     const buf = makeSolidBuf(w, h, outerPaper);
 
-    // Paint textured dark brushstroke with ragged edges straddling ALL 4 perimeter sides (h=60 > 46px)
-    // so both outer ring and side strips mix white paper & textured dark brush (reproducing fem-clean p.1/p.21).
     const box = { x: 20, y: 26, w: 108, h: 60 };
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
@@ -4373,7 +4424,6 @@ async function runBackgroundSeed(seed, rng, violations) {
       }
     }
 
-    // Paint white text strokes (~18% density) inside lineBoxesPx
     const lb = { x: box.x + 8, y: box.y + 10, w: box.w - 16, h: box.h - 20 };
     for (let y = lb.y + 3; y < lb.y + lb.h - 3; y++) {
       for (let x = lb.x + 2; x < lb.x + lb.w - 2; x++) {
@@ -4392,7 +4442,6 @@ async function runBackgroundSeed(seed, rng, violations) {
     check(res.dark === true && relLuminance(res.bg) < 0.22, 'bg.brushstroke-dark-bg', `textured dark brushstroke punched bright bg=${JSON.stringify(res.bg)} instead of recovering dark interior`, ctx);
     check(cr >= 4.5 && relLuminance(res.fg) > relLuminance(res.bg), 'bg.brushstroke-wcag-white-ink', `textured dark brushstroke failed WCAG >= 4.5 or white-ink polarity`, ctx);
 
-    // Anti-regression guard 1: Chaotic checkerboard MUST stay confident: false
     const cb = new Uint8ClampedArray(w * h * 4);
     const tile = r.pick([2, 3, 4]);
     for (let y = 0; y < h; y++) {
@@ -4406,7 +4455,6 @@ async function runBackgroundSeed(seed, rng, violations) {
     const cbRes = sampleBlockColors(cb, w, h, box, { preferSides: false, lineBoxesPx: [lb] });
     check(cbRes.confident === false, 'bg.checkerboard-still-unconfident', `chaotic checkerboard falsely marked confident=true (bg=${JSON.stringify(cbRes.bg)})`, { seed, tile, cbRes });
 
-    // Anti-regression guard 2: High-chroma bright photo-gradient [25,55,175]->[240,195,45] MUST stay confident: false
     const pg = new Uint8ClampedArray(w * h * 4);
     const cA = [25 + r.int(-5, 5), 55 + r.int(-5, 5), 175 + r.int(-5, 5)];
     const cB = [240 + r.int(-5, 5), 195 + r.int(-5, 5), 45 + r.int(-5, 5)];
@@ -4425,7 +4473,6 @@ async function runBackgroundSeed(seed, rng, violations) {
     check(pgRes.confident === false, 'bg.photogradient-still-unconfident', `high-chroma photo-gradient falsely marked confident=true (bg=${JSON.stringify(pgRes.bg)})`, { seed, horizGrad, pgRes });
   });
 
-  // --- Part E3: Phase 6 Real-Book Thin-Stroke Dark-Ink Saturation on Neutral Light Scans ---
   await runPart(violations, () => {
     const r = createRng('background:p6-thin-ink', seed);
     const w = 130, h = 76;
@@ -4434,7 +4481,6 @@ async function runBackgroundSeed(seed, rng, violations) {
     const box = { x: 14, y: 14, w: 102, h: 48 };
     const lb = { x: 18, y: 20, w: 94, h: 36 };
 
-    // Paint anti-aliased thin neutral strokes: ~80% washed gray [102..118] + ~20% slightly darker core [92..108]
     for (let y = lb.y + 4; y < lb.y + lb.h - 4; y++) {
       for (let x = lb.x + 2; x < lb.x + lb.w - 2; x++) {
         const mod = x % 6;
@@ -4455,7 +4501,6 @@ async function runBackgroundSeed(seed, rng, violations) {
     check(res.inverted === false && cr >= 4.5, 'bg.thin-ink-wcag', 'thin-stroke scan failed WCAG >= 4.5 or inverted', ctx);
     check(fgLuma <= 70, 'bg.thin-ink-crisp-dark', `thin-stroke neutral ink stayed washed-out gray fg=${JSON.stringify(res.fg)} (luma=${fgLuma.toFixed(1)} > 70)`, ctx);
 
-    // Chromatic colored ink (e.g. blue/crimson heading) must preserve its hue (not snap to black!)
     const colorBuf = makeSolidBuf(w, h, paper);
     const coloredInk = r.bool(0.5) ? [22, 54, 168] : [156, 22, 34];
     for (let y = lb.y + 4; y < lb.y + lb.h - 4; y++) {
@@ -4471,7 +4516,6 @@ async function runBackgroundSeed(seed, rng, violations) {
     check(fgChroma >= 45 && contrastRatio(cRes.bg, cRes.fg) >= 4.5, 'bg.thin-ink-preserves-chromatic-hue', `chromatic ink ${JSON.stringify(coloredInk)} lost hue -> fg=${JSON.stringify(cRes.fg)}`, { seed, coloredInk, gotFg: cRes.fg });
   });
 
-  // --- Part G: Phase 8 Tall White-Ink Display Headlines on Mid-Tone Non-White Colored Covers (bg:p8-tall-cover) ---
   await runPart(violations, async () => {
     const r = createRng('bg:p8-tall-cover', seed);
     const clampByte = (v) => Math.max(0, Math.min(255, Math.round(v)));
@@ -4487,18 +4531,16 @@ async function runBackgroundSeed(seed, rng, violations) {
     const box = { x: padX, y: padY, w: boxW, h: boxH };
     const lb = { x: box.x + 10, y: box.y + 10, w: box.w - 20, h: box.h - 20 };
 
-    // Mid-tone colored cover palette strictly in lum 97..134 (teal, slate, burgundy, emerald)
     const midToneCover = r.pick([
-      [r.int(34, 58), r.int(126, 152), r.int(134, 160)], // mid-teal (lum ~100..125)
-      [r.int(84, 112), r.int(102, 128), r.int(122, 148)], // mid-slate (lum ~99..126)
-      [r.int(162, 190), r.int(68, 94), r.int(96, 122)],   // mid-burgundy (lum ~99..126)
-      [r.int(44, 68), r.int(126, 152), r.int(86, 112)],   // mid-emerald (lum ~97..122)
+      [r.int(34, 58), r.int(126, 152), r.int(134, 160)],
+      [r.int(84, 112), r.int(102, 128), r.int(122, 148)],
+      [r.int(162, 190), r.int(68, 94), r.int(96, 122)],
+      [r.int(44, 68), r.int(126, 152), r.int(86, 112)],
     ]);
-    // Deep-tone colored cover palette in lum 58..90 so full lum 55..135 band is covered
     const deepToneCover = r.pick([
-      [r.int(18, 36), r.int(76, 102), r.int(88, 114)],    // deep-teal (lum ~60..84)
-      [r.int(114, 142), r.int(32, 52), r.int(58, 80)],    // deep-burgundy (lum ~60..82)
-      [r.int(48, 70), r.int(58, 82), r.int(78, 104)],     // deep-slate (lum ~58..81)
+      [r.int(18, 36), r.int(76, 102), r.int(88, 114)],
+      [r.int(114, 142), r.int(32, 52), r.int(58, 80)],
+      [r.int(48, 70), r.int(58, 82), r.int(78, 104)],
     ]);
 
     const paintWhiteDisplayStrokes = (buf) => {
@@ -4512,8 +4554,6 @@ async function runBackgroundSeed(seed, rng, violations) {
       }
     };
 
-    // Case 1: Tall mid-tone cover band whose top/bottom perimeter borders contrasting cover art/paper,
-    // while left/right sides & interior are mid-tone colored cover (lum 97..134) + white headline ink.
     const bandBuf = new Uint8ClampedArray(w * h * 4);
     const topStrip = [r.int(232, 246), r.int(226, 240), r.int(214, 230)];
     const botStrip = [r.int(196, 218), r.int(142, 168), r.int(92, 118)];
@@ -4546,7 +4586,6 @@ async function runBackgroundSeed(seed, rng, violations) {
       check(bandCr >= 4.5 && relLuminance(bandRes.fg) > relLuminance(bandRes.bg), 'bg.p8-tall-cover-band-wcag-white-ink', `tall mid-tone cover failed WCAG >= 4.5 or light-ink polarity (cr=${bandCr.toFixed(2)})`, bandCtx);
     });
 
-    // Case 2: Tall mid-tone & deep-tone textured ragged cover straddling all 4 perimeter sides (no clean sides)
     const raggedCover = r.bool(0.7) ? midToneCover : deepToneCover;
     const ragBuf = makeSolidBuf(w, h, [r.int(240, 252), r.int(238, 250), r.int(234, 246)]);
     for (let y = 0; y < h; y++) {
@@ -4579,7 +4618,6 @@ async function runBackgroundSeed(seed, rng, violations) {
       check(ragCr >= 4.5 && relLuminance(ragRes.fg) > relLuminance(ragRes.bg), 'bg.p8-tall-cover-interior-wcag-white-ink', `tall textured cover failed WCAG >= 4.5 or light-ink polarity (cr=${ragCr.toFixed(2)})`, ragCtx);
     });
 
-    // Anti-regression guards at tall height (65..100px): checkerboard & bright photo-gradient stay confident: false
     await runPart(violations, () => {
       const cb = new Uint8ClampedArray(w * h * 4);
       const tile = r.pick([2, 3, 4]);
@@ -4613,7 +4651,6 @@ async function runBackgroundSeed(seed, rng, violations) {
     });
   });
 
-  // --- Part H: Bidirectional splitBg top-text overhang banners (ratio ~0.72–0.88, 1-px AA seam) ---
   await runPart(violations, async () => {
     const r = createRng('bg:p8-split-overhang', seed);
     const clampByte = (v) => Math.max(0, Math.min(255, Math.round(v)));
@@ -4649,7 +4686,6 @@ async function runBackgroundSeed(seed, rng, violations) {
       const o = (topRows * w + x) * 4;
       buf[o] = aaCol[0]; buf[o + 1] = aaCol[1]; buf[o + 2] = aaCol[2];
     }
-    // Paint white uppercase label ink strokes inside top banner band only
     const inkY0 = 3;
     const inkY1 = Math.max(inkY0 + 6, topRows - 3);
     const inkMid = Math.floor((inkY0 + inkY1) / 2);
@@ -4705,7 +4741,6 @@ async function runBackgroundSeed(seed, rng, violations) {
       ctx
     );
 
-    // Bottom-text split banner regression check (ratio ~0.22–0.44 -> textRegion === 'bottom')
     await runPart(violations, () => {
       const bh = r.int(30, 44);
       const bTopRows = Math.max(5, Math.round(bh * r.float(0.24, 0.42)));
@@ -4716,7 +4751,6 @@ async function runBackgroundSeed(seed, rng, violations) {
           bBuf[o] = topCol[0]; bBuf[o + 1] = topCol[1]; bBuf[o + 2] = topCol[2];
         }
       }
-      // Dark ink in bottom paper region
       for (let y = bTopRows + 3; y < bh - 3; y++) {
         for (let x = boxX + 4; x < boxX + boxW - 4; x++) {
           if (x % 5 === 0) {
@@ -4735,7 +4769,6 @@ async function runBackgroundSeed(seed, rng, violations) {
       check(contrastRatio(bRes.splitBg.bottom, bRes.fg) >= 4.5, 'bg.p8-split-bottom-wcag', 'bottom-text split banner contrast < 4.5', bCtx);
     });
 
-    // Smooth vertical gradient guardrail: must NOT falsely trigger splitBg
     await runPart(violations, () => {
       const gBuf = new Uint8ClampedArray(w * h * 4);
       for (let y = 0; y < h; y++) {
@@ -4752,11 +4785,128 @@ async function runBackgroundSeed(seed, rng, violations) {
       check(!gRes.splitBg, 'bg.p8-split-gradient-rejected', `smooth vertical gradient falsely triggered splitBg=${JSON.stringify(gRes.splitBg)}`, { seed, topCol, paperCol, splitBg: gRes.splitBg });
     });
   });
-}
 
-// ---------------------------------------------------------------------------
-// Suite 3: prompt
-// ---------------------------------------------------------------------------
+  await runPart(violations, async () => {
+    const r = createRng('background:core-migration', seed);
+
+    await runPart(violations, () => {
+      const barCol = [r.int(22, 46), r.int(22, 46), r.int(24, 50)];
+      const bar = makeSolidBuf(80, 50, [255, 255, 255]);
+      for (let y = 16; y < 34; y++) {
+        for (let x = 0; x < 80; x++) {
+          const i = (y * 80 + x) * 4;
+          bar[i] = barCol[0]; bar[i + 1] = barCol[1]; bar[i + 2] = barCol[2];
+        }
+      }
+      const barRes = sampleBlockColors(bar, 80, 50, { x: 20, y: 15, w: 40, h: 20 }, { preferSides: true });
+      check(
+        barRes.dark === true && barRes.confident === true && deepEqual(barRes.bg, barCol) && barRes.fg[0] > 220,
+        'bg.thin-dark-bar-preferSides',
+        `thin dark bar preferSides failed: got ${JSON.stringify(barRes)}, expected bg=${JSON.stringify(barCol)}`,
+        { seed, barCol, barRes }
+      );
+    });
+
+    await runPart(violations, () => {
+      const w = 100, h = 60;
+      const navyInk = [r.int(24, 38), r.int(48, 60), r.int(86, 108)];
+      const img = makeSolidBuf(w, h, [248, 247, 244]);
+      for (let y = 20; y < 38; y++) {
+        for (let x = 14; x < 86; x++) {
+          if (x % 5 < 2) {
+            const i = (y * w + x) * 4;
+            img[i] = navyInk[0]; img[i + 1] = navyInk[1]; img[i + 2] = navyInk[2];
+          }
+        }
+      }
+      const res = sampleBlockColors(img, w, h, { x: 10, y: 16, w: 80, h: 26 }, {
+        lineBoxesPx: [{ x: 12, y: 18, w: 76, h: 22 }],
+      });
+      check(
+        res.confident === true && res.bold === true && res.fg[2] > res.fg[0] + 25 && contrastRatio(res.bg, res.fg) >= 4.5,
+        'bg.ink-40pct-bold-hue',
+        `40% slate-navy ink check failed: ${JSON.stringify(res)}`,
+        { seed, navyInk, res }
+      );
+
+      const lightImg = makeSolidBuf(w, h, [252, 252, 250]);
+      for (let y = 20; y < 38; y++) {
+        for (let x = 14; x < 86; x++) {
+          if (x % 6 === 0) {
+            const i = (y * w + x) * 4;
+            lightImg[i] = 40; lightImg[i + 1] = 40; lightImg[i + 2] = 44;
+          }
+        }
+      }
+      const lightInk = sampleInkAndWeight(lightImg, w, h, [252, 252, 250], [{ x: 12, y: 18, w: 76, h: 22 }]);
+      check(lightInk.bold === false, 'bg.ink-16pct-nonbold', `16% regular stroke misclassified as bold (inkRatio=${lightInk.inkRatio})`, { seed, lightInk });
+    });
+
+    await runPart(violations, () => {
+      const gw = 120, gh = 60;
+      const gVal = r.int(148, 158);
+      const panelCol = [gVal, gVal + 2, gVal + 4];
+      const grayPanel = makeSolidBuf(gw, gh, panelCol);
+      for (let y = 20; y < 40; y++) {
+        for (let x = 16; x < 104; x++) {
+          if (x % 4 === 0) {
+            const i = (y * gw + x) * 4;
+            grayPanel[i] = 248; grayPanel[i + 1] = 249; grayPanel[i + 2] = 248;
+          }
+        }
+      }
+      const invRes = sampleBlockColors(grayPanel, gw, gh, { x: 12, y: 16, w: 96, h: 28 }, {
+        preferSides: true,
+        lineBoxesPx: [{ x: 14, y: 18, w: 92, h: 24 }],
+      });
+      check(
+        invRes.inverted === true && invRes.fg[0] > 238 && invRes.bg[0] < panelCol[0] && contrastRatio(invRes.bg, invRes.fg) >= 3.4,
+        'bg.midgray-inverted-darken',
+        `white-on-mid-gray did not preserve white ink and darken bg: panel=${JSON.stringify(panelCol)} got=${JSON.stringify(invRes)}`,
+        { seed, panelCol, invRes }
+      );
+
+      const w = 140, h = 60;
+      const hiVal = r.int(162, 178);
+      const hiImg = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          const inBar = x >= 14 && x < 126 && y >= 22 && y < 38;
+          const isInk = inBar && y >= 24 && y < 36 && (x % 5 === 0);
+          const v = isInk ? 30 : (inBar ? hiVal : 255);
+          hiImg[i] = v; hiImg[i + 1] = v; hiImg[i + 2] = v; hiImg[i + 3] = 255;
+        }
+      }
+      const hiRes = sampleBlockColors(hiImg, w, h, { x: 12, y: 20, w: 116, h: 20 }, {
+        lineBoxesPx: [{ x: 14, y: 21, w: 112, h: 18 }],
+      });
+      check(
+        hiRes.bg[0] >= hiVal - 22 && hiRes.bg[0] <= hiVal + 22 && hiRes.fg[0] < 65,
+        'bg.tight-highlight-bar-recovery',
+        `tight gray highlight bar (v=${hiVal}) failed recovery: ${JSON.stringify(hiRes)}`,
+        { seed, hiVal, hiRes }
+      );
+    });
+
+    await runPart(violations, () => {
+      const bodyInk = +r.float(0.28, 0.34).toFixed(3);
+      const weighted = harmonizeBlockWeights([
+        { id: 1, kind: 'prose', source: 'ocr', tier: 0, text: 'A'.repeat(240), lines: [{}, {}, {}, {}], bold: false, bg: { inkRatio: bodyInk } },
+        { id: 2, kind: 'prose', source: 'ocr', tier: 0, text: 'B'.repeat(240), lines: [{}, {}, {}, {}], bold: false, bg: { inkRatio: +(bodyInk + 0.06).toFixed(3) } },
+        { id: 3, kind: 'prose', source: 'ocr', tier: 0, text: 'Short bold subheading', lines: [{}], bold: false, bg: { inkRatio: +(bodyInk + 0.11).toFixed(3) } },
+        { id: 4, kind: 'prose', source: 'ocr', tier: 0, text: 'Que faire quand vous stagnez ?', lines: [{}], bold: false, bg: { inkRatio: +Math.max(0.42, bodyInk * 1.28).toFixed(3) } },
+        { id: 5, kind: 'prose', source: 'ocr', tier: 0, text: 'Regular single body line.', lines: [{}], bold: false, bg: { inkRatio: +(bodyInk + 0.01).toFixed(3) } },
+      ]);
+      check(
+        weighted[0].bold === false && weighted[1].bold === false && weighted[2].bold === true && weighted[3].bold === true && weighted[4].bold === false,
+        'bg.relative-boldness-harmonization',
+        `relative boldness harmonization mismatch: ${JSON.stringify(weighted.map((b) => ({ id: b.id, bold: b.bold, ink: b.bg.inkRatio })))}`,
+        { seed, bodyInk, bolds: weighted.map((b) => b.bold) }
+      );
+    });
+  });
+}
 
 const UNICODE_FRAGMENTS = [
   'café', 'répétitions', 'séries', 'avant-bras', 'œuvre', 'naïve', 'Łódź', 'über',
@@ -4836,7 +4986,6 @@ async function runPromptSeed(seed, rng, violations) {
   rawLines.push('!!! ??? = punctuation only key');
   const glossaryRaw = rawLines.join(rng.bool(0.5) ? '\n' : '\r\n');
 
-  // --- Part A: Glossary parsing, exact lookup, and whole-word matching ---
   await runPart(violations, () => {
     const entries1 = parseGlossary(glossaryRaw);
     const entries2 = parseGlossary(glossaryRaw);
@@ -4888,11 +5037,39 @@ async function runPromptSeed(seed, rng, violations) {
           `caseless source "${e.src}" uppercased target "${e.dst}" to "${hit}"`,
           { src: e.src, dst: e.dst, hit }
         );
+      } else if (!isCaselessScript && letters.length >= 2) {
+        const hitUpper = lookupGlossaryExact(e.src.toUpperCase(), entries1);
+        check(
+          hitUpper === e.dst.toUpperCase(),
+          'prompt.exact-allcaps-preserved',
+          `ALL-CAPS lookup for "${e.src.toUpperCase()}" returned "${hitUpper}", expected "${e.dst.toUpperCase()}"`,
+          { src: e.src, dst: e.dst, hitUpper }
+        );
       }
     }
+
+    const typoEntries = parseGlossary('position basse = bottom position\nentraînement = workout');
+    const typoPair = rng.pick([
+      ['POSTTION BASSE', 'BOTTOM POSITION'],
+      ['POSITXON BASSE', 'BOTTOM POSITION'],
+      ['POSITION BAZSE', 'BOTTOM POSITION'],
+      ['ENTRAINEMXNT', 'WORKOUT'],
+    ]);
+    const typoHit = lookupGlossaryExact(typoPair[0], typoEntries);
+    check(
+      typoHit === typoPair[1],
+      'prompt.exact-1edit-typo',
+      `1-edit OCR typo lookup for "${typoPair[0]}" returned "${typoHit}", expected "${typoPair[1]}"`,
+      { seed, typoPair, typoHit }
+    );
+    check(
+      lookupGlossaryExact('unrelated sentence about posture', typoEntries) === null,
+      'prompt.exact-unrelated-miss',
+      'unrelated sentence matched glossary exact lookup',
+      { seed }
+    );
   });
 
-  // --- Part B1: Adversarial LLM outputs -> cleanOutput idempotency & refusal guards ---
   await runPart(violations, () => {
     const samples = [];
     for (let i = 0; i < 4; i++) samples.push({ kind: 'unicode', raw: randomUnicodeText(rng, 0, 12) });
@@ -4950,13 +5127,27 @@ async function runPromptSeed(seed, rng, violations) {
     const withTerm = `${plainBase}\n\nTerminology: ${pickEntry[0]}=${pickEntry[1]}`;
     check(cleanOutput(withTerm) === plainBase, 'prompt.clean-strip-terminology', `Terminology trailer not stripped: ${JSON.stringify(cleanOutput(withTerm))}`, { withTerm });
 
-    // Null/empty boundary resilience
+    check(cleanOutput(`<think>reasoning ${seed}</think> NONE`) === '', 'prompt.clean-think-none', '<think>NONE</think> was not suppressed to empty string', { seed });
+    check(
+      cleanOutput(`<think>ok</think> "${plainBase}"`) === plainBase &&
+      cleanOutput('Does that make it *better* or **stronger**?') === 'Does that make it better or stronger?',
+      'prompt.clean-exact-unwrap',
+      'cleanOutput did not exactly strip think/quotes/markdown wrappers',
+      { seed, plainBase }
+    );
+    const salvageInput = `This appears to be a typo. Assuming the intended French, the translation is: ${plainBase}`;
+    check(
+      cleanOutput(salvageInput) === plainBase,
+      'prompt.clean-typo-preamble-salvage',
+      `typo-preamble salvage returned ${JSON.stringify(cleanOutput(salvageInput))}, expected ${JSON.stringify(plainBase)}`,
+      { seed, plainBase }
+    );
+
     check(parseGlossary('').length === 0 && parseGlossary(null).length === 0, 'prompt.empty-glossary', 'empty glossary failed');
     check(lookupGlossaryExact('', []) === null && glossaryNoteFor('', []) === null, 'prompt.empty-lookup', 'empty lookup failed');
     check(cleanOutput(null) === '' && cleanOutput('') === '' && isRefusal(null) === true, 'prompt.empty-clean', 'empty cleanOutput/isRefusal failed');
   });
 
-  // --- Part B2: Adversarial markdown code-fenced LLM output ---
   await runPart(violations, () => {
     const fenceLang = rng.pick(['', 'text', 'markdown', 'fr']);
     const inner = rng.bool(0.3) ? rng.pick(REFUSAL_PHRASES) : rng.pick(CLEAN_TRANSLATIONS);
@@ -4970,7 +5161,6 @@ async function runPromptSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part C: Token budget & prompt builders ---
   await runPart(violations, () => {
     const sShort = randomUnicodeText(rng, 1, 2).slice(0, rng.int(1, 25));
     const sLong = sShort + ' ' + randomUnicodeText(rng, 6, 18);
@@ -4981,6 +5171,23 @@ async function runPromptSeed(seed, rng, violations) {
       check(Number.isInteger(tok) && tok >= 48 && tok <= 768, 'prompt.token-budget-bounds', `${label} token budget invalid: ${tok}`, { label, tok });
     }
     check(tokShort <= tokLong && tokLong <= tokHuge, 'prompt.token-budget-monotonic', `token budget non-monotonic: ${tokShort}, ${tokLong}, ${tokHuge}`, { tokShort, tokLong, tokHuge });
+    check(
+      estimateMaxTokens('EXERCICES') <= 60 &&
+      estimateMaxTokens('a'.repeat(1200)) >= 550 &&
+      estimateMaxTokens('a'.repeat(5000)) === 768,
+      'prompt.token-budget-checkpoints',
+      'estimateMaxTokens failed scaling checkpoints',
+      { seed, short: estimateMaxTokens('EXERCICES'), mid: estimateMaxTokens('a'.repeat(1200)), cap: estimateMaxTokens('a'.repeat(5000)) }
+    );
+
+    const NON_LATIN_CODES = ['ru', 'uk', 'el', 'ar', 'he', 'ja', 'zh-CN', 'ko'];
+    const LATIN_CODES = ['en', 'fr', 'es', 'de', 'it', 'pt', 'nl', 'pl', 'auto', '', null, undefined];
+    for (const c of NON_LATIN_CODES) {
+      check(isNonLatinLang(c) === true, 'prompt.isNonLatinLang-true', `isNonLatinLang(${JSON.stringify(c)}) returned false`, { seed, c });
+    }
+    for (const c of LATIN_CODES) {
+      check(isNonLatinLang(c) === false, 'prompt.isNonLatinLang-false', `isNonLatinLang(${JSON.stringify(c)}) returned true`, { seed, c });
+    }
 
     const srcLang = rng.bool(0.2) ? 'auto' : rng.pick(LANGUAGES).code;
     const targetLang = rng.pick(LANGUAGES).code;
@@ -4990,6 +5197,14 @@ async function runPromptSeed(seed, rng, violations) {
     const sysNoNote = buildSystemPrompt({ sourceLang: srcLang, targetLang, glossaryNote: null });
     check(typeof sysWithNote === 'string' && sysWithNote.includes(gNote), 'prompt.system-includes-glossary', 'system prompt missing glossaryNote', { srcLang, targetLang });
     check(!sysNoNote.includes('Use this terminology:'), 'prompt.system-omits-null-glossary', 'system prompt included terminology without note', { srcLang, targetLang });
+
+    const frEnMsg = buildTranslateGemmaMessages('Faites trois séries complètes de douze répétitions avec le dos droit.', { sourceLang: 'fr', targetLang: 'en', glossaryNote: 'séries=sets' });
+    check(
+      frEnMsg[0].content[0].source_lang_code === 'fr_FR' && frEnMsg[0].content[0].target_lang_code === 'en',
+      'prompt.tg-fr-en-locale',
+      `expected fr_FR->en, got ${frEnMsg[0].content[0].source_lang_code}->${frEnMsg[0].content[0].target_lang_code}`,
+      { seed, frEnMsg }
+    );
 
     const shortMsg = buildTranslateGemmaMessages(sShort, { sourceLang: srcLang, targetLang, glossaryNote: gNote });
     const longText = 'Faites trois séries complètes de douze répétitions avec le dos droit et lentement.';
@@ -5006,7 +5221,6 @@ async function runPromptSeed(seed, rng, violations) {
     check(longMsg[0].content[0].text.endsWith(`\n\nTerminology: ${gNote}`), 'prompt.tg-long-has-terminology', 'long prose missing Terminology trailer', { longMsg });
   });
 
-  // --- Part D: aggregateShardProgress ---
   await runPart(violations, () => {
     const shards = new Map();
     let prevPct = 0;
@@ -5069,9 +5283,18 @@ async function runPromptSeed(seed, rng, violations) {
       if (r) prevPct = r.pct;
     }
     check(prevPct === 100, 'prompt.shard-reaches-100', `expected 100% after all shards done, got ${prevPct}`, { seed, prevPct });
+
+    const resetShards = new Map();
+    const tokDone = aggregateShardProgress(resetShards, { status: 'progress', file: 'tokenizer.json', loaded: 30, total: 30 }, 0);
+    const bigJoin = aggregateShardProgress(resetShards, { status: 'progress', file: 'model_q4.onnx_data', loaded: rng.int(40, 200), total: 2000 }, tokDone.pct);
+    check(
+      tokDone.pct === 100 && bigJoin !== null && bigJoin.pct < 20,
+      'prompt.shard-huge-join-resets-floor',
+      `expected huge shard join after 100% tokenizer to reset floor <20%, got ${bigJoin?.pct}%`,
+      { seed, tokDone, bigJoin }
+    );
   });
 
-  // --- Part E1: Phase 5 RTL Language & Text Detection (isRtlLang / isRtlText) ---
   await runPart(violations, () => {
     const isRtlLang = promptMod?.isRtlLang;
     const isRtlText = promptMod?.isRtlText;
@@ -5134,7 +5357,6 @@ async function runPromptSeed(seed, rng, violations) {
     check(isRtlText(neutral) === false, 'prompt.isRtlText-neutral', `isRtlText falsely flagged neutral/empty: ${JSON.stringify(neutral)}`, { seed, neutral });
   });
 
-  // --- Part E2: Phase 5 Batch Packing (packTranslationBatches) ---
   await runPart(violations, () => {
     const packTranslationBatches = promptMod?.packTranslationBatches;
     check(
@@ -5196,12 +5418,10 @@ async function runPromptSeed(seed, rng, violations) {
       check(flat[i] === blocks[i], 'prompt.pack-order-preserving', `partition mismatch at flat index ${i}`, { ...pCtx, i, gotId: flat[i]?.id });
     }
 
-    // Packing efficiency: short blocks must actually pack together (not degenerate 1-per-batch)
     const shortBlocks = Array.from({ length: 6 }, (_, i) => ({ id: i, text: `Short sentence ${i} ok.` }));
     const packedShort = packTranslationBatches(shortBlocks, { maxBlocks: 3, maxChars: 500 });
     check(packedShort.length <= 2 && packedShort.flat().length === 6, 'prompt.pack-actually-packs', `expected <=2 batches for 6 short blocks (maxBlocks=3, maxChars=500), got ${packedShort.length}`, { seed, gotBatches: packedShort.length });
 
-    // Default options (maxBlocks=6, maxChars=1400)
     const defBlocks = Array.from({ length: 12 }, (_, i) => ({ id: i, text: `Default packing block number ${i}.` }));
     const packedDef = packTranslationBatches(defBlocks);
     check(
@@ -5211,7 +5431,6 @@ async function runPromptSeed(seed, rng, violations) {
       { seed, lens: packedDef.map((b) => b.length) }
     );
 
-    // Clamping maxBlocks/maxChars <= 0 to >= 1 without crashing/looping
     for (const badOpts of [{ maxBlocks: 0, maxChars: 0 }, { maxBlocks: -3, maxChars: -50 }]) {
       const clamped = packTranslationBatches(shortBlocks.slice(0, 3), badOpts);
       check(
@@ -5223,7 +5442,6 @@ async function runPromptSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part E3: Phase 5 Batch Prompt Builder (buildBatchPrompt) ---
   await runPart(violations, () => {
     const buildBatchPrompt = promptMod?.buildBatchPrompt;
     check(
@@ -5259,7 +5477,6 @@ async function runPromptSeed(seed, rng, violations) {
       bCtx
     );
 
-    // Markers <<<1>>> .. <<<N>>> must appear in strict ascending order, each wrapping its block text
     const positions = [];
     for (let i = 1; i <= n; i++) {
       const marker = `<<<${i}>>>`;
@@ -5303,7 +5520,6 @@ async function runPromptSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part E4: Phase 5 Adversarial Batch Output Parser Fuzzing (parseBatchOutput) ---
   await runPart(violations, () => {
     const parseBatchOutput = promptMod?.parseBatchOutput;
     check(
@@ -5315,11 +5531,9 @@ async function runPromptSeed(seed, rng, violations) {
 
     const r = createRng('prompt:p5-batch-parse', seed);
 
-    // 1. expectedCount <= 0 -> []
     check(deepEqual(parseBatchOutput('<<<1>>> Hello', 0), []), 'prompt.batchParse-zero-expected', 'expectedCount=0 must return []', { seed });
     check(deepEqual(parseBatchOutput('<<<1>>> Hello', -r.int(1, 5)), []), 'prompt.batchParse-neg-expected', 'negative expectedCount must return []', { seed });
 
-    // 2. Clean complete batch with randomized wrappers (code fences, <think>/<thought>/<reasoning>, literal <<< in prose)
     const nFull = r.int(2, 8);
     const fullExpected = [];
     const fullParts = [];
@@ -5365,7 +5579,6 @@ async function runPromptSeed(seed, rng, violations) {
       );
     }
 
-    // 3. Unclosed <think>/<thought>/<reasoning> tag stripping
     const unclosedTag = r.pick(['think', 'thought', 'reasoning']);
     const unclosedValid = `<<<1>>> First valid line ${seed}.\n<<<2>>> Second valid line ${seed}.<${unclosedTag}>truncated reasoning <<<3>>>`;
     const parsedUnclosed = parseBatchOutput(unclosedValid, 2);
@@ -5382,7 +5595,6 @@ async function runPromptSeed(seed, rng, violations) {
       { seed, unclosedTag }
     );
 
-    // 4. Missing slots -> ZERO silent block shift!
     const nMiss = r.int(3, 8);
     const allIds = Array.from({ length: nMiss }, (_, i) => i + 1);
     const dropCount = r.int(1, nMiss - 2);
@@ -5414,7 +5626,6 @@ async function runPromptSeed(seed, rng, violations) {
       );
     }
 
-    // 5. Empty & refusal slots -> null in-place, other slots intact
     const nRef = r.int(3, 7);
     const refOrder = r.shuffle(Array.from({ length: nRef }, (_, i) => i));
     const emptyIdx = refOrder[0];
@@ -5443,7 +5654,6 @@ async function runPromptSeed(seed, rng, violations) {
       { seed, nRef, emptyIdx, refusalIdx, parsedRef }
     );
 
-    // 6. Duplicate IDs -> MUST return null
     const nDup = r.int(2, 6);
     const dupId = r.int(1, nDup);
     const dupParts = [];
@@ -5458,7 +5668,6 @@ async function runPromptSeed(seed, rng, violations) {
       { seed, nDup, dupId }
     );
 
-    // 7. Out-of-order IDs -> MUST return null
     const nOuo = r.int(2, 6);
     const swapPos = r.int(0, nOuo - 2);
     const ouoIds = Array.from({ length: nOuo }, (_, i) => i + 1);
@@ -5471,7 +5680,6 @@ async function runPromptSeed(seed, rng, violations) {
       { seed, nOuo, ouoIds }
     );
 
-    // 8. Out-of-range IDs (0 or > expectedCount) -> MUST return null
     const nOor = r.int(2, 5);
     const zeroRaw = `<<<0>>> Zero slot.\n<<<1>>> Valid one.`;
     const highId = nOor + r.int(1, 4);
@@ -5489,7 +5697,6 @@ async function runPromptSeed(seed, rng, violations) {
       { seed, nOor, highId }
     );
 
-    // 9. Zero valid markers / untagged / empty / null -> MUST return null
     for (const badRaw of ['Plain untagged translation without markers.', '', '   ', null, undefined, '<think>only thoughts</think>']) {
       check(
         parseBatchOutput(badRaw, 2) === null,
@@ -5500,7 +5707,6 @@ async function runPromptSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part F: Phase 7 Recurring-Term Auto-Glossary Miner (extractGlossaryCandidates) ---
   await runPart(violations, () => {
     const extractGlossaryCandidates = promptMod?.extractGlossaryCandidates;
     check(
@@ -5512,7 +5718,6 @@ async function runPromptSeed(seed, rng, violations) {
 
     const r = createRng('prompt:p7-glossary-miner', seed);
 
-    // 1. Safe on empty, null, and malformed inputs (never throws)
     for (const badInput of [
       null,
       undefined,
@@ -5532,8 +5737,6 @@ async function runPromptSeed(seed, rng, violations) {
       );
     }
 
-    // 2. Randomized multi-page stream with accents, labels, headings, repeated terms,
-    //    stopwords, noise, preserve/hidden blocks, oversized prose, and existing glossaries.
     const DOMAIN_POOL = [
       ['Position basse', 'position basse'],
       ['Échauffement', 'echauffement'],
@@ -5585,14 +5788,12 @@ async function runPromptSeed(seed, rng, violations) {
       return modes[idx % modes.length];
     };
 
-    // Existing-glossary terms repeated 4 times in mixed casing/accents (MUST be excluded)
     for (const pair of existingPairs) {
       for (let k = 0; k < 4; k++) {
         pushBlock(k % numPages, { kind: 'label', text: pickVariant(pair, k), size: 12, bold: true });
       }
     }
 
-    // Active recurring labels (3-4 occurrences across pages with accent/case variation -> NFD dedup!)
     const expectedActiveCounts = new Map();
     for (const pair of activeLabels) {
       const cnt = r.int(3, 4);
@@ -5607,7 +5808,6 @@ async function runPromptSeed(seed, rng, violations) {
       }
     }
 
-    // Active recurring headings (2-3 occurrences)
     for (const pair of activeHeadings) {
       const cnt = r.int(2, 3);
       expectedActiveCounts.set(normText(pair[0]), cnt);
@@ -5621,7 +5821,6 @@ async function runPromptSeed(seed, rng, violations) {
       }
     }
 
-    // Active recurring short prose terms (3-4 occurrences)
     for (const pair of activeTerms) {
       const cnt = r.int(3, 4);
       expectedActiveCounts.set(normText(pair[0]), cnt);
@@ -5635,7 +5834,6 @@ async function runPromptSeed(seed, rng, violations) {
       }
     }
 
-    // Equal-frequency tie-break pair
     for (let k = 0; k < 3; k++) {
       pushBlock(k % numPages, { kind: 'label', text: 'ZETA REPERE', size: 12, bold: true });
       pushBlock(k % numPages, { kind: 'label', text: 'ALPHA REPERE', size: 12, bold: true });
@@ -5643,14 +5841,11 @@ async function runPromptSeed(seed, rng, violations) {
     expectedActiveCounts.set(normText('ZETA REPERE'), 3);
     expectedActiveCounts.set(normText('ALPHA REPERE'), 3);
 
-    // Single-occurrence uppercase label (included for minLabelCount=1, excluded for minLabelCount=2)
     pushBlock(0, { kind: 'label', text: 'ETIQUETTE UNIQUE', size: 12, bold: true });
 
-    // Single-occurrence short prose block (excluded for minCount=2)
     pushBlock(1 % numPages, { kind: 'prose', text: 'remarque isolee', size: 10.5, bold: false });
     const singletonProseKey = normText('remarque isolee');
 
-    // preserve:true & hidden:true high-frequency sentinels (MUST be skipped)
     const preserveSentinels = [
       { kind: 'label', text: 'Formule Tensorielle', preserve: true, preserveReason: 'math', size: 12, bold: true },
       { kind: 'prose', text: 'matrice inverse', preserve: true, preserveReason: 'math', size: 11, bold: false },
@@ -5667,7 +5862,6 @@ async function runPromptSeed(seed, rng, violations) {
     const preserveOnlyKeys = new Set(preserveSentinels.map((s) => normText(s.text)));
     const hiddenOnlyKeys = new Set(hiddenSentinels.map((s) => normText(s.text)));
 
-    // Repeated stopwords, noise, and oversized prose (5 occurrences each -> MUST be skipped)
     const pickedStopwords = r.shuffle(STOPWORD_POOL).slice(0, 8);
     const stopwordKeys = new Set(STOPWORD_POOL.map((w) => normText(w)));
     for (let k = 0; k < 5; k++) {
@@ -5683,7 +5877,6 @@ async function runPromptSeed(seed, rng, violations) {
     }
     const oversizedFullKeys = new Set(OVERSIZED_POOL.map((s) => normText(s)));
 
-    // Shuffle blocks inside each page deterministically
     const pagesArr = pageBuckets.map((pg) => ({ page: pg.page, blocks: r.shuffle(pg.blocks) }));
     const pagesMap = new Map(pagesArr.map((pg) => [pg.page, pg]));
     const pagesSet = new Set(pagesArr);
@@ -5782,7 +5975,6 @@ async function runPromptSeed(seed, rng, violations) {
     const pagesNormSet = validateCandidates(out1, 25, 'pagesArr');
     const flatNormSet = validateCandidates(outFlat, 25, 'flatBlocks');
 
-    // Positive recall + NFD accent merge verification on both pagesArr and flatBlocks
     const byKeyPages = new Map(out1.map((c) => [normText(c.term), c]));
     for (const [expKey, expCount] of expectedActiveCounts) {
       check(
@@ -5802,7 +5994,6 @@ async function runPromptSeed(seed, rng, violations) {
       }
     }
 
-    // minLabelCount=1 vs minLabelCount=2 behavior on single-occurrence label
     const singleLabelKey = normText('ETIQUETTE UNIQUE');
     check(
       pagesNormSet.has(singleLabelKey),
@@ -5819,7 +6010,6 @@ async function runPromptSeed(seed, rng, violations) {
       { ...mCtx, stricterOut }
     );
 
-    // Randomized tight maxCandidates slicing check
     const maxCand = r.int(2, 6);
     const capped = extractGlossaryCandidates(pagesArr, { ...baseOpts, maxCandidates: maxCand });
     validateCandidates(capped, maxCand, 'capped');
@@ -5830,7 +6020,6 @@ async function runPromptSeed(seed, rng, violations) {
       { ...mCtx, maxCand, cappedLen: capped.length }
     );
 
-    // Default options call (opts omitted)
     const defaultOut = extractGlossaryCandidates(pagesArr);
     check(
       Array.isArray(defaultOut) && defaultOut.length > 0 && defaultOut.length <= 20,
@@ -5840,7 +6029,6 @@ async function runPromptSeed(seed, rng, violations) {
     );
   });
 
-  // --- Part G: Phase 8 OCR-Noise & Quiz-Fragment Auto-Glossary Filter (prompt:p8-glossary-clean) ---
   await runPart(violations, async () => {
     const extractGlossaryCandidates = promptMod?.extractGlossaryCandidates;
     check(
@@ -5869,7 +6057,6 @@ async function runPromptSeed(seed, rng, violations) {
     const pickedMixed = r.shuffle(MIXED_TYPO_POOL).slice(0, 3);
     const pickedQuiz = r.shuffle(QUIZ_FRAG_POOL).slice(0, 3);
     const pickedValid = r.shuffle(CLEAN_VALID_POOL).slice(0, 4);
-    // Guarantee canonical Phase 8A sentinels are always exercised across seeds
     if (!pickedAt.includes('@mphora')) pickedAt[0] = '@mphora';
     if (!pickedMixed.includes('8O EXERCICES')) pickedMixed[0] = '8O EXERCICES';
     if (!pickedQuiz.includes('a) très dur ?')) pickedQuiz[0] = 'a) très dur ?';
@@ -5883,8 +6070,6 @@ async function runPromptSeed(seed, rng, violations) {
       pages[pIdx].blocks.push({ id: blkId++, text, kind, size, bold: kind === 'label' });
     };
 
-    // Inject OCR noise terms repeatedly (both label and prose) so they exceed frequency thresholds
-    // and can ONLY be excluded by genuine OCR-noise / quiz-fragment filtering.
     for (const term of pickedAt) {
       const cnt = r.int(2, 4);
       for (let k = 0; k < cnt; k++) addBlk(k % numPages, term, k === 0 ? 'label' : 'prose', 12);
@@ -5898,7 +6083,6 @@ async function runPromptSeed(seed, rng, violations) {
       for (let k = 0; k < cnt; k++) addBlk((k + 2) % numPages, term, 'prose', 11);
     }
 
-    // Inject clean recurring valid numbered/domain terms (must be preserved!)
     for (const term of pickedValid) {
       const cnt = r.int(2, 4);
       for (let k = 0; k < cnt; k++) addBlk((k + r.int(0, numPages - 1)) % numPages, term, k === 0 ? 'label' : 'prose', 12);
@@ -5966,11 +6150,50 @@ async function runPromptSeed(seed, rng, violations) {
       }
     });
   });
-}
 
-// ---------------------------------------------------------------------------
-// Suite 4: pool (Deterministic Virtual Clock + AbortSignal simulation)
-// ---------------------------------------------------------------------------
+  await runPart(violations, () => {
+    const extractGlossaryCandidates = promptMod?.extractGlossaryCandidates;
+    check(typeof extractGlossaryCandidates === 'function', 'prompt.tiger-miner-exported', 'extractGlossaryCandidates not exported', { seed });
+    const r = createRng('prompt:tiger-miner-bounds', seed);
+
+    const cycSelf = [{ kind: 'label', text: `CycleAlpha ${seed}` }];
+    cycSelf.push(cycSelf);
+
+    const mutualA = [{ kind: 'label', text: `MutualBeta ${seed}` }];
+    const mutualB = [mutualA, { kind: 'label', text: `MutualGamma ${seed}` }];
+    mutualA.push(mutualB);
+
+    const nestDepth = r.int(64, 128);
+    let deepNested = [{ kind: 'label', text: `DeepLeaf ${seed}` }];
+    for (let d = 0; d < nestDepth; d++) deepNested = [deepNested];
+    const deepRoot = [{ kind: 'label', text: `ShallowRoot ${seed}` }, deepNested];
+
+    const outSelf1 = extractGlossaryCandidates(cycSelf);
+    const outSelf2 = extractGlossaryCandidates(cycSelf);
+    const outMutual = extractGlossaryCandidates(mutualA);
+    const outDeep = extractGlossaryCandidates(deepRoot);
+
+    check(Array.isArray(outSelf1) && deepEqual(outSelf1, outSelf2), 'prompt.tiger-miner-cycle-deterministic', 'cyclic array extractGlossaryCandidates failed or non-deterministic', { seed });
+    check(
+      outSelf1.some((c) => normText(c.term) === normText(`CycleAlpha ${seed}`)),
+      'prompt.tiger-miner-cycle-preserves-shallow',
+      'cyclic array failed to collect shallow valid label',
+      { seed, outSelf1 }
+    );
+    check(
+      Array.isArray(outMutual) && outMutual.some((c) => normText(c.term) === normText(`MutualBeta ${seed}`)),
+      'prompt.tiger-miner-mutual-cycle-bounded',
+      'mutual cyclic arrays failed bounded termination or dropped shallow label',
+      { seed, outMutual }
+    );
+    check(
+      Array.isArray(outDeep) && outDeep.some((c) => normText(c.term) === normText(`ShallowRoot ${seed}`)),
+      'prompt.tiger-miner-deep-nesting-bounded',
+      `deeply nested array (depth=${nestDepth}) failed bounded termination or dropped shallow label`,
+      { seed, nestDepth, outDeep }
+    );
+  });
+}
 
 function createVirtualClock() {
   let now = 0;
@@ -6030,13 +6253,74 @@ function createVirtualClock() {
     return true;
   }
 
+  function pendingCount() {
+    let count = 0;
+    for (let i = 0; i < queue.length; i++) {
+      if (!queue[i].cancelled) count++;
+    }
+    return count;
+  }
+
   return {
     get now() { return now; },
     schedule,
     cancel,
     sleep,
     stepNext,
+    pendingCount,
   };
+}
+
+function withVirtualTimers(clock, fn) {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const handles = new Map();
+  let nextHandle = 1;
+
+  globalThis.setTimeout = (cb, delay = 0, ...args) => {
+    const id = nextHandle++;
+    const ev = clock.schedule(Number(delay) || 0, () => {
+      handles.delete(id);
+      if (typeof cb === 'function') cb(...args);
+    });
+    handles.set(id, ev);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    const ev = handles.get(id);
+    if (ev) {
+      handles.delete(id);
+      clock.cancel(ev);
+    }
+  };
+
+  const restore = () => {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  };
+
+  let out;
+  try {
+    out = fn();
+  } catch (err) {
+    restore();
+    throw err;
+  }
+  return Promise.resolve(out).finally(restore);
+}
+
+async function driveClockUntilSettled(clock, isSettled, { maxSteps = 5000 } = {}) {
+  let steps = 0;
+  while (!isSettled()) {
+    await new Promise((r) => setImmediate(r));
+    if (isSettled()) break;
+    const stepped = clock.stepNext();
+    if (!stepped) return { ok: false, reason: 'deadlock', steps };
+    steps++;
+    if (steps >= maxSteps) return { ok: false, reason: 'livelock', steps };
+  }
+  await new Promise((r) => setImmediate(r));
+  return { ok: true, reason: null, steps };
 }
 
 async function simulatePoolOnce(spec) {
@@ -6226,7 +6510,6 @@ async function runPoolSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part B1: Frontier fail-fast sibling abort via per-run poolSignal ---
   await runPart(violations, async () => {
     const concurrency = rng.int(2, 7);
     const batchSize = rng.int(concurrency + 2, concurrency + 16);
@@ -6304,7 +6587,6 @@ async function runPoolSeed(seed, rng, violations) {
     check(startedAfterError === 0, 'pool.failfast-no-starts-after-error', `${startedAfterError} items started after firstErr`, { ...ffCtx, startedAfterError });
   });
 
-  // --- Part B2: Frontier external AbortSignal as 4th arg to runConcurrentPool ---
   await runPart(violations, async () => {
     const concurrency = rng.int(2, 6);
     const batchSize = rng.int(concurrency + 2, concurrency + 12);
@@ -6313,7 +6595,6 @@ async function runPoolSeed(seed, rng, violations) {
     const delays = Array.from({ length: batchSize }, () => rng.int(abortAt + 40, abortAt + 140));
     const sigCtx = { stage: 'ext-signal', batchSize, concurrency, abortAt };
 
-    // Pre-aborted AbortSignal -> 0 dispatches
     const preAc = new AbortController();
     preAc.abort();
     let preRan = 0;
@@ -6324,7 +6605,6 @@ async function runPoolSeed(seed, rng, violations) {
     }
     check(preRan === 0, 'pool.ext-signal-pre-aborted', `pre-aborted AbortSignal dispatched ${preRan} items`, { ...sigCtx, preRan });
 
-    // Mid-flight external AbortSignal abort propagates immediately to poolSignal
     const clock = createVirtualClock();
     const extAc = new AbortController();
     const unhandled = [];
@@ -6386,10 +6666,9 @@ async function runPoolSeed(seed, rng, violations) {
     check(startedAfterAbort === 0, 'pool.ext-signal-no-starts-after-abort', `${startedAfterAbort} items started after external abort`, { ...sigCtx, startedAfterAbort });
   });
 
-  // --- Part C: Frontier translateText (API) timeoutMs enforcement ---
   await runPart(violations, async () => {
     const origFetch = globalThis.fetch;
-    const timeoutMs = rng.int(4, 10);
+    const timeoutMs = rng.int(4, 500);
     const subMode = rng.pick(['fast-ok', 'disabled-zero', 'disabled-infinity', 'pre-aborted']);
     const baseCfg = {
       provider: 'api',
@@ -6402,51 +6681,57 @@ async function runPoolSeed(seed, rng, violations) {
     };
 
     try {
-      // C1: Stalled fetch must time out within timeoutMs and reject with TimeoutError
+      const c1Clock = createVirtualClock();
       let observedSignal = null;
       let fetchSignalAborted = false;
-      globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
-        observedSignal = opts?.signal || null;
-        if (observedSignal) {
-          const onAbort = () => {
-            fetchSignalAborted = true;
-            if (observedSignal.reason instanceof Error) {
-              rej(observedSignal.reason);
-            } else {
-              const ae = new Error('The operation was aborted');
-              ae.name = 'AbortError';
-              rej(ae);
-            }
-          };
-          if (observedSignal.aborted) onAbort();
-          else observedSignal.addEventListener('abort', onAbort, { once: true });
-        }
-      });
-
-      const safetyAc = new AbortController();
       let hitWatchdog = false;
-      const watchdog = setTimeout(() => {
-        hitWatchdog = true;
-        safetyAc.abort();
-      }, 55);
-
       let caughtErr = null;
-      try {
-        await translateText(`Phrase bloquée ${seed}`, { ...baseCfg, timeoutMs }, [], {
+      let c1Settled = false;
+
+      await withVirtualTimers(c1Clock, async () => {
+        globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
+          observedSignal = opts?.signal || null;
+          if (observedSignal) {
+            const onAbort = () => {
+              fetchSignalAborted = true;
+              if (observedSignal.reason instanceof Error) {
+                rej(observedSignal.reason);
+              } else {
+                const ae = new Error('The operation was aborted');
+                ae.name = 'AbortError';
+                rej(ae);
+              }
+            };
+            if (observedSignal.aborted) onAbort();
+            else observedSignal.addEventListener('abort', onAbort, { once: true });
+          }
+        });
+
+        const safetyAc = new AbortController();
+        const watchdogEv = c1Clock.schedule(timeoutMs + 50, () => {
+          hitWatchdog = true;
+          safetyAc.abort();
+        });
+
+        const reqPromise = translateText(`Phrase bloquée ${seed}`, { ...baseCfg, timeoutMs }, [], {
           signal: safetyAc.signal,
           timeoutMs,
-        });
-      } catch (err) {
-        caughtErr = err;
-      } finally {
-        clearTimeout(watchdog);
-      }
+        }).then(
+          () => { c1Settled = true; },
+          (err) => { c1Settled = true; caughtErr = err; }
+        );
+
+        const drive = await driveClockUntilSettled(c1Clock, () => c1Settled);
+        c1Clock.cancel(watchdogEv);
+        await reqPromise;
+        check(drive.ok, 'pool.api-timeout-no-deadlock', `virtual clock ${drive.reason} waiting for API timeout`, { seed, timeoutMs, drive });
+      });
 
       check(
-        !hitWatchdog,
+        !hitWatchdog && c1Clock.now === timeoutMs,
         'pool.api-timeout-triggered',
-        `translateText API did not abort stalled fetch within timeoutMs=${timeoutMs}ms`,
-        { seed, timeoutMs }
+        `translateText API did not abort stalled fetch at virtual t=${timeoutMs}ms (got t=${c1Clock.now}, watchdog=${hitWatchdog})`,
+        { seed, timeoutMs, now: c1Clock.now, hitWatchdog }
       );
       check(
         fetchSignalAborted && observedSignal?.aborted === true,
@@ -6461,7 +6746,6 @@ async function runPoolSeed(seed, rng, violations) {
         { seed, timeoutMs, gotName: caughtErr?.name || null }
       );
 
-      // C2: Non-stalled / disabled timeout (0 or Infinity) / pre-aborted external signal
       if (subMode === 'pre-aborted') {
         let calls = 0;
         globalThis.fetch = async () => { calls++; throw new Error('unexpected fetch'); };
@@ -6478,26 +6762,41 @@ async function runPoolSeed(seed, rng, violations) {
         }
         check(calls === 0 && preErr !== null && preErr.name !== 'TimeoutError', 'pool.api-pre-abort-not-timeout', 'pre-aborted signal should cancel without fetch or TimeoutError', { seed, calls, errName: preErr?.name || null });
       } else {
+        const c2Clock = createVirtualClock();
         const effTimeout = subMode === 'fast-ok' ? 120 : subMode === 'disabled-zero' ? 0 : Infinity;
+        const virtualFetchDelay = subMode === 'fast-ok' ? rng.int(1, 30) : 90000;
         const expectedOut = `Translated output ${seed}`;
-        globalThis.fetch = async () => {
-          if (subMode !== 'fast-ok') await new Promise((r) => setTimeout(r, 2));
-          return new Response(JSON.stringify({ choices: [{ message: { content: expectedOut } }] }), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          });
-        };
-        const out = await translateText(`Texte valide ${seed}`, { ...baseCfg, timeoutMs: effTimeout }, [], {
-          timeoutMs: effTimeout,
+        let c2Settled = false;
+        let c2Out = null;
+        let c2Err = null;
+
+        await withVirtualTimers(c2Clock, async () => {
+          globalThis.fetch = async () => {
+            await c2Clock.sleep(virtualFetchDelay);
+            return new Response(JSON.stringify({ choices: [{ message: { content: expectedOut } }] }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          };
+          const reqPromise = translateText(`Texte valide ${seed}`, { ...baseCfg, timeoutMs: effTimeout }, [], {
+            timeoutMs: effTimeout,
+          }).then(
+            (v) => { c2Settled = true; c2Out = v; },
+            (e) => { c2Settled = true; c2Err = e; }
+          );
+          const drive = await driveClockUntilSettled(c2Clock, () => c2Settled);
+          await reqPromise;
+          check(drive.ok, 'pool.api-nonstalled-no-deadlock', `virtual clock ${drive.reason} in ${subMode}`, { seed, subMode, drive });
         });
-        check(out === expectedOut, 'pool.api-timeout-nonstalled-ok', `expected "${expectedOut}" in ${subMode}, got "${out}"`, { seed, subMode, effTimeout });
+
+        check(c2Err === null && c2Out === expectedOut, 'pool.api-timeout-nonstalled-ok', `expected "${expectedOut}" in ${subMode}, got "${c2Out}" (err=${c2Err?.message || null})`, { seed, subMode, effTimeout, virtualFetchDelay });
+        check(c2Clock.pendingCount() === 0, 'pool.api-timeout-timer-cleaned', `leaked ${c2Clock.pendingCount()} pending timer(s) after ${subMode}`, { seed, subMode, pending: c2Clock.pendingCount() });
       }
     } finally {
       globalThis.fetch = origFetch;
     }
   });
 
-  // --- Part D: Phase 5 Context-Aware Batched Translation (translateBatch) ---
   await runPart(violations, async () => {
     const translateBatch = translatorMod?.translateBatch;
     check(
@@ -6553,13 +6852,11 @@ async function runPoolSeed(seed, rng, violations) {
     );
 
     try {
-      // D0: Empty input -> [] with 0 fetch calls
       let d0Calls = 0;
       globalThis.fetch = async () => { d0Calls++; return jsonOk(''); };
       const emptyRes = await translateBatch([], baseCfg, []);
       check(Array.isArray(emptyRes) && emptyRes.length === 0 && d0Calls === 0, 'pool.batch-empty', 'translateBatch([]) must return [] with 0 fetch calls', { seed, emptyRes, d0Calls });
 
-      // D1: Healthy multi-block batching + mixed exact glossary hits + { text } vs strings + pageContext + onBlockDone
       const nHealthy = r.int(6, 12);
       const useStrings = r.bool(0.5);
       const gCount = r.int(1, Math.min(3, nHealthy - 4));
@@ -6642,7 +6939,6 @@ async function runPoolSeed(seed, rng, violations) {
         }
       }
 
-      // All-glossary page -> 0 API calls
       let allGlossCalls = 0;
       globalThis.fetch = async () => { allGlossCalls++; return jsonOk(''); };
       const allGlossInput = glossSources.map((s, idx) => (useStrings ? s : { id: idx, text: s }));
@@ -6654,7 +6950,6 @@ async function runPoolSeed(seed, rng, violations) {
         { seed, allGlossCalls }
       );
 
-      // D2: Adversarial malformed/untagged/partial-missing/duplicate/out-of-order/refusal batch responses
       const badMode = r.pick(['untagged', 'partial-missing', 'duplicate-id', 'out-of-order', 'refusal-slot', 'mixed']);
       const nBad = r.int(5, 10);
       const glossIdxBad = r.int(0, nBad - 1);
@@ -6721,7 +7016,6 @@ async function runPoolSeed(seed, rng, violations) {
               }
               return jsonOk(kept.join('\n'));
             }
-            // refusal-slot
             const refSlot = subRng.pick(req.slots).num;
             const refusal = subRng.pick(REFUSAL_PHRASES.filter((p) => p.trim().length > 0));
             const parts = [];
@@ -6737,7 +7031,6 @@ async function runPoolSeed(seed, rng, violations) {
             return jsonOk(parts.join('\n'));
           }
 
-          // Single-block fallback (or 1-block tail batch)
           const origIdx = req.slots[0].origIdx;
           singleFallbackFetched.push(origIdx);
           return jsonOk(req.hasMarker ? `<<<1>>>\nTR_${seed}_${origIdx}` : `TR_${seed}_${origIdx}`);
@@ -6769,12 +7062,10 @@ async function runPoolSeed(seed, rng, violations) {
         );
       }
 
-      // D3: AbortSignal cancellation (pre-aborted and mid-flight)
       const unhandled = [];
       const onUnhandled = (reason) => { unhandled.push(reason); };
       process.on('unhandledRejection', onUnhandled);
       try {
-        // Pre-aborted
         let preCalls = 0;
         globalThis.fetch = async () => { preCalls++; return jsonOk(''); };
         const preAc = new AbortController();
@@ -6787,47 +7078,54 @@ async function runPoolSeed(seed, rng, violations) {
         }
         check(preCalls === 0 && preErr !== null, 'pool.batch-pre-abort', `pre-aborted translateBatch called fetch ${preCalls} times or did not reject`, { seed, preCalls, preErr: preErr?.message || null });
 
-        // Mid-flight abort (must abort in-flight fetch and never launch fallback fetches after abort)
         const midBlocks = Array.from({ length: 14 }, (_, i) => ({ id: i, text: `Abort block BLK_${seed}_${i} prose.` }));
         const midAc = new AbortController();
+        const d3Clock = createVirtualClock();
+        const abortDelay = r.int(1, 25);
         let abortScheduled = false;
         let startedAfterAbort = 0;
         let sawAbortedSignal = false;
-        globalThis.fetch = (_url, opts) => new Promise((_resolve, reject) => {
-          if (midAc.signal.aborted) startedAfterAbort++;
-          const sig = opts?.signal;
-          const failAbort = () => {
-            sawAbortedSignal = true;
-            const ae = new Error('The operation was aborted');
-            ae.name = 'AbortError';
-            reject(ae);
-          };
-          if (sig?.aborted) { failAbort(); return; }
-          if (sig) sig.addEventListener('abort', failAbort, { once: true });
-          if (!abortScheduled) {
-            abortScheduled = true;
-            setImmediate(() => { midAc.abort(); });
-          }
-        });
-
         let midErr = null;
         let hitWatchdog = false;
-        const safetyTimer = setTimeout(() => {
-          hitWatchdog = true;
-          if (!midAc.signal.aborted) midAc.abort();
-        }, 250);
-        try {
-          await translateBatch(midBlocks, baseCfg, [], { signal: midAc.signal, timeoutMs: 2000 });
-        } catch (err) {
-          midErr = err;
-        } finally {
-          clearTimeout(safetyTimer);
-        }
-        await new Promise((res) => setImmediate(res));
+        let midSettled = false;
 
-        check(!hitWatchdog && midErr !== null, 'pool.batch-mid-abort-rejects', 'mid-flight abort did not reject promptly', { seed, hitWatchdog, midErr: midErr?.message || null });
+        await withVirtualTimers(d3Clock, async () => {
+          globalThis.fetch = (_url, opts) => new Promise((_resolve, reject) => {
+            if (midAc.signal.aborted) startedAfterAbort++;
+            const sig = opts?.signal;
+            const failAbort = () => {
+              sawAbortedSignal = true;
+              const ae = new Error('The operation was aborted');
+              ae.name = 'AbortError';
+              reject(ae);
+            };
+            if (sig?.aborted) { failAbort(); return; }
+            if (sig) sig.addEventListener('abort', failAbort, { once: true });
+            if (!abortScheduled) {
+              abortScheduled = true;
+              d3Clock.schedule(abortDelay, () => { midAc.abort(); });
+            }
+          });
+
+          const safetyEv = d3Clock.schedule(250, () => {
+            hitWatchdog = true;
+            if (!midAc.signal.aborted) midAc.abort();
+          });
+
+          const batchPromise = translateBatch(midBlocks, baseCfg, [], { signal: midAc.signal, timeoutMs: 2000 }).then(
+            () => { midSettled = true; },
+            (err) => { midSettled = true; midErr = err; }
+          );
+          const drive = await driveClockUntilSettled(d3Clock, () => midSettled);
+          d3Clock.cancel(safetyEv);
+          await batchPromise;
+          check(drive.ok, 'pool.batch-mid-abort-no-deadlock', `virtual clock ${drive.reason} on mid-flight batch abort`, { seed, abortDelay, drive });
+        });
+
+        check(!hitWatchdog && midErr !== null && d3Clock.now <= abortDelay, 'pool.batch-mid-abort-rejects', `mid-flight abort did not reject promptly at t=${abortDelay} (got t=${d3Clock.now}, watchdog=${hitWatchdog})`, { seed, abortDelay, now: d3Clock.now, hitWatchdog, midErr: midErr?.message || null });
         check(sawAbortedSignal, 'pool.batch-mid-abort-signal', 'in-flight batch fetch did not receive aborted AbortSignal', { seed });
         check(startedAfterAbort === 0, 'pool.batch-mid-abort-no-fallback', `${startedAfterAbort} fetch(es) started after AbortSignal fired`, { seed, startedAfterAbort });
+        check(d3Clock.pendingCount() === 0, 'pool.batch-mid-abort-timers-cleaned', `leaked ${d3Clock.pendingCount()} pending timer(s) after mid-flight abort`, { seed, pending: d3Clock.pendingCount() });
         check(unhandled.length === 0, 'pool.batch-abort-no-unhandled', `observed ${unhandled.length} unhandled rejection(s)`, { seed, count: unhandled.length });
       } finally {
         process.off('unhandledRejection', onUnhandled);
@@ -6837,7 +7135,6 @@ async function runPoolSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part E: Phase 6 Technical Preserve Skip in translateBatch (0 fetches, 0 glossary lookups) ---
   await runPart(violations, async () => {
     const translateBatch = translatorMod?.translateBatch;
     check(
@@ -6866,7 +7163,7 @@ async function runPoolSeed(seed, rng, violations) {
     const nGloss = r.int(1, Math.min(2, n - nPreserve - 2));
     const preserveSet = new Set(idxs.slice(0, nPreserve));
     const glossSet = new Set(idxs.slice(nPreserve, nPreserve + nGloss));
-    const preserveGlossIdx = [...preserveSet][0]; // Preserved block whose text ALSO matches a glossary key!
+    const preserveGlossIdx = [...preserveSet][0];
 
     const glossLines = [];
     const blocks = [];
@@ -6955,7 +7252,6 @@ async function runPoolSeed(seed, rng, violations) {
         check(!r1.doneCalls.has(pi) || r1.doneCalls.get(pi) === '', 'pool.batch-preserve-onBlockDone', `onBlockDone emitted non-empty text for preserved block ${pi}`, { ...ctx, pi, val: r1.doneCalls.get(pi) });
       }
 
-      // All-preserve page -> 0 fetches, all ''
       let allPresFetches = 0;
       globalThis.fetch = async () => { allPresFetches++; throw new Error('unexpected fetch on all-preserve page'); };
       const onlyPres = [...preserveSet].map((i) => blocks[i]);
@@ -6971,7 +7267,6 @@ async function runPoolSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part F: Phase 7 Hidden-Block & Preserve Skip in translateBatch ---
   await runPart(violations, async () => {
     const translateBatch = translatorMod?.translateBatch;
     check(
@@ -7007,9 +7302,9 @@ async function runPoolSeed(seed, rng, violations) {
     const preserveSet = new Set(preserveIdxs);
     const glossSet = new Set(glossIdxs);
 
-    const hiddenGlossIdx = hiddenIdxs[0]; // hidden:true whose text ALSO matches an exact glossary entry
-    const bothFlagsIdx = hiddenIdxs[1];   // both hidden:true AND preserve:true
-    const preserveGlossIdx = preserveIdxs[0]; // preserve:true whose text ALSO matches an exact glossary entry
+    const hiddenGlossIdx = hiddenIdxs[0];
+    const bothFlagsIdx = hiddenIdxs[1];
+    const preserveGlossIdx = preserveIdxs[0];
 
     const glossLines = [];
     const blocks = [];
@@ -7094,7 +7389,6 @@ async function runPoolSeed(seed, rng, violations) {
             const tm = seg.match(vTokRe);
             return { num: m[1], tr: tm ? `VTR_${seed}_${tm[1]}` : `LEAKED_${m[1]}` };
           });
-          // Optionally drop the last slot on the first multi-block batch to exercise selective fallback
           const emitSlots = injectPartialFallback && !didPartialDrop && slots.length >= 2
             ? ((didPartialDrop = true), slots.slice(0, -1))
             : slots;
@@ -7139,7 +7433,6 @@ async function runPoolSeed(seed, rng, violations) {
         check(!r1.doneCalls.has(pi) || r1.doneCalls.get(pi) === '', 'pool.batch-hidden-preserve-onBlockDone', `onBlockDone emitted non-empty text for preserve block ${pi}`, { ...ctx, pi, val: r1.doneCalls.get(pi) });
       }
 
-      // All-hidden + preserve-only page -> strictly 0 fetches AND strictly 0 glossary lookups
       let allSkippedFetches = 0;
       let glossaryReads = 0;
       const trackedGlossary = glossary.map((entry) => ({
@@ -7178,7 +7471,6 @@ async function runPoolSeed(seed, rng, violations) {
         { seed, onlyOut }
       );
 
-      // Local provider with all-hidden/preserve blocks -> resolves all '' without spawning Worker
       let localErr = null;
       let localOut = null;
       try {
@@ -7196,11 +7488,273 @@ async function runPoolSeed(seed, rng, violations) {
       globalThis.fetch = origFetch;
     }
   });
-}
 
-// ---------------------------------------------------------------------------
-// Suite 5: export
-// ---------------------------------------------------------------------------
+  await runPart(violations, async () => {
+    const r = createRng('pool:local-worker-cancel', seed);
+    const localCfg = { provider: 'local', sourceLang: 'fr', targetLang: 'en' };
+    const stepOps = Array.from({ length: r.int(16, 26) }, (_, k) => ({
+      op: r.pick([
+        'enqueue', 'enqueue', 'enqueue',
+        'phase-ready', 'token', 'resolve', 'reject',
+        'cancel-cold', 'cancel-warm', 'cancel-dynamic',
+        'abort-one', 'fatal', 'onerror', 'stale-reply',
+      ]),
+      withSignal: r.bool(0.45),
+      tag: `S${seed}K${k}`,
+    }));
+
+    const runWarmCancelSim = async () => {
+      const prevWorker = globalThis.Worker;
+      const hasPrevWorker = Object.prototype.hasOwnProperty.call(globalThis, 'Worker');
+      const workers = [];
+      const unhandled = [];
+      const onUnhandled = (reason) => { unhandled.push(reason); };
+      process.on('unhandledRejection', onUnhandled);
+      const wClock = createVirtualClock();
+
+      class FakeWorker {
+        constructor(url, opts) {
+          this.url = url;
+          this.opts = opts;
+          this.posted = [];
+          this.terminated = false;
+          this.onmessage = null;
+          this.onerror = null;
+          workers.push(this);
+        }
+        postMessage(msg) { this.posted.push(msg); }
+        terminate() { this.terminated = true; }
+      }
+
+      const traceDigest = [];
+      globalThis.Worker = FakeWorker;
+      try {
+        await withVirtualTimers(wClock, async () => {
+          resetWorker();
+          let oracleWorker = null;
+          let oracleReady = false;
+          let oracleSpawns = 0;
+          const oraclePending = new Map();
+          const cancelledIds = [];
+
+          const assertOracleSync = (phaseTag) => {
+            check(
+              workers.length === oracleSpawns,
+              'pool.local-worker-spawn-count',
+              `[${phaseTag}] workers.length=${workers.length} != oracleSpawns=${oracleSpawns}`,
+              { seed, phaseTag, workersLen: workers.length, oracleSpawns }
+            );
+            check(
+              isLocalWorkerReady() === oracleReady,
+              'pool.local-worker-ready-oracle',
+              `[${phaseTag}] isLocalWorkerReady()=${isLocalWorkerReady()} != oracleReady=${oracleReady}`,
+              { seed, phaseTag, got: isLocalWorkerReady(), expected: oracleReady }
+            );
+            for (let i = 0; i < workers.length; i++) {
+              const shouldBeAlive = oracleWorker === workers[i];
+              check(
+                workers[i].terminated === !shouldBeAlive,
+                'pool.local-worker-termination-oracle',
+                `[${phaseTag}] worker[${i}].terminated=${workers[i].terminated}, expected ${!shouldBeAlive}`,
+                { seed, phaseTag, idx: i, shouldBeAlive }
+              );
+            }
+          };
+
+          const launchReq = (text, withSignal = false) => {
+            if (!oracleWorker) {
+              oracleSpawns++;
+            }
+            const ac = withSignal ? new AbortController() : null;
+            const rec = { id: null, settled: false, value: undefined, err: null, tokens: [], ac };
+            rec.promise = translateText(text, localCfg, [], {
+              signal: ac?.signal || null,
+              onToken: (tok) => rec.tokens.push(tok),
+            }).then(
+              (v) => { rec.settled = true; rec.value = v; },
+              (e) => { rec.settled = true; rec.err = e; }
+            );
+            oracleWorker = workers[workers.length - 1];
+            const postedMsg = oracleWorker.posted.at(-1);
+            rec.id = postedMsg.id;
+            oraclePending.set(rec.id, rec);
+            return rec;
+          };
+
+          const pCold = launchReq(`Bonjour ${seed}`);
+          assertOracleSync('opening-cold-launch');
+          cancelActive('Cancelled', { keepWorker: isLocalWorkerReady() });
+          await pCold.promise;
+          oracleWorker = null;
+          oracleReady = false;
+          oraclePending.clear();
+          check(
+            pCold.err instanceof Error && /Cancelled/.test(pCold.err.message) && workers[0].terminated === true && isLocalWorkerReady() === false,
+            'pool.local-worker-cold-cancel',
+            `cold Cancel did not terminate unready worker or reject pending promise`,
+            { seed, err: pCold.err?.message || null, terminated: workers[0]?.terminated, ready: isLocalWorkerReady() }
+          );
+          assertOracleSync('opening-cold-cancelled');
+
+          const pWarm = launchReq(`Bonsoir ${seed}`);
+          assertOracleSync('opening-warm-launch');
+          oracleWorker.onmessage({ data: { type: 'phase', phase: 'ready' } });
+          oracleReady = true;
+          assertOracleSync('opening-warm-ready');
+
+          const warmId = pWarm.id;
+          cancelActive('Cancelled', { keepWorker: isLocalWorkerReady() });
+          await pWarm.promise;
+          oraclePending.clear();
+          cancelledIds.push(warmId);
+          check(
+            pWarm.err instanceof Error && /Cancelled/.test(pWarm.err.message) &&
+            oracleWorker.terminated === false && isLocalWorkerReady() === true,
+            'pool.local-worker-warm-cancel-preserves',
+            'warm Cancel terminated ready worker or cleared ready flag',
+            { seed, err: pWarm.err?.message || null, terminated: oracleWorker.terminated, ready: isLocalWorkerReady() }
+          );
+          check(
+            oracleWorker.posted.some((m) => m.type === 'cancel' && Array.isArray(m.ids) && m.ids.includes(warmId)),
+            'pool.local-worker-warm-cancel-msg',
+            'warm Cancel did not post cancel message with pending request id',
+            { seed, warmId, posted: oracleWorker.posted }
+          );
+          assertOracleSync('opening-warm-cancelled');
+
+          oracleWorker.onmessage({ data: { id: warmId, text: 'Late stale reply' } });
+
+          const pReuse = launchReq(`Merci ${seed}`);
+          check(workers.length === 2, 'pool.local-worker-warm-reuse', `expected warm worker reuse (workers=2), got ${workers.length}`, { seed, workersLen: workers.length });
+          oracleWorker.onmessage({ data: { id: pReuse.id, text: `Thanks ${seed}` } });
+          await pReuse.promise;
+          oraclePending.delete(pReuse.id);
+          check(pReuse.err === null && pReuse.value === `Thanks ${seed}`, 'pool.local-worker-reuse-resolves', `warm reused worker resolved "${pReuse.value}" err="${pReuse.err?.message}"`, { seed, val: pReuse.value });
+          assertOracleSync('opening-warm-reused');
+          traceDigest.push(`open:${workers.length}:${isLocalWorkerReady()}`);
+
+          for (let si = 0; si < stepOps.length; si++) {
+            const { op, withSignal, tag } = stepOps[si];
+            if (op === 'enqueue') {
+              launchReq(`Phrase ${tag}`, withSignal);
+            } else if (op === 'phase-ready' && oracleWorker && !oracleReady) {
+              oracleWorker.onmessage({ data: { type: 'phase', phase: 'ready' } });
+              oracleReady = true;
+            } else if (op === 'token' && oraclePending.size > 0) {
+              const first = oraclePending.values().next().value;
+              const tok = `tok_${tag}`;
+              oracleWorker.onmessage({ data: { type: 'token', id: first.id, text: tok } });
+              check(first.tokens.at(-1) === tok, 'pool.local-worker-token-stream', 'onToken did not receive streamed token', { seed, si, tok });
+            } else if (op === 'resolve' && oraclePending.size > 0) {
+              const first = oraclePending.values().next().value;
+              const out = `TR_${tag}`;
+              oracleWorker.onmessage({ data: { id: first.id, text: out } });
+              await first.promise;
+              oraclePending.delete(first.id);
+              check(first.err === null && first.value === out, 'pool.local-worker-resolve', `resolve mismatch: got ${first.value}, err=${first.err?.message}`, { seed, si, out });
+            } else if (op === 'reject' && oraclePending.size > 0) {
+              const first = oraclePending.values().next().value;
+              const msg = `Err_${tag}`;
+              oracleWorker.onmessage({ data: { id: first.id, error: msg } });
+              await first.promise;
+              oraclePending.delete(first.id);
+              check(first.err instanceof Error && first.err.message === msg, 'pool.local-worker-reject', `reject mismatch: ${first.err?.message}`, { seed, si, msg });
+            } else if (op === 'cancel-cold' || op === 'cancel-warm' || op === 'cancel-dynamic') {
+              const keep = op === 'cancel-warm' ? true : (op === 'cancel-cold' ? false : isLocalWorkerReady());
+              const hadPending = oraclePending.size > 0;
+              const expectedIds = [...oraclePending.keys()];
+              const activeBefore = oracleWorker;
+              const postedBefore = activeBefore ? activeBefore.posted.length : 0;
+              const pendingSnapshot = [...oraclePending.values()];
+              cancelActive(`Cancelled_${tag}`, { keepWorker: keep });
+              for (const rec of pendingSnapshot) await rec.promise;
+              if (hadPending) {
+                for (const rec of pendingSnapshot) {
+                  check(
+                    rec.err instanceof Error && rec.err.message === `Cancelled_${tag}`,
+                    'pool.local-worker-cancel-rejects-all',
+                    `cancelled req ${rec.id} did not reject cleanly`,
+                    { seed, si, op, keep, err: rec.err?.message || null }
+                  );
+                  cancelledIds.push(rec.id);
+                }
+                oraclePending.clear();
+                if (!keep) {
+                  oracleWorker = null;
+                  oracleReady = false;
+                } else if (activeBefore) {
+                  const newPosts = activeBefore.posted.slice(postedBefore);
+                  const cancelMsg = newPosts.find((m) => m.type === 'cancel' && Array.isArray(m.ids));
+                  check(
+                    Boolean(cancelMsg) && deepEqual(cancelMsg.ids, expectedIds),
+                    'pool.local-worker-warm-cancel-ids',
+                    `warm cancel ids mismatch: got ${JSON.stringify(cancelMsg?.ids)}, expected ${JSON.stringify(expectedIds)}`,
+                    { seed, si, expectedIds, newPosts }
+                  );
+                }
+              }
+            } else if (op === 'abort-one') {
+              const target = [...oraclePending.values()].find((rec) => rec.ac && !rec.ac.signal.aborted);
+              if (target) {
+                const postedBefore = oracleWorker.posted.length;
+                target.ac.abort();
+                await target.promise;
+                oraclePending.delete(target.id);
+                cancelledIds.push(target.id);
+                const newPosts = oracleWorker.posted.slice(postedBefore);
+                check(
+                  target.err instanceof Error && /Cancelled/.test(target.err.message) &&
+                  newPosts.some((m) => m.type === 'cancel' && m.id === target.id),
+                  'pool.local-worker-signal-abort-one',
+                  'per-request AbortSignal did not cancel single local worker request cleanly',
+                  { seed, si, targetId: target.id, newPosts }
+                );
+              }
+            } else if ((op === 'fatal' || op === 'onerror') && oracleWorker) {
+              const pendingSnapshot = [...oraclePending.values()];
+              if (op === 'fatal') oracleWorker.onmessage({ data: { type: 'fatal', error: `Fatal_${tag}` } });
+              else oracleWorker.onerror({ message: `OnErr_${tag}` });
+              for (const rec of pendingSnapshot) await rec.promise;
+              for (const rec of pendingSnapshot) {
+                check(rec.err instanceof Error, 'pool.local-worker-fatal-rejects', `pending req ${rec.id} did not reject on ${op}`, { seed, si, op });
+              }
+              oraclePending.clear();
+              oracleWorker = null;
+              oracleReady = false;
+            } else if (op === 'stale-reply' && oracleWorker && cancelledIds.length > 0) {
+              const staleId = cancelledIds[cancelledIds.length - 1];
+              oracleWorker.onmessage({ data: { id: staleId, text: `STALE_${tag}` } });
+            }
+
+            assertOracleSync(`step-${si}-${op}`);
+            traceDigest.push(`${si}:${op}:${workers.length}:${oracleReady}:${oraclePending.size}`);
+          }
+
+          for (const rec of [...oraclePending.values()]) {
+            oracleWorker.onmessage({ data: { id: rec.id, text: `DRAIN_${rec.id}` } });
+            await rec.promise;
+            oraclePending.delete(rec.id);
+            check(rec.err === null && rec.value === `DRAIN_${rec.id}`, 'pool.local-worker-final-drain', 'failed draining remaining local worker req', { seed, id: rec.id });
+          }
+          check(wClock.pendingCount() === 0, 'pool.local-worker-stall-timer-cleared', `leaked ${wClock.pendingCount()} stall timer(s) after drain`, { seed, pending: wClock.pendingCount() });
+          resetWorker();
+          await new Promise((res) => setImmediate(res));
+        });
+      } finally {
+        resetWorker();
+        process.off('unhandledRejection', onUnhandled);
+        if (hasPrevWorker) globalThis.Worker = prevWorker;
+        else delete globalThis.Worker;
+      }
+      check(unhandled.length === 0, 'pool.local-worker-no-unhandled', `observed ${unhandled.length} unhandled rejection(s)`, { seed, count: unhandled.length });
+      return traceDigest;
+    };
+
+    const d1 = await runWarmCancelSim();
+    const d2 = await runWarmCancelSim();
+    check(deepEqual(d1, d2), 'pool.local-worker-deterministic', 'local worker warm/cold cancel differential trace not deterministic', { seed });
+  });
+}
 
 let probeFontsPromise = null;
 async function getProbeFonts() {
@@ -7238,7 +7792,6 @@ const MULTILINE_EXPORT_POOL = [
 async function runExportSeed(seed, rng, violations) {
   const probeFonts = await getProbeFonts();
 
-  // --- Part A: Direct winAnsi StandardFonts safety & idempotency ---
   await runPart(violations, () => {
     const controlChars = ['', '\n', '\r\n', '\t', '\u00A0', '\u00AD', '\u200B', '\uFEFF'];
     const winSamples = Array.from({ length: 6 }, () => {
@@ -7266,9 +7819,15 @@ async function runExportSeed(seed, rng, violations) {
         }
       }
     }
+    const exactWin = winAnsi('VARIANT≡三 café č');
+    check(
+      exactWin === 'VARIANTE3 café c',
+      'export.winAnsi-exact-translit',
+      `winAnsi("VARIANT≡三 café č") returned ${JSON.stringify(exactWin)}, expected "VARIANTE3 café c"`,
+      { seed, exactWin }
+    );
   });
 
-  // --- Build synthetic multi-page PDF once for Parts B & C ---
   const pageCount = rng.int(1, 5);
   const srcDoc = await PDFDocument.create();
   const baseFont = await srcDoc.embedFont(StandardFonts.Helvetica);
@@ -7321,7 +7880,6 @@ async function runExportSeed(seed, rng, violations) {
             : null,
         };
 
-      // Include occasional untranslated/whitespace blocks alongside translated ones (realistic partial page)
       const tr = rng.bool(0.1)
         ? rng.pick(['', '   ', undefined])
         : isLabel
@@ -7353,7 +7911,6 @@ async function runExportSeed(seed, rng, violations) {
   const fontPref = rng.pick(['auto', 'serif', 'sans']);
   const title = rng.pick(['', `Doc ${seed} — café`, '日本語タイトル 🎉', 'Letter — Title']);
 
-  // --- Part B: Full inplace (overlay) & spread multi-page PDF export + reload ---
   await runPart(violations, async () => {
     const inplaceBytes = await exportPdf(origBytes, pageMap, { mode: 'overlay', title, fontPref });
     check(inplaceBytes instanceof Uint8Array && inplaceBytes.byteLength > 100, 'export.inplace-bytes', 'invalid inplace output bytes', { seed });
@@ -7384,9 +7941,26 @@ async function runExportSeed(seed, rng, violations) {
         { seed, page: i + 1, got: sz, expected: [dims[i][0] * 2, dims[i][1]] }
       );
     }
+
+    const tinyDoc = await PDFDocument.create();
+    const tinyFont = await tinyDoc.embedFont(StandardFonts.Helvetica);
+    const tinyPage = tinyDoc.addPage([612, 792]);
+    tinyPage.drawText(`Bonjour le monde ${seed}`, { x: 72, y: 700, size: 14, font: tinyFont, color: rgb(0, 0, 0) });
+    const tinyOrig = await tinyDoc.save();
+    const tinyMap = new Map([[1, [
+      { kind: 'prose', box: { x: 70, y: 78, w: 240, h: 24 }, size: 13, align: 'left', tr: 'Hello world — VARIANT≡1 · Łódź · café', bg: { bg: [248, 246, 240], fg: [22, 22, 24] } },
+      { kind: 'label', box: { x: 100, y: 200, w: 140, h: 22 }, size: 12, align: 'center', tr: 'BOTTOM POSITION', bg: { bg: [18, 18, 18], fg: [246, 246, 244] } },
+    ]]]);
+    const tinyOut = await exportPdf(tinyOrig, tinyMap, { mode: 'overlay', title: 'Letter Overhead Test' });
+    const overhead = tinyOut.byteLength - tinyOrig.byteLength;
+    check(
+      overhead < 15000,
+      'export.inplace-tiny-overhead',
+      `vector overlay overhead ${overhead}B exceeded 15000B ceiling`,
+      { seed, overhead, origLen: tinyOrig.byteLength, outLen: tinyOut.byteLength }
+    );
   });
 
-  // --- Part C: Multiline / tabbed label block export safety ---
   await runPart(violations, async () => {
     const labelText = rng.pick(MULTILINE_EXPORT_POOL);
     const labelMap = new Map([[1, [{
@@ -7412,7 +7986,6 @@ async function runExportSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part D: Frontier non-Latin Unicode plates (needsUnicodePlate + renderUnicodeBlock) ---
   const PURE_NONLATIN_POOL = [
     '日本語の翻訳出力を確認します。',
     '这是一段用于测试的中文翻译文本。',
@@ -7439,7 +8012,6 @@ async function runExportSeed(seed, rng, violations) {
     '   \t\n  ',
   ];
 
-  // D1: needsUnicodePlate accuracy
   await runPart(violations, () => {
     const needsUnicodePlate = exportMod.needsUnicodePlate;
     check(
@@ -7475,7 +8047,6 @@ async function runExportSeed(seed, rng, violations) {
     }
   });
 
-  // Build 1-page PDF with randomized geometry & /Rotate for D2 & D3
   const [uW, uH] = rng.pick(PAGE_PRESETS);
   const rotAngle = rng.pick([0, 90, 180, 270]);
   const visW = (rotAngle === 90 || rotAngle === 270) ? uH : uW;
@@ -7530,7 +8101,6 @@ async function runExportSeed(seed, rng, violations) {
   const uniMap = new Map([[1, uniBlocks]]);
   const uniCtx = { seed, uW, uH, rotAngle, includeLatin };
 
-  // D2: renderUnicodeBlock embeds PNG image XObjects in overlay & spread (including /Rotate)
   await runPart(violations, async () => {
     const baseRgb = [rng.int(20, 210), rng.int(20, 210), rng.int(20, 210)];
     const plateW = rng.int(4, 12);
@@ -7599,7 +8169,6 @@ async function runExportSeed(seed, rng, violations) {
     );
   });
 
-  // D3: Omitting renderUnicodeBlock (or returning null) never paints blank cover rect over originals
   await runPart(violations, async () => {
     const pureOnlyMap = new Map([[1, [pureBlock]]]);
     const baseOps = await inspectPdfPage(uniBytes, 0);
@@ -7627,20 +8196,18 @@ async function runExportSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part E1: Phase 6 Frontier 3 Pure-JS TrueType Subsetter (truetype.js) ---
   const rTtf = createRng('export:p6-ttf', seed);
   const ttfCjk = rTtf.pick(['日本語テスト検証', '中文矢量导出测试', '한국어벡터테스트']);
   const ttfCyr = 'Кириллица';
   const ttfGrk = 'Ελληνικά';
-  const ttfComp = 'résumé'; // contains composite 'é' (U+00E9)
-  const extraLatin1 = Array.from({ length: 112 }, (_, i) => 0x0100 + i); // ensures >100 distinct CPs for beginbfchar <= 100 chunking!
+  const ttfComp = 'résumé';
+  const extraLatin1 = Array.from({ length: 112 }, (_, i) => 0x0100 + i);
   const arabicSample = 'مرحبا بالعالم';
   const baseCps = new Set();
   for (const s of [' ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,:-!()', ttfCjk, ttfCyr, ttfGrk, ttfComp, arabicSample]) {
     for (const ch of s) baseCps.add(ch.codePointAt(0));
   }
   for (const cp of extraLatin1) baseCps.add(cp);
-  // Add unused filler code points so subsetting demonstrably shrinks numGlyphs
   for (let cp = 0x0200; cp < 0x0240; cp++) baseCps.add(cp);
 
   const locaFormat = rTtf.bool(0.5) ? 0 : 1;
@@ -7676,14 +8243,13 @@ async function runExportSeed(seed, rng, violations) {
 
     const tCtx = { seed, locaFormat, includeFormat12, padBefore, fullNumGlyphs: synthTtf.numGlyphs };
 
-    // 1. Format validation (valid TTF + non-zero byteOffset vs CFF/WOFF/WOFF2/corrupt)
     check(isSupportedTrueType(synthTtf.bytes) === true, 'export.ttf-accepts-valid', 'isSupportedTrueType rejected valid synthetic TTF', tCtx);
     check(isSupportedTrueType(paddedTtfBuf) === true, 'export.ttf-accepts-byteoffset', 'isSupportedTrueType failed on non-zero byteOffset Buffer view', tCtx);
 
     const cffBytes = new Uint8Array(synthTtf.bytes);
-    cffBytes[0] = 0x4F; cffBytes[1] = 0x54; cffBytes[2] = 0x54; cffBytes[3] = 0x4F; // 'OTTO'
-    const woffBytes = Uint8Array.from([0x77, 0x4F, 0x46, 0x46, 0, 1, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0]); // 'wOFF'
-    const woff2Bytes = Uint8Array.from([0x77, 0x4F, 0x46, 0x32, 0, 1, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0]); // 'wOF2'
+    cffBytes[0] = 0x4F; cffBytes[1] = 0x54; cffBytes[2] = 0x54; cffBytes[3] = 0x4F;
+    const woffBytes = Uint8Array.from([0x77, 0x4F, 0x46, 0x46, 0, 1, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0]);
+    const woff2Bytes = Uint8Array.from([0x77, 0x4F, 0x46, 0x32, 0, 1, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0]);
     const corruptBytes = new Uint8Array(32).fill(0xDE);
     for (const [label, bad] of [
       ['CFF-OTTO', cffBytes],
@@ -7697,7 +8263,6 @@ async function runExportSeed(seed, rng, violations) {
       check(isSupportedTrueType(bad) === false, 'export.ttf-rejects-unsupported', `isSupportedTrueType falsely accepted ${label}`, { ...tCtx, label });
     }
 
-    // 2. Complex shaping detection
     for (const complex of ['مرحبا بكم', 'שלום עולם', 'नमस्ते दुनिया', 'สวัสดีครับ', 'Hello مرحبا']) {
       check(needsComplexShaping(complex) === true, 'export.ttf-complex-true', `needsComplexShaping missed "${complex}"`, { ...tCtx, complex });
     }
@@ -7705,7 +8270,6 @@ async function runExportSeed(seed, rng, violations) {
       check(needsComplexShaping(simple) === false, 'export.ttf-complex-false', `needsComplexShaping falsely flagged "${simple}"`, { ...tCtx, simple });
     }
 
-    // 3. Parse + byteOffset equivalence + vector eligibility
     const parsedRaw = parseTrueType(synthTtf.bytes);
     const parsedOff = parseTrueType(paddedTtfBuf);
     check(parsedRaw && parsedOff && parsedRaw.unitsPerEm === parsedOff.unitsPerEm && parsedRaw.postscriptName === parsedOff.postscriptName, 'export.ttf-parse-byteoffset', 'parseTrueType diverged on non-zero byteOffset Buffer view', tCtx);
@@ -7713,7 +8277,6 @@ async function runExportSeed(seed, rng, violations) {
     check(canUseVectorUnicodeFont(parsedOff, '未登録龍文字') === false, 'export.ttf-rejects-missing-glyph', 'canUseVectorUnicodeFont accepted unmapped Kanji glyph', tCtx);
     check(canUseVectorUnicodeFont(parsedOff, arabicSample) === false, 'export.ttf-rejects-complex-arabic', 'canUseVectorUnicodeFont allowed Arabic despite needsComplexShaping', tCtx);
 
-    // 4. Direct embedSubsetTrueType roundtrip (including composite glyph & >100 ToUnicode entries)
     const embedDoc = await PDFDocument.create();
     const pdfFont = await embedSubsetTrueType(embedDoc, paddedTtfBuf);
     const page = embedDoc.addPage([595, 842]);
@@ -7741,7 +8304,6 @@ async function runExportSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part E2: Phase 6 exportPdf(..., { customFontBytes }) Vector Non-Latin + Complex/Missing Fallback ---
   await runPart(violations, async () => {
     check(truetypeMod !== null && typeof truetypeMod.embedSubsetTrueType === 'function', 'export.vector-export-requires-truetype', 'truetype.js not available for exportPdf vector test', { seed });
 
@@ -7778,7 +8340,7 @@ async function runExportSeed(seed, rng, violations) {
         lineHeight: 1.2,
         align: 'center',
         family: 'sans',
-        tr: '未登録龍文字', // missing from synthetic TTF -> must fall back to PNG plate!
+        tr: '未登録龍文字',
         bg: { bg: [32, 36, 48], fg: [248, 248, 248], confident: true },
       },
     ];
@@ -7815,7 +8377,6 @@ async function runExportSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part E3: Phase 6 exportPdf preserve:true (0 Cover Rects) & vertical-rl Routing ---
   await runPart(violations, async () => {
     const baseOps = await inspectPdfPage(uniBytes, 0);
     const preserveMap = new Map([[1, [
@@ -7867,7 +8428,6 @@ async function runExportSeed(seed, rng, violations) {
       { ...uniCtx, spPresOps }
     );
 
-    // Vertical CJK routing: vertical-rl + targetLang='ja' -> renderUnicodeBlock with writingMode='vertical-rl'
     const vertJaBlock = {
       id: 0,
       kind: 'prose',
@@ -7900,7 +8460,6 @@ async function runExportSeed(seed, rng, violations) {
       { ...uniCtx, capturedSpecs, vertJaOps }
     );
 
-    // Wide vertical-rl block translated to English -> resolves horizontal-tb WinAnsi vector (no PNG plate!)
     const vertEnWideBlock = {
       ...vertJaBlock,
       tr: 'Horizontal English translation inside wide vertical box.',
@@ -7916,12 +8475,10 @@ async function runExportSeed(seed, rng, violations) {
     check(reloadedEn.getPageCount() === 1 && enPngCalls === 0, 'export.vertical-rl-en-wide-horizontal', `wide vertical-rl -> en unexpectedly invoked PNG plate (${enPngCalls})`, { ...uniCtx, enPngCalls });
   });
 
-  // --- Part F: Phase 7 Hidden-Block Non-Destructive Skip & Obstacle Preservation in exportPdf ---
   await runPart(violations, async () => {
     const r = createRng('export:p7-hidden-skip', seed);
     const baseOps = await inspectPdfPage(uniBytes, 0);
 
-    // F1: All-hidden (+ preserve) page mixing Latin, CJK (Type0), Arabic (PNG plate), and vertical-rl
     const hiddenOnlyBlocks = [
       {
         id: 0,
@@ -8051,7 +8608,6 @@ async function runExportSeed(seed, rng, violations) {
       );
     }
 
-    // F2: Mixed visible + hidden:true + preserve:true parity across overlay & spread
     const mixedBlocks = [
       {
         id: 10,
@@ -8113,7 +8669,7 @@ async function runExportSeed(seed, rng, violations) {
         lineHeight: 1.25,
         align: 'left',
         family: 'sans',
-        tr: ttfCyr, // distinct covered Cyrillic sentinel: must NOT appear in Type0 recovered text!
+        tr: ttfCyr,
         bg: { bg: [252, 250, 246], fg: [20, 20, 22], confident: true },
       },
       {
@@ -8204,7 +8760,6 @@ async function runExportSeed(seed, rng, violations) {
       );
     }
 
-    // F3: Hidden block remains an obstacle in computeSafeSlack so visible prose above stops cleanly before it
     const obsDoc = await PDFDocument.create();
     const obsFont = await obsDoc.embedFont(StandardFonts.Helvetica);
     const obsPageW = 595;
@@ -8272,7 +8827,6 @@ async function runExportSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part G: Phase 8 Exported Label Substitution Slack & Narrow-Label Right-Edge Safety (export:p8-label-fit) ---
   await runPart(violations, async () => {
     const r = createRng('export:p8-label-fit:wide', seed);
     const helvBold = await getRefHelvBold();
@@ -8283,7 +8837,6 @@ async function runExportSeed(seed, rng, violations) {
     basePage.drawText(`LabelFitWideBase ${seed}`, { x: 36, y: pageH - 22, size: 9, font: baseFont, color: rgb(0.1, 0.1, 0.1) });
     const baseBytes = await baseDoc.save();
 
-    // Generate deterministic 60..110 char ASCII wide label text
     const WIDE_WORDS = [
       'keep', 'your', 'shoulders', 'relaxed', 'maintain', 'steady', 'spine', 'alignment',
       'during', 'every', 'controlled', 'repetition', 'breathe', 'smoothly', 'through',
@@ -8307,7 +8860,6 @@ async function runExportSeed(seed, rng, violations) {
     const wideRaw = words.join(' ');
     const sanitized = winAnsi(wideRaw).replace(/\s+/g, ' ').trim();
 
-    // Calibrate box width so exact StandardFonts fit lands tightly at 97-99.2% of (w - 4)
     const wAt10 = helvBold.widthOfTextAtSize(sanitized, 10);
     const capW = r.float(340, 490);
     const fitSz = +(Math.min(11.0, Math.max(6.8, ((capW - 4) * 0.98 * 10) / wAt10))).toFixed(2);
@@ -8384,7 +8936,6 @@ async function runExportSeed(seed, rng, violations) {
     const narrowRaw = r.pick(NARROW_LABELS);
     const sanitized = winAnsi(narrowRaw).replace(/\s+/g, ' ').trim();
     const wAt5 = helvBold.widthOfTextAtSize(sanitized, 5.0);
-    // Keep narrow boxW strictly in 40..55pt and below wAt5 so legacy 5pt floor overflows box.x + box.w
     const loW = Math.max(40, +(wAt5 * 0.78).toFixed(1));
     const hiW = Math.min(55, +(wAt5 - 1.5).toFixed(1));
     const boxW = hiW >= loW ? +r.float(loW, hiW).toFixed(1) : 45.0;
@@ -8455,7 +9006,6 @@ async function runExportSeed(seed, rng, violations) {
     });
   });
 
-  // --- Part H: Bidirectional splitBg (textRegion: 'top' overhang & 'bottom') exportPdf roundtrip & band placement ---
   await runPart(violations, async () => {
     const r = createRng('export:p8-split-overhang', seed);
     const pageW = 595, pageH = 842;
@@ -8560,13 +9110,119 @@ async function runExportSeed(seed, rng, violations) {
       );
     }
   });
-}
 
-// ---------------------------------------------------------------------------
-// Self-contained synthetic TrueType (.ttf) generator & Type0 PDF inspector
-// (Zero external font dependencies; exercises loca fmt 0/1, cmap fmt 4/12,
-// composite glyph remapping, non-zero byteOffset Buffer traps, and ToUnicode)
-// ---------------------------------------------------------------------------
+  await runPart(violations, () => {
+    const parseTrueType = truetypeMod?.parseTrueType;
+    const isSupportedTrueType = truetypeMod?.isSupportedTrueType;
+    check(
+      typeof parseTrueType === 'function' && typeof isSupportedTrueType === 'function',
+      'export.tiger-ttf-exports',
+      'truetype.js missing parseTrueType or isSupportedTrueType',
+      { seed }
+    );
+    const r = createRng('export:tiger-ttf-cmap4', seed);
+    const cps = [0x20, 0x41, 0x42, 0x43, 0x44, 0x61, 0x62, 0xE9, 0x4E2D, 0x65E5];
+    const baseTtf = buildDstSyntheticTtf(cps, { includeFormat12: false, locaFormat: r.pick([0, 1]) }).bytes;
+
+    const findTable = (buf, wantedTag) => {
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const numTables = dv.getUint16(4, false);
+      for (let i = 0; i < numTables; i++) {
+        const off = 12 + i * 16;
+        const tag = String.fromCharCode(buf[off], buf[off + 1], buf[off + 2], buf[off + 3]);
+        if (tag === wantedTag) {
+          return { recOff: off, offset: dv.getUint32(off + 8, false), length: dv.getUint32(off + 12, false) };
+        }
+      }
+      return null;
+    };
+
+    const cmapTbl = findTable(baseTtf, 'cmap');
+    const headTbl = findTable(baseTtf, 'head');
+    const hheaTbl = findTable(baseTtf, 'hhea');
+    const hmtxTbl = findTable(baseTtf, 'hmtx');
+    check(Boolean(cmapTbl && headTbl && hheaTbl && hmtxTbl), 'export.tiger-ttf-synth-tables', 'synthetic TTF missing core tables', { seed });
+
+    const baseDv = new DataView(baseTtf.buffer, baseTtf.byteOffset, baseTtf.byteLength);
+    const fmt4RelOff = baseDv.getUint32(cmapTbl.offset + 8, false);
+    const fmt4AbsOff = cmapTbl.offset + fmt4RelOff;
+
+    const inflatedSeg = baseTtf.slice();
+    new DataView(inflatedSeg.buffer).setUint16(fmt4AbsOff + 6, r.int(2048, 8192) & ~1, false);
+
+    const truncatedMidCmap = baseTtf.slice();
+    const truncCmapLen = Math.min(cmapTbl.length, fmt4RelOff + r.int(16, 26));
+    const truncEnd = Math.min(baseTtf.length, cmapTbl.offset + truncCmapLen);
+    const truncBuf = truncatedMidCmap.slice(0, truncEnd);
+    new DataView(truncBuf.buffer).setUint32(cmapTbl.recOff + 12, truncCmapLen, false);
+
+    const badRangeOff = baseTtf.slice();
+    const segCount = baseDv.getUint16(fmt4AbsOff + 6, false) >>> 1;
+    const rangeBase = fmt4AbsOff + 14 + segCount * 6 + 2;
+    if (rangeBase + 2 <= badRangeOff.length) {
+      new DataView(badRangeOff.buffer).setUint16(rangeBase, 0xFFFE, false);
+    }
+
+    const zeroUpm = baseTtf.slice();
+    new DataView(zeroUpm.buffer).setUint16(headTbl.offset + 18, 0, false);
+
+    const zeroHMetrics = baseTtf.slice();
+    new DataView(zeroHMetrics.buffer).setUint16(hheaTbl.offset + 34, 0, false);
+
+    const truncHmtx = baseTtf.slice();
+    new DataView(truncHmtx.buffer).setUint32(hmtxTbl.recOff + 12, 2, false);
+
+    const probeCps = [0x20, 0x41, 0x42, 0x61, 0xE9, 0x4E2D, 0x65E5, r.int(0x30, 0x7E), r.int(0x4E00, 0x9FFF)];
+
+    for (const [label, badBytes] of [
+      ['inflated-segCount', inflatedSeg],
+      ['truncated-cmap4', truncBuf],
+      ['oob-idRangeOffset', badRangeOff],
+    ]) {
+      const sup = isSupportedTrueType(badBytes);
+      check(typeof sup === 'boolean', 'export.tiger-ttf-supported-bool', `isSupportedTrueType threw or non-boolean on ${label}`, { seed, label });
+      let rangeErr = null;
+      let font = null;
+      try {
+        font = parseTrueType(badBytes);
+        for (const cp of probeCps) {
+          const gid = font.gidForCodePoint(cp);
+          check(
+            Number.isInteger(gid) && gid >= 0 && gid < font.numGlyphs,
+            'export.tiger-ttf-cmap4-gid-bounds',
+            `truncated cmap4 (${label}) returned out-of-range gid=${gid} for cp=0x${cp.toString(16)}`,
+            { seed, label, cp, gid, numGlyphs: font.numGlyphs }
+          );
+        }
+      } catch (err) {
+        if (err instanceof RangeError) rangeErr = err;
+      }
+      check(
+        rangeErr === null,
+        'export.tiger-ttf-truncated-cmap4-safe',
+        `truncated cmap format-4 (${label}) triggered out-of-bounds RangeError: ${rangeErr?.message}`,
+        { seed, label, err: rangeErr?.message }
+      );
+    }
+
+    for (const [label, badBytes] of [
+      ['zero-unitsPerEm', zeroUpm],
+      ['zero-numberOfHMetrics', zeroHMetrics],
+      ['truncated-hmtx', truncHmtx],
+    ]) {
+      check(isSupportedTrueType(badBytes) === false, 'export.tiger-ttf-invalid-unsupported', `isSupportedTrueType accepted ${label}`, { seed, label });
+      let threw = false;
+      let isRange = false;
+      try {
+        parseTrueType(badBytes);
+      } catch (err) {
+        threw = true;
+        isRange = err instanceof RangeError;
+      }
+      check(threw && !isRange, 'export.tiger-ttf-parse-contract-error', `parseTrueType did not throw clean contract Error on ${label} (threw=${threw}, isRange=${isRange})`, { seed, label, threw, isRange });
+    }
+  });
+}
 
 function calcTtfChecksum(bytes) {
   let sum = 0;
@@ -8593,14 +9249,13 @@ function pad4(u8) {
 function makeSimpleGlyfRect(xMin, yMin, xMax, yMax) {
   const out = new Uint8Array(36);
   const dv = new DataView(out.buffer);
-  dv.setInt16(0, 1, false); // numberOfContours = 1
+  dv.setInt16(0, 1, false);
   dv.setInt16(2, xMin, false);
   dv.setInt16(4, yMin, false);
   dv.setInt16(6, xMax, false);
   dv.setInt16(8, yMax, false);
-  dv.setUint16(10, 3, false); // endPtsOfContours[0] = 3
-  dv.setUint16(12, 0, false); // instructionLength = 0
-  // 4 on-curve flags with 16-bit signed relative deltas
+  dv.setUint16(10, 3, false);
+  dv.setUint16(12, 0, false);
   out[14] = 0x01; out[15] = 0x01; out[16] = 0x01; out[17] = 0x01;
   const dx = xMax - xMin;
   const dy = yMax - yMin;
@@ -8612,32 +9267,29 @@ function makeSimpleGlyfRect(xMin, yMin, xMax, yMax) {
   dv.setInt16(28, 0, false);
   dv.setInt16(30, dy, false);
   dv.setInt16(32, 0, false);
-  return out; // 36 bytes (4-byte aligned)
+  return out;
 }
 
 function makeCompositeGlyf(baseGid, accentGid) {
   const out = new Uint8Array(28);
   const dv = new DataView(out.buffer);
-  dv.setInt16(0, -1, false); // numberOfContours = -1 (composite)
+  dv.setInt16(0, -1, false);
   dv.setInt16(2, 50, false);
   dv.setInt16(4, 0, false);
   dv.setInt16(6, 550, false);
   dv.setInt16(8, 820, false);
-  // Component 1: ARG_1_AND_2_ARE_WORDS (0x01) | ARGS_ARE_XY_VALUES (0x02) | MORE_COMPONENTS (0x20)
   dv.setUint16(10, 0x0023, false);
   dv.setUint16(12, baseGid, false);
   dv.setInt16(14, 0, false);
   dv.setInt16(16, 0, false);
-  // Component 2: ARG_1_AND_2_ARE_WORDS (0x01) | ARGS_ARE_XY_VALUES (0x02)
   dv.setUint16(18, 0x0003, false);
   dv.setUint16(20, accentGid, false);
   dv.setInt16(22, 80, false);
   dv.setInt16(24, 720, false);
-  return out; // 28 bytes (4-byte aligned)
+  return out;
 }
 
 function buildCmapSubtableFmt4(bmpPairs) {
-  // Group sorted [cp, gid] into contiguous runs where gid increments by 1 with cp
   const runs = [];
   for (const [cp, gid] of bmpPairs) {
     const prev = runs.at(-1);
@@ -8667,7 +9319,7 @@ function buildCmapSubtableFmt4(bmpPairs) {
 
   let off = 14;
   for (const r of runs) { dv.setUint16(off, r.end, false); off += 2; }
-  dv.setUint16(off, 0, false); off += 2; // reservedPad
+  dv.setUint16(off, 0, false); off += 2;
   for (const r of runs) { dv.setUint16(off, r.start, false); off += 2; }
   for (const r of runs) {
     const delta = r.isSentinel ? 1 : ((r.startGid - r.start) & 0xFFFF);
@@ -8733,9 +9385,9 @@ function buildNameTable(psName) {
   let curRec = 6;
   let curStr = 0;
   for (const e of encoded) {
-    dv.setUint16(curRec, 3, false);      // platformID = Windows
-    dv.setUint16(curRec + 2, 1, false);  // encodingID = Unicode BMP
-    dv.setUint16(curRec + 4, 0x0409, false); // languageID = en-US
+    dv.setUint16(curRec, 3, false);
+    dv.setUint16(curRec + 2, 1, false);
+    dv.setUint16(curRec + 4, 0x0409, false);
     dv.setUint16(curRec + 6, e.id, false);
     dv.setUint16(curRec + 8, e.b.length, false);
     dv.setUint16(curRec + 10, curStr, false);
@@ -8762,10 +9414,8 @@ function buildDstSyntheticTtf(codePoints, {
   const pairs = sortedCps.map((cp, idx) => [cp, idx + 1]);
   const bmpPairs = pairs.filter(([cp]) => cp <= 0xFFFF);
 
-  // glyf + loca + hmtx
   const glyphBufs = [];
   const advWidths = [];
-  // GID 0: .notdef
   glyphBufs.push(makeSimpleGlyfRect(50, 0, 550, 700));
   advWidths.push(600);
   for (let i = 0; i < sortedCps.length; i++) {
@@ -8783,9 +9433,9 @@ function buildDstSyntheticTtf(codePoints, {
     }
   }
   if (hasComp) {
-    glyphBufs.push(makeSimpleGlyfRect(50, 0, 480, 620)); // baseCompGid (unmapped!)
+    glyphBufs.push(makeSimpleGlyfRect(50, 0, 480, 620));
     advWidths.push(540);
-    glyphBufs.push(makeSimpleGlyfRect(0, 0, 140, 90));   // accentCompGid (unmapped!)
+    glyphBufs.push(makeSimpleGlyfRect(0, 0, 140, 90));
     advWidths.push(240);
   }
 
@@ -8813,58 +9463,58 @@ function buildDstSyntheticTtf(codePoints, {
 
   const head = new Uint8Array(54);
   const headDv = new DataView(head.buffer);
-  headDv.setUint32(0, 0x00010000, false); // version
-  headDv.setUint32(4, 0x00010000, false); // fontRevision
-  headDv.setUint32(8, 0, false);          // checkSumAdjustment (patched below)
-  headDv.setUint32(12, 0x5F0F3CF5, false); // magicNumber
-  headDv.setUint16(16, 0x000B, false);    // flags
-  headDv.setUint16(18, 1000, false);      // unitsPerEm
-  headDv.setInt16(36, 0, false);          // xMin
-  headDv.setInt16(38, -200, false);       // yMin
-  headDv.setInt16(40, 1000, false);       // xMax
-  headDv.setInt16(42, 900, false);        // yMax
-  headDv.setUint16(44, 0, false);         // macStyle
-  headDv.setUint16(46, 8, false);         // lowestRecPPEM
-  headDv.setInt16(48, 2, false);          // fontDirectionHint
-  headDv.setInt16(50, locaFormat, false); // indexToLocFormat
-  headDv.setInt16(52, 0, false);          // glyphDataFormat
+  headDv.setUint32(0, 0x00010000, false);
+  headDv.setUint32(4, 0x00010000, false);
+  headDv.setUint32(8, 0, false);
+  headDv.setUint32(12, 0x5F0F3CF5, false);
+  headDv.setUint16(16, 0x000B, false);
+  headDv.setUint16(18, 1000, false);
+  headDv.setInt16(36, 0, false);
+  headDv.setInt16(38, -200, false);
+  headDv.setInt16(40, 1000, false);
+  headDv.setInt16(42, 900, false);
+  headDv.setUint16(44, 0, false);
+  headDv.setUint16(46, 8, false);
+  headDv.setInt16(48, 2, false);
+  headDv.setInt16(50, locaFormat, false);
+  headDv.setInt16(52, 0, false);
 
   const hhea = new Uint8Array(36);
   const hheaDv = new DataView(hhea.buffer);
   hheaDv.setUint32(0, 0x00010000, false);
-  hheaDv.setInt16(4, 800, false);         // ascent
-  hheaDv.setInt16(6, -200, false);        // descent
-  hheaDv.setInt16(8, 0, false);           // lineGap
-  hheaDv.setUint16(10, 1000, false);      // advanceWidthMax
-  hheaDv.setInt16(16, 940, false);        // xMaxExtent
-  hheaDv.setInt16(18, 1, false);          // caretSlopeRise
-  hheaDv.setUint16(34, numGlyphs, false); // numberOfHMetrics
+  hheaDv.setInt16(4, 800, false);
+  hheaDv.setInt16(6, -200, false);
+  hheaDv.setInt16(8, 0, false);
+  hheaDv.setUint16(10, 1000, false);
+  hheaDv.setInt16(16, 940, false);
+  hheaDv.setInt16(18, 1, false);
+  hheaDv.setUint16(34, numGlyphs, false);
 
   const maxp = new Uint8Array(32);
   const maxpDv = new DataView(maxp.buffer);
   maxpDv.setUint32(0, 0x00010000, false);
   maxpDv.setUint16(4, numGlyphs, false);
-  maxpDv.setUint16(6, 8, false);          // maxPoints
-  maxpDv.setUint16(8, 2, false);          // maxContours
-  maxpDv.setUint16(10, 16, false);        // maxCompositePoints
-  maxpDv.setUint16(12, 4, false);         // maxCompositeContours
-  maxpDv.setUint16(14, 1, false);         // maxZones
-  maxpDv.setUint16(28, 2, false);         // maxComponentElements
-  maxpDv.setUint16(30, 1, false);         // maxComponentDepth
+  maxpDv.setUint16(6, 8, false);
+  maxpDv.setUint16(8, 2, false);
+  maxpDv.setUint16(10, 16, false);
+  maxpDv.setUint16(12, 4, false);
+  maxpDv.setUint16(14, 1, false);
+  maxpDv.setUint16(28, 2, false);
+  maxpDv.setUint16(30, 1, false);
 
   const os2 = new Uint8Array(78);
   const os2Dv = new DataView(os2.buffer);
-  os2Dv.setUint16(0, 1, false);           // version 1
-  os2Dv.setUint16(4, 400, false);         // usWeightClass
-  os2Dv.setUint16(6, 5, false);           // usWidthClass
-  os2Dv.setInt16(68, 800, false);         // sTypoAscender
-  os2Dv.setInt16(70, -200, false);        // sTypoDescender
-  os2Dv.setUint16(74, 800, false);        // usWinAscent
-  os2Dv.setUint16(76, 200, false);        // usWinDescent
+  os2Dv.setUint16(0, 1, false);
+  os2Dv.setUint16(4, 400, false);
+  os2Dv.setUint16(6, 5, false);
+  os2Dv.setInt16(68, 800, false);
+  os2Dv.setInt16(70, -200, false);
+  os2Dv.setUint16(74, 800, false);
+  os2Dv.setUint16(76, 200, false);
 
   const post = new Uint8Array(32);
   const postDv = new DataView(post.buffer);
-  postDv.setUint32(0, 0x00030000, false); // version 3.0
+  postDv.setUint32(0, 0x00030000, false);
 
   const name = buildNameTable(postscriptName);
 
@@ -9049,11 +9699,11 @@ function validateSubsetFontFile2(bytes) {
           compositeValid = false;
           return { valid: false, error: `composite gid ${g} references invalid/empty component gid ${compGid} (numGlyphs=${numGlyphs})`, subsetNumGlyphs: numGlyphs, compositeGlyphsChecked, compositeValid };
         }
-        pos += (flags & 0x0001) ? 4 : 2; // ARG_1_AND_2_ARE_WORDS
-        if (flags & 0x0008) pos += 2;    // WE_HAVE_A_SCALE
-        else if (flags & 0x0040) pos += 4; // WE_HAVE_AN_X_AND_Y_SCALE
-        else if (flags & 0x0080) pos += 8; // WE_HAVE_A_TWO_BY_TWO
-        if (!(flags & 0x0020)) break;    // MORE_COMPONENTS
+        pos += (flags & 0x0001) ? 4 : 2;
+        if (flags & 0x0008) pos += 2;
+        else if (flags & 0x0040) pos += 4;
+        else if (flags & 0x0080) pos += 8;
+        if (!(flags & 0x0020)) break;
       }
     }
   }
@@ -9123,7 +9773,6 @@ async function inspectPdfType0Fonts(pdfBytes, pageIndex = 0) {
     }
   }
 
-  // Decode Type0 <hex> Tj / TJ strings from page content streams
   const contents = page.node.Contents();
   const chunks = [];
   if (contents) {
@@ -9154,10 +9803,6 @@ async function inspectPdfType0Fonts(pdfBytes, pageIndex = 0) {
 
   return { type0Fonts, recoveredText };
 }
-
-// ---------------------------------------------------------------------------
-// Minimal PNG generator & PDF content/XObject inspector (for export Unicode plates)
-// ---------------------------------------------------------------------------
 
 const CRC32_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -9191,13 +9836,13 @@ function makeMinimalPng(w, h, [r, g, b]) {
   const idv = new DataView(ihdr.buffer);
   idv.setUint32(0, w, false);
   idv.setUint32(4, h, false);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // RGB
+  ihdr[8] = 8;
+  ihdr[9] = 2;
   const rowBytes = 1 + w * 3;
   const raw = new Uint8Array(h * rowBytes);
   for (let y = 0; y < h; y++) {
     const off = y * rowBytes;
-    raw[off] = 0; // filter None
+    raw[off] = 0;
     for (let x = 0; x < w; x++) {
       const p = off + 1 + x * 3;
       raw[p] = r; raw[p + 1] = g; raw[p + 2] = b;
@@ -9216,7 +9861,6 @@ async function inspectPdfPage(pdfBytes, pageIndex = 0) {
   const doc = await PDFDocument.load(pdfBytes);
   const page = doc.getPage(pageIndex);
 
-  // Collect page content stream text
   const contents = page.node.Contents();
   const chunks = [];
   if (contents) {
@@ -9236,7 +9880,6 @@ async function inspectPdfPage(pdfBytes, pageIndex = 0) {
   const textShowOps = (raw.match(/(?:>|(?<!\\)\))\s*Tj\b|\]\s*TJ\b/g) || []).length;
   const doMatches = [...raw.matchAll(/\/([^\s/\[\]()<>]+)\s+Do\b/g)].map((m) => m[1]);
 
-  // Parse filled rectangles emitted by pdf-lib drawRectangle (cm + m/l/l/l/h/f) or standard re f
   const fillRects = [];
   const pdfLibRectRe = /1\s+0\s+0\s+1\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s+cm(?:\s+1\s+0\s+0\s+1\s+0\s+0\s+cm)*\s+0\s+0\s+m\s+0\s+([-+]?\d+(?:\.\d+)?)\s+l\s+([-+]?\d+(?:\.\d+)?)\s+[-+]?\d+(?:\.\d+)?\s+l\s+[-+]?\d+(?:\.\d+)?\s+0\s+l\s+h\s+f\*?/g;
   for (const m of raw.matchAll(pdfLibRectRe)) {
@@ -9257,7 +9900,6 @@ async function inspectPdfPage(pdfBytes, pageIndex = 0) {
     });
   }
 
-  // Inspect /Resources /XObject dictionary for /Subtype /Image entries
   const imageNames = new Set();
   const res = page.node.Resources();
   const xobjRaw = res?.lookup ? res.lookup(PDFName.of('XObject')) : null;
@@ -9426,10 +10068,6 @@ async function extractPdfTextDrawOps(pdfBytes, pageIndex = 0) {
   return ops;
 }
 
-// ---------------------------------------------------------------------------
-// Suite 6: ocr (Prioritized & Cancellable Serial OCR Queue)
-// ---------------------------------------------------------------------------
-
 async function simulateOcrQueueOnce(createOcrQueue, scheduleSpec, seed) {
   const clock = createVirtualClock();
   const q = createOcrQueue();
@@ -9444,8 +10082,8 @@ async function simulateOcrQueueOnce(createOcrQueue, scheduleSpec, seed) {
     { seed }
   );
 
-  const waitingHigh = new Map(); // id -> enqueueSeq
-  const waitingLow = new Map();  // id -> enqueueSeq
+  const waitingHigh = new Map();
+  const waitingLow = new Map();
   const inFnViolations = [];
   const recordCheck = (cond, invariant, message, payload) => {
     if (!cond) inFnViolations.push({ invariant, message, payload });
@@ -9561,7 +10199,6 @@ async function simulateOcrQueueOnce(createOcrQueue, scheduleSpec, seed) {
     await Promise.all(taskPromises);
     await new Promise((r) => setImmediate(r));
 
-    // Sentinel task after all errors & cancellations proves queue is never wedged
     let sentinelRan = false;
     const sentinelVal = await q.enqueue(async () => {
       sentinelRan = true;
@@ -9594,22 +10231,13 @@ async function runOcrSeed(seed, rng, violations) {
       { seed }
     );
 
-    // Construct deterministic schedule guaranteeing preemption, mid-queue abort, pre-abort,
-    // async error, and sync throw alongside randomized background/foreground waves.
     const scheduleSpec = [
-      // 0: Initial blocker running [0..22]
       { id: 0, enqueueAt: 0, priority: 'high', duration: 22, shouldFail: false, syncThrow: false, abortMode: 'none', abortAt: 0 },
-      // 1: Low-priority task queued at t=1 (must be preempted by high task #3!)
       { id: 1, enqueueAt: 1, priority: 'low', duration: rng.int(4, 10), shouldFail: false, syncThrow: false, abortMode: 'none', abortAt: 0 },
-      // 2: Low-priority task queued at t=2 and aborted mid-queue at t=6 (must never run, reject immediately)
       { id: 2, enqueueAt: 2, priority: 'low', duration: 8, shouldFail: false, syncThrow: false, abortMode: 'mid', abortAt: 6 },
-      // 3: High-priority task queued at t=3 (must run before #1!)
       { id: 3, enqueueAt: 3, priority: 'high', duration: rng.int(3, 9), shouldFail: false, syncThrow: false, abortMode: 'none', abortAt: 0 },
-      // 4: Pre-aborted task at t=4 (must reject immediately without running)
       { id: 4, enqueueAt: 4, priority: rng.pick(['high', 'low']), duration: 5, shouldFail: false, syncThrow: false, abortMode: 'pre', abortAt: 4 },
-      // 5: Guaranteed async failure task (must not wedge subsequent tasks)
       { id: 5, enqueueAt: 5, priority: 'high', duration: rng.int(2, 6), shouldFail: true, syncThrow: false, abortMode: 'none', abortAt: 0 },
-      // 6: Guaranteed sync throw task (must not wedge subsequent tasks)
       { id: 6, enqueueAt: 7, priority: 'low', duration: 3, shouldFail: true, syncThrow: true, abortMode: 'none', abortAt: 0 },
     ];
 
@@ -9645,7 +10273,6 @@ async function runOcrSeed(seed, rng, violations) {
     check(sim1.maxActive <= 1 && sim1.maxReportedActive <= 1, 'ocr.max-active-le-one', `observed maxActive=${sim1.maxActive}, maxReportedActive=${sim1.maxReportedActive}`, { seed });
     check(sim1.finalActive === 0 && sim1.finalPending === 0, 'ocr.final-counts-zero', `leaked queue counts: active=${sim1.finalActive} pending=${sim1.finalPending}`, { seed });
 
-    // Verify guaranteed preemption: task #3 (high) MUST start before task #1 (low)
     const idx1 = sim1.startOrder.findIndex((x) => x.id === 1);
     const idx3 = sim1.startOrder.findIndex((x) => x.id === 3);
     check(
@@ -9665,7 +10292,6 @@ async function runOcrSeed(seed, rng, violations) {
         check(r.err !== null && r.err.name === 'AbortError', 'ocr.abort-error-name', `mid-aborted queued task ${r.id} rejected with ${r.err?.name || 'resolved'}`, { seed, id: r.id, errName: r.err?.name || null });
         check(r.settledAt === r.abortAt, 'ocr.abort-immediate-reject', `mid-aborted queued task ${r.id} rejected at t=${r.settledAt} instead of abortAt=${r.abortAt}`, { seed, id: r.id, abortAt: r.abortAt, settledAt: r.settledAt });
       } else if (r.abortMode === 'mid') {
-        // Task already started before its signal aborted: may either complete cleanly or reject AbortError
         const okAlreadyStarted = r.started && ((r.err === null && r.value === `ocr-ok-${seed}-${r.id}`) || r.err?.name === 'AbortError');
         check(okAlreadyStarted, 'ocr.started-task-abort-clean', `already-started task ${r.id} settled unexpectedly: val=${JSON.stringify(r.value)} err=${r.err?.name}:${r.err?.message}`, { seed, id: r.id });
       } else if (r.shouldFail) {
@@ -9677,7 +10303,6 @@ async function runOcrSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part B: Phase 6 Native PaddleOCR Predict Param Sanitization (sanitizeOcrPredictParams) ---
   await runPart(violations, () => {
     const sanitizeOcrPredictParams = ocrMod?.sanitizeOcrPredictParams;
     check(
@@ -9697,13 +10322,11 @@ async function runOcrSeed(seed, rng, violations) {
     ];
     const ALLOWED = new Set(SPECS.map((s) => s.key));
 
-    // Empty / non-object inputs -> {}
     for (const nonObj of [null, undefined, 0, 42, 'bad', true, []]) {
       const out = sanitizeOcrPredictParams(nonObj);
       check(out && typeof out === 'object' && !Array.isArray(out) && Object.keys(out).length === 0, 'ocr.params-non-object-safe', `non-object ${JSON.stringify(nonObj)} did not return {}`, { seed, nonObj, out });
     }
 
-    // Mixed valid / invalid / unknown keys fuzzing
     const raw = {};
     const expected = {};
     for (const spec of SPECS) {
@@ -9717,7 +10340,7 @@ async function runOcrSeed(seed, rng, violations) {
       }
     }
     raw.unknownExtra = 123;
-    raw.text_det_thresh = 0.3; // snake_case / non-whitelisted must not pass through unvalidated
+    raw.text_det_thresh = 0.3;
     raw.evilFlag = true;
 
     const snap = { ...raw };
@@ -9734,7 +10357,6 @@ async function runOcrSeed(seed, rng, violations) {
     check(deepEqual(out1, expected), 'ocr.params-exact-filtering', `sanitized params mismatch: got ${JSON.stringify(out1)}, expected ${JSON.stringify(expected)}`, ctx);
   });
 
-  // --- Part C: Persistent PP-OCRv6 CacheStorage Fetch Wrapper & Engine Reuse ---
   await runPart(violations, async () => {
     const OCR_MODEL_CACHE_NAME = ocrMod?.OCR_MODEL_CACHE_NAME;
     const shouldReuseOcrEngine = ocrMod?.shouldReuseOcrEngine;
@@ -9753,7 +10375,6 @@ async function runOcrSeed(seed, rng, violations) {
 
     const r = createRng('ocr:cache-fetch', seed);
 
-    // C1: Randomized shouldReuseOcrEngine invariants
     const LANG_POOL = ['fr', 'en', 'de', 'es', 'it', 'pt', 'ja', 'zh-CN', 'ko', 'ru', 'ar'];
     for (let i = 0; i < 12; i++) {
       const prev = r.bool(0.18) ? r.pick([null, '', undefined]) : r.pick(LANG_POOL);
@@ -9769,7 +10390,6 @@ async function runOcrSeed(seed, rng, violations) {
       );
     }
 
-    // C2: Randomized hasCachedOcrModels invariants
     {
       const hasDet = r.bool(0.6);
       const hasRec = r.bool(0.6);
@@ -9792,15 +10412,24 @@ async function runOcrSeed(seed, rng, violations) {
       );
       const onThrow = await hasCachedOcrModels(async () => { throw new Error(`cache-err-${seed}`); });
       check(onThrow === false, 'ocr.hasCachedOcrModels-throw-safe', 'hasCachedOcrModels must return false when openCache throws', { seed });
+
+      const hadCaches = Object.prototype.hasOwnProperty.call(globalThis, 'caches');
+      const prevCaches = globalThis.caches;
+      try {
+        if (hadCaches) delete globalThis.caches;
+        const noGlobal = await hasCachedOcrModels();
+        check(noGlobal === false, 'ocr.hasCachedOcrModels-no-global-caches', 'hasCachedOcrModels() with absent global caches must safely return false', { seed, noGlobal });
+      } finally {
+        if (hadCaches) globalThis.caches = prevCaches;
+      }
     }
 
-    // C3: Randomized createCachedOcrFetch simulation across URLs, bytes, statuses, methods, and QuotaExceededError
-    const urlCount = r.int(5, 7);
+    const urlCount = r.int(6, 8);
     const endpoints = [];
     for (let k = 0; k < urlCount; k++) {
-      // Guarantee at least: k=0,1 -> 200 ok; k=2 -> 200 with QuotaExceededError; k=3 -> 404; k=4 -> 503
       let status;
       let forceQuota = false;
+      let isOpaque = false;
       if (k === 0 || k === 1) {
         status = 200;
       } else if (k === 2) {
@@ -9810,16 +10439,19 @@ async function runOcrSeed(seed, rng, violations) {
         status = 404;
       } else if (k === 4) {
         status = 503;
+      } else if (k === 5) {
+        status = 200;
+        isOpaque = true;
       } else {
         status = r.pick([200, 200, 404, 503]);
         forceQuota = status === 200 && r.bool(0.35);
       }
-      const tag = k === 0 ? 'det' : k === 1 ? 'rec' : `shard${k}`;
+      const tag = k === 0 ? 'det' : k === 1 ? 'rec' : k === 5 ? 'opaque' : `shard${k}`;
       const url = `https://paddle-model-ecology.bj.bcebos.com/paddlex/PP-OCRv6_small_${tag}_s${seed}_${k}.tar`;
       const payload = makeRandomBytes(r, r.int(24, 1536));
       const contentType = status === 200 ? r.pick(['application/x-tar', 'application/octet-stream']) : 'text/plain';
       const etag = `"etag-s${seed}-${k}"`;
-      endpoints.push({ url, status, payload, contentType, etag, forceQuota });
+      endpoints.push({ url, status, payload, contentType, etag, forceQuota, isOpaque });
     }
     const endpointByUrl = new Map(endpoints.map((e) => [e.url, e]));
 
@@ -9867,6 +10499,18 @@ async function runOcrSeed(seed, rng, violations) {
       fetchCountByUrl.set(url, (fetchCountByUrl.get(url) || 0) + 1);
       const ep = endpointByUrl.get(url);
       check(Boolean(ep), 'ocr.cache-valid-url', `fetchImpl received unknown URL ${url}`, { seed, url, method: init?.method });
+      if (ep.isOpaque) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          type: 'opaque',
+          headers: new Headers(),
+          async arrayBuffer() {
+            return ep.payload.buffer.slice(ep.payload.byteOffset, ep.payload.byteOffset + ep.payload.byteLength);
+          },
+        };
+      }
       return new Response(ep.payload.slice(), {
         status: ep.status,
         statusText: ep.status === 200 ? 'OK' : (ep.status === 404 ? 'Not Found' : 'Service Unavailable'),
@@ -9890,19 +10534,20 @@ async function runOcrSeed(seed, rng, violations) {
 
     const oracleCached = new Set();
 
-    // Scripted opening wave guarantees every critical edge case, followed by randomized workload
     const ops = [
       { ep: endpoints[0], method: 'GET', asUrlObj: false },
-      { ep: endpoints[0], method: 'GET', asUrlObj: true },  // repeat GET 200 -> cache hit, 0 dup fetch
-      { ep: endpoints[0], method: 'POST', asUrlObj: false }, // POST on cached URL -> bypass cache
-      { ep: endpoints[1], method: 'POST', asUrlObj: false }, // POST on uncached 200 -> must NOT cache
-      { ep: endpoints[1], method: 'GET', asUrlObj: false },  // first GET after POST -> miss & populate
-      { ep: endpoints[1], method: 'GET', asUrlObj: false },  // second GET -> hit
-      { ep: endpoints[2], method: 'GET', asUrlObj: false },  // GET 200 with QuotaExceededError -> must not crash
-      { ep: endpoints[3], method: 'GET', asUrlObj: false },  // GET 404 -> never cached
-      { ep: endpoints[3], method: 'GET', asUrlObj: false },  // repeat GET 404 -> must re-fetch
-      { ep: endpoints[4], method: 'GET', asUrlObj: false },  // GET 503 -> never cached
-      { ep: endpoints[4], method: 'GET', asUrlObj: false },  // repeat GET 503 -> must re-fetch
+      { ep: endpoints[0], method: 'GET', asUrlObj: true },
+      { ep: endpoints[0], method: 'POST', asUrlObj: false },
+      { ep: endpoints[1], method: 'POST', asUrlObj: false },
+      { ep: endpoints[1], method: 'GET', asUrlObj: false },
+      { ep: endpoints[1], method: 'GET', asUrlObj: false },
+      { ep: endpoints[2], method: 'GET', asUrlObj: false },
+      { ep: endpoints[3], method: 'GET', asUrlObj: false },
+      { ep: endpoints[3], method: 'GET', asUrlObj: false },
+      { ep: endpoints[4], method: 'GET', asUrlObj: false },
+      { ep: endpoints[4], method: 'GET', asUrlObj: false },
+      { ep: endpoints[5], method: 'GET', asUrlObj: false },
+      { ep: endpoints[5], method: 'GET', asUrlObj: false },
     ];
     const extraOps = r.int(12, 20);
     for (let i = 0; i < extraOps; i++) {
@@ -9921,14 +10566,14 @@ async function runOcrSeed(seed, rng, violations) {
       const hitsBefore = hitLog.length;
       const missesBefore = missLog.length;
       const storeKeysBefore = new Set(mockStore.keys());
-      const willQuotaFail = method === 'GET' && !oracleCached.has(ep.url) && ep.status === 200 && (ep.forceQuota || r.bool(0.2));
+      const willQuotaFail = method === 'GET' && !oracleCached.has(ep.url) && ep.status === 200 && !ep.isOpaque && (ep.forceQuota || r.bool(0.2));
       injectQuotaNow = willQuotaFail;
 
       const res = await cachedFetch(input, init);
       injectQuotaNow = false;
 
       const gotBytes = new Uint8Array(await res.arrayBuffer());
-      const ctx = { seed, step, url: ep.url, method, status: ep.status, willQuotaFail };
+      const ctx = { seed, step, url: ep.url, method, status: ep.status, isOpaque: ep.isOpaque, willQuotaFail };
 
       check(res.status === ep.status, 'ocr.cache-status-exact', `status mismatch: got ${res.status}, expected ${ep.status}`, ctx);
       check(
@@ -9937,7 +10582,7 @@ async function runOcrSeed(seed, rng, violations) {
         `payload bytes diverged (got ${gotBytes.length}B vs expected ${ep.payload.length}B)`,
         ctx
       );
-      if (ep.status === 200) {
+      if (ep.status === 200 && !ep.isOpaque) {
         check(
           res.headers.get('content-type') === ep.contentType && res.headers.get('etag') === ep.etag,
           'ocr.cache-headers-preserved',
@@ -9956,7 +10601,9 @@ async function runOcrSeed(seed, rng, violations) {
       } else {
         check(fetchCalls === fetchBefore + 1, 'ocr.cache-miss-fetches', `cold GET miss did not invoke fetchImpl once`, ctx);
         check(missLog.length === missesBefore + 1 && missLog.at(-1) === ep.url && hitLog.length === hitsBefore, 'ocr.cache-miss-callback', 'cache miss did not invoke onCacheMiss cleanly', ctx);
-        if (ep.status === 200 && !willQuotaFail) {
+        if (ep.isOpaque) {
+          check(res.type === 'opaque' && !mockStore.has(ep.url), 'ocr.cache-never-cache-opaque', 'opaque response was erroneously cached', ctx);
+        } else if (ep.status === 200 && !willQuotaFail) {
           oracleCached.add(ep.url);
           check(mockStore.has(ep.url), 'ocr.cache-stores-200', `GET 200 was not persisted into Cache`, ctx);
         } else if (ep.status !== 200) {
@@ -9967,7 +10614,6 @@ async function runOcrSeed(seed, rng, violations) {
       }
     }
 
-    // Verify openCache throwing or returning null falls back cleanly with byte-exact roundtrip
     for (const brokenOpen of [async () => null, async () => { throw new Error(`open-fail-${seed}`); }]) {
       const fb = createCachedOcrFetch({ fetchImpl, openCache: brokenOpen });
       const ep = endpoints[0];
@@ -9983,14 +10629,10 @@ async function runOcrSeed(seed, rng, violations) {
   });
 }
 
-// ---------------------------------------------------------------------------
-// Suite 7: state (Content-Addressed computeDocId + UI State Machine + LRU Cache)
-// ---------------------------------------------------------------------------
-
 function createReferencePageCache(maxEntries = 24, { onEvict } = {}) {
   const num = Number(maxEntries);
   const cap = Math.max(1, Number.isFinite(num) ? Math.floor(num) : 24);
-  const entries = []; // oldest (LRU) at index 0 -> newest (MRU) at end
+  const entries = [];
   const pinned = new Set();
   let hits = 0;
   let misses = 0;
@@ -10099,7 +10741,6 @@ function pickEventNavSeq(state, rng) {
 }
 
 async function runStateSeed(seed, rng, violations) {
-  // --- Part A: Content-addressed computeDocId invariants ---
   await runPart(violations, () => {
     const computeDocId = stateMod?.computeDocId;
     check(
@@ -10111,7 +10752,6 @@ async function runStateSeed(seed, rng, violations) {
 
     const HEX64_RE = /^[0-9a-f]{64}$/;
 
-    // Empty bytes & 1-byte buffer
     const emptyId1 = computeDocId(new Uint8Array(0));
     const emptyId2 = computeDocId(new ArrayBuffer(0));
     const oneByteId = computeDocId(new Uint8Array([0]));
@@ -10119,7 +10759,6 @@ async function runStateSeed(seed, rng, violations) {
     check(emptyId1 === emptyId2, 'state.docId-empty-arraybuffer', 'empty Uint8Array and ArrayBuffer produced different docIds', { seed });
     check(emptyId1 !== oneByteId, 'state.docId-empty-distinct', 'empty bytes collided with 1-byte buffer', { seed });
 
-    // Small random buffer + ArrayBuffer + non-zero byteOffset subarray equivalence
     const smallLen = rng.int(32, 4096);
     const smallBytes = makeRandomBytes(rng, smallLen);
     const smallSnapshot = smallBytes.slice();
@@ -10139,7 +10778,6 @@ async function runStateSeed(seed, rng, violations) {
     const subView = padded.subarray(padPrefix, padPrefix + smallLen);
     check(computeDocId(subView) === idSmall1, 'state.docId-subarray-equiv', 'Uint8Array subarray with non-zero byteOffset produced wrong docId', { seed, padPrefix, smallLen });
 
-    // Large (>64KB) buffer: sensitivity to single-byte edits in head, centered middle, tail, and length
     const bigLen = rng.int(65536, 130000);
     const big = makeRandomBytes(rng, bigLen);
     const idOrig = computeDocId(big);
@@ -10164,14 +10802,12 @@ async function runStateSeed(seed, rng, violations) {
     check(idTail !== idOrig, 'state.docId-tail-sensitive', `1-byte flip at tail offset ${tailPos} did not change docId`, { seed, bigLen, tailPos });
     check(new Set([idOrig, idHead, idMid, idTail]).size === 4, 'state.docId-edits-distinct', 'head/mid/tail edits collided with each other', { seed, bigLen, headPos, midPos, tailPos });
 
-    // Length sensitivity: appending 1 byte changes docId
     const longer = new Uint8Array(bigLen + 1);
     longer.set(big, 0);
     longer[bigLen] = rng.int(0, 255);
     check(computeDocId(longer) !== idOrig, 'state.docId-length-sensitive', 'appending 1 byte did not change docId', { seed, bigLen });
   });
 
-  // --- Part B: 60-event randomized UI state machine interleavings ---
   await runPart(violations, () => {
     const createReaderState = stateMod?.createReaderState;
     const transition = stateMod?.transition;
@@ -10212,8 +10848,6 @@ async function runStateSeed(seed, rng, violations) {
     let state = init1;
     let docCounter = 0;
 
-    // Scripted opening steps guarantee every seed exercises all critical race boundaries,
-    // followed by fully randomized interleavings up to 60 total events.
     const nextDocEvent = () => ({
       type: 'LOAD_DOC',
       docId: `doc-${seed}-${++docCounter}`,
@@ -10225,7 +10859,6 @@ async function runStateSeed(seed, rng, violations) {
     for (let step = 0; step < EVENTS_COUNT; step++) {
       let ev;
       if (step === 0) {
-        // Attempt batch/export before any doc is loaded
         ev = rng.bool(0.5) ? { type: 'START_BATCH' } : { type: 'START_EXPORT' };
       } else if (step === 1) {
         ev = nextDocEvent();
@@ -10234,26 +10867,22 @@ async function runStateSeed(seed, rng, violations) {
       } else if (step === 3) {
         ev = { type: 'CANCEL_ACTIVE' };
       } else if (step === 4) {
-        // Stale START_TRANSLATE with previous navSeq must be ignored
         ev = { type: 'START_TRANSLATE', navSeq: Math.max(0, state.navSeq - 1) };
       } else if (step === 5) {
         ev = { type: 'START_PREFETCH', page: Math.min(state.totalPages || 1, state.currentPage + 1), navSeq: state.navSeq };
       } else if (step === 6) {
         ev = { type: 'INVALIDATE_TRANSLATIONS' };
       } else if (step === 7) {
-        // Stale FINISH_PREFETCH / START_PREFETCH after invalidate
         ev = { type: 'START_PREFETCH', page: 1, navSeq: Math.max(0, state.navSeq - 1) };
       } else if (step === 8) {
         ev = { type: 'START_BATCH' };
       } else if (step === 9) {
-        // Must be blocked while batchRunning
         ev = rng.bool(0.5) ? { type: 'START_EXPORT' } : nextDocEvent();
       } else if (step === 10) {
         ev = rng.bool(0.5) ? { type: 'CANCEL_BATCH' } : { type: 'FINISH_BATCH' };
       } else if (step === 11) {
         ev = { type: 'START_EXPORT' };
       } else if (step === 12) {
-        // Must be blocked while exporting
         ev = rng.bool(0.5) ? { type: 'START_BATCH' } : nextDocEvent();
       } else if (step === 13) {
         ev = { type: 'FINISH_EXPORT' };
@@ -10286,7 +10915,6 @@ async function runStateSeed(seed, rng, violations) {
       const nextReplay = transition(structuredClone(before), ev);
       const stepCtx = { seed, step, ev, before, next };
 
-      // Universal invariants at every step
       check(deepEqual(state, before), 'state.input-immutable', `transition mutated input state on ${ev.type}`, stepCtx);
       check(deepEqual(next, nextReplay), 'state.transition-deterministic', `transition non-deterministic on ${ev.type}`, stepCtx);
       check(!(next.batchRunning && next.exporting), 'state.mutual-exclusion-batch-export', 'batchRunning and exporting both true simultaneously', stepCtx);
@@ -10308,13 +10936,11 @@ async function runStateSeed(seed, rng, violations) {
         check(next.activeTranslateNavSeq === null, 'state.inactiveTranslateNavSeq-null', `translating=false but activeTranslateNavSeq=${next.activeTranslateNavSeq}`, stepCtx);
       }
 
-      // Guard consistency invariants
       check(canLoadDoc(next) === (!next.batchRunning && !next.exporting), 'state.guard-canLoadDoc', `canLoadDoc disagree: got ${canLoadDoc(next)}`, stepCtx);
       check(canStartBatch(next) === (Boolean(next.docId) && !next.batchRunning && !next.exporting), 'state.guard-canStartBatch', `canStartBatch disagree: got ${canStartBatch(next)}`, stepCtx);
       check(canStartExport(next) === (Boolean(next.docId) && !next.batchRunning && !next.exporting), 'state.guard-canStartExport', `canStartExport disagree: got ${canStartExport(next)}`, stepCtx);
       check(isNavCurrent(next, next.navSeq) === true && isNavCurrent(next, next.navSeq - 1) === false, 'state.guard-isNavCurrent', 'isNavCurrent failed exact navSeq check', stepCtx);
 
-      // Event-specific invariants
       if (ev.type === 'LOAD_DOC') {
         if (!canLoadDoc(before)) {
           check(
@@ -10429,7 +11055,6 @@ async function runStateSeed(seed, rng, violations) {
     }
   });
 
-  // --- Part C: Phase 4 Bounded LRU Page Cache (createPageCache) invariants ---
   await runPart(violations, () => {
     const createPageCache = stateMod?.createPageCache;
     check(
@@ -10439,7 +11064,6 @@ async function runStateSeed(seed, rng, violations) {
       { seed }
     );
 
-    // C1: API surface, default maxEntries=24, clamping, and no-opts safety
     const defCache = createPageCache();
     const requiredMethods = ['get', 'set', 'has', 'delete', 'clear', 'pin', 'unpin', 'size', 'keys', 'stats'];
     for (const m of requiredMethods) {
@@ -10457,7 +11081,6 @@ async function runStateSeed(seed, rng, violations) {
       { seed, stats: defCache.stats() }
     );
     check(defCache.size() === 0 && Array.from(defCache.keys()).length === 0, 'state.pageCache-initial-empty', 'fresh cache must be empty', { seed });
-    // Empty/missing operations must never throw
     check(defCache.has(999) === false && defCache.get(999) === undefined, 'state.pageCache-empty-ops-safe', 'empty cache get/has failed', { seed });
     defCache.pin(999);
     defCache.unpin(999);
@@ -10465,7 +11088,6 @@ async function runStateSeed(seed, rng, violations) {
     defCache.clear();
     check(defCache.size() === 0, 'state.pageCache-empty-ops-safe', 'empty cache ops left non-zero size', { seed });
 
-    // Clamping maxEntries <= 0 to 1, fractional to integer, and optional-options safety
     for (const badMax of [0, -1, -25]) {
       const clamped = createPageCache(badMax);
       check(clamped.stats().maxEntries === 1, 'state.pageCache-clamp-min', `maxEntries=${badMax} should clamp to 1, got ${clamped.stats().maxEntries}`, { seed, badMax, got: clamped.stats().maxEntries });
@@ -10476,7 +11098,6 @@ async function runStateSeed(seed, rng, violations) {
     const fracCache = createPageCache(3.8, {});
     check(fracCache.stats().maxEntries === 3, 'state.pageCache-clamp-int', `maxEntries=3.8 should clamp to 3, got ${fracCache.stats().maxEntries}`, { seed, got: fracCache.stats().maxEntries });
 
-    // C2: Targeted property checks (get MRU promotion, set update MRU, pin protection, all-pinned fallback, non-capacity delete/clear)
     {
       const cap = rng.int(2, 8);
       const ev = [];
@@ -10515,7 +11136,6 @@ async function runStateSeed(seed, rng, violations) {
       const c = createPageCache(cap, { onEvict: (k, v) => ev.push([k, v]) });
       for (let k = 1; k <= cap; k++) c.set(k, { p: k });
       c.pin(1);
-      // Updating pinned key 1 must preserve its pin status
       c.set(1, { p: 1, rev: 2 });
       for (let k = 100; k < 100 + cap * 2; k++) c.set(k, { p: k });
       check(
@@ -10567,7 +11187,6 @@ async function runStateSeed(seed, rng, violations) {
       check(c.size() === 0 && Array.from(c.keys()).length === 0 && ev.length === 0 && c.stats().evictions === 0, 'state.pageCache-delete-clear-no-evict', 'clear() must not fire onEvict or increment evictions', { seed, ev, stats: c.stats() });
     }
 
-    // C3: 200-step 500-page randomized workload against independent reference LRU oracle
     const TOTAL_BOOK_PAGES = 500;
     const WORKLOAD_STEPS = 200;
     const cap = rng.int(1, 32);
@@ -10721,7 +11340,6 @@ async function runStateSeed(seed, rng, violations) {
     const endStatsSnap = cache.stats();
     const endKeysSorted = Array.from(cache.keys()).sort((a, b) => a - b);
 
-    // Final contents verification for every surviving key
     for (const k of oracle.keys()) {
       check(
         deepEqual(cache.get(k), oracle.get(k)),
@@ -10732,7 +11350,6 @@ async function runStateSeed(seed, rng, violations) {
     }
     check(deepEqual(cache.stats(), oracle.stats()), 'state.pageCache-final-stats-exact', 'final stats mismatch after full readout', { seed, cap });
 
-    // C4: Deterministic replay check on fresh cache with identical 200-step trace
     const replayEvicts = [];
     const replayCache = createPageCache(cap, { onEvict: (k, v) => replayEvicts.push([k, v]) });
     for (const op of trace) {
@@ -10752,9 +11369,52 @@ async function runStateSeed(seed, rng, violations) {
       'replaying identical 200-step workload produced different cache state or evictions',
       { seed, cap, origStats: endStatsSnap, replayStats: replayCache.stats() }
     );
+
+    {
+      const rRe = createRng('state:tiger-reentrant-evict', seed);
+      const reCap = rRe.int(2, 6);
+      let reCalls = 0;
+      let nextSyntheticKey = 10000;
+      let hitBreaker = false;
+      let reCache;
+      reCache = createPageCache(reCap, {
+        onEvict: () => {
+          reCalls++;
+          if (reCalls >= 2000) {
+            hitBreaker = true;
+            return;
+          }
+          const nk = nextSyntheticKey++;
+          reCache.set(nk, { page: nk, seed });
+        },
+      });
+      for (let k = 1; k <= reCap; k++) reCache.set(k, { page: k, seed });
+      let threw = null;
+      try {
+        const triggerCount = rRe.int(1, 4);
+        for (let t = 0; t < triggerCount; t++) {
+          reCache.set(500 + t, { page: 500 + t, seed });
+        }
+      } catch (err) {
+        threw = err;
+      }
+      check(
+        threw === null && !hitBreaker && reCalls > 0 && reCalls < 1000,
+        'state.tiger-pageCache-reentrant-evict-bounded',
+        `re-entrant onEvict did not terminate boundedly (reCalls=${reCalls}, hitBreaker=${hitBreaker}, err=${threw?.message || null})`,
+        { seed, reCap, reCalls, hitBreaker, err: threw?.message || null }
+      );
+      check(
+        Number.isInteger(reCache.size()) && reCache.size() >= 1 && reCache.size() <= reCap,
+        'state.tiger-pageCache-reentrant-valid-state',
+        `cache left in invalid state after re-entrant eviction: size=${reCache.size()}, cap=${reCap}`,
+        { seed, reCap, size: reCache.size() }
+      );
+      reCache.clear();
+      check(reCache.size() === 0, 'state.tiger-pageCache-reentrant-recoverable', 'cache failed to clear after re-entrant eviction', { seed });
+    }
   });
 
-  // --- Part D: Phase 7 Immutable Block Overrides (edit / clear / hide / unhide) ---
   await runPart(violations, () => {
     const createBlockOverrides = stateMod?.createBlockOverrides;
     const overrideKey = stateMod?.overrideKey;
@@ -10775,7 +11435,6 @@ async function runStateSeed(seed, rng, violations) {
 
     const r = createRng('state:p7-overrides', seed);
 
-    // D1: Initial shape, fresh instances, overrideKey format, and empty count/apply
     const initA = createBlockOverrides();
     const initB = createBlockOverrides();
     check(deepEqual(initA, { edited: {}, hidden: {} }), 'state.overrides-initial-shape', `unexpected createBlockOverrides() shape: ${JSON.stringify(initA)}`, { seed, initA });
@@ -10812,7 +11471,6 @@ async function runStateSeed(seed, rng, violations) {
     const emptyApplied = applyOverridesToBlocks([], 1, initA);
     check(Array.isArray(emptyApplied) && emptyApplied.length === 0, 'state.overrides-apply-empty', 'applyOverridesToBlocks([], 1, init) must return []', { seed });
 
-    // D2: 100-step randomized sequence against exact reference oracle
     const oracleEdited = new Map();
     const oracleHidden = new Map();
     const oracleCount = (pageNum = null) => {
@@ -10913,7 +11571,6 @@ async function runStateSeed(seed, rng, violations) {
       let blockId;
       let patch;
 
-      // Scripted opening steps guarantee every critical edge case on every seed
       if (step === 0) {
         pageNum = 1; blockId = 0; patch = { text: `  ${r.pick(EDIT_TEXTS)}  ` };
       } else if (step === 1) {
@@ -10921,15 +11578,15 @@ async function runStateSeed(seed, rng, violations) {
       } else if (step === 2) {
         pageNum = 11; blockId = 1; patch = { hidden: true };
       } else if (step === 3) {
-        pageNum = 1; blockId = 0; patch = { text: '   \t  ' }; // whitespace-clear
+        pageNum = 1; blockId = 0; patch = { text: '   \t  ' };
       } else if (step === 4) {
         pageNum = 1; blockId = 1; patch = { text: 'Edited before null clear', hidden: true };
       } else if (step === 5) {
-        pageNum = 1; blockId = 1; patch = { text: null }; // null-clear keeps hidden=true
+        pageNum = 1; blockId = 1; patch = { text: null };
       } else if (step === 6) {
-        pageNum = 1; blockId = 1; patch = { hidden: false }; // unhide deletes key
+        pageNum = 1; blockId = 1; patch = { hidden: false };
       } else if (step === 7) {
-        pageNum = 10; blockId = 0; patch = { hidden: false }; // unhide preserves edited text
+        pageNum = 10; blockId = 0; patch = { hidden: false };
       } else {
         pageNum = r.pick(pagePool);
         blockId = r.pick(blockIds);
@@ -10958,7 +11615,6 @@ async function runStateSeed(seed, rng, violations) {
       trace.push({ pageNum, blockId, patch });
       const key = `${pageNum}:${blockId}`;
 
-      // Advance reference oracle according to frozen Phase 7 contract
       if (patch.text === null) {
         oracleEdited.delete(key);
       } else if (typeof patch.text === 'string') {
@@ -10975,10 +11631,8 @@ async function runStateSeed(seed, rng, violations) {
       const next = applyBlockOverride(overrides, pageNum, blockId, patch);
       const stepCtx = { seed, step, pageNum, blockId, patch };
 
-      // 1. Strict input immutability
       check(deepEqual(overrides, beforeSnap), 'state.overrides-input-immutable', `applyBlockOverride mutated input overrides at step ${step}`, stepCtx);
 
-      // 2. Clean plain-object structure & JSON roundtrip cleanliness
       check(
         next && typeof next === 'object' &&
         next.edited && typeof next.edited === 'object' && !Array.isArray(next.edited) &&
@@ -10996,7 +11650,6 @@ async function runStateSeed(seed, rng, violations) {
       const jsonRoundtrip = JSON.parse(JSON.stringify(next));
       check(deepEqual(jsonRoundtrip, next), 'state.overrides-json-roundtrip', `overrides failed clean JSON roundtrip at step ${step}`, stepCtx);
 
-      // 3. Exact oracle parity on edited & hidden maps
       check(
         deepEqual(next.edited, Object.fromEntries(oracleEdited)) &&
         deepEqual(next.hidden, Object.fromEntries(oracleHidden)),
@@ -11005,7 +11658,6 @@ async function runStateSeed(seed, rng, violations) {
         { ...stepCtx, got: next, expected: { edited: Object.fromEntries(oracleEdited), hidden: Object.fromEntries(oracleHidden) } }
       );
 
-      // 4. Exact doc-wide and per-page countOverrides parity (including 1: vs 10:/11:/12: prefix isolation)
       const expDoc = oracleCount(null);
       const gotDocDefault = countOverrides(next);
       const gotDocNull = countOverrides(next, null);
@@ -11033,7 +11685,6 @@ async function runStateSeed(seed, rng, violations) {
       overrides = next;
     }
 
-    // 5. Verify no prior historical override reference was retroactively mutated
     for (const h of historySnapshots) {
       check(
         deepEqual(h.ref, h.snap),
@@ -11043,7 +11694,6 @@ async function runStateSeed(seed, rng, violations) {
       );
     }
 
-    // 6. Verify applying override on JSON-deserialized state & full 100-step deterministic replay
     const fromJson = JSON.parse(JSON.stringify(overrides));
     const afterJson1 = applyBlockOverride(fromJson, 2, 0, { text: `  PostJSON ${seed}  `, hidden: true });
     const afterJson2 = applyBlockOverride(overrides, 2, 0, { text: `  PostJSON ${seed}  `, hidden: true });
@@ -11056,7 +11706,6 @@ async function runStateSeed(seed, rng, violations) {
     check(deepEqual(replayed, overrides), 'state.overrides-deterministic-replay', 'replaying 100-step override sequence produced different state', { seed });
   });
 
-  // --- Part E: Phase 10 Session Resume (resolveInitialPage, resolveInitialView) & Local Search (searchDocumentPages) ---
   await runPart(violations, () => {
     const ALLOWED_ZOOM_MODES = stateMod?.ALLOWED_ZOOM_MODES;
     const resolveInitialPage = stateMod?.resolveInitialPage;
@@ -11084,7 +11733,6 @@ async function runStateSeed(seed, rng, violations) {
     const r = createRng('state:p10-resume-search', seed);
     const refFold = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
-    // E1: Randomized resolveInitialPage oracle verification
     const refResolvePage = (explicitPage, savedPage, totalPages) => {
       if (!(Number.isFinite(Number(totalPages)) && Math.trunc(Number(totalPages)) > 0)) return 1;
       const maxP = Math.trunc(Number(totalPages));
@@ -11113,7 +11761,6 @@ async function runStateSeed(seed, rng, violations) {
       );
     }
 
-    // E2: Randomized resolveInitialView oracle verification
     const zoomCandidates = [...EXPECTED_ZOOMS, 1, 1.25, 1.5, 2, '0.5', '3', 'auto', '', null, undefined];
     const sideCandidates = [true, false, 1, 0, 'yes', '', null, undefined];
     for (let i = 0; i < 24; i++) {
@@ -11131,7 +11778,6 @@ async function runStateSeed(seed, rng, violations) {
       );
     }
 
-    // E3: Randomized searchDocumentPages invariants (accents NFC/NFD, tr-over-src, hidden skip, Map vs Array, sorting, exact snippet slice)
     const ACCENT_PAIRS = [
       { query: 'epaule', accented: 'épaule', forms: ['épaules', 'Épaule', 'e\u0301paules', 'epaule'] },
       { query: 'repetition', accented: 'répétition', forms: ['répétitions', 'Répétition', 're\u0301pe\u0301titions', 'repetition'] },
@@ -11141,7 +11787,6 @@ async function runStateSeed(seed, rng, violations) {
     ];
     const targetPair = r.pick(ACCENT_PAIRS);
     const numPages = r.int(3, 8);
-    // Distinct unsorted page numbers
     const distinctPages = r.shuffle([...new Set(Array.from({ length: numPages }, (_, idx) => (idx + 1) * r.int(1, 3)))]);
     const pageEntriesArr = [];
     const pageEntriesMap = new Map();
@@ -11153,7 +11798,7 @@ async function runStateSeed(seed, rng, violations) {
       const blocks = [];
       for (let bi = 0; bi < nBlocks; bi++) {
         const hidden = r.bool(0.22);
-        const matchMode = r.int(0, 3); // 0=none, 1=tr+src, 2=src-only, 3=tr-only
+        const matchMode = r.int(0, 3);
         const pre = r.bool(0.5) ? `${filler(r.int(4, 10))} ` : '';
         const post = r.bool(0.5) ? ` ${filler(r.int(4, 10))}` : '';
         const formSrc = r.pick(targetPair.forms);
@@ -11203,10 +11848,8 @@ async function runStateSeed(seed, rng, violations) {
     check(deepEqual(hitsMap, hitsArr), 'state.p10-search-map-array-equiv', 'searchDocumentPages diverged between Map and Array inputs', { ...sCtx, mapLen: hitsMap.length, arrLen: hitsArr.length });
     check(deepEqual(hitsArr, hitsArrReplay), 'state.p10-search-deterministic', 'searchDocumentPages is non-deterministic', sCtx);
 
-    // Empty & whitespace query must return []
     check(deepEqual(searchDocumentPages(pageEntriesMap, ''), []) && deepEqual(searchDocumentPages(pageEntriesArr, '  \t '), []), 'state.p10-search-empty-query', 'empty/whitespace query did not return []', sCtx);
 
-    // Exact oracle match (respecting default maxResults=60)
     const expCapped = expectedHits.slice(0, 60);
     check(hitsMap.length === expCapped.length, 'state.p10-search-hit-count', `hit count=${hitsMap.length} != expected=${expCapped.length}`, sCtx);
 
@@ -11243,7 +11886,6 @@ async function runStateSeed(seed, rng, violations) {
       );
     }
 
-    // maxResults cap + malformed entries resilience
     const cap = r.int(1, 4);
     const capped = searchDocumentPages([...pageEntriesArr, null, {}, { page: -1, blocks: null }], queryVariant, { maxResults: cap, contextChars });
     check(
@@ -11254,10 +11896,6 @@ async function runStateSeed(seed, rng, violations) {
     );
   });
 }
-
-// ---------------------------------------------------------------------------
-// Runner API (exported for CLI and test/dst.test.mjs)
-// ---------------------------------------------------------------------------
 
 const SUITE_RUNNERS = {
   layout: runLayoutSeed,
@@ -11294,18 +11932,24 @@ export async function runSeed(suite, seed) {
   };
 }
 
-export async function runSuite(suite, seedList) {
+export async function runSuite(suite, seedList, { failFast = false } = {}) {
   const t0 = performance.now();
   const failures = [];
   let passed = 0;
+  let ran = 0;
   for (const seed of seedList) {
     const res = await runSeed(suite, seed);
-    if (res.ok) passed++;
-    else failures.push(res);
+    ran++;
+    if (res.ok) {
+      passed++;
+    } else {
+      failures.push(res);
+      if (failFast) break;
+    }
   }
   return {
     suite,
-    total: seedList.length,
+    total: ran,
     passed,
     failed: failures.length,
     durationMs: +(performance.now() - t0).toFixed(1),
@@ -11313,32 +11957,215 @@ export async function runSuite(suite, seedList) {
   };
 }
 
-export async function runAll({ seeds = 100, seed = null, only = null } = {}) {
+function makeSuiteAccumulator(suite) {
+  return {
+    suite,
+    total: 0,
+    passed: 0,
+    failed: 0,
+    durationMs: 0,
+    failures: [],
+  };
+}
+
+async function runWithWorkers({
+  targetSuites,
+  startSeed,
+  maxSeedsPerSuite,
+  durationMs,
+  failFast,
+  workerCount,
+}) {
+  const suitesAcc = Object.fromEntries(targetSuites.map((s) => [s, makeSuiteAccumulator(s)]));
+  const deadline = durationMs !== null ? performance.now() + durationMs : null;
+  let curSeed = startSeed;
+  let curSuiteIdx = 0;
+  let halted = false;
+  let workerErr = null;
+
+  const nextTask = () => {
+    if (halted) return null;
+    if (deadline !== null && performance.now() >= deadline) return null;
+    if (Number.isFinite(maxSeedsPerSuite) && curSeed >= startSeed + maxSeedsPerSuite) return null;
+    const task = { suite: targetSuites[curSuiteIdx], seed: curSeed };
+    curSuiteIdx++;
+    if (curSuiteIdx >= targetSuites.length) {
+      curSuiteIdx = 0;
+      curSeed++;
+    }
+    return task;
+  };
+
+  const scriptUrl = new URL(import.meta.url);
+  const workers = [];
+  let activeWorkers = workerCount;
+  let resolved = false;
+
+  await new Promise((resolve, reject) => {
+    const finishOk = () => {
+      if (resolved) return;
+      resolved = true;
+      resolve();
+    };
+    const finishErr = (err) => {
+      if (resolved) return;
+      resolved = true;
+      reject(err);
+    };
+
+    const dispatch = (w) => {
+      const task = nextTask();
+      if (task) {
+        w.postMessage({ type: 'run', suite: task.suite, seed: task.seed });
+      } else {
+        w.postMessage({ type: 'stop' });
+      }
+    };
+
+    for (let i = 0; i < workerCount; i++) {
+      const w = new Worker(scriptUrl, { workerData: { dstWorker: true } });
+      workers.push(w);
+
+      w.on('message', (msg) => {
+        if (resolved || !msg || msg.type !== 'result') return;
+        const { res, elapsedMs } = msg;
+        const acc = suitesAcc[res.suite];
+        if (acc) {
+          acc.total++;
+          acc.durationMs += elapsedMs || 0;
+          if (res.ok) {
+            acc.passed++;
+          } else {
+            acc.failed++;
+            acc.failures.push(res);
+            if (failFast) {
+              halted = true;
+              finishOk();
+              return;
+            }
+          }
+        }
+        dispatch(w);
+      });
+
+      w.on('error', (err) => {
+        if (!halted && !workerErr) {
+          workerErr = err;
+          finishErr(err);
+        }
+      });
+
+      w.on('exit', (code) => {
+        activeWorkers--;
+        if (!halted && !resolved && code !== 0) {
+          finishErr(new Error(`DST worker exited unexpectedly with code ${code}`));
+          return;
+        }
+        if (activeWorkers <= 0) {
+          finishOk();
+        }
+      });
+
+      dispatch(w);
+    }
+  }).finally(async () => {
+    await Promise.allSettled(workers.map((w) => w.terminate()));
+  });
+
+  for (const s of targetSuites) {
+    suitesAcc[s].durationMs = +suitesAcc[s].durationMs.toFixed(1);
+    suitesAcc[s].failures.sort((a, b) => a.seed - b.seed);
+  }
+  return suitesAcc;
+}
+
+export async function runAll({
+  seeds = 100,
+  seedsSpecified = false,
+  seed = null,
+  only = null,
+  startSeed = 1,
+  duration = null,
+  failFast = false,
+  workers = 1,
+} = {}) {
   const targetSuites = only ? [only] : SUITES;
   for (const s of targetSuites) {
     if (!SUITE_RUNNERS[s]) {
       throw new Error(`Unknown suite "${s}". Valid suites: ${SUITES.join(', ')}`);
     }
   }
-  const seedList = seed !== null
-    ? [seed]
-    : Array.from({ length: seeds }, (_, i) => i + 1);
+
+  const isSingle = seed !== null && seed !== undefined;
+  const isDuration = !isSingle && typeof duration === 'number' && Number.isFinite(duration) && duration > 0;
+  const effStartSeed = isSingle ? seed : Math.max(0, Math.floor(Number(startSeed) || 0));
+  const maxSeedsPerSuite = isSingle
+    ? 1
+    : (isDuration && !seedsSpecified ? Infinity : Math.max(1, Math.floor(Number(seeds) || 100)));
+  const durationMs = isDuration ? duration * 1000 : null;
+  const reqWorkers = Math.max(1, Math.floor(Number(workers) || 1));
+  const maxTasks = Number.isFinite(maxSeedsPerSuite) ? targetSuites.length * maxSeedsPerSuite : Infinity;
+  const effWorkers = isSingle ? 1 : Math.min(reqWorkers, maxTasks);
 
   const t0 = performance.now();
-  const suitesOut = {};
+  let suitesOut;
+
+  if (effWorkers > 1) {
+    suitesOut = await runWithWorkers({
+      targetSuites,
+      startSeed: effStartSeed,
+      maxSeedsPerSuite,
+      durationMs,
+      failFast,
+      workerCount: effWorkers,
+    });
+  } else if (isDuration || failFast) {
+    suitesOut = Object.fromEntries(targetSuites.map((s) => [s, makeSuiteAccumulator(s)]));
+    const deadline = durationMs !== null ? t0 + durationMs : null;
+    let curSeed = effStartSeed;
+    let stop = false;
+    while (!stop) {
+      if (Number.isFinite(maxSeedsPerSuite) && curSeed >= effStartSeed + maxSeedsPerSuite) break;
+      for (const s of targetSuites) {
+        if (deadline !== null && performance.now() >= deadline) { stop = true; break; }
+        const st0 = performance.now();
+        const res = await runSeed(s, curSeed);
+        const acc = suitesOut[s];
+        acc.total++;
+        acc.durationMs += performance.now() - st0;
+        if (res.ok) {
+          acc.passed++;
+        } else {
+          acc.failed++;
+          acc.failures.push(res);
+          if (failFast) { stop = true; break; }
+        }
+      }
+      curSeed++;
+    }
+    for (const s of targetSuites) {
+      suitesOut[s].durationMs = +suitesOut[s].durationMs.toFixed(1);
+    }
+  } else {
+    const seedList = isSingle
+      ? [seed]
+      : Array.from({ length: maxSeedsPerSuite }, (_, i) => effStartSeed + i);
+    suitesOut = {};
+    for (const s of targetSuites) {
+      suitesOut[s] = await runSuite(s, seedList);
+    }
+  }
+
   const allFailures = [];
   let totalRuns = 0;
   let totalPassed = 0;
-
   for (const s of targetSuites) {
-    const res = await runSuite(s, seedList);
-    suitesOut[s] = res;
+    const res = suitesOut[s];
     totalRuns += res.total;
     totalPassed += res.passed;
     for (const f of res.failures) allFailures.push(f);
   }
 
-  // Also summarize every distinct violated invariant across all sub-parts
   const invariantSummary = {};
   for (const f of allFailures) {
     for (const v of f.violations) {
@@ -11357,10 +12184,19 @@ export async function runAll({ seeds = 100, seed = null, only = null } = {}) {
     }
   }
 
+  const totalDurationMs = +(performance.now() - t0).toFixed(1);
+  const seedsPerSec = +(totalRuns / Math.max(0.001, totalDurationMs / 1000)).toFixed(1);
+  const maxRanPerSuite = targetSuites.reduce((m, s) => Math.max(m, suitesOut[s]?.total || 0), 0);
+
   return {
-    mode: seed !== null ? 'single' : 'multi',
-    seedsPerSuite: seedList.length,
-    durationMs: +(performance.now() - t0).toFixed(1),
+    mode: isSingle ? 'single' : (isDuration ? 'duration' : 'multi'),
+    seedsPerSuite: Number.isFinite(maxSeedsPerSuite) && !failFast ? maxSeedsPerSuite : maxRanPerSuite,
+    startSeed: effStartSeed,
+    workers: effWorkers,
+    failFast: Boolean(failFast),
+    durationLimitSec: isDuration ? duration : null,
+    durationMs: totalDurationMs,
+    seedsPerSec,
     suites: suitesOut,
     summary: {
       totalRuns,
@@ -11377,22 +12213,48 @@ export async function runAll({ seeds = 100, seed = null, only = null } = {}) {
   };
 }
 
-// ---------------------------------------------------------------------------
-// CLI entrypoint
-// ---------------------------------------------------------------------------
-
 function parseArgs(argv) {
-  const opts = { seeds: 100, seed: null, only: null, json: false };
+  const opts = {
+    seeds: 100,
+    seedsSpecified: false,
+    seed: null,
+    startSeed: 1,
+    only: null,
+    duration: null,
+    failFast: false,
+    workers: 1,
+    json: false,
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--seeds') {
       const val = Number(argv[++i]);
       if (!Number.isInteger(val) || val < 1) throw new Error('--seeds must be a positive integer');
       opts.seeds = val;
+      opts.seedsSpecified = true;
     } else if (arg === '--seed') {
       const val = Number(argv[++i]);
       if (!Number.isInteger(val) || val < 0) throw new Error('--seed must be a non-negative integer');
       opts.seed = val;
+    } else if (arg === '--start-seed') {
+      const val = Number(argv[++i]);
+      if (!Number.isInteger(val) || val < 0) throw new Error('--start-seed must be a non-negative integer');
+      opts.startSeed = val;
+    } else if (arg === '--duration') {
+      const val = Number(argv[++i]);
+      if (!Number.isFinite(val) || val <= 0) throw new Error('--duration must be a positive number of seconds');
+      opts.duration = val;
+    } else if (arg === '--until-fail' || arg === '--fail-fast') {
+      opts.failFast = true;
+    } else if (arg === '--workers') {
+      const raw = argv[++i];
+      if (raw === 'auto') {
+        opts.workers = Math.max(1, availableParallelism());
+      } else {
+        const val = Number(raw);
+        if (!Number.isInteger(val) || val < 1) throw new Error('--workers must be a positive integer or "auto"');
+        opts.workers = val;
+      }
     } else if (arg === '--only') {
       opts.only = argv[++i];
       if (!opts.only || !SUITE_RUNNERS[opts.only]) {
@@ -11401,7 +12263,7 @@ function parseArgs(argv) {
     } else if (arg === '--json') {
       opts.json = true;
     } else if (arg === '--help' || arg === '-h') {
-      console.log('Usage: node eval/dst.mjs [--seeds <N>] [--seed <S>] [--only <suite>] [--json]');
+      console.log('Usage: node eval/dst.mjs [--seeds <N>] [--seed <S>] [--start-seed <S>] [--duration <sec>] [--until-fail|--fail-fast] [--workers <N|auto>] [--only <suite>] [--json]');
       console.log(`Suites: ${SUITES.join(', ')}`);
       process.exit(0);
     } else {
@@ -11425,7 +12287,14 @@ async function main() {
   if (opts.json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } else {
-    console.log(`DST Report (${report.mode === 'single' ? `seed ${opts.seed}` : `${report.seedsPerSuite} seeds/suite`}, ${report.durationMs}ms)`);
+    const modeDesc = report.mode === 'single'
+      ? `seed ${opts.seed}`
+      : report.mode === 'duration'
+        ? `hunt ${report.durationLimitSec}s, start=${report.startSeed}`
+        : `${report.seedsPerSuite} seeds/suite, start=${report.startSeed}`;
+    const workerDesc = report.workers > 1 ? `, workers=${report.workers}` : '';
+    const ffDesc = report.failFast ? ', fail-fast' : '';
+    console.log(`DST Report (${modeDesc}${workerDesc}${ffDesc}, ${report.durationMs}ms, ${report.seedsPerSec} runs/s)`);
     console.log('─'.repeat(76));
     for (const [name, st] of Object.entries(report.suites)) {
       const badge = st.failed === 0 ? 'PASS' : 'FAIL';
@@ -11454,13 +12323,35 @@ async function main() {
       }
     }
     console.log('─'.repeat(76));
-    console.log(`Total: ${report.summary.passed}/${report.summary.totalRuns} passed, ${report.summary.failed} failed`);
+    console.log(`Total: ${report.summary.passed}/${report.summary.totalRuns} passed, ${report.summary.failed} failed (${report.seedsPerSec} runs/s)`);
   }
 
   process.exitCode = report.summary.failed === 0 ? 0 : 1;
 }
 
-const isEntrypoint = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isEntrypoint) {
-  main();
+function runWorkerLoop() {
+  parentPort.on('message', async (msg) => {
+    if (!msg || msg.type === 'stop') {
+      parentPort.close();
+      return;
+    }
+    if (msg.type === 'run') {
+      const t0 = performance.now();
+      const res = await runSeed(msg.suite, msg.seed);
+      parentPort.postMessage({
+        type: 'result',
+        res,
+        elapsedMs: +(performance.now() - t0).toFixed(2),
+      });
+    }
+  });
+}
+
+if (!isMainThread && workerData?.dstWorker) {
+  runWorkerLoop();
+} else {
+  const isEntrypoint = isMainThread && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+  if (isEntrypoint) {
+    main();
+  }
 }
