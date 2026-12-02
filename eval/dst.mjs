@@ -4286,6 +4286,442 @@ async function runLayoutSeed(seed, rng, violations) {
         );
       }
     });
+
+    await runPart(violations, () => {
+      const assignOcrLayoutRegions = layoutMod.assignOcrLayoutRegions;
+      const r = createRng('layout:heron-realbook', seed);
+      const pageW = 595;
+      const pageH = 842;
+      const pageArea = pageW * pageH;
+      const scale = r.pick([1.5, 2]);
+      const canvasW = Math.round(pageW * scale);
+      const canvasH = Math.round(pageH * scale);
+      const mkItem = (text, x, y, w, h, score = 0.97) => ({
+        text,
+        score,
+        x0: Math.round(x * scale),
+        y0: Math.round(y * scale),
+        x1: Math.round((x + w) * scale),
+        y1: Math.round((y + h) * scale),
+      });
+      const mkLine = (text, x, y, w, h, dark = false) => ({
+        text,
+        x0: x,
+        y0: y,
+        x1: x + w,
+        y1: y + h,
+        h,
+        by: y + h / 2,
+        dark,
+      });
+
+      {
+        const cov = seed % 5 === 0 ? 0.905 : (seed % 5 === 1 ? 0.811 : r.float(0.76, 0.97));
+        const useOob = seed % 4 === 0;
+        let px, py, pw, ph;
+        if (useOob) {
+          px = -r.float(4, 18);
+          py = -r.float(4, 16);
+          pw = pageW + r.float(16, 40);
+          ph = pageH + r.float(14, 36);
+        } else {
+          const wFrac = r.float(Math.max(0.86, Math.min(0.99, cov + 0.01)), 0.995);
+          const hFrac = Math.min(0.998, cov / wFrac);
+          pw = +(pageW * wFrac).toFixed(2);
+          ph = +(pageH * hFrac).toFixed(2);
+          px = +((pageW - pw) * r.float(0, 1)).toFixed(2);
+          py = +((pageH - ph) * r.float(0, 1)).toFixed(2);
+        }
+        const pageSpanPic = {
+          id: 90,
+          label: 'Picture',
+          score: +r.float(0.60, 0.99).toFixed(3),
+          x: px,
+          y: py,
+          w: pw,
+          h: ph,
+        };
+        const smallPic = {
+          id: 4,
+          label: 'Picture',
+          score: +r.float(0.72, 0.96).toFixed(3),
+          x: 344,
+          y: 262,
+          w: 206,
+          h: 118,
+        };
+        const baseRegions = [
+          { id: 0, label: 'Page-header', score: 0.843, x: 40, y: 24, w: 196, h: 26 },
+          { id: 1, label: 'Section-header', score: 0.618, x: 40, y: 62, w: 224, h: 24 },
+          { id: 2, label: 'Text', score: 0.854, x: 40, y: 100, w: 264, h: 62 },
+          { id: 3, label: 'Text', score: 0.869, x: 40, y: 262, w: 264, h: 62 },
+          smallPic,
+        ];
+        const baseLines = [
+          mkLine('EXERCICES PRATIQUES', 44, 29, 176, 15),
+          mkLine('DESCRIPTIF TECHNIQUE', 44, 67, 192, 14),
+          mkLine('Positionnez vos pieds fermement sur le sol', 44, 105, 248, 13),
+          mkLine('puis alignez le bassin sans cambrure excessif', 44, 122, 244, 13),
+          mkLine('avant de demarrer chaque repetition.', 44, 139, 198, 13),
+          mkLine('Conservez un souffle regulier pendant la', 44, 267, 246, 13),
+          mkLine('descente controlee de la barre et remontez', 44, 284, 248, 13),
+          mkLine('avec une trajectoire parfaitement fluide.', 44, 301, 204, 13),
+          mkLine('Diagram indicator alpha', 362, 296, 152, 13),
+          mkLine('Observez bien votre alignement naturel', 44, 420, 242, 13),
+          mkLine('pendant toute la phase ascendante.', 44, 437, 196, 13),
+        ];
+        const baseItems = baseLines.map((l) => mkItem(l.text, l.x0, l.y0, l.x1 - l.x0, l.h));
+
+        const assignBase = assignOcrLayoutRegions(baseLines, baseRegions, { pageW, pageH });
+        const assignWithSpan = assignOcrLayoutRegions(baseLines, [...baseRegions, pageSpanPic], { pageW, pageH });
+        check(
+          deepEqual(assignWithSpan, assignBase) && assignWithSpan.lines.length === baseLines.length - 1,
+          'layout.heron-page-spanning-pic-assign-differential',
+          `page-spanning Picture (${(cov * 100).toFixed(1)}%) altered assignOcrLayoutRegions output or wiped out text`,
+          { seed, cov: +cov.toFixed(3), useOob, baseLen: assignBase.lines.length, spanLen: assignWithSpan.lines.length }
+        );
+        check(
+          assignWithSpan.droppedObstacles.length === 1 &&
+          assignWithSpan.droppedObstacles.every((obs) => obs.w * obs.h < 0.75 * pageArea),
+          'layout.heron-page-spanning-pic-no-obstacle-poison',
+          `page-spanning Picture poisoned droppedObstacles: ${JSON.stringify(assignWithSpan.droppedObstacles)}`,
+          { seed, obsCount: assignWithSpan.droppedObstacles.length }
+        );
+
+        const shuffledItems = r.shuffle(baseItems);
+        const blocksBase = groupOcrItems(shuffledItems, canvasW, canvasH, pageW, pageH, null, { layoutRegions: baseRegions });
+        const blocksSpan = groupOcrItems(shuffledItems, canvasW, canvasH, pageW, pageH, null, {
+          layoutRegions: r.shuffle([...baseRegions, pageSpanPic]),
+        });
+        const spanOv = computePairwiseMaxOverlapArea(blocksSpan);
+        checkBlockInvariants(blocksSpan, pageW, pageH, { stage: 'heron-page-spanning-pic', seed });
+        const spanText = blocksSpan.map((b) => b.text).join('\n');
+        check(
+          deepEqual(blocksSpan, blocksBase) &&
+          spanOv.maxArea === 0 &&
+          spanText.includes('EXERCICES PRATIQUES') &&
+          spanText.includes('DESCRIPTIF TECHNIQUE') &&
+          spanText.includes('Positionnez vos pieds') &&
+          spanText.includes('Conservez un souffle') &&
+          spanText.includes('Observez bien votre') &&
+          !spanText.includes('Diagram indicator alpha'),
+          'layout.heron-page-spanning-pic-groupocr-differential',
+          'page-spanning Picture diverged from clean groupOcrItems or wiped out prose/headers',
+          { seed, baseCount: blocksBase.length, spanCount: blocksSpan.length, maxOv: spanOv.maxArea }
+        );
+
+        const slackBase = computeSafeSlack(blocksBase.map((b) => ({ ...b, bg: { confident: true } })), pageH);
+        const slackSpan = computeSafeSlack(blocksSpan.map((b) => ({ ...b, bg: { confident: true } })), pageH);
+        const p1Base = blocksBase.find((b) => b.text.includes('Positionnez vos pieds'));
+        const p1Span = blocksSpan.find((b) => b.text.includes('Positionnez vos pieds'));
+        check(
+          Boolean(p1Base && p1Span) &&
+          (slackBase.get(p1Base.id) || 0) > 0 &&
+          slackSpan.get(p1Span.id) === slackBase.get(p1Base.id),
+          'layout.heron-page-spanning-pic-slack-unpoisoned',
+          `page-spanning Picture poisoned safe slack: base=${slackBase.get(p1Base?.id)} span=${slackSpan.get(p1Span?.id)}`,
+          { seed, baseSlack: slackBase.get(p1Base?.id), spanSlack: slackSpan.get(p1Span?.id) }
+        );
+
+        const p50Cov = r.float(0.80, 0.96);
+        const p50WFrac = r.float(Math.max(0.88, p50Cov), 0.99);
+        const p50HFrac = Math.min(0.99, p50Cov / p50WFrac);
+        const p50Pic = {
+          id: 0,
+          label: 'Picture',
+          score: +r.float(0.85, 0.98).toFixed(3),
+          x: 20,
+          y: 30,
+          w: +(pageW * p50WFrac).toFixed(2),
+          h: +(pageH * p50HFrac).toFixed(2),
+        };
+        const p50Lines = [
+          mkLine('A Le bas du corps', 64, 140, 210, 18),
+          mkLine('CUISSES HANCHES FESSIERS', 64, 176, 268, 16),
+        ];
+        const p50Assign = assignOcrLayoutRegions(p50Lines, [p50Pic], { pageW, pageH });
+        const p50Blocks = groupOcrItems(
+          r.shuffle(p50Lines.map((l) => mkItem(l.text, l.x0, l.y0, l.x1 - l.x0, l.h))),
+          canvasW,
+          canvasH,
+          pageW,
+          pageH,
+          null,
+          { layoutRegions: [p50Pic] }
+        );
+        const p50AllText = p50Blocks.map((b) => b.text).join('\n');
+        check(
+          p50Assign.lines.length === 2 &&
+          p50Assign.droppedObstacles.length === 0 &&
+          p50AllText.includes('Le bas du corps') &&
+          p50AllText.includes('CUISSES HANCHES FESSIERS'),
+          'layout.heron-page-spanning-pic-unassigned-chapter',
+          `fem-ocr p.50 full-page chapter photo wiped out unassigned chapter title (lines=${p50Assign.lines.length}, obs=${p50Assign.droppedObstacles.length})`,
+          { seed, p50Cov: +p50Cov.toFixed(3), assignLines: p50Assign.lines.length, obs: p50Assign.droppedObstacles.length }
+        );
+
+        const belowPic = { id: 0, label: 'Picture', score: 0.90, x: 10, y: 10, w: pageW * 0.86, h: pageH * (0.74 / 0.86) };
+        const abovePic = { id: 0, label: 'Picture', score: 0.90, x: 10, y: 10, w: pageW * 0.86, h: pageH * (0.755 / 0.86) };
+        const probeLine = mkLine('Boundary probe text line', 80, 200, 190, 14);
+        const belowRes = assignOcrLayoutRegions([probeLine], [belowPic], { pageW, pageH });
+        const aboveRes = assignOcrLayoutRegions([probeLine], [abovePic], { pageW, pageH });
+        check(
+          belowRes.lines.length === 0 && belowRes.droppedObstacles.length === 1 &&
+          aboveRes.lines.length === 1 && aboveRes.droppedObstacles.length === 0,
+          'layout.heron-page-spanning-pic-threshold-boundary',
+          `0.75 area threshold boundary failed: below=(${belowRes.lines.length},${belowRes.droppedObstacles.length}) above=(${aboveRes.lines.length},${aboveRes.droppedObstacles.length})`,
+          { seed }
+        );
+      }
+
+      {
+        const picAScore = +r.float(0.55, 0.72).toFixed(3);
+        const picA = { id: 1, label: 'Picture', score: picAScore, x: 50, y: 74, w: 460, h: 358 };
+        const highLabel = r.pick(['Text', 'Text', 'Page-header', 'Section-header']);
+        const testLargeHigh = seed % 2 === 0;
+        const highBox = testLargeHigh
+          ? { id: 2, label: highLabel, score: seed % 6 === 0 ? picAScore : +Math.min(0.99, picAScore + r.float(0.03, 0.24)).toFixed(3), x: 64, y: 86, w: 360, h: 296 }
+          : { id: 2, label: highLabel, score: +Math.min(0.99, picAScore + r.float(0.04, 0.25)).toFixed(3), x: 68, y: 92, w: 248, h: 108 };
+
+        const picBScore = +r.float(0.66, 0.92).toFixed(3);
+        const picB = { id: 3, label: 'Picture', score: picBScore, x: 50, y: 452, w: 460, h: 110 };
+        const subLabel = r.bool(0.5) ? 'Text' : 'Page-header';
+        const subW = Math.round(460 * r.float(0.46, 0.60));
+        const subH = Math.round(110 * r.float(0.24, 0.40));
+        const subScore = +r.float(0.45, Math.min(0.60, picBScore - 0.05)).toFixed(3);
+        const subBox = { id: 4, label: subLabel, score: subScore, x: 70, y: 470, w: subW, h: subH };
+
+        const picCScore = +r.float(0.62, 0.90).toFixed(3);
+        const picC = { id: 5, label: 'Picture', score: picCScore, x: 50, y: 582, w: 210, h: 100 };
+        const lowLogoBox = { id: 6, label: 'Text', score: +r.float(0.25, 0.44).toFixed(3), x: 68, y: 604, w: 130, h: 32 };
+
+        const picDScore = +r.float(0.66, 0.92).toFixed(3);
+        const picD = { id: 7, label: 'Picture', score: picDScore, x: 290, y: 582, w: 220, h: 100 };
+        const overLogoBox = { id: 8, label: 'Text', score: +r.float(0.46, picDScore - 0.05).toFixed(3), x: 298, y: 590, w: 200, h: 80 };
+
+        const aboveTextReg = { id: 0, label: 'Text', score: 0.94, x: 56, y: 24, w: 284, h: 40 };
+
+        const nonPicRegions = [aboveTextReg, highBox, subBox, lowLogoBox, overLogoBox];
+        const allRegions = [...nonPicRegions, picA, picB, picC, picD];
+
+        const nestedLines = [
+          mkLine('Gardez la nuque longue et detendue', 60, 28, 250, 13),
+          mkLine('avant de passer au visuel suivant.', 60, 45, 210, 13),
+          mkLine('Vos mains ecartees de la largeur', 74, 98, 224, 13),
+          mkLine('maintiennent un rythme stable', 74, 115, 216, 13),
+          mkLine('tout au long de la serie.', 74, 132, 172, 13),
+          mkLine('Diagram axis label alpha', 64, 398, 174, 13),
+          mkLine('Taille fine et ventre plat', 76, 476, Math.min(subW - 14, 184), 14),
+          mkLine('Calligraphy emblem artwork', 72, 612, 120, 14),
+          mkLine('Oversized stamp motif', 310, 616, 152, 14),
+        ];
+
+        const withoutPics = assignOcrLayoutRegions(nestedLines, nonPicRegions, { pageW, pageH });
+        const withPics = assignOcrLayoutRegions(nestedLines, r.shuffle(allRegions), { pageW, pageH });
+        const byTxt = new Map(withPics.lines.map((l) => [l.text, l]));
+
+        check(
+          byTxt.get('Vos mains ecartees de la largeur')?.regionLabel === highLabel &&
+          byTxt.get('maintiennent un rythme stable')?.regionLabel === highLabel &&
+          byTxt.get('tout au long de la serie.')?.regionLabel === highLabel,
+          'layout.heron-nested-in-pic-high-score-kept',
+          `fem-ocr p.100 nested ${highLabel} (score=${highBox.score} >= pic=${picAScore}, large=${testLargeHigh}) was dropped or mislabeled`,
+          { seed, highLabel, highScore: highBox.score, picAScore, testLargeHigh }
+        );
+        check(
+          byTxt.get('Taille fine et ventre plat')?.regionLabel === subLabel,
+          'layout.heron-nested-in-pic-tight-subtitle-kept',
+          `fem-ocr p.75 tight subtitle ${subLabel} (score=${subScore}, areaRatio=${+((subW * subH) / (picB.w * picB.h)).toFixed(3)}) was dropped`,
+          { seed, subLabel, subScore, picBScore }
+        );
+        check(
+          withoutPics.lines.length === nestedLines.length &&
+          !byTxt.has('Diagram axis label alpha') &&
+          !byTxt.has('Calligraphy emblem artwork') &&
+          !byTxt.has('Oversized stamp motif'),
+          'layout.heron-nested-in-pic-diagram-and-logos-dropped',
+          'diagram text or low-score/oversized non-prose logo inside medium Picture was not dropped',
+          { seed, survived: [...byTxt.keys()] }
+        );
+
+        const nestedBlocks = groupOcrItems(
+          r.shuffle(nestedLines.map((l) => mkItem(l.text, l.x0, l.y0, l.x1 - l.x0, l.h))),
+          canvasW,
+          canvasH,
+          pageW,
+          pageH,
+          null,
+          { layoutRegions: r.shuffle(allRegions) }
+        );
+        const nestedOv = computePairwiseMaxOverlapArea(nestedBlocks);
+        checkBlockInvariants(nestedBlocks, pageW, pageH, { stage: 'heron-nested-in-pic', seed });
+        const nestedText = nestedBlocks.map((b) => b.text).join('\n');
+        const highBlk = nestedBlocks.find((b) => b.text.includes('Vos mains ecartees'));
+        check(
+          Boolean(highBlk) &&
+          highBlk.text.includes('maintiennent un rythme stable') &&
+          highBlk.text.includes('tout au long de la serie.') &&
+          highBlk.regionLabel === highLabel,
+          'layout.heron-nested-in-pic-high-score-kept',
+          'groupOcrItems lost or split nested high-score prose inside medium Picture',
+          { seed, highBlk }
+        );
+        check(
+          nestedText.includes('Taille fine et ventre plat'),
+          'layout.heron-nested-in-pic-tight-subtitle-kept',
+          'groupOcrItems lost tight subtitle inside medium Picture',
+          { seed }
+        );
+        check(
+          !nestedText.includes('Diagram axis label alpha') &&
+          !nestedText.includes('Calligraphy emblem artwork') &&
+          !nestedText.includes('Oversized stamp motif'),
+          'layout.heron-nested-in-pic-diagram-and-logos-dropped',
+          'groupOcrItems leaked diagram text or low-score/oversized logo from medium Picture',
+          { seed }
+        );
+
+        const aboveBlk = nestedBlocks.find((b) => b.text.includes('Gardez la nuque'));
+        const nestedSlack = computeSafeSlack(nestedBlocks.map((b) => ({ ...b, bg: { confident: true } })), pageH);
+        const aboveS = aboveBlk ? (nestedSlack.get(aboveBlk.id) || 0) : -1;
+        check(
+          withPics.droppedObstacles.length === 4 &&
+          nestedOv.maxArea === 0 &&
+          Boolean(aboveBlk) &&
+          aboveBlk.box.y + aboveBlk.box.h + aboveS <= picA.y + 1e-4,
+          'layout.heron-nested-in-pic-obstacle-preserved',
+          `medium Picture failed to remain an obstacle (obs=${withPics.droppedObstacles.length}, slack=${aboveS}, bottom=${aboveBlk ? aboveBlk.box.y + aboveBlk.box.h : null}, picTop=${picA.y})`,
+          { seed, obsCount: withPics.droppedObstacles.length, aboveS, picTop: picA.y, maxOv: nestedOv.maxArea }
+        );
+      }
+
+      {
+        const proseLabel = r.pick([
+          'Text', 'Text', 'Text', 'List-item', 'Footnote', 'Caption',
+          'Section-header', 'Page-header', 'Page-footer', 'Form', 'Key-Value Region',
+        ]);
+        const p1Score = +r.float(0.88, 0.99).toFixed(3);
+        const p2Score = +r.float(0.86, 0.99).toFixed(3);
+        const parent1 = { id: 0, label: proseLabel, score: p1Score, x: 84, y: 80, w: 224, h: 72 };
+        const mid1Score = +(p1Score - r.float(0.12, 0.22)).toFixed(3);
+        const mid1 = { id: 1, label: proseLabel, score: mid1Score, x: 85, y: 113, w: 218, h: 36 };
+        const leaf1 = { id: 2, label: proseLabel, score: +(mid1Score - r.float(0.10, 0.22)).toFixed(3), x: 85, y: 130, w: 172, h: 17 };
+
+        const parent2 = { id: 3, label: proseLabel, score: p2Score, x: 84, y: 196, w: 224, h: 56 };
+        const protrude = +r.float(0, 18).toFixed(2);
+        const child2 = { id: 4, label: proseLabel, score: +(p2Score - r.float(0.10, 0.42)).toFixed(3), x: 84 - protrude, y: 230, w: 174, h: 17 };
+
+        const p1Lines = [
+          mkLine('Gardez toujours les coudes bien alignes', 86, 84, 214, 13),
+          mkLine('pendant que les epaules restent basses', 86, 100, 212, 13),
+          mkLine('et controlez lentement la descente avant', 86, 116, 216, 13),
+          mkLine('de remonter doucement en soufflant.', 86, 132, 164, 13),
+        ];
+        const p2Lines = [
+          mkLine('Maintenez le bassin parfaitement stable', 86, 200, 214, 13),
+          mkLine('sans cambrer la colonne lombaire puis', 86, 216, 210, 13),
+          mkLine('expirez calmement sur le retour.', 86, 232, 158, 13),
+        ];
+        const allProseLines = [...p1Lines, ...p2Lines];
+        const allProseItems = allProseLines.map((l) => mkItem(l.text, l.x0, l.y0, l.x1 - l.x0, l.h));
+
+        const parentOnly = [parent1, parent2];
+        const withNested = [parent1, mid1, leaf1, parent2, child2];
+        const permRev = [...withNested].reverse();
+        const permShufA = r.shuffle(withNested);
+        const permShufB = r.shuffle(withNested);
+
+        const partitionSig = (assignedLines) => {
+          const idNorm = new Map();
+          return assignedLines.map((l) => {
+            if (!idNorm.has(l.regionId)) idNorm.set(l.regionId, idNorm.size);
+            return `${idNorm.get(l.regionId)}:${l.regionLabel}`;
+          });
+        };
+
+        const assignNested = assignOcrLayoutRegions(allProseLines, withNested, { pageW, pageH });
+        const p1Ids = assignNested.lines.slice(0, 4).map((l) => l.regionId);
+        const p2Ids = assignNested.lines.slice(4, 7).map((l) => l.regionId);
+        check(
+          new Set(p1Ids).size === 1 &&
+          new Set(p2Ids).size === 1 &&
+          p1Ids[0] !== null &&
+          p2Ids[0] !== null &&
+          p1Ids[0] !== p2Ids[0] &&
+          assignNested.lines.every((l) => l.regionLabel === proseLabel),
+          'layout.heron-nested-prose-same-label-suppressed',
+          `nested lower-score same-label ${proseLabel} sub-boxes split regionIds: p1=${JSON.stringify(p1Ids)} p2=${JSON.stringify(p2Ids)}`,
+          { seed, proseLabel, p1Ids, p2Ids, protrude }
+        );
+
+        const blocksClean = groupOcrItems(allProseItems, canvasW, canvasH, pageW, pageH, null, { layoutRegions: parentOnly });
+        const blocksNested = groupOcrItems(allProseItems, canvasW, canvasH, pageW, pageH, null, { layoutRegions: withNested });
+        const blocksRev = groupOcrItems(r.shuffle(allProseItems), canvasW, canvasH, pageW, pageH, null, { layoutRegions: permRev });
+        const blocksShufA = groupOcrItems(r.shuffle(allProseItems), canvasW, canvasH, pageW, pageH, null, { layoutRegions: permShufA });
+        const blocksShufB = groupOcrItems(r.shuffle(allProseItems), canvasW, canvasH, pageW, pageH, null, { layoutRegions: permShufB });
+
+        const nestedProseOv = computePairwiseMaxOverlapArea(blocksNested);
+        checkBlockInvariants(blocksNested, pageW, pageH, { stage: 'heron-nested-prose', seed, proseLabel });
+        check(
+          blocksNested.length === 2 &&
+          blocksNested[0].lines.length === 4 &&
+          blocksNested[1].lines.length === 3 &&
+          blocksNested[0].text.includes('en soufflant.') &&
+          blocksNested[1].text.includes('sur le retour.') &&
+          nestedProseOv.maxArea === 0 &&
+          deepEqual(blocksNested, blocksClean),
+          'layout.heron-nested-prose-cohesive-no-split',
+          `aa-orig p.455 nested ${proseLabel} sub-box caused false trailing-line split (blocks=${blocksNested.length}, clean=${blocksClean.length})`,
+          { seed, proseLabel, counts: blocksNested.map((b) => b.lines.length), protrude }
+        );
+
+        const sigBase = partitionSig(assignNested.lines);
+        const sigRev = partitionSig(assignOcrLayoutRegions(allProseLines, permRev, { pageW, pageH }).lines);
+        const sigShufA = partitionSig(assignOcrLayoutRegions(allProseLines, permShufA, { pageW, pageH }).lines);
+        const sigShufB = partitionSig(assignOcrLayoutRegions(allProseLines, permShufB, { pageW, pageH }).lines);
+        check(
+          deepEqual(blocksNested, blocksRev) &&
+          deepEqual(blocksNested, blocksShufA) &&
+          deepEqual(blocksNested, blocksShufB) &&
+          deepEqual(sigBase, sigRev) &&
+          deepEqual(sigBase, sigShufA) &&
+          deepEqual(sigBase, sigShufB),
+          'layout.heron-nested-prose-permutation-invariant',
+          'nested prose suppression was not invariant under shuffled layoutRegions permutations',
+          { seed, proseLabel }
+        );
+
+        const negRegions = [
+          { id: 0, label: 'Text', score: 0.95, x: 60, y: 320, w: 260, h: 80 },
+          { id: 1, label: 'Section-header', score: 0.58, x: 66, y: 326, w: 180, h: 20 },
+          { id: 2, label: 'Text', score: 0.72, x: 60, y: 430, w: 260, h: 80 },
+          { id: 3, label: 'Text', score: +r.float(0.72, 0.98).toFixed(3), x: 66, y: 436, w: 180, h: 20 },
+          { id: 4, label: 'Text', score: 0.94, x: 60, y: 540, w: 200, h: 60 },
+          { id: 5, label: 'Text', score: 0.55, x: 116, y: 550, w: 180, h: 22 },
+        ];
+        const negLines = [
+          mkLine('Different label heading line', 70, 329, 160, 14),
+          mkLine('Different label outer body', 70, 365, 220, 14),
+          mkLine('Higher score child line', 70, 439, 160, 14),
+          mkLine('Lower score outer parent', 70, 475, 220, 14),
+          mkLine('Partial overlap peer line', 190, 554, 100, 14),
+          mkLine('Partial overlap parent line', 70, 578, 170, 14),
+        ];
+        const negRes = assignOcrLayoutRegions(negLines, r.shuffle(negRegions), { pageW, pageH });
+        const negByTxt = new Map(negRes.lines.map((l) => [l.text, l]));
+        check(
+          negByTxt.get('Different label heading line')?.regionLabel === 'Section-header' &&
+          negByTxt.get('Different label outer body')?.regionLabel === 'Text' &&
+          negByTxt.get('Higher score child line')?.regionId !== null &&
+          negByTxt.get('Higher score child line')?.regionId !== negByTxt.get('Lower score outer parent')?.regionId &&
+          negByTxt.get('Partial overlap peer line')?.regionId !== null &&
+          negByTxt.get('Partial overlap peer line')?.regionId !== negByTxt.get('Partial overlap parent line')?.regionId,
+          'layout.heron-nested-prose-negative-guards',
+          'nested prose suppression over-suppressed different-label, higher-score, or <0.85 IoA peer region',
+          { seed, neg: negRes.lines.map((l) => ({ t: l.text.slice(0, 20), id: l.regionId, lbl: l.regionLabel })) }
+        );
+      }
+    });
   });
 }
 
@@ -15071,6 +15507,1497 @@ async function runOcrSeed(seed, rng, violations) {
       );
     } finally {
       terminateLayoutWorker('dst-finally-cleanup');
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  await runPart(violations, async () => {
+    const createOcrWorkerClient = ocrMod?.createOcrWorkerClient;
+    const isOcrWorkerReady = ocrMod?.isOcrWorkerReady;
+    const terminateOcrWorker = ocrMod?.terminateOcrWorker;
+    const pingOcrWorker = ocrMod?.pingOcrWorker;
+    const ocrCanvas = ocrMod?.ocrCanvas;
+    const PADDLEOCR_CDN_URL = ocrMod?.PADDLEOCR_CDN_URL;
+    const extractOcrBox = ocrMod?.extractOcrBox;
+
+    check(
+      typeof createOcrWorkerClient === 'function' &&
+      typeof isOcrWorkerReady === 'function' &&
+      typeof terminateOcrWorker === 'function' &&
+      typeof pingOcrWorker === 'function' &&
+      typeof ocrCanvas === 'function' &&
+      PADDLEOCR_CDN_URL === 'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm' &&
+      typeof extractOcrBox === 'function',
+      'ocr.ppocr-worker-exports',
+      'ocr.js missing one or more PP-OCRv6 worker bridge exports',
+      { seed, cdn: PADDLEOCR_CDN_URL }
+    );
+
+    const r = createRng('ocr:ppocr-worker-bridge', seed);
+    const unhandled = [];
+    const onUnhandled = (reason) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+
+    const flushMicrotasks = async (ticks = 4) => {
+      for (let i = 0; i < ticks; i++) await Promise.resolve();
+    };
+
+    const langPool = ['fr', 'en', 'de', 'es', 'ja', 'zh', 'ar'];
+
+    const makeOcrItemList = (rngLocal, tag, count = 2) => {
+      const out = [];
+      for (let i = 0; i < count; i++) {
+        const x0 = rngLocal.int(8, 220);
+        const y0 = rngLocal.int(12, 600);
+        const x1 = x0 + rngLocal.int(40, 200);
+        const y1 = y0 + rngLocal.int(12, 28);
+        out.push({
+          text: `${tag} line ${i}`,
+          score: +rngLocal.float(0.75, 0.99).toFixed(3),
+          poly: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+          x0,
+          y0,
+          x1,
+          y1,
+        });
+      }
+      return out;
+    };
+
+    const makeOcrRgbaFixture = (rngLocal, mode, imgW, imgH) => {
+      const len = imgW * imgH * 4;
+      const raw = makeRandomBytes(rngLocal, len);
+      const expected = new Uint8ClampedArray(raw);
+      if (mode === 'canvas-zero') {
+        const arr = new Uint8ClampedArray(raw);
+        const canvas = { width: imgW, height: imgH, getContext: () => ({ getImageData: () => ({ data: arr }) }) };
+        return { input: canvas, view: arr, backing: arr.buffer, expected, zeroCopy: true, asRaw: false, callOpts: {} };
+      }
+      if (mode === 'canvas-copy') {
+        const arr = new Uint8ClampedArray(raw);
+        const canvas = { width: imgW, height: imgH, getContext: () => ({ getImageData: () => ({ data: arr }) }) };
+        return { input: canvas, view: arr, backing: arr.buffer, expected, zeroCopy: false, asRaw: false, callOpts: { copyBuffer: true } };
+      }
+      if (mode === 'desc-transfer') {
+        const arr = new Uint8ClampedArray(raw);
+        return { input: { data: arr, width: imgW, height: imgH, transferBuffer: true }, view: arr, backing: arr.buffer, expected, zeroCopy: true, asRaw: false, callOpts: {} };
+      }
+      if (mode === 'desc-transfer-u8') {
+        const arr = new Uint8Array(raw);
+        return { input: { data: arr, width: imgW, height: imgH, transferBuffer: true }, view: arr, backing: arr.buffer, expected, zeroCopy: true, asRaw: false, callOpts: {} };
+      }
+      if (mode === 'desc-default-copy') {
+        const arr = new Uint8ClampedArray(raw);
+        return { input: { data: arr, width: imgW, height: imgH }, view: arr, backing: arr.buffer, expected, zeroCopy: false, asRaw: false, callOpts: {} };
+      }
+      if (mode === 'desc-false-copy') {
+        const arr = new Uint8ClampedArray(raw);
+        return { input: { data: arr, width: imgW, height: imgH, transferBuffer: false }, view: arr, backing: arr.buffer, expected, zeroCopy: false, asRaw: false, callOpts: {} };
+      }
+      if (mode === 'desc-copy-override') {
+        const arr = new Uint8ClampedArray(raw);
+        return { input: { data: arr, width: imgW, height: imgH, transferBuffer: true }, view: arr, backing: arr.buffer, expected, zeroCopy: false, asRaw: false, callOpts: { copyBuffer: true } };
+      }
+      if (mode === 'desc-sub-offset') {
+        const lead = rngLocal.int(4, 24);
+        const tail = rngLocal.int(0, 16);
+        const backingArr = new Uint8ClampedArray(lead + len + tail);
+        backingArr.fill(0xa5);
+        backingArr.set(raw, lead);
+        const sub = backingArr.subarray(lead, lead + len);
+        return { input: { data: sub, width: imgW, height: imgH, transferBuffer: true }, view: sub, backing: backingArr.buffer, expected, zeroCopy: false, asRaw: false, callOpts: {} };
+      }
+      if (mode === 'desc-sub-tail') {
+        const tail = rngLocal.int(4, 28);
+        const backingArr = new Uint8ClampedArray(len + tail);
+        backingArr.fill(0x5a);
+        backingArr.set(raw, 0);
+        const sub = backingArr.subarray(0, len);
+        return { input: { data: sub, width: imgW, height: imgH, transferBuffer: true }, view: sub, backing: backingArr.buffer, expected, zeroCopy: false, asRaw: false, callOpts: {} };
+      }
+      if (mode === 'raw-default-copy') {
+        const arr = new Uint8ClampedArray(raw);
+        return { input: arr, view: arr, backing: arr.buffer, expected, zeroCopy: false, asRaw: true, callOpts: {} };
+      }
+      if (mode === 'raw-transfer') {
+        const arr = new Uint8ClampedArray(raw);
+        return { input: arr, view: arr, backing: arr.buffer, expected, zeroCopy: true, asRaw: true, callOpts: { transferBuffer: true } };
+      }
+      const plain = Array.from(raw);
+      return { input: { data: plain, width: imgW, height: imgH, transferBuffer: true }, view: null, backing: null, expected, zeroCopy: false, asRaw: false, callOpts: {} };
+    };
+
+    const makeMockHarness = () => {
+      const instances = [];
+      let throwNextSpawn = null;
+      let throwNextPost = null;
+
+      class MockOcrWorker {
+        constructor(url, opts) {
+          check(
+            Boolean(opts && opts.type === 'module'),
+            'ocr.ppocr-worker-module-type',
+            `WorkerCtor invoked without { type: 'module' }: ${JSON.stringify(opts)}`,
+            { seed, url: String(url), opts }
+          );
+          if (throwNextSpawn !== null) {
+            const msg = throwNextSpawn;
+            throwNextSpawn = null;
+            throw new Error(msg);
+          }
+          this.genIndex = instances.length + 1;
+          this.url = String(url);
+          this.opts = opts;
+          this.messages = [];
+          this.terminated = false;
+          this.terminateCount = 0;
+          this._onmessage = null;
+          this._onerror = null;
+          this._onmessageerror = null;
+          this._capturedOnMessage = null;
+          this._capturedOnError = null;
+          this._capturedOnMessageError = null;
+          instances.push(this);
+        }
+
+        get onmessage() { return this._onmessage; }
+        set onmessage(fn) {
+          this._onmessage = fn;
+          if (typeof fn === 'function') this._capturedOnMessage = fn;
+        }
+
+        get onerror() { return this._onerror; }
+        set onerror(fn) {
+          this._onerror = fn;
+          if (typeof fn === 'function') this._capturedOnError = fn;
+        }
+
+        get onmessageerror() { return this._onmessageerror; }
+        set onmessageerror(fn) {
+          this._onmessageerror = fn;
+          if (typeof fn === 'function') this._capturedOnMessageError = fn;
+        }
+
+        postMessage(data, transfer) {
+          const rec = {
+            data,
+            transfer: Array.isArray(transfer) ? transfer.slice() : null,
+            rgbaCopy: data && data.rgbaBuffer instanceof ArrayBuffer
+              ? new Uint8ClampedArray(data.rgbaBuffer).slice()
+              : null,
+          };
+          this.messages.push(rec);
+          if (throwNextPost !== null) {
+            const msg = throwNextPost;
+            throwNextPost = null;
+            throw new Error(msg);
+          }
+        }
+
+        terminate() {
+          this.terminated = true;
+          this.terminateCount++;
+        }
+
+        emitMessage(data) {
+          if (typeof this._onmessage === 'function') this._onmessage({ data });
+        }
+
+        emitStaleMessage(data) {
+          if (typeof this._capturedOnMessage === 'function') this._capturedOnMessage({ data });
+        }
+
+        emitError(message) {
+          if (typeof this._onerror === 'function') this._onerror({ message });
+        }
+
+        emitStaleError(message) {
+          if (typeof this._capturedOnError === 'function') this._capturedOnError({ message });
+        }
+
+        emitMessageError() {
+          if (typeof this._onmessageerror === 'function') this._onmessageerror({});
+        }
+      }
+
+      return {
+        WorkerCtor: MockOcrWorker,
+        instances,
+        latest: () => (instances.length > 0 ? instances[instances.length - 1] : null),
+        armSpawnThrow: (msg) => { throwNextSpawn = msg; },
+        armPostThrow: (msg) => { throwNextPost = msg; },
+        clearArmed: () => { throwNextSpawn = null; throwNextPost = null; },
+      };
+    };
+
+    const imgW = r.int(4, 12);
+    const imgH = r.int(4, 10);
+
+    try {
+      {
+        const bPoly = extractOcrBox({ poly: [[12, 20], [112, 20], [112, 42], [12, 42]] });
+        const bArr = extractOcrBox({ box: [112, 42, 12, 20] });
+        const bObj = extractOcrBox({ bbox: { left: 12, top: 20, width: 100, height: 22 } });
+        check(
+          bPoly?.x0 === 12 && bPoly?.y0 === 20 && bPoly?.x1 === 112 && bPoly?.y1 === 42 &&
+          bArr?.x0 === 12 && bArr?.y0 === 20 && bArr?.x1 === 112 && bArr?.y1 === 42 &&
+          bObj?.x0 === 12 && bObj?.y0 === 20 && bObj?.x1 === 112 && bObj?.y1 === 42 &&
+          extractOcrBox(null) === null &&
+          extractOcrBox({ box: [1, NaN, 3, 4] }) === null,
+          'ocr.ppocr-worker-exports',
+          'extractOcrBox normalization failed on poly/bbox/malformed inputs',
+          { seed, bPoly, bArr, bObj }
+        );
+
+        const h = makeMockHarness();
+        const client = createOcrWorkerClient({ WorkerCtor: h.WorkerCtor, maxPending: 16 });
+        check(
+          client.isReady() === false && client.pendingCount() === 0 && client.lastLang() === null,
+          'ocr.ppocr-worker-initial-state',
+          `unexpected initial client state: ready=${client.isReady()} pending=${client.pendingCount()} lang=${client.lastLang()}`,
+          { seed }
+        );
+
+        const fCanvas = makeOcrRgbaFixture(r, 'canvas-zero', imgW, imgH);
+        const pCanvas = client.ocr(fCanvas.input, 'fr', {
+          textDetLimitSideLen: 1280,
+          textDetBoxThresh: 0.55,
+          textDetThresh: 0,
+          textDetUnclipRatio: 1.8,
+          unknownWireLeak: 'bad',
+          onStatus: () => {},
+          fallbackOcr: () => [],
+        });
+        const w = h.latest();
+        const recCanvas = w.messages.at(-1);
+        check(
+          w.url.endsWith('/workers/ocr.worker.js') &&
+          recCanvas.data.type === 'ocr' &&
+          recCanvas.data.width === imgW &&
+          recCanvas.data.height === imgH &&
+          recCanvas.data.sourceLang === 'fr' &&
+          recCanvas.transfer?.length === 1 &&
+          recCanvas.transfer[0] === recCanvas.data.rgbaBuffer &&
+          recCanvas.data.rgbaBuffer === fCanvas.backing &&
+          deepEqual(recCanvas.rgbaCopy, fCanvas.expected),
+          'ocr.ppocr-worker-canvas-zerocopy-transfer',
+          'canvas getImageData pixels were not transferred zero-copy with exact transferList match',
+          { seed, imgW, imgH, url: w.url }
+        );
+        const wireOpts = recCanvas.data.opts;
+        check(
+          deepEqual(wireOpts, { predictParams: { textDetLimitSideLen: 1280, textDetBoxThresh: 0.55, textDetUnclipRatio: 1.8 } }) &&
+          !('onStatus' in wireOpts) &&
+          !('fallbackOcr' in wireOpts) &&
+          !('signal' in wireOpts) &&
+          !('unknownWireLeak' in wireOpts),
+          'ocr.ppocr-worker-wire-opts-clean',
+          `wire opts mismatch or leaked non-serializable/invalid fields: ${JSON.stringify(wireOpts)}`,
+          { seed, wireOpts }
+        );
+        const movedCanvas = structuredClone(recCanvas.data.rgbaBuffer, { transfer: [recCanvas.data.rgbaBuffer] });
+        check(
+          fCanvas.backing.byteLength === 0 && deepEqual(new Uint8ClampedArray(movedCanvas), fCanvas.expected),
+          'ocr.ppocr-worker-canvas-zerocopy-transfer',
+          'canvas zero-copy transfer did not alias pixel ArrayBuffer',
+          { seed }
+        );
+        const expCanvasItems = makeOcrItemList(r, 'canvas', 2);
+        w.emitMessage({ type: 'result', id: recCanvas.data.id, items: expCanvasItems, lang: 'fr' });
+        check(
+          deepEqual(await pCanvas, expCanvasItems) && client.lastLang() === 'fr',
+          'ocr.ppocr-worker-canvas-zerocopy-transfer',
+          'canvas OCR result or lastLang mismatch',
+          { seed, lang: client.lastLang() }
+        );
+
+        const fCanvasCopy = makeOcrRgbaFixture(r, 'canvas-copy', imgW, imgH);
+        const canvasCopyLen = fCanvasCopy.backing.byteLength;
+        const pCanvasCopy = client.ocr(fCanvasCopy.input, 'en', fCanvasCopy.callOpts);
+        const recCanvasCopy = w.messages.at(-1);
+        const movedCanvasCopy = structuredClone(recCanvasCopy.data.rgbaBuffer, { transfer: [recCanvasCopy.data.rgbaBuffer] });
+        check(
+          recCanvasCopy.transfer?.length === 1 &&
+          recCanvasCopy.transfer[0] === recCanvasCopy.data.rgbaBuffer &&
+          recCanvasCopy.data.rgbaBuffer !== fCanvasCopy.backing &&
+          recCanvasCopy.data.rgbaBuffer.byteLength === 0 &&
+          fCanvasCopy.backing.byteLength === canvasCopyLen &&
+          deepEqual(fCanvasCopy.view, fCanvasCopy.expected) &&
+          deepEqual(new Uint8ClampedArray(movedCanvasCopy), fCanvasCopy.expected),
+          'ocr.ppocr-worker-canvas-copybuffer-opt',
+          'canvas { copyBuffer: true } aliased or detached original pixel buffer',
+          { seed }
+        );
+        w.emitMessage({ type: 'result', id: recCanvasCopy.data.id, items: [], lang: 'en' });
+        await pCanvasCopy;
+
+        for (const zMode of ['desc-transfer', 'desc-transfer-u8', 'raw-transfer']) {
+          const fx = makeOcrRgbaFixture(r, zMode, imgW, imgH);
+          const p = fx.asRaw
+            ? client.ocr(fx.input, imgW, imgH, 'fr', fx.callOpts)
+            : client.ocr(fx.input, 'fr', fx.callOpts);
+          const rec = w.messages.at(-1);
+          const moved = structuredClone(rec.data.rgbaBuffer, { transfer: [rec.data.rgbaBuffer] });
+          check(
+            rec.transfer?.length === 1 &&
+            rec.transfer[0] === rec.data.rgbaBuffer &&
+            rec.data.rgbaBuffer === fx.backing &&
+            fx.backing.byteLength === 0 &&
+            deepEqual(new Uint8ClampedArray(moved), fx.expected) &&
+            deepEqual(rec.data.opts, {}),
+            'ocr.ppocr-worker-descriptor-transfer-true-zerocopy',
+            `mode ${zMode} with transferBuffer:true did not transfer zero-copy`,
+            { seed, zMode }
+          );
+          w.emitMessage({ type: 'result', id: rec.data.id, items: [], lang: 'fr' });
+          await p;
+        }
+
+        for (const cMode of ['desc-default-copy', 'desc-false-copy', 'desc-copy-override', 'raw-default-copy']) {
+          const fx = makeOcrRgbaFixture(r, cMode, imgW, imgH);
+          const origLen = fx.backing.byteLength;
+          const p = fx.asRaw
+            ? client.ocr(fx.input, imgW, imgH, 'fr', fx.callOpts)
+            : client.ocr(fx.input, 'fr', fx.callOpts);
+          const rec = w.messages.at(-1);
+          const moved = structuredClone(rec.data.rgbaBuffer, { transfer: [rec.data.rgbaBuffer] });
+          check(
+            rec.transfer?.length === 1 &&
+            rec.transfer[0] === rec.data.rgbaBuffer &&
+            rec.data.rgbaBuffer !== fx.backing &&
+            rec.data.rgbaBuffer.byteLength === 0 &&
+            fx.backing.byteLength === origLen &&
+            deepEqual(fx.view, fx.expected) &&
+            deepEqual(new Uint8ClampedArray(moved), fx.expected),
+            'ocr.ppocr-worker-descriptor-default-and-false-copy',
+            `mode ${cMode} unexpectedly aliased or detached caller ArrayBuffer`,
+            { seed, cMode, origLen, afterLen: fx.backing.byteLength }
+          );
+          w.emitMessage({ type: 'result', id: rec.data.id, items: [], lang: 'fr' });
+          await p;
+        }
+
+        const fOff = makeOcrRgbaFixture(r, 'desc-sub-offset', imgW, imgH);
+        const offBackingLen = fOff.backing.byteLength;
+        const pOff = client.ocr(fOff.input, 'fr');
+        const recOff = w.messages.at(-1);
+        const offMoved = structuredClone(recOff.data.rgbaBuffer, { transfer: [recOff.data.rgbaBuffer] });
+        check(
+          recOff.transfer?.length === 1 &&
+          recOff.transfer[0] === recOff.data.rgbaBuffer &&
+          recOff.data.rgbaBuffer !== fOff.backing &&
+          recOff.data.rgbaBuffer.byteLength === 0 &&
+          fOff.backing.byteLength === offBackingLen &&
+          deepEqual(fOff.view, fOff.expected) &&
+          deepEqual(new Uint8ClampedArray(offMoved), fOff.expected),
+          'ocr.ppocr-worker-subslice-offset-copy',
+          'byteOffset>0 sub-slice with transferBuffer:true did not safely copy without detaching caller backing buffer',
+          { seed, offBackingLen, afterLen: fOff.backing.byteLength }
+        );
+        w.emitMessage({ type: 'result', id: recOff.data.id, items: [], lang: 'fr' });
+        await pOff;
+
+        const fTail = makeOcrRgbaFixture(r, 'desc-sub-tail', imgW, imgH);
+        const tailBackingLen = fTail.backing.byteLength;
+        const pTail = client.ocr(fTail.input, 'fr');
+        const recTail = w.messages.at(-1);
+        const tailMoved = structuredClone(recTail.data.rgbaBuffer, { transfer: [recTail.data.rgbaBuffer] });
+        check(
+          recTail.transfer?.length === 1 &&
+          recTail.transfer[0] === recTail.data.rgbaBuffer &&
+          recTail.data.rgbaBuffer !== fTail.backing &&
+          recTail.data.rgbaBuffer.byteLength === 0 &&
+          fTail.backing.byteLength === tailBackingLen &&
+          deepEqual(fTail.view, fTail.expected) &&
+          deepEqual(new Uint8ClampedArray(tailMoved), fTail.expected),
+          'ocr.ppocr-worker-subslice-tail-copy',
+          'byteLength<buffer.byteLength sub-slice with transferBuffer:true did not safely copy without detaching caller backing buffer',
+          { seed, tailBackingLen, afterLen: fTail.backing.byteLength }
+        );
+        w.emitMessage({ type: 'result', id: recTail.data.id, items: [], lang: 'fr' });
+        await pTail;
+
+        const fPlain = makeOcrRgbaFixture(r, 'desc-plain-array', imgW, imgH);
+        const pPlain = client.ocr(fPlain.input, 'fr');
+        const recPlain = w.messages.at(-1);
+        check(
+          recPlain.transfer?.length === 1 &&
+          recPlain.transfer[0] === recPlain.data.rgbaBuffer &&
+          recPlain.data.rgbaBuffer instanceof ArrayBuffer &&
+          deepEqual(recPlain.rgbaCopy, fPlain.expected),
+          'ocr.ppocr-worker-plain-array-copy',
+          'plain Array RGBA did not copy cleanly into transferable ArrayBuffer',
+          { seed }
+        );
+        w.emitMessage({ type: 'result', id: recPlain.data.id, items: [], lang: 'fr' });
+        await pPlain;
+
+        client.terminate('done-ppocr-transfer-check');
+      }
+
+      {
+        const h = makeMockHarness();
+        const client = createOcrWorkerClient({ WorkerCtor: h.WorkerCtor, maxPending: 8 });
+        const stA = [];
+        const stB = [];
+        const fA = makeOcrRgbaFixture(r, 'canvas-zero', imgW, imgH);
+        const fB = makeOcrRgbaFixture(r, 'desc-default-copy', imgW, imgH);
+        const expA = makeOcrItemList(r, 'ocrA', 2);
+        const expB = makeOcrItemList(r, 'ocrB', 3);
+
+        const pPing = client.ping();
+        const w = h.latest();
+        const pingMsg = w.messages.at(-1);
+        check(
+          pingMsg.data.type === 'ping' && Number.isInteger(pingMsg.data.id),
+          'ocr.ppocr-worker-ping-pong',
+          'ping() did not post valid ping message',
+          { seed, pingMsg: pingMsg.data }
+        );
+
+        const pA = client.ocr(fA.input, 'fr', {
+          onStatus: (t) => {
+            stA.push(t);
+            if (seed % 3 === 0 && t === 'throw-cb') throw new Error('user-ocr-status-cb-boom');
+          },
+        });
+        const idA = w.messages.at(-1).data.id;
+
+        const pB = client.ocr(fB.input, 'ja', {
+          onStatus: (t) => stB.push(t),
+        });
+        const idB = w.messages.at(-1).data.id;
+
+        const acPingAbort = new AbortController();
+        const pPingAbort = client.ping({ signal: acPingAbort.signal });
+        const idPingAbort = w.messages.at(-1).data.id;
+        acPingAbort.abort();
+        let pingAbortErr = null;
+        try { await pPingAbort; } catch (e) { pingAbortErr = e; }
+        check(
+          pingAbortErr?.name === 'AbortError' && !w.terminated && client.pendingCount() === 3,
+          'ocr.ppocr-worker-ping-pong',
+          `mid-flight ping abort corrupted worker or pendingCount=${client.pendingCount()}`,
+          { seed, errName: pingAbortErr?.name, terminated: w.terminated }
+        );
+
+        w.emitMessage({ type: 'pong', id: idA });
+        w.emitMessage({ type: 'result', id: pingMsg.data.id, items: expA, lang: 'fr' });
+        check(
+          client.pendingCount() === 3 && client.isReady() === false && client.lastLang() === null,
+          'ocr.ppocr-worker-cross-type-reply-ignored',
+          'mismatched pong-for-ocr or result-for-ping mutated state',
+          { seed, pending: client.pendingCount(), ready: client.isReady(), lang: client.lastLang() }
+        );
+
+        w.emitMessage({ type: 'pong', id: pingMsg.data.id });
+        const pongVal = await pPing;
+        check(
+          deepEqual(pongVal, { ok: true, id: pingMsg.data.id }) && client.isReady() === true,
+          'ocr.ppocr-worker-ping-pong',
+          `ping/pong handshake failed: ${JSON.stringify(pongVal)} ready=${client.isReady()}`,
+          { seed, pongVal }
+        );
+
+        w.emitMessage({ type: 'ready', lang: 'fr' });
+        check(client.lastLang() === 'fr', 'ocr.ppocr-worker-status-routing-and-lastlang', `ready message failed to update lastLang: ${client.lastLang()}`, { seed });
+
+        w.emitMessage({ type: 'status', id: idA, text: 'loading-ppocr-a' });
+        w.emitMessage({ type: 'status', id: idA, text: 'throw-cb' });
+        w.emitMessage({ type: 'status', id: 999999, text: 'ghost-status' });
+        w.emitMessage({ type: 'status', id: idPingAbort, text: 'cancelled-ping-status' });
+        w.emitMessage({ type: 'status', id: idB, text: 'running-ppocr-b' });
+
+        w.emitMessage({ type: 'result', id: idA, items: expA, lang: 'fr' });
+        const gotA = await pA;
+
+        w.emitMessage({ type: 'status', id: idA, text: 'late-after-settle-a' });
+
+        w.emitMessage({ type: 'result', id: idB, items: expB, lang: 'ja' });
+        const gotB = await pB;
+
+        check(
+          deepEqual(gotA, expA) && deepEqual(gotB, expB) &&
+          deepEqual(stA, ['loading-ppocr-a', 'throw-cb']) &&
+          deepEqual(stB, ['running-ppocr-b']) &&
+          !stA.includes('running-ppocr-b') &&
+          !stA.includes('late-after-settle-a') &&
+          !stA.includes('ghost-status') &&
+          !stB.includes('loading-ppocr-a') &&
+          client.lastLang() === 'ja' &&
+          client.pendingCount() === 0,
+          'ocr.ppocr-worker-status-routing-and-lastlang',
+          'streamed status routing, callback isolation, or lastLang update diverged',
+          { seed, stA, stB, lastLang: client.lastLang() }
+        );
+
+        client.terminate('done-ppocr-stream-check');
+      }
+
+      {
+        const h = makeMockHarness();
+        const client = createOcrWorkerClient({ WorkerCtor: h.WorkerCtor, maxPending: 6 });
+
+        const preAc = new AbortController();
+        preAc.abort();
+        let preOcrErr = null;
+        let prePingErr = null;
+        try { await client.ocr(makeOcrRgbaFixture(r, 'canvas-zero', imgW, imgH).input, 'fr', { signal: preAc.signal }); } catch (e) { preOcrErr = e; }
+        try { await client.ping({ signal: preAc.signal }); } catch (e) { prePingErr = e; }
+        check(
+          preOcrErr?.name === 'AbortError' && prePingErr?.name === 'AbortError' &&
+          h.instances.length === 0 && client.pendingCount() === 0 && client.isReady() === false,
+          'ocr.ppocr-worker-pre-abort-noop',
+          'pre-aborted ocr/ping spawned worker or failed to reject with AbortError',
+          { seed, spawns: h.instances.length, preOcrErr: preOcrErr?.name, prePingErr: prePingErr?.name }
+        );
+
+        const pWarm = client.ping();
+        const w1 = h.latest();
+        w1.emitMessage({ type: 'pong', id: w1.messages.at(-1).data.id });
+        await pWarm;
+        w1.emitMessage({ type: 'ready', lang: 'fr' });
+        check(client.isReady() === true && client.lastLang() === 'fr', 'ocr.ppocr-worker-abort-cancel-and-terminate', 'worker failed to reach ready state before abort test', { seed });
+
+        const acMid = new AbortController();
+        const abStatus = [];
+        const pMid = client.ocr(makeOcrRgbaFixture(r, 'canvas-zero', imgW, imgH).input, 'fr', {
+          signal: acMid.signal,
+          onStatus: (t) => abStatus.push(t),
+        });
+        const midId = w1.messages.at(-1).data.id;
+        const pSibling = client.ocr(makeOcrRgbaFixture(r, 'desc-default-copy', imgW, imgH).input, 'en');
+        w1.emitMessage({ type: 'status', id: midId, text: 'before-abort' });
+
+        acMid.abort();
+        const cancelMsg = w1.messages.find((m) => m.data?.type === 'cancel' && m.data?.id === midId);
+        check(
+          Boolean(cancelMsg) &&
+          w1.terminated === true &&
+          w1.onmessage === null && w1.onerror === null && w1.onmessageerror === null &&
+          client.isReady() === false && client.pendingCount() === 0 && client.lastLang() === null,
+          'ocr.ppocr-worker-abort-cancel-and-terminate',
+          'mid-flight AbortSignal did not immediately post cancel, terminate worker, detach handlers, and clear state',
+          { seed, hasCancel: Boolean(cancelMsg), terminated: w1.terminated, ready: client.isReady(), pending: client.pendingCount(), lang: client.lastLang() }
+        );
+
+        let midErr = null;
+        let sibErr = null;
+        try { await pMid; } catch (e) { midErr = e; }
+        try { await pSibling; } catch (e) { sibErr = e; }
+        check(
+          midErr?.name === 'AbortError' && sibErr instanceof Error && /restarted after cancellation/i.test(sibErr.message),
+          'ocr.ppocr-worker-abort-cancel-and-terminate',
+          `unexpected abort settlement: mid=${midErr?.name} sib=${sibErr?.message}`,
+          { seed, midErr: midErr?.name, sibErr: sibErr?.message }
+        );
+
+        w1.emitStaleMessage({ type: 'status', id: midId, text: 'stale-status-dead-gen' });
+        w1.emitStaleMessage({ type: 'ready', lang: 'zh' });
+        w1.emitStaleMessage({ type: 'result', id: midId, items: makeOcrItemList(r, 'stale', 1), lang: 'zh' });
+        w1.emitStaleError('stale-dead-error');
+        check(
+          deepEqual(abStatus, ['before-abort']) &&
+          client.isReady() === false && client.lastLang() === null && client.pendingCount() === 0,
+          'ocr.ppocr-worker-stale-gen-ignored',
+          'stale message from dead worker generation mutated client or leaked to callbacks',
+          { seed, abStatus, ready: client.isReady(), lang: client.lastLang() }
+        );
+
+        const expRespawn = makeOcrItemList(r, 'respawn', 2);
+        const pRespawn = client.ocr(makeOcrRgbaFixture(r, 'desc-transfer', imgW, imgH).input, 'de');
+        const w2 = h.latest();
+        const respawnId = w2.messages.at(-1).data.id;
+        w1.emitStaleMessage({ type: 'result', id: respawnId, items: makeOcrItemList(r, 'hijack', 1), lang: 'hijack' });
+        w1.emitStaleMessage({ type: 'fatal', message: 'dead-gen-fatal' });
+        check(
+          w2 !== w1 && h.instances.length === 2 && client.pendingCount() === 1 && !w2.terminated,
+          'ocr.ppocr-worker-stale-gen-ignored',
+          'stale dead worker interfered with active respawned worker generation',
+          { seed, spawns: h.instances.length, pending: client.pendingCount() }
+        );
+        w2.emitMessage({ type: 'result', id: respawnId, items: expRespawn, lang: 'de' });
+        const gotRespawn = await pRespawn;
+        check(
+          deepEqual(gotRespawn, expRespawn) && client.isReady() === true && client.lastLang() === 'de' && client.pendingCount() === 0,
+          'ocr.ppocr-worker-abort-clean-respawn',
+          'respawned worker after abort did not return exact OCR items cleanly',
+          { seed, gotRespawn, expRespawn, lang: client.lastLang() }
+        );
+
+        client.terminate('done-ppocr-abort-check');
+      }
+
+      {
+        const h1 = makeMockHarness();
+        const expCtorFb = makeOcrItemList(r, 'ctor-fb', 2);
+        let fbSeenArgs = null;
+        const cWithFb = createOcrWorkerClient({
+          WorkerCtor: h1.WorkerCtor,
+          fallbackOcr: async (args) => {
+            fbSeenArgs = args;
+            return expCtorFb;
+          },
+        });
+        h1.armSpawnThrow(`ppocr-ctor-boom-${seed}`);
+        const fCtor = makeOcrRgbaFixture(r, 'desc-default-copy', imgW, imgH);
+        const gotCtorFb = await cWithFb.ocr(fCtor.input, 'de');
+        check(
+          deepEqual(gotCtorFb, expCtorFb) &&
+          fbSeenArgs && fbSeenArgs.width === imgW && fbSeenArgs.height === imgH &&
+          fbSeenArgs.sourceLang === 'de' &&
+          deepEqual(fbSeenArgs.rgba, fCtor.expected) &&
+          cWithFb.isReady() === false && cWithFb.pendingCount() === 0 && h1.instances.length === 0,
+          'ocr.ppocr-worker-ctor-throw-fallback',
+          'constructor throw did not seamlessly invoke fallbackOcr with exact args',
+          { seed, gotCtorFb }
+        );
+
+        const hNoFb = makeMockHarness();
+        const cNoFb = createOcrWorkerClient({ WorkerCtor: hNoFb.WorkerCtor, fallbackOcr: null });
+        hNoFb.armSpawnThrow(`ppocr-ctor-nofb-${seed}`);
+        let noFbErr = null;
+        try { await cNoFb.ocr(makeOcrRgbaFixture(r, 'canvas-zero', imgW, imgH).input, 'fr'); } catch (e) { noFbErr = e; }
+        check(
+          noFbErr instanceof Error && noFbErr.message === `ppocr-ctor-nofb-${seed}` && cNoFb.pendingCount() === 0,
+          'ocr.ppocr-worker-ctor-throw-fallback',
+          `constructor throw without fallback did not propagate cleanly: ${noFbErr?.message}`,
+          { seed, noFbErr: noFbErr?.message }
+        );
+
+        const preCrashModes = ['onerror', 'onmessageerror', 'fatal', 'post-throw'];
+        for (const mode of preCrashModes) {
+          const hPre = makeMockHarness();
+          const expPreFb = makeOcrItemList(r, `pre-${mode}`, 2);
+          let preFbCount = 0;
+          const cPre = createOcrWorkerClient({
+            WorkerCtor: hPre.WorkerCtor,
+            fallbackOcr: async () => {
+              preFbCount++;
+              return expPreFb;
+            },
+          });
+          if (mode === 'post-throw') {
+            hPre.armPostThrow(`ppocr-post-pre-${seed}`);
+            const gotPostFb = await cPre.ocr(makeOcrRgbaFixture(r, 'desc-false-copy', imgW, imgH).input, 'fr');
+            check(
+              deepEqual(gotPostFb, expPreFb) && preFbCount === 1 && cPre.isReady() === false && cPre.pendingCount() === 0 && hPre.latest().terminated === true,
+              'ocr.ppocr-worker-preready-crash-fallback',
+              'pre-ready postMessage throw did not fall back and terminate cleanly',
+              { seed, mode, preFbCount }
+            );
+            continue;
+          }
+          const pOcr = cPre.ocr(makeOcrRgbaFixture(r, 'desc-false-copy', imgW, imgH).input, 'fr');
+          const pPng = cPre.ping();
+          const wPre = hPre.latest();
+          if (mode === 'onerror') wPre.emitError(`ppocr-pre-err-${seed}`);
+          else if (mode === 'onmessageerror') wPre.emitMessageError();
+          else wPre.emitMessage({ type: 'fatal', message: `ppocr-pre-fatal-${seed}` });
+
+          const gotOcr = await pOcr;
+          let pingErr = null;
+          try { await pPng; } catch (e) { pingErr = e; }
+          check(
+            deepEqual(gotOcr, expPreFb) && preFbCount === 1 &&
+            pingErr instanceof Error &&
+            wPre.terminated === true && cPre.isReady() === false && cPre.pendingCount() === 0 && cPre.lastLang() === null,
+            'ocr.ppocr-worker-preready-crash-fallback',
+            `pre-ready ${mode} failed fallback or ping error propagation`,
+            { seed, mode, preFbCount, pingErr: pingErr?.message }
+          );
+        }
+      }
+
+      {
+        const h = makeMockHarness();
+        let postFbCalls = 0;
+        const client = createOcrWorkerClient({
+          WorkerCtor: h.WorkerCtor,
+          maxPending: 6,
+          fallbackOcr: async () => {
+            postFbCalls++;
+            return makeOcrItemList(r, 'unexpected-fb', 1);
+          },
+        });
+
+        const pReadyPing = client.ping();
+        const w1 = h.latest();
+        w1.emitMessage({ type: 'pong', id: w1.messages.at(-1).data.id });
+        await pReadyPing;
+
+        const pBadJob = client.ocr(makeOcrRgbaFixture(r, 'canvas-zero', imgW, imgH).input, 'fr');
+        const badId = w1.messages.at(-1).data.id;
+        const pGoodJob = client.ocr(makeOcrRgbaFixture(r, 'desc-default-copy', imgW, imgH).input, 'fr');
+        const goodId = w1.messages.at(-1).data.id;
+        const expGood = makeOcrItemList(r, 'good-sib', 2);
+
+        w1.emitMessage({ type: 'error', id: badId, message: `ppocr-job-fail-${seed}`, name: 'PaddleOcrInferError' });
+        let jobErr = null;
+        try { await pBadJob; } catch (e) { jobErr = e; }
+        check(
+          jobErr instanceof Error && jobErr.name === 'PaddleOcrInferError' && jobErr.message === `ppocr-job-fail-${seed}` &&
+          !w1.terminated && client.isReady() === true && client.pendingCount() === 1,
+          'ocr.ppocr-worker-job-error-isolated',
+          'per-job error did not preserve name/message or unexpectedly killed worker',
+          { seed, jobErrName: jobErr?.name, jobErrMsg: jobErr?.message, ready: client.isReady() }
+        );
+        w1.emitMessage({ type: 'result', id: goodId, items: expGood, lang: 'fr' });
+        check(deepEqual(await pGoodJob, expGood), 'ocr.ppocr-worker-job-error-isolated', 'sibling job corrupted after per-job error', { seed });
+
+        const pPost1 = client.ocr(makeOcrRgbaFixture(r, 'canvas-zero', imgW, imgH).input, 'fr');
+        const pPost2 = client.ping();
+        const crashMode = r.pick(['onerror', 'onmessageerror', 'fatal']);
+        if (crashMode === 'onerror') w1.emitError(`ppocr-post-crash-${seed}`);
+        else if (crashMode === 'onmessageerror') w1.emitMessageError();
+        else w1.emitMessage({ type: 'fatal', message: `ppocr-post-fatal-${seed}` });
+
+        let postErr1 = null;
+        let postErr2 = null;
+        try { await pPost1; } catch (e) { postErr1 = e; }
+        try { await pPost2; } catch (e) { postErr2 = e; }
+        check(
+          postErr1 instanceof Error && postErr2 instanceof Error &&
+          postFbCalls === 0 && w1.terminated === true &&
+          client.isReady() === false && client.pendingCount() === 0 && client.lastLang() === null,
+          'ocr.ppocr-worker-postready-crash-propagates',
+          `post-ready ${crashMode} did not propagate errors cleanly or called fallback (${postFbCalls})`,
+          { seed, crashMode, postFbCalls, pending: client.pendingCount() }
+        );
+
+        const expAfterCrash = makeOcrItemList(r, 'after-crash', 2);
+        const pAfterCrash = client.ocr(makeOcrRgbaFixture(r, 'desc-transfer', imgW, imgH).input, 'es');
+        const w2 = h.latest();
+        w2.emitMessage({ type: 'result', id: w2.messages.at(-1).data.id, items: expAfterCrash, lang: 'es' });
+        check(
+          w2 !== w1 && deepEqual(await pAfterCrash, expAfterCrash) && client.isReady() === true && client.lastLang() === 'es',
+          'ocr.ppocr-worker-postready-crash-propagates',
+          'respawn after post-ready crash failed',
+          { seed }
+        );
+
+        const pTerm1 = client.ocr(makeOcrRgbaFixture(r, 'canvas-zero', imgW, imgH).input, 'fr');
+        const pTerm2 = client.ping();
+        const termReason = `ppocr-explicit-stop-${seed}`;
+        client.terminate(termReason);
+        client.terminate('ppocr-idempotent-idle-stop');
+
+        let tErr1 = null;
+        let tErr2 = null;
+        try { await pTerm1; } catch (e) { tErr1 = e; }
+        try { await pTerm2; } catch (e) { tErr2 = e; }
+        check(
+          tErr1?.message === termReason && tErr2?.message === termReason &&
+          postFbCalls === 0 && w2.terminated === true &&
+          client.isReady() === false && client.pendingCount() === 0 && client.lastLang() === null,
+          'ocr.ppocr-worker-terminate-drains-cleanly',
+          'client.terminate() did not cleanly drain pending promises or reset state',
+          { seed, tErr1: tErr1?.message, tErr2: tErr2?.message, postFbCalls, pending: client.pendingCount() }
+        );
+      }
+
+      {
+        const h = makeMockHarness();
+        const cap = r.int(2, 4);
+        const client = createOcrWorkerClient({ WorkerCtor: h.WorkerCtor, maxPending: cap });
+        const activeJobs = [];
+        for (let i = 0; i < cap; i++) {
+          const isPing = i === cap - 1 && r.bool(0.5);
+          if (isPing) {
+            const p = client.ping();
+            const id = h.latest().messages.at(-1).data.id;
+            activeJobs.push({ kind: 'ping', id, p });
+          } else {
+            const exp = makeOcrItemList(r, `cap-${i}`, 2);
+            const p = client.ocr(makeOcrRgbaFixture(r, 'desc-default-copy', imgW, imgH).input, 'fr');
+            const id = h.latest().messages.at(-1).data.id;
+            activeJobs.push({ kind: 'ocr', id, p, exp });
+          }
+        }
+        const w = h.latest();
+        const msgCountAtCap = w.messages.length;
+
+        let overOcrErr = null;
+        let overPingErr = null;
+        try { await client.ocr(makeOcrRgbaFixture(r, 'canvas-zero', imgW, imgH).input, 'fr'); } catch (e) { overOcrErr = e; }
+        try { await client.ping(); } catch (e) { overPingErr = e; }
+        check(
+          overOcrErr instanceof Error && /pending capacity exceeded/i.test(overOcrErr.message) &&
+          overPingErr instanceof Error && /pending capacity exceeded/i.test(overPingErr.message) &&
+          w.messages.length === msgCountAtCap &&
+          client.pendingCount() === cap,
+          'ocr.ppocr-worker-max-pending-reject',
+          `maxPending=${cap} bound failed to reject overflow cleanly`,
+          { seed, cap, pending: client.pendingCount(), msgsBefore: msgCountAtCap, msgsAfter: w.messages.length }
+        );
+
+        const firstJob = activeJobs.shift();
+        if (firstJob.kind === 'ping') {
+          w.emitMessage({ type: 'pong', id: firstJob.id });
+          check(deepEqual(await firstJob.p, { ok: true, id: firstJob.id }), 'ocr.ppocr-worker-max-pending-no-corrupt', 'active ping corrupted after overflow', { seed });
+        } else {
+          w.emitMessage({ type: 'result', id: firstJob.id, items: firstJob.exp, lang: 'fr' });
+          check(deepEqual(await firstJob.p, firstJob.exp), 'ocr.ppocr-worker-max-pending-no-corrupt', 'active ocr corrupted after overflow', { seed });
+        }
+        check(client.pendingCount() === cap - 1, 'ocr.ppocr-worker-max-pending-no-corrupt', 'pendingCount did not drop after slot freed', { seed });
+
+        const expRefill = makeOcrItemList(r, 'cap-refill', 2);
+        const pRefill = client.ocr(makeOcrRgbaFixture(r, 'desc-sub-tail', imgW, imgH).input, 'en');
+        const refillId = w.messages.at(-1).data.id;
+        activeJobs.push({ kind: 'ocr', id: refillId, p: pRefill, exp: expRefill });
+
+        for (const j of activeJobs) {
+          if (j.kind === 'ping') {
+            w.emitMessage({ type: 'pong', id: j.id });
+            check(deepEqual(await j.p, { ok: true, id: j.id }), 'ocr.ppocr-worker-max-pending-no-corrupt', 'remaining ping corrupted after refill', { seed });
+          } else {
+            w.emitMessage({ type: 'result', id: j.id, items: j.exp, lang: 'en' });
+            check(deepEqual(await j.p, j.exp), 'ocr.ppocr-worker-max-pending-no-corrupt', 'remaining ocr corrupted after refill', { seed });
+          }
+        }
+        check(client.pendingCount() === 0, 'ocr.ppocr-worker-max-pending-no-corrupt', `pendingCount=${client.pendingCount()} after draining cap test`, { seed });
+        client.terminate('done-ppocr-cap-check');
+      }
+
+      const fuzzCap = r.int(2, 4);
+      const fuzzSteps = 36;
+      const rgbaModes = [
+        'canvas-zero', 'canvas-copy', 'desc-transfer', 'desc-transfer-u8',
+        'desc-default-copy', 'desc-false-copy', 'desc-copy-override',
+        'desc-sub-offset', 'desc-sub-tail', 'raw-default-copy',
+        'raw-transfer', 'desc-plain-array',
+      ];
+      const fuzzActions = [];
+      for (let s = 0; s < fuzzSteps; s++) {
+        let kind;
+        if (s === 0) kind = 'ocr';
+        else if (s === 1) kind = 'crash-worker';
+        else if (s === 2) kind = 'ping';
+        else if (s === 3) kind = 'emit-pong';
+        else if (s === 4) kind = 'ocr';
+        else if (s === 5) kind = 'abort-job';
+        else if (s === 6) kind = 'ocr';
+        else if (s === 7) kind = 'emit-result';
+        else {
+          kind = r.pick([
+            'ocr', 'ocr', 'ocr', 'ping',
+            'emit-ready', 'emit-status',
+            'emit-result', 'emit-result', 'emit-pong',
+            'emit-job-error', 'abort-job', 'crash-worker',
+            'terminate-client', 'stale-dead-flood',
+          ]);
+        }
+        if (kind === 'ocr') {
+          fuzzActions.push({
+            kind,
+            step: s,
+            rgbaMode: r.pick(rgbaModes),
+            sourceLang: r.pick(langPool),
+            preAborted: s > 7 && r.bool(0.10),
+            useWorkerFalse: s > 7 && r.bool(0.08),
+            spawnThrow: s > 7 && r.bool(0.16) ? `ppocr-fuzz-spawn-${seed}-${s}` : null,
+            postThrow: s > 7 && r.bool(0.12) ? `ppocr-fuzz-post-${seed}-${s}` : null,
+            expItems: makeOcrItemList(r, `w-${s}`, r.int(1, 3)),
+            fbItems: makeOcrItemList(r, `fb-${s}`, r.int(1, 2)),
+          });
+        } else if (kind === 'ping') {
+          fuzzActions.push({
+            kind,
+            step: s,
+            preAborted: s > 7 && r.bool(0.12),
+            spawnThrow: s > 7 && r.bool(0.15) ? `ppocr-fuzz-ping-spawn-${seed}-${s}` : null,
+            postThrow: s > 7 && r.bool(0.12) ? `ppocr-fuzz-ping-post-${seed}-${s}` : null,
+          });
+        } else if (kind === 'emit-ready') {
+          fuzzActions.push({ kind, step: s, lang: r.pick(langPool) });
+        } else if (kind === 'emit-status') {
+          fuzzActions.push({ kind, step: s, target: r.pick(['pending', 'pending', 'settled', 'unknown']), idx: r.int(0, 15), text: `ocr-st-${seed}-${s}` });
+        } else if (kind === 'emit-result') {
+          fuzzActions.push({ kind, step: s, mismatch: r.bool(0.15), idx: r.int(0, 15), lang: r.pick(langPool) });
+        } else if (kind === 'emit-pong') {
+          fuzzActions.push({ kind, step: s, mismatch: r.bool(0.15), idx: r.int(0, 15) });
+        } else if (kind === 'emit-job-error') {
+          fuzzActions.push({ kind, step: s, idx: r.int(0, 15), errName: r.pick(['Error', 'PaddleOcrInferError', 'TypeError']), errMsg: `ocr-jerr-${seed}-${s}` });
+        } else if (kind === 'abort-job') {
+          fuzzActions.push({ kind, step: s, preferOcr: s === 5 || r.bool(0.65), idx: r.int(0, 15) });
+        } else if (kind === 'crash-worker') {
+          fuzzActions.push({ kind, step: s, mode: r.pick(['onerror', 'onmessageerror', 'fatal']), msg: `ocr-crash-${seed}-${s}` });
+        } else if (kind === 'terminate-client') {
+          fuzzActions.push({ kind, step: s, reason: `ocr-term-${seed}-${s}` });
+        } else {
+          fuzzActions.push({ kind: 'stale-dead-flood', step: s, idx: r.int(0, 15) });
+        }
+      }
+
+      const runStatefulOcrBridgeTrace = async (actions, cap, verifyAssertions) => {
+        const h = makeMockHarness();
+        const fRng = createRng('ocr:ppocr-worker-bridge-payloads', seed);
+        let actualFallbackCalls = 0;
+        const client = createOcrWorkerClient({
+          WorkerCtor: h.WorkerCtor,
+          maxPending: cap,
+          fallbackOcr: async (args) => {
+            actualFallbackCalls++;
+            return args.opts._fbItems;
+          },
+        });
+
+        const oracle = {
+          activeWorker: null,
+          deadWorkers: [],
+          ready: false,
+          lastLang: null,
+          seq: 0,
+          pending: new Map(),
+          settledIds: [],
+          allJobs: [],
+          fallbackCalls: 0,
+        };
+        const transcript = [];
+
+        const trackJob = (job, promise) => {
+          oracle.allJobs.push(job);
+          promise.then(
+            (val) => { job.settled = true; job.actualOutcome = { ok: true, value: val }; },
+            (err) => { job.settled = true; job.actualOutcome = { ok: false, name: err?.name || 'Error', message: err?.message || String(err) }; }
+          );
+        };
+
+        for (let stepIdx = 0; stepIdx < actions.length; stepIdx++) {
+          const act = actions[stepIdx];
+          if (act.kind === 'ocr') {
+            const fx = makeOcrRgbaFixture(fRng, act.rgbaMode, imgW, imgH);
+            const ac = new AbortController();
+            if (act.preAborted) ac.abort();
+            const job = {
+              id: null,
+              kind: 'ocr',
+              step: act.step,
+              ac,
+              expItems: act.expItems,
+              fbItems: act.fbItems,
+              statusLog: [],
+              oracleStatus: [],
+              settled: false,
+              actualOutcome: null,
+              oracleOutcome: null,
+            };
+            const ocrOpts = {
+              ...fx.callOpts,
+              signal: ac.signal,
+              useWorker: act.useWorkerFalse ? false : undefined,
+              onStatus: (t) => job.statusLog.push(t),
+              textDetLimitSideLen: 960,
+              _fbItems: act.fbItems,
+            };
+
+            const willHitWorker = !act.preAborted && !act.useWorkerFalse && oracle.pending.size < cap;
+            const willSpawnThrow = willHitWorker && oracle.activeWorker === null && Boolean(act.spawnThrow);
+            const willPostThrow = willHitWorker && !willSpawnThrow && Boolean(act.postThrow);
+            if (willSpawnThrow) h.armSpawnThrow(act.spawnThrow);
+            if (willPostThrow) h.armPostThrow(act.postThrow);
+
+            const p = fx.asRaw
+              ? client.ocr(fx.input, imgW, imgH, act.sourceLang, ocrOpts)
+              : client.ocr(fx.input, act.sourceLang, ocrOpts);
+            h.clearArmed();
+            trackJob(job, p);
+
+            if (act.preAborted) {
+              job.oracleOutcome = { ok: false, name: 'AbortError', msgSub: 'Aborted' };
+            } else if (act.useWorkerFalse) {
+              oracle.fallbackCalls++;
+              job.oracleOutcome = { ok: true, value: act.fbItems };
+            } else if (oracle.pending.size >= cap) {
+              job.oracleOutcome = { ok: false, name: 'Error', msgSub: 'pending capacity exceeded' };
+            } else if (willSpawnThrow) {
+              oracle.fallbackCalls++;
+              job.oracleOutcome = { ok: true, value: act.fbItems };
+            } else {
+              if (oracle.activeWorker === null) {
+                oracle.activeWorker = h.latest();
+                oracle.ready = false;
+                oracle.lastLang = null;
+              }
+              job.id = ++oracle.seq;
+              const lastRec = oracle.activeWorker.messages.at(-1);
+              if (verifyAssertions) {
+                const transferOk = lastRec &&
+                  lastRec.data.type === 'ocr' &&
+                  lastRec.data.id === job.id &&
+                  lastRec.data.sourceLang === act.sourceLang &&
+                  lastRec.data.width === imgW &&
+                  lastRec.data.height === imgH &&
+                  deepEqual(lastRec.data.opts, { predictParams: { textDetLimitSideLen: 960 } }) &&
+                  lastRec.data.opts._fbItems === undefined &&
+                  lastRec.transfer?.length === 1 &&
+                  lastRec.transfer[0] === lastRec.data.rgbaBuffer &&
+                  (fx.zeroCopy
+                    ? lastRec.data.rgbaBuffer === fx.backing
+                    : lastRec.data.rgbaBuffer !== fx.backing) &&
+                  deepEqual(lastRec.rgbaCopy, fx.expected);
+                check(
+                  transferOk,
+                  'ocr.ppocr-worker-oracle-state',
+                  `fuzz ocr transfer mismatch at step ${stepIdx} (${act.rgbaMode})`,
+                  { seed, stepIdx, rgbaMode: act.rgbaMode, zeroCopy: fx.zeroCopy }
+                );
+              }
+              if (willPostThrow) {
+                if (!oracle.ready) {
+                  oracle.deadWorkers.push(oracle.activeWorker);
+                  oracle.activeWorker = null;
+                  oracle.ready = false;
+                  oracle.lastLang = null;
+                  for (const other of oracle.pending.values()) {
+                    oracle.settledIds.push(other.id);
+                    other.oracleOutcome = { ok: false, name: 'Error', msgSub: 'postMessage failed before readiness' };
+                  }
+                  oracle.pending.clear();
+                  oracle.fallbackCalls++;
+                  oracle.settledIds.push(job.id);
+                  job.oracleOutcome = { ok: true, value: act.fbItems };
+                } else {
+                  oracle.settledIds.push(job.id);
+                  job.oracleOutcome = { ok: false, name: 'Error', msgSub: act.postThrow };
+                }
+              } else {
+                oracle.pending.set(job.id, job);
+              }
+            }
+          } else if (act.kind === 'ping') {
+            const ac = new AbortController();
+            if (act.preAborted) ac.abort();
+            const job = {
+              id: null,
+              kind: 'ping',
+              step: act.step,
+              ac,
+              statusLog: [],
+              oracleStatus: [],
+              settled: false,
+              actualOutcome: null,
+              oracleOutcome: null,
+            };
+            const willHitWorker = !act.preAborted && oracle.pending.size < cap;
+            const willSpawnThrow = willHitWorker && oracle.activeWorker === null && Boolean(act.spawnThrow);
+            const willPostThrow = willHitWorker && !willSpawnThrow && Boolean(act.postThrow);
+            if (willSpawnThrow) h.armSpawnThrow(act.spawnThrow);
+            if (willPostThrow) h.armPostThrow(act.postThrow);
+
+            const p = client.ping({ signal: ac.signal });
+            h.clearArmed();
+            trackJob(job, p);
+
+            if (act.preAborted) {
+              job.oracleOutcome = { ok: false, name: 'AbortError', msgSub: 'Aborted' };
+            } else if (oracle.pending.size >= cap) {
+              job.oracleOutcome = { ok: false, name: 'Error', msgSub: 'pending capacity exceeded' };
+            } else if (willSpawnThrow) {
+              job.oracleOutcome = { ok: false, name: 'Error', msgSub: act.spawnThrow };
+            } else {
+              if (oracle.activeWorker === null) {
+                oracle.activeWorker = h.latest();
+                oracle.ready = false;
+                oracle.lastLang = null;
+              }
+              job.id = ++oracle.seq;
+              if (willPostThrow) {
+                oracle.settledIds.push(job.id);
+                job.oracleOutcome = { ok: false, name: 'Error', msgSub: act.postThrow };
+              } else {
+                oracle.pending.set(job.id, job);
+              }
+            }
+          } else if (act.kind === 'emit-ready' && oracle.activeWorker) {
+            oracle.activeWorker.emitMessage({ type: 'ready', lang: act.lang });
+            oracle.ready = true;
+            if (act.lang) oracle.lastLang = act.lang;
+          } else if (act.kind === 'emit-status' && oracle.activeWorker) {
+            let targetId = 999000 + act.idx;
+            if (act.target === 'pending' && oracle.pending.size > 0) {
+              const arr = [...oracle.pending.values()];
+              const target = arr[act.idx % arr.length];
+              targetId = target.id;
+              if (target.kind === 'ocr') target.oracleStatus.push(act.text);
+            } else if (act.target === 'settled' && oracle.settledIds.length > 0) {
+              targetId = oracle.settledIds[act.idx % oracle.settledIds.length];
+            }
+            oracle.activeWorker.emitMessage({ type: 'status', id: targetId, text: act.text });
+          } else if (act.kind === 'emit-result' && oracle.activeWorker) {
+            const pendArr = [...oracle.pending.values()];
+            if (act.mismatch) {
+              const pings = pendArr.filter((j) => j.kind === 'ping');
+              if (pings.length > 0) {
+                oracle.activeWorker.emitMessage({ type: 'result', id: pings[act.idx % pings.length].id, items: [], lang: act.lang });
+              }
+            } else {
+              const ocrs = pendArr.filter((j) => j.kind === 'ocr');
+              if (ocrs.length > 0) {
+                const target = ocrs[act.idx % ocrs.length];
+                oracle.activeWorker.emitMessage({ type: 'result', id: target.id, items: target.expItems, lang: act.lang });
+                oracle.ready = true;
+                if (act.lang) oracle.lastLang = act.lang;
+                oracle.pending.delete(target.id);
+                oracle.settledIds.push(target.id);
+                target.oracleOutcome = { ok: true, value: target.expItems };
+              }
+            }
+          } else if (act.kind === 'emit-pong' && oracle.activeWorker) {
+            const pendArr = [...oracle.pending.values()];
+            if (act.mismatch) {
+              const ocrs = pendArr.filter((j) => j.kind === 'ocr');
+              if (ocrs.length > 0) {
+                oracle.activeWorker.emitMessage({ type: 'pong', id: ocrs[act.idx % ocrs.length].id });
+              }
+            } else {
+              const pings = pendArr.filter((j) => j.kind === 'ping');
+              if (pings.length > 0) {
+                const target = pings[act.idx % pings.length];
+                oracle.activeWorker.emitMessage({ type: 'pong', id: target.id });
+                oracle.ready = true;
+                oracle.pending.delete(target.id);
+                oracle.settledIds.push(target.id);
+                target.oracleOutcome = { ok: true, value: { ok: true, id: target.id } };
+              }
+            }
+          } else if (act.kind === 'emit-job-error' && oracle.activeWorker && oracle.pending.size > 0) {
+            const arr = [...oracle.pending.values()];
+            const target = arr[act.idx % arr.length];
+            oracle.activeWorker.emitMessage({ type: 'error', id: target.id, message: act.errMsg, name: act.errName });
+            oracle.pending.delete(target.id);
+            oracle.settledIds.push(target.id);
+            target.oracleOutcome = { ok: false, name: act.errName, msgSub: act.errMsg };
+          } else if (act.kind === 'abort-job' && oracle.pending.size > 0) {
+            const arr = [...oracle.pending.values()];
+            const ocrs = arr.filter((j) => j.kind === 'ocr');
+            const pool = act.preferOcr && ocrs.length > 0 ? ocrs : arr;
+            const target = pool[act.idx % pool.length];
+            const prevW = oracle.activeWorker;
+            target.ac.abort();
+            oracle.pending.delete(target.id);
+            oracle.settledIds.push(target.id);
+            target.oracleOutcome = { ok: false, name: 'AbortError', msgSub: 'Aborted' };
+            if (target.kind === 'ocr') {
+              if (verifyAssertions && prevW) {
+                const hasCancel = prevW.messages.some((m) => m.data?.type === 'cancel' && m.data?.id === target.id);
+                check(hasCancel && prevW.terminated, 'ocr.ppocr-worker-oracle-state', `fuzz abort ocr did not cancel+terminate at step ${stepIdx}`, { seed, stepIdx, id: target.id });
+              }
+              if (prevW) oracle.deadWorkers.push(prevW);
+              oracle.activeWorker = null;
+              oracle.ready = false;
+              oracle.lastLang = null;
+              for (const other of oracle.pending.values()) {
+                oracle.settledIds.push(other.id);
+                other.oracleOutcome = { ok: false, name: 'Error', msgSub: 'restarted after cancellation' };
+              }
+              oracle.pending.clear();
+            }
+          } else if (act.kind === 'crash-worker' && oracle.activeWorker) {
+            const wasReady = oracle.ready;
+            const w = oracle.activeWorker;
+            let expErr = act.msg;
+            if (act.mode === 'onerror') w.emitError(act.msg);
+            else if (act.mode === 'onmessageerror') {
+              expErr = 'message deserialization error';
+              w.emitMessageError();
+            } else {
+              w.emitMessage({ type: 'fatal', message: act.msg });
+            }
+            oracle.deadWorkers.push(w);
+            oracle.activeWorker = null;
+            oracle.ready = false;
+            oracle.lastLang = null;
+            for (const entry of oracle.pending.values()) {
+              oracle.settledIds.push(entry.id);
+              if (entry.kind === 'ocr' && !wasReady) {
+                oracle.fallbackCalls++;
+                entry.oracleOutcome = { ok: true, value: entry.fbItems };
+              } else {
+                entry.oracleOutcome = { ok: false, name: 'Error', msgSub: expErr };
+              }
+            }
+            oracle.pending.clear();
+          } else if (act.kind === 'terminate-client') {
+            client.terminate(act.reason);
+            if (oracle.activeWorker) {
+              oracle.deadWorkers.push(oracle.activeWorker);
+              oracle.activeWorker = null;
+            }
+            oracle.ready = false;
+            oracle.lastLang = null;
+            for (const entry of oracle.pending.values()) {
+              oracle.settledIds.push(entry.id);
+              entry.oracleOutcome = { ok: false, name: 'Error', msgSub: act.reason };
+            }
+            oracle.pending.clear();
+          } else if (act.kind === 'stale-dead-flood' && oracle.deadWorkers.length > 0) {
+            const dw = oracle.deadWorkers[act.idx % oracle.deadWorkers.length];
+            const activeIds = [...oracle.pending.keys()];
+            const targetId = activeIds.length > 0
+              ? activeIds[act.idx % activeIds.length]
+              : (oracle.settledIds.length > 0 ? oracle.settledIds[act.idx % oracle.settledIds.length] : 1);
+            dw.emitStaleMessage({ type: 'status', id: targetId, text: 'dead-flood-status' });
+            dw.emitStaleMessage({ type: 'ready', lang: 'dead-lang' });
+            dw.emitStaleMessage({ type: 'result', id: targetId, items: [], lang: 'dead-lang' });
+            dw.emitStaleMessage({ type: 'pong', id: targetId });
+            dw.emitStaleError('dead-flood-error');
+          }
+
+          await flushMicrotasks(4);
+
+          if (verifyAssertions) {
+            check(
+              client.isReady() === oracle.ready &&
+              client.pendingCount() === oracle.pending.size &&
+              client.lastLang() === oracle.lastLang &&
+              client.pendingCount() <= cap &&
+              actualFallbackCalls === oracle.fallbackCalls,
+              'ocr.ppocr-worker-oracle-state',
+              `state diverged from reference oracle at step ${stepIdx} (${act.kind}): got(ready=${client.isReady()},pending=${client.pendingCount()},lang=${client.lastLang()},fb=${actualFallbackCalls}) exp(ready=${oracle.ready},pending=${oracle.pending.size},lang=${oracle.lastLang},fb=${oracle.fallbackCalls})`,
+              { seed, stepIdx, kind: act.kind }
+            );
+          }
+          transcript.push({
+            step: stepIdx,
+            kind: act.kind,
+            ready: client.isReady(),
+            pending: client.pendingCount(),
+            lang: client.lastLang(),
+            spawns: h.instances.length,
+            fbCalls: actualFallbackCalls,
+          });
+        }
+
+        const drainReason = `ppocr-fuzz-end-drain-${seed}`;
+        client.terminate(drainReason);
+        for (const entry of oracle.pending.values()) {
+          entry.oracleOutcome = { ok: false, name: 'Error', msgSub: drainReason };
+        }
+        oracle.pending.clear();
+        oracle.ready = false;
+        oracle.lastLang = null;
+        await flushMicrotasks(4);
+
+        for (const j of oracle.allJobs) {
+          j.ac.abort();
+        }
+        await flushMicrotasks(2);
+
+        if (verifyAssertions) {
+          check(
+            client.pendingCount() === 0 && client.isReady() === false && client.lastLang() === null,
+            'ocr.ppocr-worker-oracle-state',
+            `fuzz drain left residual state: pending=${client.pendingCount()} ready=${client.isReady()} lang=${client.lastLang()}`,
+            { seed }
+          );
+          for (const j of oracle.allJobs) {
+            const o = j.oracleOutcome;
+            const a = j.actualOutcome;
+            const outcomeOk = j.settled && a !== null && o !== null && (
+              o.ok
+                ? (a.ok === true && deepEqual(a.value, o.value))
+                : (a.ok === false && a.name === o.name && String(a.message).includes(o.msgSub))
+            );
+            check(
+              outcomeOk && deepEqual(j.statusLog, j.oracleStatus),
+              'ocr.ppocr-worker-oracle-settlement-and-callbacks',
+              `fuzz job (step ${j.step}, ${j.kind}, id=${j.id}) diverged from oracle: actual=${JSON.stringify(a)} exp=${JSON.stringify(o)}`,
+              { seed, step: j.step, kind: j.kind, id: j.id, st: j.statusLog, expSt: j.oracleStatus }
+            );
+          }
+        }
+
+        return {
+          transcript,
+          outcomes: oracle.allJobs.map((j) => ({
+            step: j.step,
+            kind: j.kind,
+            id: j.id,
+            out: j.actualOutcome,
+            st: j.statusLog,
+          })),
+        };
+      };
+
+      const run1 = await runStatefulOcrBridgeTrace(fuzzActions, fuzzCap, true);
+      const run2 = await runStatefulOcrBridgeTrace(fuzzActions, fuzzCap, false);
+      check(
+        deepEqual(run1, run2),
+        'ocr.ppocr-worker-deterministic-replay',
+        'replaying identical stateful ppocr-worker-bridge trace produced divergent outcomes',
+        { seed, fuzzCap }
+      );
+
+      {
+        terminateOcrWorker('pre-ppocr-bridge-reset');
+        check(isOcrWorkerReady() === false, 'ocr.ppocr-worker-ocrCanvas-bridge', 'isOcrWorkerReady not false after terminateOcrWorker', { seed });
+
+        const ocH = makeMockHarness();
+        const modeCycle = ['canvas-zero', 'desc-transfer', 'desc-false-copy', 'desc-sub-offset'];
+        const chosenMode = modeCycle[seed % modeCycle.length];
+        const fx1 = makeOcrRgbaFixture(r, chosenMode, imgW, imgH);
+        const origBackingLen = fx1.backing.byteLength;
+        const st1 = [];
+        const expI1 = makeOcrItemList(r, 'oc-1', 2);
+        const useFnShorthand = seed % 2 === 1;
+
+        const p1 = useFnShorthand
+          ? ocrCanvas(fx1.input, 'fr', (t) => st1.push(t), {
+            WorkerCtor: ocH.WorkerCtor,
+            textDetLimitSideLen: 1280,
+          })
+          : ocrCanvas(fx1.input, 'fr', {
+            WorkerCtor: ocH.WorkerCtor,
+            textDetLimitSideLen: 1280,
+            onStatus: (t) => st1.push(t),
+          });
+        await flushMicrotasks(2);
+        const w1 = ocH.latest();
+        const m1 = w1.messages.at(-1);
+        const moved1 = structuredClone(m1.data.rgbaBuffer, { transfer: [m1.data.rgbaBuffer] });
+        check(
+          ocH.instances.length === 1 &&
+          m1.data.type === 'ocr' &&
+          m1.data.sourceLang === 'fr' &&
+          deepEqual(m1.data.opts, { predictParams: { textDetLimitSideLen: 1280 } }) &&
+          m1.transfer?.length === 1 &&
+          m1.transfer[0] === m1.data.rgbaBuffer &&
+          (fx1.zeroCopy
+            ? (m1.data.rgbaBuffer === fx1.backing && fx1.backing.byteLength === 0)
+            : (m1.data.rgbaBuffer !== fx1.backing && fx1.backing.byteLength === origBackingLen && deepEqual(fx1.view, fx1.expected))) &&
+          deepEqual(new Uint8ClampedArray(moved1), fx1.expected),
+          'ocr.ppocr-worker-ocrCanvas-bridge',
+          `ocrCanvas({ WorkerCtor }) transfer or wire message mismatch (${chosenMode})`,
+          { seed, chosenMode, useFnShorthand }
+        );
+        w1.emitMessage({ type: 'status', id: m1.data.id, text: 'oc-status' });
+        w1.emitMessage({ type: 'result', id: m1.data.id, items: expI1, lang: 'fr' });
+        const gotI1 = await p1;
+        check(
+          deepEqual(gotI1, expI1) &&
+          deepEqual(st1, ['oc-status']) &&
+          isOcrWorkerReady() === true,
+          'ocr.ppocr-worker-ocrCanvas-bridge',
+          'ocrCanvas({ WorkerCtor }) did not resolve exact items, callbacks, or readiness',
+          { seed, gotI1, st1, ready: isOcrWorkerReady() }
+        );
+
+        const ac2 = new AbortController();
+        const fx2 = makeOcrRgbaFixture(r, 'desc-default-copy', imgW, imgH);
+        const p2 = ocrCanvas(fx2.input, 'fr', {
+          WorkerCtor: ocH.WorkerCtor,
+          signal: ac2.signal,
+        });
+        await flushMicrotasks(2);
+        check(ocH.instances.length === 1, 'ocr.ppocr-worker-ocrCanvas-bridge', 'consecutive ocrCanvas did not reuse ready worker', { seed });
+        const id2 = w1.messages.at(-1).data.id;
+        ac2.abort();
+        let err2 = null;
+        try { await p2; } catch (e) { err2 = e; }
+        w1.emitStaleMessage({ type: 'result', id: id2, items: makeOcrItemList(r, 'stale-oc', 1), lang: 'fr' });
+        check(
+          err2?.name === 'AbortError' &&
+          w1.terminated === true &&
+          w1.messages.some((m) => m.data?.type === 'cancel' && m.data?.id === id2) &&
+          isOcrWorkerReady() === false,
+          'ocr.ppocr-worker-ocrCanvas-bridge',
+          'ocrCanvas mid-flight abort failed cancel/terminate/readiness reset',
+          { seed, err2: err2?.name, terminated: w1.terminated, ready: isOcrWorkerReady() }
+        );
+
+        const expI3 = makeOcrItemList(r, 'oc-respawn', 2);
+        const fx3 = makeOcrRgbaFixture(r, 'canvas-zero', imgW, imgH);
+        const p3 = ocrCanvas(fx3.input, 'ja', {
+          WorkerCtor: ocH.WorkerCtor,
+        });
+        await flushMicrotasks(2);
+        const w2 = ocH.latest();
+        w2.emitMessage({ type: 'result', id: w2.messages.at(-1).data.id, items: expI3, lang: 'ja' });
+        const gotI3 = await p3;
+        check(
+          ocH.instances.length === 2 && w2 !== w1 && deepEqual(gotI3, expI3) && isOcrWorkerReady() === true,
+          'ocr.ppocr-worker-ocrCanvas-bridge',
+          'ocrCanvas failed clean respawn after abort',
+          { seed, spawns: ocH.instances.length }
+        );
+
+        const ocThrowH = makeMockHarness();
+        ocThrowH.armSpawnThrow(`oc-ctor-fail-${seed}`);
+        const expOcFb = makeOcrItemList(r, 'oc-fb', 2);
+        const fx4 = makeOcrRgbaFixture(r, 'desc-false-copy', imgW, imgH);
+        const gotOcFb = await ocrCanvas(fx4.input, 'fr', {
+          WorkerCtor: ocThrowH.WorkerCtor,
+          fallbackOcr: async () => expOcFb,
+        });
+        check(
+          deepEqual(gotOcFb, expOcFb) && w2.terminated === true && isOcrWorkerReady() === false,
+          'ocr.ppocr-worker-ocrCanvas-bridge',
+          'ocrCanvas constructor throw fallback or WorkerCtor replacement failed',
+          { seed, gotOcFb }
+        );
+
+        const customPingH = makeMockHarness();
+        const pCustomPing = pingOcrWorker({ WorkerCtor: customPingH.WorkerCtor });
+        await flushMicrotasks(2);
+        const cpw = customPingH.latest();
+        const cpId = cpw.messages.at(-1).data.id;
+        cpw.emitMessage({ type: 'pong', id: cpId });
+        const cpRes = await pCustomPing;
+        check(
+          deepEqual(cpRes, { ok: true, id: cpId }) && isOcrWorkerReady() === true,
+          'ocr.ppocr-worker-global-lifecycle-helpers',
+          `pingOcrWorker({ WorkerCtor }) handshake failed: ${JSON.stringify(cpRes)} ready=${isOcrWorkerReady()}`,
+          { seed, cpRes }
+        );
+        terminateOcrWorker('custom-ping-teardown');
+        check(
+          cpw.terminated === true && isOcrWorkerReady() === false,
+          'ocr.ppocr-worker-global-lifecycle-helpers',
+          'terminateOcrWorker() did not terminate custom worker or clear readiness',
+          { seed }
+        );
+
+        const hadGlobalWorker = Object.prototype.hasOwnProperty.call(globalThis, 'Worker');
+        const prevGlobalWorker = globalThis.Worker;
+        const gH = makeMockHarness();
+        try {
+          globalThis.Worker = gH.WorkerCtor;
+          const pGlobalPing = pingOcrWorker();
+          await flushMicrotasks(2);
+          const gw = gH.latest();
+          const pingId = gw.messages.at(-1).data.id;
+          gw.emitMessage({ type: 'pong', id: pingId });
+          const pongRes = await pGlobalPing;
+          check(
+            deepEqual(pongRes, { ok: true, id: pingId }) && isOcrWorkerReady() === true,
+            'ocr.ppocr-worker-global-lifecycle-helpers',
+            `pingOcrWorker() handshake failed: ${JSON.stringify(pongRes)} ready=${isOcrWorkerReady()}`,
+            { seed, pongRes }
+          );
+          terminateOcrWorker('global-ppocr-teardown');
+          check(
+            gw.terminated === true && isOcrWorkerReady() === false,
+            'ocr.ppocr-worker-global-lifecycle-helpers',
+            'terminateOcrWorker() did not terminate global worker or clear readiness',
+            { seed, terminated: gw.terminated, ready: isOcrWorkerReady() }
+          );
+        } finally {
+          terminateOcrWorker('global-ppocr-finally');
+          if (hadGlobalWorker) globalThis.Worker = prevGlobalWorker;
+          else delete globalThis.Worker;
+        }
+      }
+
+      await new Promise((res) => setImmediate(res));
+      check(
+        unhandled.length === 0,
+        'ocr.ppocr-worker-zero-unhandled',
+        `observed ${unhandled.length} unhandled rejection(s) in ppocr-worker-bridge DST`,
+        { seed, count: unhandled.length, first: unhandled[0]?.message || String(unhandled[0] || '') }
+      );
+    } finally {
+      terminateOcrWorker('dst-ppocr-finally-cleanup');
       process.off('unhandledRejection', onUnhandled);
     }
   });

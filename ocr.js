@@ -1,7 +1,7 @@
 import { langInfo } from './prompt.js';
 import { preprocessForLayout } from './background.js';
 
-const PADDLE_CDN = 'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm';
+export const PADDLEOCR_CDN_URL = 'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm';
 export const OCR_MODEL_CACHE_NAME = 'paddleocr-cache-v1';
 export const HERON_MODEL_CACHE_NAME = 'layout-model-cache-v1';
 export const HERON_MODEL_BASE_URL = 'https://huggingface.co/docling-project/docling-layout-heron-onnx/resolve/main';
@@ -12,6 +12,7 @@ const MAX_HERON_QUERIES = 4096;
 const MAX_HERON_CLASSES = 256;
 const MAX_STREAM_CHUNKS = 1048576;
 const MAX_LAYOUT_WORKER_PENDING = 4096;
+const MAX_OCR_WORKER_PENDING = 4096;
 
 export const HERON_LABELS = Object.freeze([
   'Caption',
@@ -345,7 +346,7 @@ async function getEngine(sourceLang, onStatus) {
       }
       const cached = await hasCachedOcrModels();
       notify(cached ? 'OCR: loading cached PP-OCRv6…' : 'OCR: downloading PP-OCRv6 (~30 MB, cached)…');
-      const mod = await import(PADDLE_CDN);
+      const mod = await import(PADDLEOCR_CDN_URL);
       const cachedFetch = createCachedOcrFetch({
         onCacheMiss: (url) => {
           if (/PP-OCRv6/i.test(url)) {
@@ -373,7 +374,7 @@ async function getEngine(sourceLang, onStatus) {
   return enginePromise;
 }
 
-function extractOcrBox(item) {
+export function extractOcrBox(item) {
   const raw = item?.poly || item?.box || item?.bbox;
   if (Array.isArray(raw) && raw.length === 4 && raw.every((n) => typeof n === 'number' && Number.isFinite(n))) {
     const [a, b, c, d] = raw;
@@ -420,7 +421,693 @@ function extractOcrBox(item) {
   return null;
 }
 
-export function ocrCanvas(canvas, sourceLang = 'fr', opts = {}, extraOpts = null) {
+function normalizeOcrItems(result) {
+  const out = [];
+  for (const i of result?.items || []) {
+    const b = extractOcrBox(i);
+    if (!b) continue;
+    out.push({
+      text: i.text || '',
+      score: i.score ?? 1,
+      poly: b.poly,
+      x0: b.x0,
+      y0: b.y0,
+      x1: b.x1,
+      y1: b.y1,
+    });
+  }
+  return out;
+}
+
+function extractOcrPixels(input) {
+  if (!input || typeof input !== 'object') return null;
+  if (typeof input.getContext === 'function') {
+    return getCanvasPixels(input);
+  }
+  const raw = input.data ?? input.rgba;
+  if (
+    raw &&
+    (Array.isArray(raw) || ArrayBuffer.isView(raw)) &&
+    Number.isInteger(input.width) &&
+    Number.isInteger(input.height) &&
+    input.width > 0 &&
+    input.height > 0
+  ) {
+    return { data: raw, width: input.width, height: input.height };
+  }
+  return null;
+}
+
+function serializeOcrWorkerOpts(opts) {
+  if (!opts || typeof opts !== 'object') return {};
+  const rawParams = (opts.predictParams && typeof opts.predictParams === 'object')
+    ? opts.predictParams
+    : (opts.params && typeof opts.params === 'object' ? opts.params : opts);
+  const predictParams = sanitizeOcrPredictParams(rawParams);
+  if (Object.keys(predictParams).length === 0) return {};
+  return { predictParams };
+}
+
+function parseOcrWorkerCall(arg0, arg1, arg2, arg3, arg4) {
+  if (ArrayBuffer.isView(arg0) || Array.isArray(arg0)) {
+    const isArg3Obj = Boolean(arg3 && typeof arg3 === 'object');
+    const sourceLang = isArg3Obj
+      ? (typeof arg3.sourceLang === 'string' && arg3.sourceLang ? arg3.sourceLang : 'fr')
+      : (typeof arg3 === 'string' && arg3 ? arg3 : 'fr');
+    const options = isArg3Obj ? arg3 : (arg4 && typeof arg4 === 'object' ? arg4 : {});
+    const onStatus = typeof options.onStatus === 'function' ? options.onStatus : null;
+    return {
+      sourceCanvas: null,
+      rawPixels: { data: arg0, width: arg1, height: arg2 },
+      sourceLang,
+      options,
+      onStatus,
+      canTransferZeroCopy: options.transferBuffer === true && options.copyBuffer !== true,
+    };
+  }
+  const isArg1Obj = Boolean(arg1 && typeof arg1 === 'object');
+  const sourceLang = isArg1Obj
+    ? (typeof arg1.sourceLang === 'string' && arg1.sourceLang
+      ? arg1.sourceLang
+      : (typeof arg0?.sourceLang === 'string' && arg0.sourceLang ? arg0.sourceLang : 'fr'))
+    : (typeof arg1 === 'string' && arg1
+      ? arg1
+      : (typeof arg0?.sourceLang === 'string' && arg0.sourceLang ? arg0.sourceLang : 'fr'));
+  const rawOpts = isArg1Obj ? arg1 : arg2;
+  const isFn = typeof rawOpts === 'function';
+  const options = !isFn && rawOpts && typeof rawOpts === 'object'
+    ? rawOpts
+    : (arg3 && typeof arg3 === 'object' ? arg3 : {});
+  const onStatus = isFn ? rawOpts : (typeof options.onStatus === 'function' ? options.onStatus : null);
+  const isCanvas = Boolean(arg0 && typeof arg0 === 'object' && typeof arg0.getContext === 'function');
+  if (isCanvas) {
+    return {
+      sourceCanvas: arg0,
+      rawPixels: null,
+      sourceLang,
+      options,
+      onStatus,
+      canTransferZeroCopy: options.copyBuffer !== true,
+    };
+  }
+  const rawData = arg0 && typeof arg0 === 'object' ? (arg0.data ?? arg0.rgba ?? null) : null;
+  const hasDescriptor = Boolean(
+    rawData &&
+    (Array.isArray(rawData) || ArrayBuffer.isView(rawData)) &&
+    Number.isInteger(arg0.width) &&
+    Number.isInteger(arg0.height) &&
+    arg0.width > 0 &&
+    arg0.height > 0
+  );
+  const wantTransfer = arg0 && typeof arg0 === 'object' && arg0.transferBuffer !== undefined
+    ? arg0.transferBuffer === true
+    : options.transferBuffer === true;
+  return {
+    sourceCanvas: null,
+    rawPixels: hasDescriptor ? { data: rawData, width: arg0.width, height: arg0.height } : null,
+    sourceLang,
+    options,
+    onStatus,
+    canTransferZeroCopy: wantTransfer && options.copyBuffer !== true,
+  };
+}
+
+async function ocrCanvasInThread(canvasOrPixels, sourceLang = 'fr', options = {}) {
+  const onStatus = typeof options.onStatus === 'function' ? options.onStatus : null;
+  const signal = options.signal || null;
+  const rawParams = (options.predictParams && typeof options.predictParams === 'object')
+    ? options.predictParams
+    : (options.params && typeof options.params === 'object' ? options.params : options);
+  const predictParams = sanitizeOcrPredictParams(rawParams);
+  const hasPredictParams = Object.keys(predictParams).length > 0;
+
+  if (signal?.aborted) throw makeAbortError();
+  const ocr = await getEngine(sourceLang, onStatus);
+  if (signal?.aborted) throw makeAbortError();
+
+  const isCanvasTarget = Boolean(
+    canvasOrPixels &&
+    typeof canvasOrPixels === 'object' &&
+    (typeof canvasOrPixels.getContext === 'function' || typeof canvasOrPixels.toBlob === 'function')
+  );
+
+  if (isCanvasTarget) {
+    let result;
+    try {
+      const predicted = hasPredictParams
+        ? await ocr.predict(canvasOrPixels, predictParams)
+        : await ocr.predict(canvasOrPixels);
+      result = Array.isArray(predicted) ? predicted[0] : predicted;
+    } catch {
+      if (signal?.aborted) throw makeAbortError();
+      if (typeof canvasOrPixels.toBlob !== 'function') {
+        throw new Error('OCR canvas snapshot failed');
+      }
+      const blob = await new Promise((res) => canvasOrPixels.toBlob(res, 'image/png'));
+      if (!blob) throw new Error('OCR canvas snapshot failed');
+      const predicted = hasPredictParams
+        ? await ocr.predict(blob, predictParams)
+        : await ocr.predict(blob);
+      result = Array.isArray(predicted) ? predicted[0] : predicted;
+    }
+    return normalizeOcrItems(result);
+  }
+
+  const pixels = extractOcrPixels(canvasOrPixels);
+  invariant(Boolean(pixels), 'ocrCanvas requires a canvas or RGBA pixel descriptor');
+  const byteLen = pixels.width * pixels.height * 4;
+  invariant(
+    pixels.data && typeof pixels.data.length === 'number' && pixels.data.length >= byteLen,
+    `OCR pixel buffer too short or detached: ${pixels.data?.length} < ${byteLen}`
+  );
+
+  let clamped;
+  if (
+    pixels.data instanceof Uint8ClampedArray &&
+    pixels.data.length === byteLen &&
+    pixels.data.buffer instanceof ArrayBuffer
+  ) {
+    clamped = pixels.data;
+  } else if (pixels.data instanceof Uint8ClampedArray || pixels.data instanceof Uint8Array) {
+    clamped = new Uint8ClampedArray(byteLen);
+    clamped.set(new Uint8ClampedArray(pixels.data.buffer, pixels.data.byteOffset, byteLen));
+  } else {
+    clamped = new Uint8ClampedArray(byteLen);
+    for (let i = 0; i < byteLen; i++) clamped[i] = pixels.data[i];
+  }
+
+  if (
+    typeof document !== 'undefined' &&
+    typeof document.createElement === 'function' &&
+    typeof ImageData === 'function'
+  ) {
+    const tmpCanvas = document.createElement('canvas');
+    tmpCanvas.width = pixels.width;
+    tmpCanvas.height = pixels.height;
+    try {
+      const ctx = tmpCanvas.getContext('2d');
+      if (ctx && typeof ctx.putImageData === 'function') {
+        ctx.putImageData(new ImageData(clamped, pixels.width, pixels.height), 0, 0);
+        let result;
+        try {
+          const predicted = hasPredictParams
+            ? await ocr.predict(tmpCanvas, predictParams)
+            : await ocr.predict(tmpCanvas);
+          result = Array.isArray(predicted) ? predicted[0] : predicted;
+        } catch {
+          if (signal?.aborted) throw makeAbortError();
+          const blob = await new Promise((res) => tmpCanvas.toBlob(res, 'image/png'));
+          if (!blob) throw new Error('OCR canvas snapshot failed');
+          const predicted = hasPredictParams
+            ? await ocr.predict(blob, predictParams)
+            : await ocr.predict(blob);
+          result = Array.isArray(predicted) ? predicted[0] : predicted;
+        }
+        return normalizeOcrItems(result);
+      }
+    } finally {
+      tmpCanvas.width = 0;
+      tmpCanvas.height = 0;
+    }
+  }
+
+  invariant(
+    typeof ocr?.cv?.matFromImageData === 'function' && typeof ocr?.cv?.Mat === 'function',
+    'In-thread pixel OCR requires DOM canvas or OpenCV cv.Mat'
+  );
+  const mat = ocr.cv.matFromImageData({ data: clamped, width: pixels.width, height: pixels.height });
+  try {
+    invariant(Boolean(mat) && mat instanceof ocr.cv.Mat, 'In-thread pixel OCR failed to allocate cv.Mat');
+    const predicted = hasPredictParams
+      ? await ocr.predict(mat, predictParams)
+      : await ocr.predict(mat);
+    const result = Array.isArray(predicted) ? predicted[0] : predicted;
+    return normalizeOcrItems(result);
+  } finally {
+    if (mat && typeof mat.delete === 'function') {
+      try { mat.delete(); } catch {}
+    }
+  }
+}
+
+export function createOcrWorkerClient({
+  WorkerCtor = null,
+  workerUrl = null,
+  maxPending = 256,
+  fallbackOcr = null,
+} = {}) {
+  const pendingCap = Number.isInteger(maxPending) && maxPending >= 1
+    ? Math.min(MAX_OCR_WORKER_PENDING, maxPending)
+    : 256;
+  invariant(
+    Number.isInteger(pendingCap) && pendingCap >= 1 && pendingCap <= MAX_OCR_WORKER_PENDING,
+    `Invalid OCR worker maxPending: ${maxPending}`
+  );
+
+  let worker = null;
+  let workerReady = false;
+  let lastLang = null;
+  let seq = 0;
+  let activeWorkerGen = 0;
+  const pending = new Map();
+
+  function resolveWorkerCtor() {
+    if (typeof WorkerCtor === 'function') return WorkerCtor;
+    if (typeof globalThis !== 'undefined' && typeof globalThis.Worker === 'function') {
+      return globalThis.Worker;
+    }
+    return null;
+  }
+
+  function detachAndKillWorker(w) {
+    if (!w) return;
+    try { w.onmessage = null; } catch {}
+    try { w.onerror = null; } catch {}
+    try { w.onmessageerror = null; } catch {}
+    try { if (typeof w.terminate === 'function') w.terminate(); } catch {}
+  }
+
+  function terminate(reason = 'OCR worker terminated') {
+    activeWorkerGen++;
+    workerReady = false;
+    lastLang = null;
+    const oldWorker = worker;
+    worker = null;
+    detachAndKillWorker(oldWorker);
+    const toReject = [...pending.values()];
+    pending.clear();
+    invariant(worker === null && !workerReady && pending.size === 0, 'OCR worker terminate failed to clear state');
+    for (const entry of toReject) {
+      if (entry.settled) continue;
+      entry.settled = true;
+      entry.cleanup();
+      entry.reject(new Error(reason));
+    }
+  }
+
+  function handleWorkerCrash(gen, w, errMsg) {
+    if (gen !== activeWorkerGen || w !== worker) return;
+    const wasReady = workerReady;
+    const inflight = [...pending.values()];
+    activeWorkerGen++;
+    workerReady = false;
+    lastLang = null;
+    worker = null;
+    pending.clear();
+    detachAndKillWorker(w);
+    invariant(worker === null && !workerReady && pending.size === 0, 'OCR worker crash handler failed to clear state');
+
+    const msg = typeof errMsg === 'string' && errMsg ? errMsg : 'OCR worker failed';
+    for (const entry of inflight) {
+      if (entry.settled) continue;
+      entry.settled = true;
+      entry.cleanup();
+      if (entry.kind === 'ocr' && !wasReady && typeof entry.fallback === 'function') {
+        if (entry.signal?.aborted) {
+          entry.reject(makeAbortError());
+        } else {
+          Promise.resolve().then(() => entry.fallback(entry.fallbackArgs)).then(entry.resolve, entry.reject);
+        }
+      } else {
+        entry.reject(new Error(msg));
+      }
+    }
+  }
+
+  function attachWorkerHandlers(w, gen) {
+    w.onmessage = (e) => {
+      if (gen !== activeWorkerGen || w !== worker) return;
+      const d = e?.data;
+      if (!d || typeof d !== 'object') return;
+
+      if (d.type === 'ready') {
+        workerReady = true;
+        if (typeof d.lang === 'string' && d.lang) lastLang = d.lang;
+        return;
+      }
+
+      if (d.type === 'fatal') {
+        handleWorkerCrash(gen, w, d.message || d.error || 'OCR worker fatal error');
+        return;
+      }
+
+      const entry = pending.get(d.id);
+      if (!entry || entry.settled) return;
+
+      if (d.type === 'pong') {
+        if (entry.kind !== 'ping') return;
+        workerReady = true;
+        pending.delete(d.id);
+        entry.settled = true;
+        entry.cleanup();
+        entry.resolve({ ok: true, id: d.id });
+        return;
+      }
+
+      if (d.type === 'status') {
+        if (entry.onStatus && typeof d.text === 'string') {
+          try { entry.onStatus(d.text); } catch {}
+        }
+        return;
+      }
+
+      if (d.type === 'result') {
+        if (entry.kind !== 'ocr') return;
+        workerReady = true;
+        if (typeof d.lang === 'string' && d.lang) lastLang = d.lang;
+        pending.delete(d.id);
+        entry.settled = true;
+        entry.cleanup();
+        entry.resolve(Array.isArray(d.items) ? d.items : []);
+        return;
+      }
+
+      if (d.type === 'error') {
+        pending.delete(d.id);
+        entry.settled = true;
+        entry.cleanup();
+        const err = new Error(typeof d.message === 'string' && d.message ? d.message : 'OCR worker error');
+        if (typeof d.name === 'string' && d.name) err.name = d.name;
+        entry.reject(err);
+      }
+    };
+
+    w.onerror = (ev) => {
+      handleWorkerCrash(gen, w, ev?.message || 'OCR worker error');
+    };
+
+    w.onmessageerror = () => {
+      handleWorkerCrash(gen, w, 'OCR worker message deserialization error');
+    };
+  }
+
+  function ensureWorker() {
+    if (worker) return { worker, gen: activeWorkerGen, error: null };
+    const Ctor = resolveWorkerCtor();
+    if (typeof Ctor !== 'function') {
+      return { worker: null, gen: activeWorkerGen, error: new Error('Worker API is not available') };
+    }
+    const url = workerUrl ?? new URL('./workers/ocr.worker.js', import.meta.url);
+    let created;
+    try {
+      created = new Ctor(url, { type: 'module' });
+    } catch (err) {
+      return {
+        worker: null,
+        gen: activeWorkerGen,
+        error: err instanceof Error ? err : new Error(String(err)),
+      };
+    }
+    activeWorkerGen++;
+    const gen = activeWorkerGen;
+    worker = created;
+    workerReady = false;
+    lastLang = null;
+    attachWorkerHandlers(created, gen);
+    return { worker: created, gen, error: null };
+  }
+
+  function ping(opts = {}) {
+    const signal = opts?.signal || null;
+    const timeoutMs = Number(opts?.timeoutMs) || 0;
+    if (signal?.aborted) return Promise.reject(makeAbortError());
+    if (pending.size >= pendingCap) {
+      return Promise.reject(new Error(`OCR worker pending capacity exceeded (${pendingCap})`));
+    }
+    const { worker: w, error: spawnErr } = ensureWorker();
+    if (spawnErr || !w) {
+      return Promise.reject(spawnErr || new Error('OCR worker is unavailable'));
+    }
+
+    return new Promise((resolve, reject) => {
+      const id = ++seq;
+      let timer = null;
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+      const entry = {
+        id,
+        kind: 'ping',
+        resolve,
+        reject,
+        onStatus: null,
+        signal,
+        cleanup,
+        fallback: null,
+        fallbackArgs: null,
+        settled: false,
+      };
+      const onAbort = () => {
+        if (entry.settled) return;
+        pending.delete(id);
+        entry.settled = true;
+        cleanup();
+        reject(makeAbortError());
+      };
+      if (signal && typeof signal.addEventListener === 'function') {
+        if (signal.aborted) {
+          entry.settled = true;
+          reject(makeAbortError());
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (entry.settled) return;
+          pending.delete(id);
+          entry.settled = true;
+          cleanup();
+          const err = new Error(`OCR worker ping timed out after ${timeoutMs}ms`);
+          err.name = 'TimeoutError';
+          reject(err);
+        }, timeoutMs);
+      }
+      pending.set(id, entry);
+      invariant(pending.size <= pendingCap, 'OCR worker pending map exceeded capacity');
+      try {
+        w.postMessage({ type: 'ping', id });
+      } catch (err) {
+        if (!entry.settled) {
+          pending.delete(id);
+          entry.settled = true;
+          cleanup();
+          reject(err);
+        }
+      }
+    });
+  }
+
+  function ocr(arg0, arg1, arg2, arg3, arg4) {
+    const parsed = parseOcrWorkerCall(arg0, arg1, arg2, arg3, arg4);
+    const { sourceCanvas, rawPixels, sourceLang, options, onStatus, canTransferZeroCopy } = parsed;
+    const signal = options.signal || null;
+    if (signal?.aborted) return Promise.reject(makeAbortError());
+
+    const pixels = rawPixels || (sourceCanvas ? getCanvasPixels(sourceCanvas) : null);
+    invariant(Boolean(pixels), 'OCR worker requires a canvas or RGBA image buffer');
+    invariant(
+      Number.isInteger(pixels.width) && pixels.width >= 1 && Number.isInteger(pixels.height) && pixels.height >= 1,
+      `OCR worker invalid image dimensions: ${pixels.width}x${pixels.height}`
+    );
+    const minBytes = pixels.width * pixels.height * 4;
+    invariant(
+      pixels.data && typeof pixels.data.length === 'number' && pixels.data.length >= minBytes,
+      `OCR worker RGBA buffer too short: ${pixels.data?.length} < ${minBytes}`
+    );
+
+    const effFallback = typeof options.fallbackOcr === 'function' ? options.fallbackOcr : fallbackOcr;
+    const fallbackArgs = {
+      canvas: sourceCanvas,
+      input: sourceCanvas || { data: pixels.data, width: pixels.width, height: pixels.height },
+      rgba: pixels.data,
+      width: pixels.width,
+      height: pixels.height,
+      sourceLang,
+      opts: options,
+      signal,
+      onStatus,
+    };
+
+    const runFallback = (errIfUnavailable) => {
+      if (signal?.aborted) return Promise.reject(makeAbortError());
+      if (typeof effFallback === 'function') {
+        return Promise.resolve().then(() => effFallback(fallbackArgs));
+      }
+      return Promise.reject(errIfUnavailable);
+    };
+
+    if (options.useWorker === false) {
+      return runFallback(new Error('OCR worker disabled and no fallback provided'));
+    }
+
+    if (pending.size >= pendingCap) {
+      return Promise.reject(new Error(`OCR worker pending capacity exceeded (${pendingCap})`));
+    }
+
+    const { worker: w, gen, error: spawnErr } = ensureWorker();
+    if (spawnErr || !w) {
+      return runFallback(spawnErr || new Error('OCR worker is unavailable'));
+    }
+
+    const { buffer: transferBuf } = prepareTransferableRgba(pixels.data, pixels.width, pixels.height, {
+      copyBuffer: !canTransferZeroCopy,
+    });
+    const wireOpts = serializeOcrWorkerOpts(options);
+
+    return new Promise((resolve, reject) => {
+      const id = ++seq;
+      const cleanup = () => {
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+      const entry = {
+        id,
+        kind: 'ocr',
+        resolve,
+        reject,
+        onStatus,
+        signal,
+        cleanup,
+        fallback: effFallback,
+        fallbackArgs,
+        settled: false,
+      };
+      const onAbort = () => {
+        if (entry.settled) return;
+        pending.delete(id);
+        entry.settled = true;
+        cleanup();
+        if (worker === w && activeWorkerGen === gen) {
+          try { w.postMessage({ type: 'cancel', id }); } catch {}
+          terminate('OCR worker restarted after cancellation');
+        }
+        reject(makeAbortError());
+      };
+      if (signal && typeof signal.addEventListener === 'function') {
+        if (signal.aborted) {
+          entry.settled = true;
+          reject(makeAbortError());
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      pending.set(id, entry);
+      invariant(pending.size <= pendingCap, 'OCR worker pending map exceeded capacity');
+
+      const msg = {
+        type: 'ocr',
+        id,
+        rgbaBuffer: transferBuf,
+        width: pixels.width,
+        height: pixels.height,
+        sourceLang,
+        opts: wireOpts,
+      };
+      try {
+        w.postMessage(msg, [transferBuf]);
+      } catch (err) {
+        if (!entry.settled) {
+          pending.delete(id);
+          entry.settled = true;
+          cleanup();
+          const wasReady = workerReady;
+          if (!wasReady && typeof effFallback === 'function') {
+            if (worker === w && activeWorkerGen === gen) {
+              terminate('OCR worker postMessage failed before readiness');
+            }
+            runFallback(err).then(resolve, reject);
+          } else {
+            reject(err);
+          }
+        }
+      }
+    });
+  }
+
+  return {
+    ocr,
+    ping,
+    terminate,
+    isReady: () => workerReady && Boolean(worker),
+    pendingCount: () => pending.size,
+    lastLang: () => lastLang,
+  };
+}
+
+let defaultOcrWorkerClient = null;
+let customOcrWorkerEntry = null;
+
+function runOcrInThreadFallbackFromArgs(args) {
+  const target = args.canvas || { data: args.rgba, width: args.width, height: args.height };
+  return ocrCanvasInThread(target, args.sourceLang || 'fr', args.opts || {});
+}
+
+function getDefaultOcrWorkerClient() {
+  if (!defaultOcrWorkerClient) {
+    defaultOcrWorkerClient = createOcrWorkerClient({
+      fallbackOcr: runOcrInThreadFallbackFromArgs,
+    });
+  }
+  return defaultOcrWorkerClient;
+}
+
+function getCustomOcrWorkerClient(WorkerCtor, workerUrl) {
+  const urlKey = workerUrl ? String(workerUrl) : '';
+  if (
+    customOcrWorkerEntry &&
+    customOcrWorkerEntry.WorkerCtor === WorkerCtor &&
+    customOcrWorkerEntry.urlKey === urlKey
+  ) {
+    return customOcrWorkerEntry.client;
+  }
+  if (customOcrWorkerEntry) {
+    customOcrWorkerEntry.client.terminate('Replaced custom OCR worker');
+    customOcrWorkerEntry = null;
+  }
+  const client = createOcrWorkerClient({
+    WorkerCtor,
+    workerUrl,
+    fallbackOcr: runOcrInThreadFallbackFromArgs,
+  });
+  customOcrWorkerEntry = { WorkerCtor, urlKey, client };
+  return client;
+}
+
+export function isOcrWorkerReady() {
+  return Boolean(
+    (defaultOcrWorkerClient && defaultOcrWorkerClient.isReady()) ||
+    (customOcrWorkerEntry && customOcrWorkerEntry.client.isReady())
+  );
+}
+
+export function terminateOcrWorker(reason = 'OCR worker terminated') {
+  if (defaultOcrWorkerClient) {
+    defaultOcrWorkerClient.terminate(reason);
+  }
+  if (customOcrWorkerEntry) {
+    customOcrWorkerEntry.client.terminate(reason);
+    customOcrWorkerEntry = null;
+  }
+  invariant(!isOcrWorkerReady(), 'terminateOcrWorker left worker ready');
+}
+
+export function pingOcrWorker(opts = {}) {
+  if (typeof opts?.WorkerCtor === 'function' || typeof opts?.workerUrl === 'string' || opts?.workerUrl instanceof URL) {
+    return getCustomOcrWorkerClient(opts.WorkerCtor || null, opts.workerUrl || null).ping(opts);
+  }
+  return getDefaultOcrWorkerClient().ping(opts);
+}
+
+export function ocrCanvas(canvasOrPixels, sourceLang = 'fr', opts = {}, extraOpts = null) {
   const isFn = typeof opts === 'function';
   const options = !isFn && opts && typeof opts === 'object'
     ? opts
@@ -428,43 +1115,32 @@ export function ocrCanvas(canvas, sourceLang = 'fr', opts = {}, extraOpts = null
   const onStatus = isFn ? opts : (typeof options.onStatus === 'function' ? options.onStatus : null);
   const priority = options.priority || 'high';
   const signal = options.signal;
-  const rawParams = (options.predictParams && typeof options.predictParams === 'object')
-    ? options.predictParams
-    : (options.params && typeof options.params === 'object' ? options.params : options);
-  const predictParams = sanitizeOcrPredictParams(rawParams);
-  const hasPredictParams = Object.keys(predictParams).length > 0;
+  const normalizedOpts = onStatus && options.onStatus !== onStatus
+    ? { ...options, onStatus }
+    : options;
 
   return defaultOcrQueue.enqueue(async () => {
-    const ocr = await getEngine(sourceLang, onStatus);
     if (signal?.aborted) throw makeAbortError();
-    let result;
-    try {
-      [result] = hasPredictParams
-        ? await ocr.predict(canvas, predictParams)
-        : await ocr.predict(canvas);
-    } catch {
-      if (signal?.aborted) throw makeAbortError();
-      const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
-      if (!blob) throw new Error('OCR canvas snapshot failed');
-      [result] = hasPredictParams
-        ? await ocr.predict(blob, predictParams)
-        : await ocr.predict(blob);
+
+    if (normalizedOpts.workerClient && typeof normalizedOpts.workerClient.ocr === 'function') {
+      return await normalizedOpts.workerClient.ocr(canvasOrPixels, sourceLang, normalizedOpts);
     }
-    const out = [];
-    for (const i of result?.items || []) {
-      const b = extractOcrBox(i);
-      if (!b) continue;
-      out.push({
-        text: i.text || '',
-        score: i.score ?? 1,
-        poly: b.poly,
-        x0: b.x0,
-        y0: b.y0,
-        x1: b.x1,
-        y1: b.y1,
-      });
+
+    const hasExplicitWorkerCtor = typeof normalizedOpts.WorkerCtor === 'function';
+    const hasExplicitWorkerUrl = typeof normalizedOpts.workerUrl === 'string' || normalizedOpts.workerUrl instanceof URL;
+    const shouldUseWorker = normalizedOpts.useWorker !== false && (
+      hasExplicitWorkerCtor ||
+      typeof Worker === 'function'
+    );
+
+    if (shouldUseWorker) {
+      const client = (hasExplicitWorkerCtor || hasExplicitWorkerUrl)
+        ? getCustomOcrWorkerClient(normalizedOpts.WorkerCtor || null, normalizedOpts.workerUrl || null)
+        : getDefaultOcrWorkerClient();
+      return await client.ocr(canvasOrPixels, sourceLang, normalizedOpts);
     }
-    return out;
+
+    return await ocrCanvasInThread(canvasOrPixels, sourceLang, normalizedOpts);
   }, { priority, signal });
 }
 

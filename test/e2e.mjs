@@ -5219,6 +5219,299 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
       assert.deepEqual(failures, [], `Heron ONNX Web Worker E2E failures:\n- ${failures.join('\n- ')}`);
     });
+
+    await t.test('30. PP-OCRv6 Web Worker (workers/ocr.worker.js) CSP spawn, ping, zero-copy vs safe-copy transferBuffer, instant abort & pre-ready fallback', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      apiGate = null;
+      const failures = [];
+
+      await navigateAndWait(`${base}/`, `document.getElementById('file')?.disabled === false`);
+      pageErrors.length = 0;
+
+      const res = await evalJs(`(async () => {
+        const errs = [];
+        const cspViolations = [];
+        const consoleErrors = [];
+        const origConsoleError = console.error;
+        const onCsp = (ev) => {
+          cspViolations.push(\`\${ev.violatedDirective}:\${ev.blockedURI || ev.effectiveDirective || ''}\`);
+        };
+        document.addEventListener('securitypolicyviolation', onCsp);
+        console.error = (...args) => {
+          consoleErrors.push(args.map((a) => String(a)).join(' '));
+          return origConsoleError.apply(console, args);
+        };
+
+        const blobUrls = [];
+        let trackedClient = null;
+        let fallbackClient = null;
+        let throwClient = null;
+        let ocr = null;
+        try {
+          ocr = await import('/ocr.js');
+          if (
+            typeof ocr.pingOcrWorker !== 'function' ||
+            typeof ocr.terminateOcrWorker !== 'function' ||
+            typeof ocr.isOcrWorkerReady !== 'function' ||
+            typeof ocr.createOcrWorkerClient !== 'function'
+          ) {
+            errs.push('missing expected OCR worker exports from /ocr.js');
+            return { errs, cspViolations, consoleErrors };
+          }
+
+          ocr.terminateOcrWorker('e2e-30-reset');
+          if (ocr.isOcrWorkerReady() !== false) {
+            errs.push('isOcrWorkerReady() stayed true after initial reset');
+          }
+
+          const pong1 = await ocr.pingOcrWorker({ timeoutMs: 8000 });
+          const readyAfterPong1 = ocr.isOcrWorkerReady();
+          if (!pong1 || pong1.ok !== true || !Number.isInteger(pong1.id) || pong1.id < 1 || !readyAfterPong1) {
+            errs.push(\`real workers/ocr.worker.js ping #1 failed: pong=\${JSON.stringify(pong1)} ready=\${readyAfterPong1}\`);
+          }
+
+          const pong2 = await ocr.pingOcrWorker({ timeoutMs: 8000 });
+          if (!pong2 || pong2.ok !== true || pong2.id <= pong1.id) {
+            errs.push(\`real workers/ocr.worker.js ping #2 failed: pong=\${JSON.stringify(pong2)}\`);
+          }
+
+          ocr.terminateOcrWorker('e2e-30-cleanup-1');
+          if (ocr.isOcrWorkerReady() !== false) {
+            errs.push('terminateOcrWorker() did not clear isOcrWorkerReady()');
+          }
+
+          const pong3 = await ocr.pingOcrWorker({ timeoutMs: 8000 });
+          if (!pong3 || pong3.ok !== true || ocr.isOcrWorkerReady() !== true) {
+            errs.push(\`real workers/ocr.worker.js respawn ping failed: pong=\${JSON.stringify(pong3)} ready=\${ocr.isOcrWorkerReady()}\`);
+          }
+          ocr.terminateOcrWorker('e2e-30-cleanup-2');
+          if (ocr.isOcrWorkerReady() !== false) {
+            errs.push('final terminateOcrWorker() did not clear isOcrWorkerReady()');
+          }
+
+          const workerResEntries = performance.getEntriesByType('resource').map((e) => e.name);
+          const unexpectedCdn = workerResEntries.filter((n) => /paddleocr-js|cdn\\.jsdelivr\\.net/i.test(n));
+          if (unexpectedCdn.length > 0) {
+            errs.push(\`OCR worker ping lifecycle unexpectedly touched external CDN: \${JSON.stringify(unexpectedCdn)}\`);
+          }
+
+          const echoWorkerSrc = [
+            'self.onmessage = (e) => {',
+            '  const d = e && e.data;',
+            '  if (!d || typeof d !== "object") return;',
+            '  if (d.type === "ping") {',
+            '    self.postMessage({ type: "pong", id: d.id });',
+            '    return;',
+            '  }',
+            '  if (d.type === "ocr") {',
+            '    if (d.opts && d.opts.predictParams && d.opts.predictParams.textDetLimitSideLen === 777) {',
+            '      self.postMessage({ type: "status", id: d.id, text: "hanging-for-abort" });',
+            '      return;',
+            '    }',
+            '    const view = new Uint8ClampedArray(d.rgbaBuffer);',
+            '    self.postMessage({ type: "status", id: d.id, text: "worker-ocr-running" });',
+            '    self.postMessage({',
+            '      type: "result",',
+            '      id: d.id,',
+            '      lang: d.sourceLang || "fr",',
+            '      items: [{ text: "M_" + view[0], score: 0.99, poly: [[0,0],[10,0],[10,10],[0,10]], x0: 0, y0: 0, x1: 10, y1: 10, marker: view[0], byteLen: view.byteLength }],',
+            '    });',
+            '  }',
+            '};',
+          ].join('\\n');
+          const echoBlobUrl = URL.createObjectURL(new Blob([echoWorkerSrc], { type: 'text/javascript' }));
+          blobUrls.push(echoBlobUrl);
+
+          let spawnCount = 0;
+          let terminateCount = 0;
+          class TrackedWorker extends Worker {
+            constructor(url, opts) {
+              super(url, opts);
+              spawnCount++;
+            }
+            terminate() {
+              terminateCount++;
+              return super.terminate();
+            }
+          }
+
+          trackedClient = ocr.createOcrWorkerClient({ WorkerCtor: TrackedWorker, workerUrl: echoBlobUrl });
+
+          const safeRgba = new Uint8ClampedArray(8 * 8 * 4);
+          safeRgba[0] = 37;
+          const statuses = [];
+          const safeItems = await trackedClient.ocr({ data: safeRgba, width: 8, height: 8 }, 'fr', {
+            onStatus: (s) => statuses.push(s),
+          });
+          if (safeRgba.buffer.byteLength !== 256 || safeRgba[0] !== 37) {
+            errs.push(\`safe-copy default unexpectedly detached/mutated caller RGBA: len=\${safeRgba.buffer.byteLength} r0=\${safeRgba[0]}\`);
+          }
+          if (
+            !Array.isArray(safeItems) ||
+            safeItems.length !== 1 ||
+            safeItems[0].marker !== 37 ||
+            safeItems[0].byteLen !== 256 ||
+            !trackedClient.isReady() ||
+            trackedClient.lastLang() !== 'fr' ||
+            statuses.length < 1
+          ) {
+            errs.push(\`safe-copy default ocr mismatch: items=\${JSON.stringify(safeItems)} ready=\${trackedClient.isReady()} lang=\${trackedClient.lastLang()}\`);
+          }
+
+          const zcRgba = new Uint8ClampedArray(8 * 8 * 4);
+          zcRgba[0] = 42;
+          const zcBeforeLen = zcRgba.buffer.byteLength;
+          const zcItems = await trackedClient.ocr({ data: zcRgba, width: 8, height: 8, transferBuffer: true }, 'fr');
+          const zcAfterLen = zcRgba.buffer.byteLength;
+          if (zcBeforeLen !== 256 || zcAfterLen !== 0) {
+            errs.push(\`expected real zero-copy ArrayBuffer detachment with transferBuffer:true (256 -> 0), got \${zcBeforeLen} -> \${zcAfterLen}\`);
+          }
+          if (!Array.isArray(zcItems) || zcItems.length !== 1 || zcItems[0].marker !== 42 || zcItems[0].byteLen !== 256) {
+            errs.push(\`zero-copy transferBuffer:true ocr mismatch: items=\${JSON.stringify(zcItems)}\`);
+          }
+
+          const parentBuf = new ArrayBuffer(512);
+          const subSlice = new Uint8ClampedArray(parentBuf, 64, 8 * 8 * 4);
+          subSlice[0] = 63;
+          const sliceItems = await trackedClient.ocr({ data: subSlice, width: 8, height: 8, transferBuffer: true }, 'fr');
+          if (parentBuf.byteLength !== 512 || sliceItems[0]?.marker !== 63 || sliceItems[0]?.byteLen !== 256) {
+            errs.push(\`sub-slice transfer mutated parent buffer or misread pixels: parentLen=\${parentBuf.byteLength} slice=\${JSON.stringify(sliceItems)}\`);
+          }
+
+          const ac = new AbortController();
+          const hangRgba = new Uint8ClampedArray(8 * 8 * 4);
+          let markHanging;
+          const hangingReady = new Promise((r) => { markHanging = r; });
+          const pHang = trackedClient.ocr({ data: hangRgba, width: 8, height: 8, transferBuffer: true }, 'fr', {
+            textDetLimitSideLen: 777,
+            signal: ac.signal,
+            onStatus: (s) => { if (s === 'hanging-for-abort') markHanging(); },
+          });
+          await hangingReady;
+          const tAbort0 = performance.now();
+          ac.abort();
+          let abortErr = null;
+          try {
+            await pHang;
+          } catch (e) {
+            abortErr = e;
+          }
+          const abortMs = performance.now() - tAbort0;
+          if (
+            !abortErr ||
+            abortErr.name !== 'AbortError' ||
+            abortMs >= 150 ||
+            terminateCount < 1 ||
+            trackedClient.isReady() !== false ||
+            trackedClient.pendingCount() !== 0
+          ) {
+            errs.push(\`instant AbortSignal cancel failed: err=\${abortErr?.name} ms=\${abortMs.toFixed(1)} term=\${terminateCount} ready=\${trackedClient.isReady()} pending=\${trackedClient.pendingCount()}\`);
+          }
+
+          const respawnRgba = new Uint8ClampedArray(8 * 8 * 4);
+          respawnRgba[0] = 91;
+          const respawnItems = await trackedClient.ocr({ data: respawnRgba, width: 8, height: 8, transferBuffer: true }, 'de');
+          if (spawnCount !== 2 || respawnItems[0]?.marker !== 91 || trackedClient.isReady() !== true || trackedClient.lastLang() !== 'de') {
+            errs.push(\`OCR worker respawn after abort failed: spawns=\${spawnCount} items=\${JSON.stringify(respawnItems)} ready=\${trackedClient.isReady()} lang=\${trackedClient.lastLang()}\`);
+          }
+          trackedClient.terminate('e2e-30-echo-done');
+
+          const crashWorkerSrc = [
+            'self.onmessage = (e) => {',
+            '  const d = e && e.data;',
+            '  if (d && d.type === "ocr") {',
+            '    self.postMessage({ type: "fatal", message: "simulated-ocr-pre-ready-fatal" });',
+            '  }',
+            '};',
+          ].join('\\n');
+          const crashBlobUrl = URL.createObjectURL(new Blob([crashWorkerSrc], { type: 'text/javascript' }));
+          blobUrls.push(crashBlobUrl);
+
+          let fallbackCalls = 0;
+          const fbCanvas = document.createElement('canvas');
+          fbCanvas.width = 8;
+          fbCanvas.height = 8;
+          const fbCtx = fbCanvas.getContext('2d');
+          fbCtx.fillStyle = 'rgb(12, 34, 56)';
+          fbCtx.fillRect(0, 0, 8, 8);
+
+          fallbackClient = ocr.createOcrWorkerClient({
+            workerUrl: crashBlobUrl,
+            fallbackOcr: async (args) => {
+              fallbackCalls++;
+              const px = args.canvas.getContext('2d').getImageData(0, 0, 1, 1).data;
+              return [{
+                text: 'FALLBACK_OK',
+                score: 0.94,
+                x0: 0,
+                y0: 0,
+                x1: 10,
+                y1: 10,
+                fromFallback: true,
+                sameCanvas: args.canvas === fbCanvas,
+                width: args.width,
+                height: args.height,
+                r0: px[0],
+              }];
+            },
+          });
+          const fbItems = await fallbackClient.ocr(fbCanvas, 'fr');
+          if (
+            fallbackCalls !== 1 ||
+            !Array.isArray(fbItems) ||
+            fbItems.length !== 1 ||
+            !fbItems[0].fromFallback ||
+            !fbItems[0].sameCanvas ||
+            fbItems[0].width !== 8 ||
+            fbItems[0].height !== 8 ||
+            Math.abs(fbItems[0].r0 - 12) > 4 ||
+            fallbackClient.isReady() !== false ||
+            fallbackClient.pendingCount() !== 0
+          ) {
+            errs.push(\`pre-ready fatal fallback failed: calls=\${fallbackCalls} items=\${JSON.stringify(fbItems)} ready=\${fallbackClient.isReady()}\`);
+          }
+
+          let throwFallbackCalls = 0;
+          class ThrowingWorker {
+            constructor() {
+              throw new Error('simulated ocr worker ctor failure');
+            }
+          }
+          throwClient = ocr.createOcrWorkerClient({
+            WorkerCtor: ThrowingWorker,
+            fallbackOcr: async () => {
+              throwFallbackCalls++;
+              return [{ text: 'CTOR_FALLBACK', score: 0.9, x0: 0, y0: 0, x1: 10, y1: 10, ctorFallback: true }];
+            },
+          });
+          const throwItems = await throwClient.ocr(fbCanvas, 'fr');
+          if (throwFallbackCalls !== 1 || !throwItems[0]?.ctorFallback) {
+            errs.push(\`Worker ctor throw fallback failed: calls=\${throwFallbackCalls} items=\${JSON.stringify(throwItems)}\`);
+          }
+
+          return { errs, cspViolations, consoleErrors, abortMs: +abortMs.toFixed(2), spawnCount, terminateCount };
+        } finally {
+          if (trackedClient) trackedClient.terminate('e2e-30-finally');
+          if (fallbackClient) fallbackClient.terminate('e2e-30-finally');
+          if (throwClient) throwClient.terminate('e2e-30-finally');
+          if (ocr) ocr.terminateOcrWorker('e2e-30-finally');
+          for (const u of blobUrls) {
+            try { URL.revokeObjectURL(u); } catch {}
+          }
+          document.removeEventListener('securitypolicyviolation', onCsp);
+          console.error = origConsoleError;
+        }
+      })()`);
+
+      if (res.errs?.length) failures.push(...res.errs);
+      if (res.cspViolations?.length) failures.push(`CSP violations: ${res.cspViolations.join('; ')}`);
+      if (res.consoleErrors?.length) failures.push(`console.error calls: ${res.consoleErrors.join('; ')}`);
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `PP-OCRv6 Web Worker E2E failures:\n- ${failures.join('\n- ')}`);
+    });
   } finally {
     if (ws) ws.close();
     const exited = new Promise((r) => child.once('exit', r));

@@ -1,6 +1,10 @@
 const MAX_MONO_PROMOTE_ITERS = 128;
 const MAX_READING_ORDER_DEPTH = 8;
 const MAX_LAYOUT_REGIONS = 2048;
+const MAX_PICTURE_PAGE_AREA_RATIO = 0.75;
+const PICTURE_EXEMPT_AREA_RATIO = 0.60;
+const PICTURE_EXEMPT_MIN_SCORE = 0.45;
+const NESTED_PROSE_IOA_THRESHOLD = 0.85;
 
 const LAYOUT_REGION_LABELS = Object.freeze([
   'Caption',
@@ -3664,10 +3668,67 @@ function boxIoA(boxA, boxB) {
   return (ox * oy) / area;
 }
 
+function isPageSpanningPicture(reg, pageArea) {
+  if (!reg || reg.label !== 'Picture' || !(pageArea > 0)) return false;
+  const picArea = reg.origBox ? (reg.origBox.w * reg.origBox.h) : reg.area;
+  return Number.isFinite(picArea) && picArea >= MAX_PICTURE_PAGE_AREA_RATIO * pageArea;
+}
+
+function suppressNestedProseRegions(regions) {
+  const n = Math.min(regions.length, MAX_LAYOUT_REGIONS);
+  if (n <= 1) return regions;
+  const proseByLabel = new Map();
+  for (let i = 0; i < n; i++) {
+    const reg = regions[i];
+    if (!LAYOUT_PROSE_LABELS.has(reg.label)) continue;
+    let group = proseByLabel.get(reg.label);
+    if (!group) {
+      group = [];
+      proseByLabel.set(reg.label, group);
+    }
+    group.push(reg);
+  }
+  const suppressed = new Set();
+  for (const peers of proseByLabel.values()) {
+    if (peers.length <= 1) continue;
+    peers.sort((a, b) => (b.area - a.area) || (b.score - a.score) || (a.uid - b.uid));
+    const peerCap = Math.min(peers.length, MAX_LAYOUT_REGIONS);
+    const survivors = [];
+    for (let i = 0; i < peerCap; i++) {
+      const child = peers[i];
+      let isNested = false;
+      for (let j = 0; j < survivors.length; j++) {
+        const parent = survivors[j];
+        if (
+          parent.area > child.area &&
+          parent.score > child.score &&
+          boxIoA(child, parent) >= NESTED_PROSE_IOA_THRESHOLD
+        ) {
+          isNested = true;
+          break;
+        }
+      }
+      if (isNested) suppressed.add(child);
+      else survivors.push(child);
+    }
+  }
+  if (suppressed.size === 0) return regions;
+  const kept = [];
+  for (let i = 0; i < n; i++) {
+    const reg = regions[i];
+    if (suppressed.has(reg)) continue;
+    reg.uid = kept.length;
+    kept.push(reg);
+  }
+  invariant(kept.length <= n, 'suppressNestedProseRegions must not grow region count');
+  return kept;
+}
+
 function sanitizeLayoutRegions(layoutRegions, { pageW = 0, pageH = 0, skew = null } = {}) {
   if (!Array.isArray(layoutRegions) || layoutRegions.length === 0) return [];
   const cap = Math.min(layoutRegions.length, MAX_LAYOUT_REGIONS);
   const hasBounds = Number.isFinite(pageW) && Number.isFinite(pageH) && pageW > 0 && pageH > 0;
+  const pageArea = hasBounds ? pageW * pageH : 0;
   const hasSkew = Boolean(skew && skew.rad && Number.isFinite(skew.rad));
   const cosD = hasSkew ? Math.cos(-skew.rad) : 1;
   const sinD = hasSkew ? Math.sin(-skew.rad) : 0;
@@ -3709,6 +3770,9 @@ function sanitizeLayoutRegions(layoutRegions, { pageW = 0, pageH = 0, skew = nul
     const ow = ox1 - ox0;
     const oh = oy1 - oy0;
     if (!(ow > 1e-4 && oh > 1e-4)) continue;
+    if (label === 'Picture' && pageArea > 0 && ow * oh >= MAX_PICTURE_PAGE_AREA_RATIO * pageArea) {
+      continue;
+    }
 
     let x0 = ox0;
     let y0 = oy0;
@@ -3741,7 +3805,13 @@ function sanitizeLayoutRegions(layoutRegions, { pageW = 0, pageH = 0, skew = nul
       origBox: { x: ox0, y: oy0, w: ow, h: oh },
     });
   }
-  return out;
+  const result = suppressNestedProseRegions(out);
+  if (pageArea > 0) {
+    for (let i = 0; i < result.length; i++) {
+      invariant(!isPageSpanningPicture(result[i], pageArea), 'page-spanning Picture region survived sanitization');
+    }
+  }
+  return result;
 }
 
 function pickBestContainingRegion(box, regions, minIoa) {
@@ -3784,6 +3854,7 @@ export function assignOcrLayoutRegions(lines, layoutRegions, opts = {}) {
   const regionIoaThreshold = Number.isFinite(opts?.regionIoaThreshold) ? opts.regionIoaThreshold : 0.50;
   const pageW = Number.isFinite(opts?.pageW) && opts.pageW > 0 ? opts.pageW : 0;
   const pageH = Number.isFinite(opts?.pageH) && opts.pageH > 0 ? opts.pageH : 0;
+  const pageArea = (pageW > 0 && pageH > 0) ? pageW * pageH : 0;
   const skew = opts?.skew || null;
 
   const regions = sanitizeLayoutRegions(layoutRegions, { pageW, pageH, skew });
@@ -3799,6 +3870,7 @@ export function assignOcrLayoutRegions(lines, layoutRegions, opts = {}) {
 
   for (const reg of regions) {
     if (reg.label === 'Picture') {
+      if (isPageSpanningPicture(reg, pageArea)) continue;
       if (reg.score >= pictureMinScore) {
         pictureRegions.push(reg);
         droppedObstacles.push({ ...reg.origBox });
@@ -3867,19 +3939,25 @@ export function assignOcrLayoutRegions(lines, layoutRegions, opts = {}) {
       }
     }
 
+    const best = pickBestContainingRegion(l, assignableRegions, regionIoaThreshold);
+
     if (pictureRegions.length && !l.dark) {
       const picReg = pickBestContainingRegion(l, pictureRegions, pictureIoaThreshold);
       if (picReg) {
-        const capReg = captionRegions.length
-          ? pickBestContainingRegion(l, captionRegions, regionIoaThreshold)
-          : null;
-        if (!capReg) {
+        const exempt = Boolean(
+          best && (
+            best.label === 'Caption' ||
+            best.score >= picReg.score ||
+            (best.area < picReg.area * PICTURE_EXEMPT_AREA_RATIO && best.score >= PICTURE_EXEMPT_MIN_SCORE) ||
+            (captionRegions.length > 0 && pickBestContainingRegion(l, captionRegions, regionIoaThreshold))
+          )
+        );
+        if (!exempt) {
           continue;
         }
       }
     }
 
-    const best = pickBestContainingRegion(l, assignableRegions, regionIoaThreshold);
     if (best) {
       l.regionId = best.uid;
       l.regionLabel = best.label;
@@ -3906,11 +3984,13 @@ export function assignOcrLayoutRegions(lines, layoutRegions, opts = {}) {
   return { lines: keptLines, droppedObstacles };
 }
 
-function classifyChunkLayoutRegion(chunk, regions, pictureMinScore) {
+function classifyChunkLayoutRegion(chunk, regions, pictureMinScore, pageArea = 0) {
   let best = null;
   for (let i = 0; i < regions.length; i++) {
     const reg = regions[i];
-    if (reg.label === 'Picture' && reg.score < pictureMinScore) continue;
+    if (reg.label === 'Picture') {
+      if (reg.score < pictureMinScore || isPageSpanningPicture(reg, pageArea)) continue;
+    }
     const minIoa = reg.label === 'Picture' ? 0.65 : 0.50;
     const ioa = boxIoA(chunk, reg);
     if (ioa < minIoa) continue;
@@ -3921,11 +4001,14 @@ function classifyChunkLayoutRegion(chunk, regions, pictureMinScore) {
 
 function joinOcrRowsToLines(rows, darkLines, pageW, pageH, layoutRegions = null, pictureMinScore = 0.50) {
   const hasRegions = Array.isArray(layoutRegions) && layoutRegions.length > 0;
+  const pageArea = (Number.isFinite(pageW) && Number.isFinite(pageH) && pageW > 0 && pageH > 0)
+    ? pageW * pageH
+    : 0;
   const chunkRegMap = hasRegions ? new Map() : null;
   const getChunkReg = (ch) => {
     if (!hasRegions) return null;
     if (!chunkRegMap.has(ch)) {
-      chunkRegMap.set(ch, classifyChunkLayoutRegion(ch, layoutRegions, pictureMinScore));
+      chunkRegMap.set(ch, classifyChunkLayoutRegion(ch, layoutRegions, pictureMinScore, pageArea));
     }
     return chunkRegMap.get(ch);
   };

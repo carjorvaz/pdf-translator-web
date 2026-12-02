@@ -1795,7 +1795,7 @@ async function evalLayout() {
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['groupOcrItems({ layoutRegions }) drops Picture text + guards obstacle slack, preserves Formula/Code & keeps dark callout/Caption/Table', 3, () => {
+      ['groupOcrItems({ layoutRegions }) drops Picture/Checkbox text + guards obstacle slack, preserves Formula/Code & keeps dark callout/Caption/Table', 2, () => {
         if (typeof decodeHeronDetections !== 'function') {
           return { pass: false, detail: 'decodeHeronDetections missing from ocr.js' };
         }
@@ -1846,7 +1846,7 @@ async function evalLayout() {
         if (ov > 0.5) bad.push(`pairwise block overlap=${ov.toFixed(1)} pt^2`);
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
-      ['groupOcrItems({ layoutRegions }) enforces hard cross-region merge barrier & bit-identical empty-regions parity', 3, () => {
+      ['groupOcrItems({ layoutRegions }) enforces vertical & horizontal cross-region merge barriers + bit-identical empty-regions parity', 2, () => {
         if (typeof decodeHeronDetections !== 'function') {
           return { pass: false, detail: 'decodeHeronDetections missing from ocr.js' };
         }
@@ -1871,6 +1871,109 @@ async function evalLayout() {
         const legJson = JSON.stringify(legacy);
         if (JSON.stringify(withEmpty) !== legJson || JSON.stringify(withNull) !== legJson) {
           bad.push('empty/null layoutRegions diverged from legacy groupOcrItems output');
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['groupOcrItems({ layoutRegions }) ignores >=75% page-spanning Picture, preserves nested Text inside Picture & suppresses lower-score nested same-label Text sub-boxes', 2, () => {
+        const pageW = 595;
+        const pageH = 842;
+        const canvasW = 1190;
+        const canvasH = 1684;
+        const mk = (x0, y0, x1, y1, text, score = 0.98) => ({
+          text,
+          score,
+          x0: x0 * 2,
+          y0: y0 * 2,
+          x1: x1 * 2,
+          y1: y1 * 2,
+        });
+        const bad = [];
+
+        const fullPicItems = [
+          mk(90, 96, 360, 118, 'CHAPTER FIVE SUMMARY'),
+          mk(90, 140, 480, 154, 'Full page photo chapter introduction text must remain visible.'),
+          mk(90, 158, 460, 172, 'Secondary line continues cleanly beneath the opening line.'),
+          mk(90, 210, 470, 224, 'Independent body paragraph below without any Text region.'),
+        ];
+        const fullPicRegs = [
+          { label: 'Picture', score: 0.91, x: 0, y: 20, w: 594, h: 763 },
+        ];
+        const blocksA = groupOcrItems(fullPicItems, canvasW, canvasH, pageW, pageH, null, { layoutRegions: fullPicRegs });
+        if (
+          !blocksA.some((b) => b.text.includes('CHAPTER FIVE SUMMARY')) ||
+          !blocksA.some((b) => b.text.includes('Full page photo chapter introduction')) ||
+          !blocksA.some((b) => b.text.includes('Independent body paragraph below'))
+        ) {
+          bad.push(`>=75% page-spanning Picture wiped out text: blocks=${JSON.stringify(blocksA.map((b) => b.text))}`);
+        } else {
+          const withBgA = blocksA.map((b) => ({ ...b, bg: { confident: true } }));
+          const slackA = computeSafeSlack(withBgA, pageH);
+          const topBlkA = withBgA.find((b) => b.text.includes('Full page photo chapter introduction'));
+          if (!topBlkA || !((slackA.get(topBlkA.id) || 0) > 0)) {
+            bad.push(`ignored >=75% Picture poisoned obstacle slack (slack=${topBlkA ? slackA.get(topBlkA.id) : 'missing'})`);
+          }
+        }
+
+        const nestedItems = [
+          mk(90, 74, 420, 88, 'Introductory sentence directly above the figure.'),
+          mk(90, 92, 390, 106, 'Second introductory line before the artwork border.'),
+          mk(150, 230, 370, 244, 'Vos mains ecartees sur le sol maintiennent'),
+          mk(150, 248, 368, 262, 'le buste parfaitement droit pendant toute'),
+          mk(150, 266, 340, 280, 'la duree de la serie complete.'),
+          mk(150, 344, 340, 358, 'Une poitrine ferme et remodelee'),
+          mk(150, 444, 310, 458, 'DIAGRAM AXIS 120HZ'),
+          mk(150, 504, 310, 518, 'Logo Artwork Watermark'),
+        ];
+        const nestedRegs = [
+          { label: 'Picture', score: 0.72, x: 80, y: 120, w: 430, h: 560 },
+          { label: 'Text', score: 0.86, x: 140, y: 222, w: 240, h: 66 },
+          { label: 'Text', score: 0.49, x: 140, y: 338, w: 210, h: 26 },
+          { label: 'Text', score: 0.38, x: 140, y: 498, w: 180, h: 26 },
+        ];
+        const blocksB = groupOcrItems(nestedItems, canvasW, canvasH, pageW, pageH, null, { layoutRegions: nestedRegs });
+        if (!blocksB.some((b) => b.text.includes('Vos mains ecartees') && b.text.includes('serie complete'))) {
+          bad.push(`high-score nested Text inside Picture was dropped or split: ${JSON.stringify(blocksB.map((b) => b.text))}`);
+        }
+        if (!blocksB.some((b) => b.text.includes('Une poitrine ferme'))) {
+          bad.push(`tighter medium-score nested Text subtitle inside Picture was dropped: ${JSON.stringify(blocksB.map((b) => b.text))}`);
+        }
+        if (blocksB.some((b) => b.text.includes('DIAGRAM AXIS'))) {
+          bad.push('unboxed diagram text inside Picture leaked instead of being dropped');
+        }
+        if (blocksB.some((b) => b.text.includes('Logo Artwork Watermark'))) {
+          bad.push('low-score (<0.45) nested Text inside Picture leaked instead of being dropped');
+        }
+        const withBgB = blocksB.map((b) => ({ ...b, bg: { confident: true } }));
+        const slackB = computeSafeSlack(withBgB, pageH);
+        const aboveB = withBgB.find((b) => b.text.includes('Introductory sentence'));
+        if (!aboveB || aboveB.box.y + aboveB.box.h + (slackB.get(aboveB.id) || 0) > 120 - 1) {
+          bad.push(`active <75% Picture failed to constrain obstacle slack above y=120`);
+        }
+
+        const subBoxItems = [
+          mk(88, 314, 284, 326, 'Descendez lentement en gardant le dos'),
+          mk(88, 329, 284, 341, 'bien droit sans creuser les lombaires'),
+          mk(88, 344, 284, 356, 'jusqu a toucher le sol avec les mains'),
+          mk(88, 359, 232, 371, 'et remontez doucement en soufflant.'),
+        ];
+        const parentReg = { label: 'Text', score: 0.96, x: 86, y: 310, w: 200, h: 64 };
+        const childReg = { label: 'Text', score: 0.41, x: 86, y: 358, w: 150, h: 14 };
+        const bCtrl = groupOcrItems(subBoxItems, canvasW, canvasH, pageW, pageH, null, { layoutRegions: [parentReg] });
+        const bFwd = groupOcrItems(subBoxItems, canvasW, canvasH, pageW, pageH, null, { layoutRegions: [parentReg, childReg] });
+        const bRev = groupOcrItems(subBoxItems, canvasW, canvasH, pageW, pageH, null, { layoutRegions: [childReg, parentReg] });
+        if (
+          bCtrl.length !== 1 ||
+          bFwd.length !== 1 ||
+          bRev.length !== 1 ||
+          !bFwd[0].text.includes('Descendez lentement') ||
+          !bFwd[0].text.includes('en soufflant.') ||
+          JSON.stringify(bFwd) !== JSON.stringify(bCtrl) ||
+          JSON.stringify(bRev) !== JSON.stringify(bCtrl)
+        ) {
+          bad.push(`nested lower-score same-label Text sub-box split paragraph: ctrl=${bCtrl.length} fwd=${bFwd.length} rev=${bRev.length}`);
+        }
+        if (maxPairOverlap(blocksA) > 0.5 || maxPairOverlap(blocksB) > 0.5) {
+          bad.push(`pairwise block overlap exceeded 0.5 pt^2 (A=${maxPairOverlap(blocksA).toFixed(1)}, B=${maxPairOverlap(blocksB).toFixed(1)})`);
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
@@ -3568,7 +3671,7 @@ async function evalConcurrency() {
 
     const ocrMod = await import('../ocr.js').catch(() => null);
     const createOcrQueue = ocrMod?.createOcrQueue;
-    cases.push(await runCase('concurrency.ocr-priority-queue', 'Cancellable prioritized serial OCR queue & Heron layout Web Worker client', 16, [
+    cases.push(await runCase('concurrency.ocr-priority-queue', 'Cancellable prioritized serial OCR queue, Heron layout & PP-OCRv6 Web Worker clients', 16, [
       ['enforces strict serial execution (activeCount <= 1) and tracks pendingCount accurately', 3, async () => {
         if (typeof createOcrQueue !== 'function') {
           return { pass: false, detail: 'createOcrQueue not exported from ocr.js' };
@@ -3706,7 +3809,7 @@ async function evalConcurrency() {
           detail: ok ? '' : `r1=${r1.ok}/${r1.e?.message} r2=${r2.ok}/${r2.e?.message} r3=${r3.ok}/${r3.v}`,
         };
       }],
-      ['createLayoutWorkerClient enforces zero-copy Transferable, ping/pong, instant AbortSignal terminate+respawn & pre-ready crash fallback', 4, async () => {
+      ['createLayoutWorkerClient (workers/layout.worker.js) enforces zero-copy Transferable, ping/pong, instant AbortSignal terminate+respawn & pre-ready crash fallback', 2, async () => {
         const createLayoutWorkerClient = ocrMod?.createLayoutWorkerClient;
         if (typeof createLayoutWorkerClient !== 'function') {
           return { pass: false, detail: 'createLayoutWorkerClient not exported from ocr.js' };
@@ -3858,6 +3961,193 @@ async function evalConcurrency() {
         });
         const fbRgba = new Uint8ClampedArray(4 * 4 * 4);
         const fbOut = await fbClient.detect(fbRgba, 4, 4, 595, 842);
+        if (fallbackCalls !== 1 || !crashTerminated || fbOut.length !== 1 || !fbOut[0].fromFallback || fbClient.isReady() || fbClient.pendingCount() !== 0) {
+          bad.push(`pre-ready crash fallback failed: fbCalls=${fallbackCalls} term=${crashTerminated} out=${JSON.stringify(fbOut)}`);
+        }
+
+        await Promise.resolve();
+        if (unhandled.length !== beforeUnhandled) {
+          bad.push(`leaked ${unhandled.length - beforeUnhandled} unhandled rejection(s)`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
+      }],
+      ['createOcrWorkerClient (workers/ocr.worker.js) enforces module URL, ping/pong, zero-copy vs safe-copy transferBuffer guard, instant AbortSignal terminate+respawn & pre-ready crash fallback', 2, async () => {
+        const createOcrWorkerClient = ocrMod?.createOcrWorkerClient;
+        if (typeof createOcrWorkerClient !== 'function') {
+          return { pass: false, detail: 'createOcrWorkerClient not exported from ocr.js' };
+        }
+        const beforeUnhandled = unhandled.length;
+        const bad = [];
+        const instances = [];
+        let hangNextOcr = false;
+
+        class MockOcrWorker {
+          constructor(url, opts) {
+            this.url = String(url);
+            this.opts = opts;
+            this.onmessage = null;
+            this.onerror = null;
+            this.onmessageerror = null;
+            this.terminated = false;
+            this.messages = [];
+            this.transfers = [];
+            instances.push(this);
+          }
+          postMessage(msg, transfer = []) {
+            if (this.terminated) return;
+            this.messages.push(msg);
+            this.transfers.push(transfer);
+            if (msg?.type === 'ping') {
+              queueMicrotask(() => {
+                if (!this.terminated && this.onmessage) {
+                  this.onmessage({ data: { type: 'pong', id: msg.id } });
+                }
+              });
+              return;
+            }
+            if (msg?.type === 'ocr') {
+              if (hangNextOcr) {
+                hangNextOcr = false;
+                return;
+              }
+              const view = new Uint8ClampedArray(msg.rgbaBuffer);
+              const r0 = view[0];
+              queueMicrotask(() => {
+                if (this.terminated || !this.onmessage) return;
+                this.onmessage({ data: { type: 'status', id: msg.id, text: 'OCR: worker ok' } });
+                this.onmessage({
+                  data: {
+                    type: 'result',
+                    id: msg.id,
+                    lang: msg.sourceLang || 'fr',
+                    items: [{
+                      text: `M_${r0}`,
+                      score: 0.99,
+                      poly: [[0, 0], [10, 0], [10, 10], [0, 10]],
+                      x0: 0,
+                      y0: 0,
+                      x1: 10,
+                      y1: 10,
+                      marker: r0,
+                      byteLen: view.byteLength,
+                    }],
+                  },
+                });
+              });
+            }
+          }
+          terminate() {
+            this.terminated = true;
+          }
+        }
+
+        const client = createOcrWorkerClient({ WorkerCtor: MockOcrWorker });
+        const pong = await client.ping();
+        if (!pong?.ok || !Number.isInteger(pong.id) || !client.isReady() || instances.length !== 1) {
+          bad.push(`ping/pong failed: ${JSON.stringify(pong)} ready=${client.isReady()} spawns=${instances.length}`);
+        }
+        if (instances[0]?.opts?.type !== 'module' || !instances[0]?.url.endsWith('/workers/ocr.worker.js')) {
+          bad.push(`OCR worker spawn contract wrong: url=${instances[0]?.url} opts=${JSON.stringify(instances[0]?.opts)}`);
+        }
+
+        const safeRgba = new Uint8ClampedArray(4 * 4 * 4);
+        safeRgba[0] = 55;
+        const statuses = [];
+        const resSafe = await client.ocr({ data: safeRgba, width: 4, height: 4 }, 'fr', {
+          onStatus: (t) => statuses.push(t),
+          textDetLimitSideLen: 1280,
+          unknownHack: 999,
+        });
+        const w0 = instances[0];
+        const safeIdx = w0.messages.findIndex((m) => m?.type === 'ocr');
+        const safeCopyOk = safeIdx >= 0 &&
+          w0.messages[safeIdx].rgbaBuffer !== safeRgba.buffer &&
+          Array.isArray(w0.transfers[safeIdx]) &&
+          w0.transfers[safeIdx].length === 1 &&
+          w0.transfers[safeIdx][0] !== safeRgba.buffer &&
+          w0.transfers[safeIdx][0].byteLength === safeRgba.byteLength &&
+          w0.messages[safeIdx].opts?.predictParams?.textDetLimitSideLen === 1280 &&
+          !('unknownHack' in (w0.messages[safeIdx].opts?.predictParams || {}));
+        if (!safeCopyOk || resSafe.length !== 1 || resSafe[0].marker !== 55 || client.lastLang() !== 'fr' || statuses.length < 1) {
+          bad.push(`safe-copy default ocr failed: safeCopy=${safeCopyOk} len=${resSafe?.length} marker=${resSafe?.[0]?.marker} lang=${client.lastLang()}`);
+        }
+
+        const ownedRgba = new Uint8ClampedArray(4 * 4 * 4);
+        ownedRgba[0] = 77;
+        const resZero = await client.ocr({ data: ownedRgba, width: 4, height: 4, transferBuffer: true }, 'fr');
+        const zeroIdx = w0.messages.length - 1;
+        const zeroCopyOk = w0.messages[zeroIdx]?.type === 'ocr' &&
+          w0.messages[zeroIdx].rgbaBuffer === ownedRgba.buffer &&
+          Array.isArray(w0.transfers[zeroIdx]) &&
+          w0.transfers[zeroIdx].length === 1 &&
+          w0.transfers[zeroIdx][0] === ownedRgba.buffer;
+        if (!zeroCopyOk || resZero[0]?.marker !== 77) {
+          bad.push(`transferBuffer:true zero-copy ocr failed: zeroCopy=${zeroCopyOk} marker=${resZero?.[0]?.marker}`);
+        }
+
+        const parentBuf = new ArrayBuffer(128);
+        const subSlice = new Uint8ClampedArray(parentBuf, 16, 4 * 4 * 4);
+        subSlice[0] = 88;
+        const resSlice = await client.ocr({ data: subSlice, width: 4, height: 4, transferBuffer: true }, 'fr');
+        const lastTransfer = w0.transfers[w0.transfers.length - 1];
+        if (!Array.isArray(lastTransfer) || lastTransfer.length !== 1 || lastTransfer[0] === parentBuf || lastTransfer[0].byteLength !== subSlice.byteLength || resSlice[0]?.marker !== 88) {
+          bad.push('sub-slice Transferable copy guard failed even with transferBuffer:true');
+        }
+
+        hangNextOcr = true;
+        const ac = new AbortController();
+        const abortRgba = new Uint8ClampedArray(4 * 4 * 4);
+        const pAbort = client.ocr({ data: abortRgba, width: 4, height: 4, transferBuffer: true }, 'fr', { signal: ac.signal })
+          .then((v) => ({ ok: true, v }), (e) => ({ ok: false, e }));
+        ac.abort();
+        const NOT_INSTANT = Symbol('not-instant');
+        const abortRace = await Promise.race([
+          pAbort,
+          Promise.resolve().then(() => Promise.resolve()).then(() => NOT_INSTANT),
+        ]);
+        const abortRes = abortRace === NOT_INSTANT ? await pAbort : abortRace;
+        const sawCancel = w0.messages.some((m) => m?.type === 'cancel');
+        if (abortRace === NOT_INSTANT || abortRes.ok || abortRes.e?.name !== 'AbortError' || !sawCancel || !w0.terminated || client.isReady() || client.pendingCount() !== 0) {
+          bad.push(`instant abort+terminate failed: instant=${abortRace !== NOT_INSTANT} err=${abortRes?.e?.name} cancel=${sawCancel} term=${w0.terminated} ready=${client.isReady()} pending=${client.pendingCount()}`);
+        }
+
+        const respawnRgba = new Uint8ClampedArray(4 * 4 * 4);
+        respawnRgba[0] = 99;
+        const resRespawn = await client.ocr({ data: respawnRgba, width: 4, height: 4, transferBuffer: true }, 'de');
+        if (instances.length !== 2 || instances[1].terminated || resRespawn[0]?.marker !== 99 || !client.isReady() || client.lastLang() !== 'de') {
+          bad.push(`respawn after abort failed: spawns=${instances.length} marker=${resRespawn?.[0]?.marker} ready=${client.isReady()} lang=${client.lastLang()}`);
+        }
+        client.terminate('done');
+        if (client.isReady() || client.pendingCount() !== 0 || client.lastLang() !== null || !instances[1].terminated) {
+          bad.push('client.terminate() did not clear state cleanly');
+        }
+
+        let crashTerminated = false;
+        class PreReadyCrashOcrWorker {
+          constructor() {
+            this.onmessage = null;
+            this.onerror = null;
+            this.onmessageerror = null;
+          }
+          postMessage() {
+            queueMicrotask(() => {
+              if (this.onerror) this.onerror({ message: 'simulated pre-ready ocr crash' });
+            });
+          }
+          terminate() {
+            crashTerminated = true;
+          }
+        }
+        let fallbackCalls = 0;
+        const fbClient = createOcrWorkerClient({
+          WorkerCtor: PreReadyCrashOcrWorker,
+          fallbackOcr: async (args) => {
+            fallbackCalls++;
+            return [{ text: `FB_${args.width}x${args.height}`, score: 0.95, x0: 0, y0: 0, x1: 10, y1: 10, fromFallback: true }];
+          },
+        });
+        const fbRgba = new Uint8ClampedArray(4 * 4 * 4);
+        const fbOut = await fbClient.ocr({ data: fbRgba, width: 4, height: 4 }, 'fr');
         if (fallbackCalls !== 1 || !crashTerminated || fbOut.length !== 1 || !fbOut[0].fromFallback || fbClient.isReady() || fbClient.pendingCount() !== 0) {
           bad.push(`pre-ready crash fallback failed: fbCalls=${fallbackCalls} term=${crashTerminated} out=${JSON.stringify(fbOut)}`);
         }
@@ -7152,7 +7442,7 @@ async function evalHygiene() {
     const prodFiles = [
       'app.js', 'layout.js', 'background.js', 'prompt.js', 'ocr.js',
       'translator.js', 'cache.js', 'export.js',
-      'workers/translate.worker.js', 'workers/layout.worker.js',
+      'workers/translate.worker.js', 'workers/layout.worker.js', 'workers/ocr.worker.js',
     ];
     if (existsSync(resolve(REPO_ROOT, 'state.js'))) prodFiles.push('state.js');
     if (existsSync(resolve(REPO_ROOT, 'truetype.js'))) prodFiles.push('truetype.js');
@@ -7179,6 +7469,7 @@ async function evalHygiene() {
       }],
       ['dynamic CDN imports are pinned to exact semver on allowed jsdelivr origin', 3, () => {
         const bad = [];
+        let ocrWorkerPinnedPaddle = false;
         for (const rel of prodFiles) {
           const full = resolve(REPO_ROOT, rel);
           if (!existsSync(full)) continue;
@@ -7198,8 +7489,14 @@ async function evalHygiene() {
             } else {
               const pinned = /^https:\/\/cdn\.jsdelivr\.net\/npm\/.+@\d+\.\d+\.\d+(?:\/|$)/.test(url);
               if (!pinned) bad.push(`${rel}: unpinned/untrusted CDN "${url}"`);
+              if (rel === 'workers/ocr.worker.js' && url === 'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm') {
+                ocrWorkerPinnedPaddle = true;
+              }
             }
           }
+        }
+        if (!ocrWorkerPinnedPaddle) {
+          bad.push('workers/ocr.worker.js missing pinned @paddleocr/paddleocr-js@0.4.2 dynamic CDN import');
         }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
@@ -7286,7 +7583,7 @@ async function evalHygiene() {
       'index.html', 'style.css', '_headers',
       'app.js', 'layout.js', 'background.js', 'prompt.js', 'state.js', 'truetype.js',
       'ocr.js', 'translator.js', 'cache.js', 'export.js',
-      'workers/translate.worker.js', 'workers/layout.worker.js',
+      'workers/translate.worker.js', 'workers/layout.worker.js', 'workers/ocr.worker.js',
       'vendor/pdf.js', 'vendor/pdf.worker.js', 'vendor/pdf-lib.esm.min.js',
     ];
     return [
@@ -7329,7 +7626,7 @@ async function evalHygiene() {
     const requiredRuntime = [
       'index.html', 'style.css', 'app.js', 'state.js', 'layout.js',
       'background.js', 'prompt.js', 'ocr.js', 'translator.js', 'cache.js', 'truetype.js', 'export.js',
-      'workers/translate.worker.js', 'workers/layout.worker.js',
+      'workers/translate.worker.js', 'workers/layout.worker.js', 'workers/ocr.worker.js',
       'vendor/pdf.js', 'vendor/pdf.worker.js', 'vendor/pdf-lib.esm.min.js',
       '_headers',
     ];
@@ -7346,7 +7643,7 @@ async function evalHygiene() {
     ];
 
     return [
-      ['100% of 18 required runtime assets exist on disk and are included in deploy manifest', 4, () => {
+      ['100% of 19 required runtime assets exist on disk and are included in deploy manifest', 4, () => {
         const missingDisk = requiredRuntime.filter((p) => !diskSet.has(p));
         const excluded = requiredRuntime.filter((p) => diskSet.has(p) && !deployedSet.has(p));
         const issues = [];
@@ -7377,7 +7674,7 @@ async function evalHygiene() {
     const runtimeFiles = [
       'layout.js', 'background.js', 'prompt.js', 'state.js', 'truetype.js',
       'export.js', 'translator.js', 'ocr.js', 'app.js', 'cache.js',
-      'workers/translate.worker.js', 'workers/layout.worker.js', 'index.html', 'style.css',
+      'workers/translate.worker.js', 'workers/layout.worker.js', 'workers/ocr.worker.js', 'index.html', 'style.css',
     ];
     const evalTestFiles = [
       'eval/dst.mjs', 'eval/scoreboard.mjs', 'eval/corpus.mjs',
@@ -7397,7 +7694,7 @@ async function evalHygiene() {
       return violations;
     };
     return [
-      ['0 comments across all 14 non-vendored runtime source files (JS, CSS, HTML)', 6, () => {
+      ['0 comments across all 15 non-vendored runtime source files (JS, CSS, HTML)', 6, () => {
         const violations = scanFiles(runtimeFiles);
         const sample = violations.slice(0, 12).join(', ');
         return {
