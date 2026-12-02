@@ -4931,6 +4931,294 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
       assert.deepEqual(failures, [], `Post-processed Docling Heron E2E failures:\n- ${failures.join('\n- ')}`);
     });
+
+    await t.test('29. Heron ONNX Web Worker (workers/layout.worker.js) CSP spawn, ping, zero-copy transfer, instant abort & pre-ready fallback', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      apiGate = null;
+      const failures = [];
+
+      await navigateAndWait(`${base}/`, `document.getElementById('file')?.disabled === false`);
+      pageErrors.length = 0;
+
+      const res = await evalJs(`(async () => {
+        const errs = [];
+        const cspViolations = [];
+        const consoleErrors = [];
+        const origConsoleError = console.error;
+        const onCsp = (ev) => {
+          cspViolations.push(\`\${ev.violatedDirective}:\${ev.blockedURI || ev.effectiveDirective || ''}\`);
+        };
+        document.addEventListener('securitypolicyviolation', onCsp);
+        console.error = (...args) => {
+          consoleErrors.push(args.map((a) => String(a)).join(' '));
+          return origConsoleError.apply(console, args);
+        };
+
+        const blobUrls = [];
+        let trackedClient = null;
+        let fallbackClient = null;
+        let throwClient = null;
+        let ocr = null;
+        try {
+          ocr = await import('/ocr.js');
+          if (
+            typeof ocr.pingLayoutWorker !== 'function' ||
+            typeof ocr.terminateLayoutWorker !== 'function' ||
+            typeof ocr.isLayoutWorkerReady !== 'function' ||
+            typeof ocr.createLayoutWorkerClient !== 'function'
+          ) {
+            errs.push('missing expected layout worker exports from /ocr.js');
+            return { errs, cspViolations, consoleErrors };
+          }
+
+          ocr.terminateLayoutWorker('e2e-29-reset');
+          if (ocr.isLayoutWorkerReady() !== false) {
+            errs.push('isLayoutWorkerReady() stayed true after initial reset');
+          }
+
+          const pong1 = await ocr.pingLayoutWorker({ timeoutMs: 8000 });
+          const readyAfterPong1 = ocr.isLayoutWorkerReady();
+          if (!pong1 || pong1.ok !== true || !Number.isInteger(pong1.id) || pong1.id < 1 || !readyAfterPong1) {
+            errs.push(\`real workers/layout.worker.js ping #1 failed: pong=\${JSON.stringify(pong1)} ready=\${readyAfterPong1}\`);
+          }
+
+          const pong2 = await ocr.pingLayoutWorker({ timeoutMs: 8000 });
+          if (!pong2 || pong2.ok !== true || pong2.id <= pong1.id) {
+            errs.push(\`real workers/layout.worker.js ping #2 failed: pong=\${JSON.stringify(pong2)}\`);
+          }
+
+          ocr.terminateLayoutWorker('e2e-29-cleanup-1');
+          if (ocr.isLayoutWorkerReady() !== false) {
+            errs.push('terminateLayoutWorker() did not clear isLayoutWorkerReady()');
+          }
+
+          const pong3 = await ocr.pingLayoutWorker({ timeoutMs: 8000 });
+          if (!pong3 || pong3.ok !== true || ocr.isLayoutWorkerReady() !== true) {
+            errs.push(\`real workers/layout.worker.js respawn ping failed: pong=\${JSON.stringify(pong3)} ready=\${ocr.isLayoutWorkerReady()}\`);
+          }
+          ocr.terminateLayoutWorker('e2e-29-cleanup-2');
+          if (ocr.isLayoutWorkerReady() !== false) {
+            errs.push('final terminateLayoutWorker() did not clear isLayoutWorkerReady()');
+          }
+
+          const workerResEntries = performance.getEntriesByType('resource').map((e) => e.name);
+          const unexpectedCdn = workerResEntries.filter((n) => /onnxruntime-web|docling-layout-heron|huggingface\\.co/i.test(n));
+          if (unexpectedCdn.length > 0) {
+            errs.push(\`ping lifecycle unexpectedly touched external CDN: \${JSON.stringify(unexpectedCdn)}\`);
+          }
+
+          const echoWorkerSrc = [
+            'self.onmessage = (e) => {',
+            '  const d = e && e.data;',
+            '  if (!d || typeof d !== "object") return;',
+            '  if (d.type === "ping") {',
+            '    self.postMessage({ type: "pong", id: d.id });',
+            '    return;',
+            '  }',
+            '  if (d.type === "detect") {',
+            '    if (d.opts && d.opts.maxDetections === 777) {',
+            '      self.postMessage({ type: "status", id: d.id, text: "hanging-for-abort" });',
+            '      return;',
+            '    }',
+            '    const view = new Uint8ClampedArray(d.rgbaBuffer);',
+            '    self.postMessage({ type: "status", id: d.id, text: "worker-detecting" });',
+            '    self.postMessage({ type: "progress", id: d.id, loaded: 100, total: 100, pct: 100 });',
+            '    self.postMessage({',
+            '      type: "result",',
+            '      id: d.id,',
+            '      backend: "wasm",',
+            '      regions: [{ id: 0, label: "Text", score: 0.97, x: 12, y: 24, w: 180, h: 48, marker: view[0], byteLen: view.byteLength }],',
+            '    });',
+            '  }',
+            '};',
+          ].join('\\n');
+          const echoBlobUrl = URL.createObjectURL(new Blob([echoWorkerSrc], { type: 'text/javascript' }));
+          blobUrls.push(echoBlobUrl);
+
+          let spawnCount = 0;
+          let terminateCount = 0;
+          class TrackedWorker extends Worker {
+            constructor(url, opts) {
+              super(url, opts);
+              spawnCount++;
+            }
+            terminate() {
+              terminateCount++;
+              return super.terminate();
+            }
+          }
+
+          trackedClient = ocr.createLayoutWorkerClient({ WorkerCtor: TrackedWorker, workerUrl: echoBlobUrl });
+
+          const fullRgba = new Uint8ClampedArray(8 * 8 * 4);
+          fullRgba[0] = 42;
+          const fullBeforeLen = fullRgba.buffer.byteLength;
+          const statuses = [];
+          const progresses = [];
+          const echoRegions = await trackedClient.detect(fullRgba, 8, 8, 595, 842, {
+            onStatus: (s) => statuses.push(s),
+            onProgress: (p) => progresses.push(p),
+          });
+          const fullAfterLen = fullRgba.buffer.byteLength;
+          if (fullBeforeLen !== 256 || fullAfterLen !== 0) {
+            errs.push(\`expected real zero-copy ArrayBuffer detachment (256 -> 0), got \${fullBeforeLen} -> \${fullAfterLen}\`);
+          }
+          if (
+            !Array.isArray(echoRegions) ||
+            echoRegions.length !== 1 ||
+            echoRegions[0].marker !== 42 ||
+            echoRegions[0].byteLen !== 256 ||
+            !trackedClient.isReady() ||
+            trackedClient.lastBackend() !== 'wasm' ||
+            statuses.length < 1 ||
+            progresses.length < 1
+          ) {
+            errs.push(\`blob worker zero-copy detect mismatch: regions=\${JSON.stringify(echoRegions)} ready=\${trackedClient.isReady()} backend=\${trackedClient.lastBackend()}\`);
+          }
+
+          const parentBuf = new ArrayBuffer(512);
+          const subSlice = new Uint8ClampedArray(parentBuf, 64, 8 * 8 * 4);
+          subSlice[0] = 63;
+          const sliceRegions = await trackedClient.detect(subSlice, 8, 8, 595, 842);
+          if (parentBuf.byteLength !== 512 || sliceRegions[0]?.marker !== 63 || sliceRegions[0]?.byteLen !== 256) {
+            errs.push(\`sub-slice transfer mutated parent buffer or misread pixels: parentLen=\${parentBuf.byteLength} slice=\${JSON.stringify(sliceRegions)}\`);
+          }
+
+          const ac = new AbortController();
+          const hangRgba = new Uint8ClampedArray(8 * 8 * 4);
+          let markHanging;
+          const hangingReady = new Promise((r) => { markHanging = r; });
+          const pHang = trackedClient.detect(hangRgba, 8, 8, 595, 842, {
+            maxDetections: 777,
+            signal: ac.signal,
+            onStatus: (s) => { if (s === 'hanging-for-abort') markHanging(); },
+          });
+          await hangingReady;
+          const tAbort0 = performance.now();
+          ac.abort();
+          let abortErr = null;
+          try {
+            await pHang;
+          } catch (e) {
+            abortErr = e;
+          }
+          const abortMs = performance.now() - tAbort0;
+          if (
+            !abortErr ||
+            abortErr.name !== 'AbortError' ||
+            abortMs >= 150 ||
+            terminateCount < 1 ||
+            trackedClient.isReady() !== false ||
+            trackedClient.pendingCount() !== 0
+          ) {
+            errs.push(\`instant AbortSignal cancel failed: err=\${abortErr?.name} ms=\${abortMs.toFixed(1)} term=\${terminateCount} ready=\${trackedClient.isReady()} pending=\${trackedClient.pendingCount()}\`);
+          }
+
+          const respawnRgba = new Uint8ClampedArray(8 * 8 * 4);
+          respawnRgba[0] = 91;
+          const respawnRegions = await trackedClient.detect(respawnRgba, 8, 8, 595, 842);
+          if (spawnCount !== 2 || respawnRegions[0]?.marker !== 91 || trackedClient.isReady() !== true) {
+            errs.push(\`worker respawn after abort failed: spawns=\${spawnCount} regions=\${JSON.stringify(respawnRegions)} ready=\${trackedClient.isReady()}\`);
+          }
+          trackedClient.terminate('e2e-29-echo-done');
+
+          const crashWorkerSrc = [
+            'self.onmessage = (e) => {',
+            '  const d = e && e.data;',
+            '  if (d && d.type === "detect") {',
+            '    self.postMessage({ type: "fatal", message: "simulated-pre-ready-fatal" });',
+            '  }',
+            '};',
+          ].join('\\n');
+          const crashBlobUrl = URL.createObjectURL(new Blob([crashWorkerSrc], { type: 'text/javascript' }));
+          blobUrls.push(crashBlobUrl);
+
+          let fallbackCalls = 0;
+          const fbCanvas = document.createElement('canvas');
+          fbCanvas.width = 8;
+          fbCanvas.height = 8;
+          const fbCtx = fbCanvas.getContext('2d');
+          fbCtx.fillStyle = 'rgb(12, 34, 56)';
+          fbCtx.fillRect(0, 0, 8, 8);
+
+          fallbackClient = ocr.createLayoutWorkerClient({
+            workerUrl: crashBlobUrl,
+            fallbackDetect: async (args) => {
+              fallbackCalls++;
+              const px = args.canvas.getContext('2d').getImageData(0, 0, 1, 1).data;
+              return [{
+                id: 0,
+                label: 'Text',
+                score: 0.91,
+                x: 0,
+                y: 0,
+                w: args.pageW,
+                h: 40,
+                fromFallback: true,
+                sameCanvas: args.canvas === fbCanvas,
+                imgW: args.imgW,
+                imgH: args.imgH,
+                r0: px[0],
+              }];
+            },
+          });
+          const fbRegions = await fallbackClient.detect(fbCanvas, 595, 842);
+          if (
+            fallbackCalls !== 1 ||
+            !Array.isArray(fbRegions) ||
+            fbRegions.length !== 1 ||
+            !fbRegions[0].fromFallback ||
+            !fbRegions[0].sameCanvas ||
+            fbRegions[0].imgW !== 8 ||
+            fbRegions[0].imgH !== 8 ||
+            Math.abs(fbRegions[0].r0 - 12) > 4 ||
+            fallbackClient.isReady() !== false ||
+            fallbackClient.pendingCount() !== 0
+          ) {
+            errs.push(\`pre-ready fatal fallback failed: calls=\${fallbackCalls} regions=\${JSON.stringify(fbRegions)} ready=\${fallbackClient.isReady()}\`);
+          }
+
+          let throwFallbackCalls = 0;
+          class ThrowingWorker {
+            constructor() {
+              throw new Error('simulated worker ctor failure');
+            }
+          }
+          throwClient = ocr.createLayoutWorkerClient({
+            WorkerCtor: ThrowingWorker,
+            fallbackDetect: async () => {
+              throwFallbackCalls++;
+              return [{ id: 0, label: 'Text', score: 0.88, x: 0, y: 0, w: 100, h: 20, ctorFallback: true }];
+            },
+          });
+          const throwRegions = await throwClient.detect(fbCanvas, 595, 842);
+          if (throwFallbackCalls !== 1 || !throwRegions[0]?.ctorFallback) {
+            errs.push(\`Worker ctor throw fallback failed: calls=\${throwFallbackCalls} regions=\${JSON.stringify(throwRegions)}\`);
+          }
+
+          return { errs, cspViolations, consoleErrors, abortMs: +abortMs.toFixed(2), spawnCount, terminateCount };
+        } finally {
+          if (trackedClient) trackedClient.terminate('e2e-29-finally');
+          if (fallbackClient) fallbackClient.terminate('e2e-29-finally');
+          if (throwClient) throwClient.terminate('e2e-29-finally');
+          if (ocr) ocr.terminateLayoutWorker('e2e-29-finally');
+          for (const u of blobUrls) {
+            try { URL.revokeObjectURL(u); } catch {}
+          }
+          document.removeEventListener('securitypolicyviolation', onCsp);
+          console.error = origConsoleError;
+        }
+      })()`);
+
+      if (res.errs?.length) failures.push(...res.errs);
+      if (res.cspViolations?.length) failures.push(`CSP violations: ${res.cspViolations.join('; ')}`);
+      if (res.consoleErrors?.length) failures.push(`console.error calls: ${res.consoleErrors.join('; ')}`);
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `Heron ONNX Web Worker E2E failures:\n- ${failures.join('\n- ')}`);
+    });
   } finally {
     if (ws) ws.close();
     const exited = new Promise((r) => child.once('exit', r));

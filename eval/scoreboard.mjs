@@ -3568,8 +3568,8 @@ async function evalConcurrency() {
 
     const ocrMod = await import('../ocr.js').catch(() => null);
     const createOcrQueue = ocrMod?.createOcrQueue;
-    cases.push(await runCase('concurrency.ocr-priority-queue', 'Cancellable prioritized serial OCR queue (createOcrQueue)', 16, [
-      ['enforces strict serial execution (activeCount <= 1) and tracks pendingCount accurately', 4, async () => {
+    cases.push(await runCase('concurrency.ocr-priority-queue', 'Cancellable prioritized serial OCR queue & Heron layout Web Worker client', 16, [
+      ['enforces strict serial execution (activeCount <= 1) and tracks pendingCount accurately', 3, async () => {
         if (typeof createOcrQueue !== 'function') {
           return { pass: false, detail: 'createOcrQueue not exported from ocr.js' };
         }
@@ -3597,7 +3597,7 @@ async function evalConcurrency() {
           results.every((r, i) => r === `r${i}`);
         return { pass: ok, detail: ok ? '' : `maxActive=${maxActive} reported=${maxReportedActive} sawPending=${sawPending} end=(${q.activeCount()},${q.pendingCount()})` };
       }],
-      ['high-priority tasks preempt queued low-priority tasks with FIFO order within each priority', 4, async () => {
+      ['high-priority tasks preempt queued low-priority tasks with FIFO order within each priority', 3, async () => {
         if (typeof createOcrQueue !== 'function') {
           return { pass: false, detail: 'createOcrQueue not exported from ocr.js' };
         }
@@ -3624,7 +3624,7 @@ async function evalConcurrency() {
         const got = order.join(',');
         return { pass: got === exp, detail: got === exp ? '' : `expected ${exp}, got ${got}` };
       }],
-      ['AbortSignal rejects pre-aborted & queued tasks immediately with AbortError without running fn', 4, async () => {
+      ['AbortSignal rejects pre-aborted & queued tasks immediately with AbortError without running fn', 3, async () => {
         if (typeof createOcrQueue !== 'function') {
           return { pass: false, detail: 'createOcrQueue not exported from ocr.js' };
         }
@@ -3682,7 +3682,7 @@ async function evalConcurrency() {
           detail: ok ? '' : `immediate=${immediateRes !== NOT_IMMEDIATE} err=${settledAborted?.e?.name} called=${queuedCalled} pending=${pendingBeforeAbort}->${pendingAfterAbort}`,
         };
       }],
-      ['task rejections and synchronous throws never wedge subsequent queued OCR tasks', 4, async () => {
+      ['task rejections and synchronous throws never wedge subsequent queued OCR tasks', 3, async () => {
         if (typeof createOcrQueue !== 'function') {
           return { pass: false, detail: 'createOcrQueue not exported from ocr.js' };
         }
@@ -3705,6 +3705,168 @@ async function evalConcurrency() {
           pass: ok,
           detail: ok ? '' : `r1=${r1.ok}/${r1.e?.message} r2=${r2.ok}/${r2.e?.message} r3=${r3.ok}/${r3.v}`,
         };
+      }],
+      ['createLayoutWorkerClient enforces zero-copy Transferable, ping/pong, instant AbortSignal terminate+respawn & pre-ready crash fallback', 4, async () => {
+        const createLayoutWorkerClient = ocrMod?.createLayoutWorkerClient;
+        if (typeof createLayoutWorkerClient !== 'function') {
+          return { pass: false, detail: 'createLayoutWorkerClient not exported from ocr.js' };
+        }
+        const beforeUnhandled = unhandled.length;
+        const bad = [];
+        const instances = [];
+        let hangNextDetect = false;
+
+        class MockLayoutWorker {
+          constructor(url, opts) {
+            this.url = String(url);
+            this.opts = opts;
+            this.onmessage = null;
+            this.onerror = null;
+            this.onmessageerror = null;
+            this.terminated = false;
+            this.messages = [];
+            this.transfers = [];
+            instances.push(this);
+          }
+          postMessage(msg, transfer = []) {
+            if (this.terminated) return;
+            this.messages.push(msg);
+            this.transfers.push(transfer);
+            if (msg?.type === 'ping') {
+              queueMicrotask(() => {
+                if (!this.terminated && this.onmessage) {
+                  this.onmessage({ data: { type: 'pong', id: msg.id } });
+                }
+              });
+              return;
+            }
+            if (msg?.type === 'detect') {
+              if (hangNextDetect) {
+                hangNextDetect = false;
+                return;
+              }
+              const view = new Uint8ClampedArray(msg.rgbaBuffer);
+              const r0 = view[0];
+              queueMicrotask(() => {
+                if (this.terminated || !this.onmessage) return;
+                this.onmessage({ data: { type: 'status', id: msg.id, text: 'Layout: worker ok' } });
+                this.onmessage({ data: { type: 'progress', id: msg.id, loaded: 50, total: 100, pct: 50 } });
+                this.onmessage({
+                  data: {
+                    type: 'result',
+                    id: msg.id,
+                    backend: 'wasm',
+                    regions: [{ id: 0, label: 'Text', score: 0.95, x: 10, y: 20, w: 100, h: 40, marker: r0 }],
+                  },
+                });
+              });
+            }
+          }
+          terminate() {
+            this.terminated = true;
+          }
+        }
+
+        const client = createLayoutWorkerClient({ WorkerCtor: MockLayoutWorker });
+        const pong = await client.ping();
+        if (!pong?.ok || !Number.isInteger(pong.id) || !client.isReady() || instances.length !== 1) {
+          bad.push(`ping/pong failed: ${JSON.stringify(pong)} ready=${client.isReady()} spawns=${instances.length}`);
+        }
+        if (instances[0]?.opts?.type !== 'module' || !instances[0]?.url.endsWith('/workers/layout.worker.js')) {
+          bad.push(`worker spawn contract wrong: url=${instances[0]?.url} opts=${JSON.stringify(instances[0]?.opts)}`);
+        }
+
+        const fullRgba = new Uint8ClampedArray(4 * 4 * 4);
+        fullRgba[0] = 77;
+        const statuses = [];
+        const progresses = [];
+        const res1 = await client.detect(fullRgba, 4, 4, 595, 842, {
+          onStatus: (t) => statuses.push(t),
+          onProgress: (p) => progresses.push(p),
+        });
+        const w0 = instances[0];
+        const detectIdx = w0.messages.findIndex((m) => m?.type === 'detect');
+        const zeroCopyOk = detectIdx >= 0 &&
+          w0.messages[detectIdx].rgbaBuffer === fullRgba.buffer &&
+          Array.isArray(w0.transfers[detectIdx]) &&
+          w0.transfers[detectIdx].length === 1 &&
+          w0.transfers[detectIdx][0] === fullRgba.buffer;
+        if (!zeroCopyOk || res1.length !== 1 || res1[0].marker !== 77 || client.lastBackend() !== 'wasm' || statuses.length < 1 || progresses.length < 1) {
+          bad.push(`zero-copy detect/stream failed: zeroCopy=${zeroCopyOk} len=${res1?.length} marker=${res1?.[0]?.marker} backend=${client.lastBackend()}`);
+        }
+
+        const parentBuf = new ArrayBuffer(128);
+        const subSlice = new Uint8ClampedArray(parentBuf, 16, 4 * 4 * 4);
+        subSlice[0] = 88;
+        const resSlice = await client.detect(subSlice, 4, 4, 595, 842);
+        const lastTransfer = w0.transfers[w0.transfers.length - 1];
+        if (!Array.isArray(lastTransfer) || lastTransfer.length !== 1 || lastTransfer[0] === parentBuf || lastTransfer[0].byteLength !== subSlice.byteLength || resSlice[0]?.marker !== 88) {
+          bad.push('sub-slice Transferable copy guard failed');
+        }
+
+        hangNextDetect = true;
+        const ac = new AbortController();
+        const abortRgba = new Uint8ClampedArray(4 * 4 * 4);
+        const pAbort = client.detect(abortRgba, 4, 4, 595, 842, { signal: ac.signal })
+          .then((v) => ({ ok: true, v }), (e) => ({ ok: false, e }));
+        ac.abort();
+        const NOT_INSTANT = Symbol('not-instant');
+        const abortRace = await Promise.race([
+          pAbort,
+          Promise.resolve().then(() => Promise.resolve()).then(() => NOT_INSTANT),
+        ]);
+        const abortRes = abortRace === NOT_INSTANT ? await pAbort : abortRace;
+        const sawCancel = w0.messages.some((m) => m?.type === 'cancel');
+        if (abortRace === NOT_INSTANT || abortRes.ok || abortRes.e?.name !== 'AbortError' || !sawCancel || !w0.terminated || client.isReady() || client.pendingCount() !== 0) {
+          bad.push(`instant abort+terminate failed: instant=${abortRace !== NOT_INSTANT} err=${abortRes?.e?.name} cancel=${sawCancel} term=${w0.terminated} ready=${client.isReady()} pending=${client.pendingCount()}`);
+        }
+
+        const respawnRgba = new Uint8ClampedArray(4 * 4 * 4);
+        respawnRgba[0] = 99;
+        const resRespawn = await client.detect(respawnRgba, 4, 4, 595, 842);
+        if (instances.length !== 2 || instances[1].terminated || resRespawn[0]?.marker !== 99 || !client.isReady()) {
+          bad.push(`respawn after abort failed: spawns=${instances.length} marker=${resRespawn?.[0]?.marker} ready=${client.isReady()}`);
+        }
+        client.terminate('done');
+        if (client.isReady() || client.pendingCount() !== 0 || !instances[1].terminated) {
+          bad.push('client.terminate() did not clear state cleanly');
+        }
+
+        let crashTerminated = false;
+        class PreReadyCrashWorker {
+          constructor() {
+            this.onmessage = null;
+            this.onerror = null;
+            this.onmessageerror = null;
+          }
+          postMessage() {
+            queueMicrotask(() => {
+              if (this.onerror) this.onerror({ message: 'simulated pre-ready crash' });
+            });
+          }
+          terminate() {
+            crashTerminated = true;
+          }
+        }
+        let fallbackCalls = 0;
+        const fbClient = createLayoutWorkerClient({
+          WorkerCtor: PreReadyCrashWorker,
+          fallbackDetect: async (args) => {
+            fallbackCalls++;
+            return [{ id: 0, label: 'Text', score: 0.9, x: 0, y: 0, w: args.pageW, h: 30, fromFallback: true }];
+          },
+        });
+        const fbRgba = new Uint8ClampedArray(4 * 4 * 4);
+        const fbOut = await fbClient.detect(fbRgba, 4, 4, 595, 842);
+        if (fallbackCalls !== 1 || !crashTerminated || fbOut.length !== 1 || !fbOut[0].fromFallback || fbClient.isReady() || fbClient.pendingCount() !== 0) {
+          bad.push(`pre-ready crash fallback failed: fbCalls=${fallbackCalls} term=${crashTerminated} out=${JSON.stringify(fbOut)}`);
+        }
+
+        await Promise.resolve();
+        if (unhandled.length !== beforeUnhandled) {
+          bad.push(`leaked ${unhandled.length - beforeUnhandled} unhandled rejection(s)`);
+        }
+        return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
     ]));
 
@@ -6989,7 +7151,8 @@ async function evalHygiene() {
   cases.push(await runCase('hygiene.zero-unvendored-runtime-imports', 'Zero unvendored imports, pinned lazy CDNs & pure-core boundaries', 15, (() => {
     const prodFiles = [
       'app.js', 'layout.js', 'background.js', 'prompt.js', 'ocr.js',
-      'translator.js', 'cache.js', 'export.js', 'workers/translate.worker.js',
+      'translator.js', 'cache.js', 'export.js',
+      'workers/translate.worker.js', 'workers/layout.worker.js',
     ];
     if (existsSync(resolve(REPO_ROOT, 'state.js'))) prodFiles.push('state.js');
     if (existsSync(resolve(REPO_ROOT, 'truetype.js'))) prodFiles.push('truetype.js');
@@ -7123,7 +7286,7 @@ async function evalHygiene() {
       'index.html', 'style.css', '_headers',
       'app.js', 'layout.js', 'background.js', 'prompt.js', 'state.js', 'truetype.js',
       'ocr.js', 'translator.js', 'cache.js', 'export.js',
-      'workers/translate.worker.js',
+      'workers/translate.worker.js', 'workers/layout.worker.js',
       'vendor/pdf.js', 'vendor/pdf.worker.js', 'vendor/pdf-lib.esm.min.js',
     ];
     return [
@@ -7166,7 +7329,7 @@ async function evalHygiene() {
     const requiredRuntime = [
       'index.html', 'style.css', 'app.js', 'state.js', 'layout.js',
       'background.js', 'prompt.js', 'ocr.js', 'translator.js', 'cache.js', 'truetype.js', 'export.js',
-      'workers/translate.worker.js',
+      'workers/translate.worker.js', 'workers/layout.worker.js',
       'vendor/pdf.js', 'vendor/pdf.worker.js', 'vendor/pdf-lib.esm.min.js',
       '_headers',
     ];
@@ -7183,7 +7346,7 @@ async function evalHygiene() {
     ];
 
     return [
-      ['100% of 17 required runtime assets exist on disk and are included in deploy manifest', 4, () => {
+      ['100% of 18 required runtime assets exist on disk and are included in deploy manifest', 4, () => {
         const missingDisk = requiredRuntime.filter((p) => !diskSet.has(p));
         const excluded = requiredRuntime.filter((p) => diskSet.has(p) && !deployedSet.has(p));
         const issues = [];
@@ -7214,7 +7377,7 @@ async function evalHygiene() {
     const runtimeFiles = [
       'layout.js', 'background.js', 'prompt.js', 'state.js', 'truetype.js',
       'export.js', 'translator.js', 'ocr.js', 'app.js', 'cache.js',
-      'workers/translate.worker.js', 'index.html', 'style.css',
+      'workers/translate.worker.js', 'workers/layout.worker.js', 'index.html', 'style.css',
     ];
     const evalTestFiles = [
       'eval/dst.mjs', 'eval/scoreboard.mjs', 'eval/corpus.mjs',
@@ -7234,7 +7397,7 @@ async function evalHygiene() {
       return violations;
     };
     return [
-      ['0 comments across all 13 non-vendored runtime source files (JS, CSS, HTML)', 6, () => {
+      ['0 comments across all 14 non-vendored runtime source files (JS, CSS, HTML)', 6, () => {
         const violations = scanFiles(runtimeFiles);
         const sample = violations.slice(0, 12).join(', ');
         return {

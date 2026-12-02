@@ -13647,6 +13647,1433 @@ async function runOcrSeed(seed, rng, violations) {
       { seed, autoRaw, expRaw }
     );
   });
+
+  await runPart(violations, async () => {
+    const createLayoutWorkerClient = ocrMod?.createLayoutWorkerClient;
+    const isLayoutWorkerReady = ocrMod?.isLayoutWorkerReady;
+    const terminateLayoutWorker = ocrMod?.terminateLayoutWorker;
+    const pingLayoutWorker = ocrMod?.pingLayoutWorker;
+    const detectLayoutRegions = ocrMod?.detectLayoutRegions;
+
+    check(
+      typeof createLayoutWorkerClient === 'function' &&
+      typeof isLayoutWorkerReady === 'function' &&
+      typeof terminateLayoutWorker === 'function' &&
+      typeof pingLayoutWorker === 'function' &&
+      typeof detectLayoutRegions === 'function',
+      'ocr.layout-worker-exports',
+      'ocr.js missing one or more layout worker bridge exports',
+      { seed }
+    );
+
+    const r = createRng('ocr:layout-worker-bridge', seed);
+    const unhandled = [];
+    const onUnhandled = (reason) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+
+    const flushMicrotasks = async (ticks = 4) => {
+      for (let i = 0; i < ticks; i++) await Promise.resolve();
+    };
+
+    const makeRegionList = (rngLocal, tag, count = 2) => {
+      const labels = ['Text', 'Section-header', 'Table', 'Picture', 'Formula', 'List-item', 'Caption'];
+      const out = [];
+      for (let i = 0; i < count; i++) {
+        out.push({
+          id: i,
+          label: rngLocal.pick(labels),
+          score: +rngLocal.float(0.55, 0.99).toFixed(3),
+          x: rngLocal.int(10, 220),
+          y: rngLocal.int(20, 620),
+          w: rngLocal.int(60, 280),
+          h: rngLocal.int(18, 120),
+          tag,
+        });
+      }
+      return out;
+    };
+
+    const makeRgbaFixture = (rngLocal, mode, imgW, imgH) => {
+      const len = imgW * imgH * 4;
+      const raw = makeRandomBytes(rngLocal, len);
+      const expected = new Uint8ClampedArray(raw);
+      if (mode === 'full-clamped') {
+        const arr = new Uint8ClampedArray(raw);
+        return { input: arr, backing: arr.buffer, expected, zeroCopy: true, copyBuffer: false, asCanvas: false };
+      }
+      if (mode === 'full-u8') {
+        const arr = new Uint8Array(raw);
+        return { input: arr, backing: arr.buffer, expected, zeroCopy: true, copyBuffer: false, asCanvas: false };
+      }
+      if (mode === 'canvas-obj') {
+        const arr = new Uint8ClampedArray(raw);
+        return { input: { data: arr, width: imgW, height: imgH }, backing: arr.buffer, expected, zeroCopy: true, copyBuffer: false, asCanvas: true };
+      }
+      if (mode === 'sub-offset') {
+        const lead = rngLocal.int(4, 24);
+        const tail = rngLocal.int(0, 16);
+        const backingArr = new Uint8ClampedArray(lead + len + tail);
+        backingArr.fill(0xa5);
+        backingArr.set(raw, lead);
+        const sub = backingArr.subarray(lead, lead + len);
+        return { input: sub, backing: backingArr.buffer, expected, zeroCopy: false, copyBuffer: false, asCanvas: false };
+      }
+      if (mode === 'sub-tail') {
+        const tail = rngLocal.int(4, 28);
+        const backingArr = new Uint8ClampedArray(len + tail);
+        backingArr.fill(0x5a);
+        backingArr.set(raw, 0);
+        const sub = backingArr.subarray(0, len);
+        return { input: sub, backing: backingArr.buffer, expected, zeroCopy: false, copyBuffer: false, asCanvas: false };
+      }
+      if (mode === 'copy-opt') {
+        const arr = new Uint8ClampedArray(raw);
+        return { input: arr, backing: arr.buffer, expected, zeroCopy: false, copyBuffer: true, asCanvas: false };
+      }
+      const plain = Array.from(raw);
+      return { input: plain, backing: null, expected, zeroCopy: false, copyBuffer: false, asCanvas: false };
+    };
+
+    const makeMockHarness = () => {
+      const instances = [];
+      let throwNextSpawn = null;
+      let throwNextPost = null;
+
+      class MockLayoutWorker {
+        constructor(url, opts) {
+          check(
+            Boolean(opts && opts.type === 'module'),
+            'ocr.layout-worker-module-type',
+            `WorkerCtor invoked without { type: 'module' }: ${JSON.stringify(opts)}`,
+            { seed, url: String(url), opts }
+          );
+          if (throwNextSpawn !== null) {
+            const msg = throwNextSpawn;
+            throwNextSpawn = null;
+            throw new Error(msg);
+          }
+          this.genIndex = instances.length + 1;
+          this.url = String(url);
+          this.opts = opts;
+          this.messages = [];
+          this.terminated = false;
+          this.terminateCount = 0;
+          this._onmessage = null;
+          this._onerror = null;
+          this._onmessageerror = null;
+          this._capturedOnMessage = null;
+          this._capturedOnError = null;
+          this._capturedOnMessageError = null;
+          instances.push(this);
+        }
+
+        get onmessage() { return this._onmessage; }
+        set onmessage(fn) {
+          this._onmessage = fn;
+          if (typeof fn === 'function') this._capturedOnMessage = fn;
+        }
+
+        get onerror() { return this._onerror; }
+        set onerror(fn) {
+          this._onerror = fn;
+          if (typeof fn === 'function') this._capturedOnError = fn;
+        }
+
+        get onmessageerror() { return this._onmessageerror; }
+        set onmessageerror(fn) {
+          this._onmessageerror = fn;
+          if (typeof fn === 'function') this._capturedOnMessageError = fn;
+        }
+
+        postMessage(data, transfer) {
+          const rec = {
+            data,
+            transfer: Array.isArray(transfer) ? transfer.slice() : null,
+            rgbaCopy: data && data.rgbaBuffer instanceof ArrayBuffer
+              ? new Uint8ClampedArray(data.rgbaBuffer).slice()
+              : null,
+          };
+          this.messages.push(rec);
+          if (throwNextPost !== null) {
+            const msg = throwNextPost;
+            throwNextPost = null;
+            throw new Error(msg);
+          }
+        }
+
+        terminate() {
+          this.terminated = true;
+          this.terminateCount++;
+        }
+
+        emitMessage(data) {
+          if (typeof this._onmessage === 'function') this._onmessage({ data });
+        }
+
+        emitStaleMessage(data) {
+          if (typeof this._capturedOnMessage === 'function') this._capturedOnMessage({ data });
+        }
+
+        emitError(message) {
+          if (typeof this._onerror === 'function') this._onerror({ message });
+        }
+
+        emitStaleError(message) {
+          if (typeof this._capturedOnError === 'function') this._capturedOnError({ message });
+        }
+
+        emitMessageError() {
+          if (typeof this._onmessageerror === 'function') this._onmessageerror({});
+        }
+      }
+
+      return {
+        WorkerCtor: MockLayoutWorker,
+        instances,
+        latest: () => (instances.length > 0 ? instances[instances.length - 1] : null),
+        armSpawnThrow: (msg) => { throwNextSpawn = msg; },
+        armPostThrow: (msg) => { throwNextPost = msg; },
+        clearArmed: () => { throwNextSpawn = null; throwNextPost = null; },
+      };
+    };
+
+    const pageW = r.pick([595, 612, 792]);
+    const pageH = r.pick([842, 792, 612]);
+    const imgW = r.int(4, 12);
+    const imgH = r.int(4, 10);
+
+    try {
+      {
+        const h = makeMockHarness();
+        const client = createLayoutWorkerClient({ WorkerCtor: h.WorkerCtor, maxPending: 16 });
+        check(
+          client.isReady() === false && client.pendingCount() === 0 && client.lastBackend() === null,
+          'ocr.layout-worker-initial-state',
+          `unexpected initial client state: ready=${client.isReady()} pending=${client.pendingCount()} backend=${client.lastBackend()}`,
+          { seed }
+        );
+
+        const wireCross = r.pick([false, null, 0.72]);
+        const fClamped = makeRgbaFixture(r, 'full-clamped', imgW, imgH);
+        const pClamped = client.detect(fClamped.input, imgW, imgH, pageW, pageH, {
+          modelBaseUrl: `https://example.invalid/heron-s${seed}`,
+          backend: 'wasm',
+          forceReload: true,
+          scoreThreshold: 0.41,
+          iouThreshold: 0.52,
+          crossClassIouThreshold: wireCross,
+          classAware: true,
+          maxDetections: 42,
+          onStatus: () => {},
+          onProgress: () => {},
+          fallbackDetect: () => [],
+        });
+        const w = h.latest();
+        const recClamped = w.messages.at(-1);
+        check(
+          recClamped.data.type === 'detect' &&
+          recClamped.transfer?.length === 1 &&
+          recClamped.transfer[0] === recClamped.data.rgbaBuffer &&
+          recClamped.data.rgbaBuffer === fClamped.backing &&
+          deepEqual(recClamped.rgbaCopy, fClamped.expected),
+          'ocr.layout-worker-zerocopy-transfer',
+          'full unshared Uint8ClampedArray was not transferred zero-copy with exact transferList match',
+          { seed, imgW, imgH }
+        );
+        const wireOpts = recClamped.data.opts;
+        check(
+          wireOpts &&
+          wireOpts.modelBaseUrl === `https://example.invalid/heron-s${seed}` &&
+          wireOpts.backend === 'wasm' &&
+          wireOpts.forceReload === true &&
+          wireOpts.scoreThreshold === 0.41 &&
+          wireOpts.iouThreshold === 0.52 &&
+          wireOpts.crossClassIouThreshold === wireCross &&
+          wireOpts.classAware === true &&
+          wireOpts.maxDetections === 42 &&
+          !('onStatus' in wireOpts) &&
+          !('onProgress' in wireOpts) &&
+          !('fallbackDetect' in wireOpts) &&
+          !('signal' in wireOpts),
+          'ocr.layout-worker-wire-opts-clean',
+          `wire opts mismatch or leaked non-serializable field: ${JSON.stringify(wireOpts)}`,
+          { seed, wireOpts }
+        );
+        const movedZero = structuredClone(recClamped.data.rgbaBuffer, { transfer: [recClamped.data.rgbaBuffer] });
+        check(
+          fClamped.backing.byteLength === 0 && deepEqual(new Uint8ClampedArray(movedZero), fClamped.expected),
+          'ocr.layout-worker-zerocopy-transfer',
+          'zero-copy buffer transfer did not alias caller ArrayBuffer',
+          { seed }
+        );
+        const rClampedExp = makeRegionList(r, 'clamped', 2);
+        w.emitMessage({ type: 'result', id: recClamped.data.id, regions: rClampedExp, backend: 'wasm' });
+        check(deepEqual(await pClamped, rClampedExp), 'ocr.layout-worker-zerocopy-transfer', 'clamped detect result mismatch', { seed });
+
+        const fU8 = makeRgbaFixture(r, 'full-u8', imgW, imgH);
+        const pU8 = client.detect(fU8.input, imgW, imgH, pageW, pageH);
+        const recU8 = w.messages.at(-1);
+        check(
+          recU8.transfer?.length === 1 &&
+          recU8.transfer[0] === recU8.data.rgbaBuffer &&
+          recU8.data.rgbaBuffer === fU8.backing &&
+          deepEqual(recU8.rgbaCopy, fU8.expected),
+          'ocr.layout-worker-zerocopy-u8',
+          'full unshared Uint8Array was not transferred zero-copy',
+          { seed }
+        );
+        w.emitMessage({ type: 'result', id: recU8.data.id, regions: [], backend: 'wasm' });
+        await pU8;
+
+        const fOff = makeRgbaFixture(r, 'sub-offset', imgW, imgH);
+        const offBackingLen = fOff.backing.byteLength;
+        const pOff = client.detect(fOff.input, imgW, imgH, pageW, pageH);
+        const recOff = w.messages.at(-1);
+        const offMoved = structuredClone(recOff.data.rgbaBuffer, { transfer: [recOff.data.rgbaBuffer] });
+        check(
+          recOff.transfer?.length === 1 &&
+          recOff.transfer[0] === recOff.data.rgbaBuffer &&
+          recOff.data.rgbaBuffer !== fOff.backing &&
+          recOff.data.rgbaBuffer.byteLength === 0 &&
+          fOff.backing.byteLength === offBackingLen &&
+          deepEqual(fOff.input, fOff.expected) &&
+          deepEqual(new Uint8ClampedArray(offMoved), fOff.expected),
+          'ocr.layout-worker-subslice-offset-copy',
+          'byteOffset>0 sub-slice did not safely copy without detaching caller backing buffer',
+          { seed, offBackingLen, afterLen: fOff.backing.byteLength }
+        );
+        w.emitMessage({ type: 'result', id: recOff.data.id, regions: [], backend: 'wasm' });
+        await pOff;
+
+        const fTail = makeRgbaFixture(r, 'sub-tail', imgW, imgH);
+        const tailBackingLen = fTail.backing.byteLength;
+        const pTail = client.detect(fTail.input, imgW, imgH, pageW, pageH);
+        const recTail = w.messages.at(-1);
+        const tailMoved = structuredClone(recTail.data.rgbaBuffer, { transfer: [recTail.data.rgbaBuffer] });
+        check(
+          recTail.transfer?.length === 1 &&
+          recTail.transfer[0] === recTail.data.rgbaBuffer &&
+          recTail.data.rgbaBuffer !== fTail.backing &&
+          recTail.data.rgbaBuffer.byteLength === 0 &&
+          fTail.backing.byteLength === tailBackingLen &&
+          deepEqual(fTail.input, fTail.expected) &&
+          deepEqual(new Uint8ClampedArray(tailMoved), fTail.expected),
+          'ocr.layout-worker-subslice-tail-copy',
+          'byteLength<buffer.byteLength sub-slice did not safely copy without detaching caller backing buffer',
+          { seed, tailBackingLen, afterLen: fTail.backing.byteLength }
+        );
+        w.emitMessage({ type: 'result', id: recTail.data.id, regions: [], backend: 'wasm' });
+        await pTail;
+
+        const fCopy = makeRgbaFixture(r, 'copy-opt', imgW, imgH);
+        const copyBackingLen = fCopy.backing.byteLength;
+        const pCopy = client.detect(fCopy.input, imgW, imgH, pageW, pageH, { copyBuffer: true });
+        const recCopy = w.messages.at(-1);
+        const copyMoved = structuredClone(recCopy.data.rgbaBuffer, { transfer: [recCopy.data.rgbaBuffer] });
+        check(
+          recCopy.transfer?.length === 1 &&
+          recCopy.transfer[0] === recCopy.data.rgbaBuffer &&
+          recCopy.data.rgbaBuffer !== fCopy.backing &&
+          recCopy.data.rgbaBuffer.byteLength === 0 &&
+          fCopy.backing.byteLength === copyBackingLen &&
+          deepEqual(fCopy.input, fCopy.expected) &&
+          deepEqual(new Uint8ClampedArray(copyMoved), fCopy.expected),
+          'ocr.layout-worker-copybuffer-opt',
+          '{ copyBuffer: true } detached or aliased caller buffer',
+          { seed }
+        );
+        w.emitMessage({ type: 'result', id: recCopy.data.id, regions: [], backend: 'wasm' });
+        await pCopy;
+
+        const fPlain = makeRgbaFixture(r, 'plain-array', imgW, imgH);
+        const pPlain = client.detect(fPlain.input, imgW, imgH, pageW, pageH);
+        const recPlain = w.messages.at(-1);
+        check(
+          recPlain.transfer?.length === 1 &&
+          recPlain.transfer[0] === recPlain.data.rgbaBuffer &&
+          recPlain.data.rgbaBuffer instanceof ArrayBuffer &&
+          deepEqual(recPlain.rgbaCopy, fPlain.expected),
+          'ocr.layout-worker-plain-array-copy',
+          'plain Array RGBA did not copy cleanly into transferable ArrayBuffer',
+          { seed }
+        );
+        w.emitMessage({ type: 'result', id: recPlain.data.id, regions: [], backend: 'wasm' });
+        await pPlain;
+
+        client.terminate('done-transfer-check');
+      }
+
+      {
+        const h = makeMockHarness();
+        const client = createLayoutWorkerClient({ WorkerCtor: h.WorkerCtor, maxPending: 8 });
+        const stA = [];
+        const prA = [];
+        const stB = [];
+        const prB = [];
+        const fA = makeRgbaFixture(r, 'full-clamped', imgW, imgH);
+        const fB = makeRgbaFixture(r, 'sub-offset', imgW, imgH);
+        const expA = makeRegionList(r, 'jobA', 2);
+        const expB = makeRegionList(r, 'jobB', 3);
+
+        const pPing = client.ping();
+        const w = h.latest();
+        const pingMsg = w.messages.at(-1);
+        check(pingMsg.data.type === 'ping' && Number.isInteger(pingMsg.data.id), 'ocr.layout-worker-ping-pong', 'ping() did not post valid ping message', { seed, pingMsg: pingMsg.data });
+
+        const pA = client.detect(fA.input, imgW, imgH, pageW, pageH, {
+          onStatus: (t) => {
+            stA.push(t);
+            if (seed % 3 === 0 && t === 'throw-cb') throw new Error('user-status-cb-boom');
+          },
+          onProgress: (info) => {
+            prA.push(info);
+            if (seed % 3 === 1 && info.loaded === 50) throw new Error('user-progress-cb-boom');
+          },
+        });
+        const idA = w.messages.at(-1).data.id;
+
+        const pB = client.detect(fB.input, imgW, imgH, pageW, pageH, {
+          onStatus: (t) => stB.push(t),
+          onProgress: (info) => prB.push(info),
+        });
+        const idB = w.messages.at(-1).data.id;
+
+        const acPingAbort = new AbortController();
+        const pPingAbort = client.ping({ signal: acPingAbort.signal });
+        const idPingAbort = w.messages.at(-1).data.id;
+        acPingAbort.abort();
+        let pingAbortErr = null;
+        try { await pPingAbort; } catch (e) { pingAbortErr = e; }
+        check(
+          pingAbortErr?.name === 'AbortError' && !w.terminated && client.pendingCount() === 3,
+          'ocr.layout-worker-ping-pong',
+          `mid-flight ping abort corrupted worker or pendingCount=${client.pendingCount()}`,
+          { seed, errName: pingAbortErr?.name, terminated: w.terminated }
+        );
+
+        w.emitMessage({ type: 'pong', id: idA });
+        w.emitMessage({ type: 'result', id: pingMsg.data.id, regions: [{ id: 0, label: 'Text', score: 0.9, x: 1, y: 1, w: 5, h: 5 }] });
+        check(
+          client.pendingCount() === 3 && client.isReady() === false,
+          'ocr.layout-worker-cross-type-reply-ignored',
+          'mismatched pong-for-detect or result-for-ping mutated state',
+          { seed, pending: client.pendingCount(), ready: client.isReady() }
+        );
+
+        w.emitMessage({ type: 'pong', id: pingMsg.data.id });
+        const pongVal = await pPing;
+        check(
+          deepEqual(pongVal, { ok: true, id: pingMsg.data.id }) && client.isReady() === true,
+          'ocr.layout-worker-ping-pong',
+          `ping/pong handshake failed: ${JSON.stringify(pongVal)} ready=${client.isReady()}`,
+          { seed, pongVal }
+        );
+
+        w.emitMessage({ type: 'status', id: idA, text: 'loading-a' });
+        w.emitMessage({ type: 'status', id: idA, text: 'throw-cb' });
+        w.emitMessage({ type: 'status', id: 999999, text: 'ghost-status' });
+        w.emitMessage({ type: 'status', id: idPingAbort, text: 'cancelled-ping-status' });
+        w.emitMessage({ type: 'progress', id: idA, loaded: 50, total: 200 });
+        w.emitMessage({ type: 'progress', id: idA, loaded: 150, total: 200, pct: 77 });
+        w.emitMessage({ type: 'progress', id: idB, loaded: 10, total: 0 });
+        w.emitMessage({ type: 'status', id: idB, text: 'running-b' });
+        w.emitMessage({ type: 'progress', id: 999999, loaded: 1, total: 1 });
+
+        w.emitMessage({ type: 'result', id: idA, regions: expA, backend: 'wasm' });
+        const gotA = await pA;
+
+        w.emitMessage({ type: 'status', id: idA, text: 'late-after-settle-a' });
+        w.emitMessage({ type: 'progress', id: idA, loaded: 200, total: 200 });
+
+        w.emitMessage({ type: 'result', id: idB, regions: expB, backend: 'webgpu' });
+        const gotB = await pB;
+
+        const expPrA = [{ loaded: 50, total: 200, pct: 25 }, { loaded: 150, total: 200, pct: 77 }];
+        const expPrB = [{ loaded: 10, total: 0, pct: null }];
+        check(
+          deepEqual(gotA, expA) && deepEqual(gotB, expB) &&
+          deepEqual(stA, ['loading-a', 'throw-cb']) &&
+          deepEqual(prA, expPrA) &&
+          deepEqual(stB, ['running-b']) &&
+          deepEqual(prB, expPrB) &&
+          client.lastBackend() === 'webgpu' &&
+          client.pendingCount() === 0,
+          'ocr.layout-worker-stream-routing-exact',
+          'streamed status/progress routing or callback isolation diverged',
+          { seed, stA, prA, stB, prB }
+        );
+        check(
+          !stA.includes('running-b') && !stA.includes('late-after-settle-a') && !stA.includes('ghost-status') &&
+          !stB.includes('loading-a') && !stB.includes('ghost-status') && prA.length === 2 && prB.length === 1,
+          'ocr.layout-worker-stream-no-cross-leak',
+          'status or progress leaked across jobs or after settlement',
+          { seed, stA, stB, prA, prB }
+        );
+
+        client.terminate('done-stream-check');
+      }
+
+      {
+        const h = makeMockHarness();
+        const client = createLayoutWorkerClient({ WorkerCtor: h.WorkerCtor, maxPending: 6 });
+
+        const preAc = new AbortController();
+        preAc.abort();
+        let preDetErr = null;
+        let prePingErr = null;
+        try { await client.detect(makeRgbaFixture(r, 'full-clamped', imgW, imgH).input, imgW, imgH, pageW, pageH, { signal: preAc.signal }); } catch (e) { preDetErr = e; }
+        try { await client.ping({ signal: preAc.signal }); } catch (e) { prePingErr = e; }
+        check(
+          preDetErr?.name === 'AbortError' && prePingErr?.name === 'AbortError' &&
+          h.instances.length === 0 && client.pendingCount() === 0 && client.isReady() === false,
+          'ocr.layout-worker-pre-abort-noop',
+          'pre-aborted detect/ping spawned worker or failed to reject with AbortError',
+          { seed, spawns: h.instances.length, preDetErr: preDetErr?.name, prePingErr: prePingErr?.name }
+        );
+
+        const pWarm = client.ping();
+        const w1 = h.latest();
+        w1.emitMessage({ type: 'pong', id: w1.messages.at(-1).data.id });
+        await pWarm;
+        w1.emitMessage({ type: 'ready', backend: 'wasm' });
+        check(client.isReady() === true && client.lastBackend() === 'wasm', 'ocr.layout-worker-abort-cancel-and-terminate', 'worker failed to reach ready state before abort test', { seed });
+
+        const acMid = new AbortController();
+        const abStatus = [];
+        const abProg = [];
+        const pMid = client.detect(makeRgbaFixture(r, 'full-clamped', imgW, imgH).input, imgW, imgH, pageW, pageH, {
+          signal: acMid.signal,
+          onStatus: (t) => abStatus.push(t),
+          onProgress: (info) => abProg.push(info),
+        });
+        const midId = w1.messages.at(-1).data.id;
+        const pSibling = client.detect(makeRgbaFixture(r, 'sub-offset', imgW, imgH).input, imgW, imgH, pageW, pageH);
+        w1.emitMessage({ type: 'status', id: midId, text: 'before-abort' });
+
+        acMid.abort();
+        const cancelMsg = w1.messages.find((m) => m.data?.type === 'cancel' && m.data?.id === midId);
+        check(
+          Boolean(cancelMsg) &&
+          w1.terminated === true &&
+          w1.onmessage === null && w1.onerror === null && w1.onmessageerror === null &&
+          client.isReady() === false && client.pendingCount() === 0 && client.lastBackend() === null,
+          'ocr.layout-worker-abort-cancel-and-terminate',
+          'mid-flight AbortSignal did not immediately post cancel, terminate worker, detach handlers, and clear state',
+          { seed, hasCancel: Boolean(cancelMsg), terminated: w1.terminated, ready: client.isReady(), pending: client.pendingCount() }
+        );
+
+        let midErr = null;
+        let sibErr = null;
+        try { await pMid; } catch (e) { midErr = e; }
+        try { await pSibling; } catch (e) { sibErr = e; }
+        check(
+          midErr?.name === 'AbortError' && sibErr instanceof Error && /restarted after cancellation/i.test(sibErr.message),
+          'ocr.layout-worker-abort-cancel-and-terminate',
+          `unexpected abort settlement: mid=${midErr?.name} sib=${sibErr?.message}`,
+          { seed, midErr: midErr?.name, sibErr: sibErr?.message }
+        );
+
+        w1.emitStaleMessage({ type: 'status', id: midId, text: 'stale-status-dead-gen' });
+        w1.emitStaleMessage({ type: 'progress', id: midId, loaded: 99, total: 100 });
+        w1.emitStaleMessage({ type: 'ready', backend: 'webgpu' });
+        w1.emitStaleMessage({ type: 'result', id: midId, regions: makeRegionList(r, 'stale', 1), backend: 'webgpu' });
+        w1.emitStaleError('stale-dead-error');
+        check(
+          deepEqual(abStatus, ['before-abort']) && abProg.length === 0 &&
+          client.isReady() === false && client.lastBackend() === null && client.pendingCount() === 0,
+          'ocr.layout-worker-stale-gen-ignored',
+          'stale message from dead worker generation mutated client or leaked to callbacks',
+          { seed, abStatus, abProg, ready: client.isReady(), backend: client.lastBackend() }
+        );
+
+        const expRespawn = makeRegionList(r, 'respawn', 2);
+        const pRespawn = client.detect(makeRgbaFixture(r, 'full-clamped', imgW, imgH).input, imgW, imgH, pageW, pageH);
+        const w2 = h.latest();
+        const respawnId = w2.messages.at(-1).data.id;
+        w1.emitStaleMessage({ type: 'result', id: respawnId, regions: makeRegionList(r, 'hijack', 1), backend: 'hijack' });
+        w1.emitStaleMessage({ type: 'fatal', message: 'dead-gen-fatal' });
+        check(
+          w2 !== w1 && h.instances.length === 2 && client.pendingCount() === 1 && !w2.terminated,
+          'ocr.layout-worker-stale-gen-ignored',
+          'stale dead worker interfered with active respawned worker generation',
+          { seed, spawns: h.instances.length, pending: client.pendingCount() }
+        );
+        w2.emitMessage({ type: 'result', id: respawnId, regions: expRespawn, backend: 'wasm' });
+        const gotRespawn = await pRespawn;
+        check(
+          deepEqual(gotRespawn, expRespawn) && client.isReady() === true && client.lastBackend() === 'wasm' && client.pendingCount() === 0,
+          'ocr.layout-worker-abort-clean-respawn',
+          'respawned worker after abort did not return exact regions cleanly',
+          { seed, gotRespawn, expRespawn }
+        );
+
+        client.terminate('done-abort-check');
+      }
+
+      {
+        const h1 = makeMockHarness();
+        const expCtorFb = makeRegionList(r, 'ctor-fb', 2);
+        let fbSeenArgs = null;
+        const cWithFb = createLayoutWorkerClient({
+          WorkerCtor: h1.WorkerCtor,
+          fallbackDetect: async (args) => {
+            fbSeenArgs = args;
+            return expCtorFb;
+          },
+        });
+        h1.armSpawnThrow(`ctor-boom-${seed}`);
+        const fCtor = makeRgbaFixture(r, 'full-clamped', imgW, imgH);
+        const gotCtorFb = await cWithFb.detect(fCtor.input, imgW, imgH, pageW, pageH);
+        check(
+          deepEqual(gotCtorFb, expCtorFb) &&
+          fbSeenArgs && fbSeenArgs.imgW === imgW && fbSeenArgs.imgH === imgH &&
+          fbSeenArgs.pageW === pageW && fbSeenArgs.pageH === pageH &&
+          cWithFb.isReady() === false && cWithFb.pendingCount() === 0 && h1.instances.length === 0,
+          'ocr.layout-worker-ctor-throw-fallback',
+          'constructor throw did not seamlessly invoke fallbackDetect with exact args',
+          { seed, gotCtorFb }
+        );
+
+        const hNoFb = makeMockHarness();
+        const cNoFb = createLayoutWorkerClient({ WorkerCtor: hNoFb.WorkerCtor, fallbackDetect: null });
+        hNoFb.armSpawnThrow(`ctor-nofb-${seed}`);
+        let noFbErr = null;
+        try { await cNoFb.detect(makeRgbaFixture(r, 'full-clamped', imgW, imgH).input, imgW, imgH, pageW, pageH); } catch (e) { noFbErr = e; }
+        check(
+          noFbErr instanceof Error && noFbErr.message === `ctor-nofb-${seed}` && cNoFb.pendingCount() === 0,
+          'ocr.layout-worker-ctor-throw-fallback',
+          `constructor throw without fallback did not propagate cleanly: ${noFbErr?.message}`,
+          { seed, noFbErr: noFbErr?.message }
+        );
+
+        const preCrashModes = ['onerror', 'onmessageerror', 'fatal', 'post-throw'];
+        for (const mode of preCrashModes) {
+          const hPre = makeMockHarness();
+          const expPreFb = makeRegionList(r, `pre-${mode}`, 2);
+          let preFbCount = 0;
+          const cPre = createLayoutWorkerClient({
+            WorkerCtor: hPre.WorkerCtor,
+            fallbackDetect: async () => {
+              preFbCount++;
+              return expPreFb;
+            },
+          });
+          if (mode === 'post-throw') {
+            hPre.armPostThrow(`post-pre-${seed}`);
+            const gotPostFb = await cPre.detect(makeRgbaFixture(r, 'copy-opt', imgW, imgH).input, imgW, imgH, pageW, pageH, { copyBuffer: true });
+            check(
+              deepEqual(gotPostFb, expPreFb) && preFbCount === 1 && cPre.isReady() === false && cPre.pendingCount() === 0 && hPre.latest().terminated === true,
+              'ocr.layout-worker-preready-crash-fallback',
+              'pre-ready postMessage throw did not fall back and terminate cleanly',
+              { seed, mode, preFbCount }
+            );
+            continue;
+          }
+          const pDet = cPre.detect(makeRgbaFixture(r, 'copy-opt', imgW, imgH).input, imgW, imgH, pageW, pageH, { copyBuffer: true });
+          const pPng = cPre.ping();
+          const wPre = hPre.latest();
+          if (mode === 'onerror') wPre.emitError(`pre-err-${seed}`);
+          else if (mode === 'onmessageerror') wPre.emitMessageError();
+          else wPre.emitMessage({ type: 'fatal', message: `pre-fatal-${seed}` });
+
+          const gotDet = await pDet;
+          let pingErr = null;
+          try { await pPng; } catch (e) { pingErr = e; }
+          check(
+            deepEqual(gotDet, expPreFb) && preFbCount === 1 &&
+            pingErr instanceof Error &&
+            wPre.terminated === true && cPre.isReady() === false && cPre.pendingCount() === 0,
+            'ocr.layout-worker-preready-crash-fallback',
+            `pre-ready ${mode} failed fallback or ping error propagation`,
+            { seed, mode, preFbCount, pingErr: pingErr?.message }
+          );
+        }
+      }
+
+      {
+        const h = makeMockHarness();
+        let postFbCalls = 0;
+        const client = createLayoutWorkerClient({
+          WorkerCtor: h.WorkerCtor,
+          maxPending: 6,
+          fallbackDetect: async () => {
+            postFbCalls++;
+            return makeRegionList(r, 'unexpected-fb', 1);
+          },
+        });
+
+        const pReadyPing = client.ping();
+        const w1 = h.latest();
+        w1.emitMessage({ type: 'pong', id: w1.messages.at(-1).data.id });
+        await pReadyPing;
+
+        const pBadJob = client.detect(makeRgbaFixture(r, 'full-clamped', imgW, imgH).input, imgW, imgH, pageW, pageH);
+        const badId = w1.messages.at(-1).data.id;
+        const pGoodJob = client.detect(makeRgbaFixture(r, 'full-clamped', imgW, imgH).input, imgW, imgH, pageW, pageH);
+        const goodId = w1.messages.at(-1).data.id;
+        const expGood = makeRegionList(r, 'good-sib', 2);
+
+        w1.emitMessage({ type: 'error', id: badId, message: `job-fail-${seed}`, name: 'HeronDecodeError' });
+        let jobErr = null;
+        try { await pBadJob; } catch (e) { jobErr = e; }
+        check(
+          jobErr instanceof Error && jobErr.name === 'HeronDecodeError' && jobErr.message === `job-fail-${seed}` &&
+          !w1.terminated && client.isReady() === true && client.pendingCount() === 1,
+          'ocr.layout-worker-job-error-isolated',
+          'per-job error did not preserve name/message or unexpectedly killed worker',
+          { seed, jobErrName: jobErr?.name, jobErrMsg: jobErr?.message, ready: client.isReady() }
+        );
+        w1.emitMessage({ type: 'result', id: goodId, regions: expGood, backend: 'wasm' });
+        check(deepEqual(await pGoodJob, expGood), 'ocr.layout-worker-job-error-isolated', 'sibling job corrupted after per-job error', { seed });
+
+        const pPost1 = client.detect(makeRgbaFixture(r, 'full-clamped', imgW, imgH).input, imgW, imgH, pageW, pageH);
+        const pPost2 = client.ping();
+        const crashMode = r.pick(['onerror', 'onmessageerror', 'fatal']);
+        if (crashMode === 'onerror') w1.emitError(`post-crash-${seed}`);
+        else if (crashMode === 'onmessageerror') w1.emitMessageError();
+        else w1.emitMessage({ type: 'fatal', message: `post-fatal-${seed}` });
+
+        let postErr1 = null;
+        let postErr2 = null;
+        try { await pPost1; } catch (e) { postErr1 = e; }
+        try { await pPost2; } catch (e) { postErr2 = e; }
+        check(
+          postErr1 instanceof Error && postErr2 instanceof Error &&
+          postFbCalls === 0 && w1.terminated === true &&
+          client.isReady() === false && client.pendingCount() === 0 && client.lastBackend() === null,
+          'ocr.layout-worker-postready-crash-propagates',
+          `post-ready ${crashMode} did not propagate errors cleanly or called fallback (${postFbCalls})`,
+          { seed, crashMode, postFbCalls, pending: client.pendingCount() }
+        );
+
+        const expAfterCrash = makeRegionList(r, 'after-crash', 2);
+        const pAfterCrash = client.detect(makeRgbaFixture(r, 'full-clamped', imgW, imgH).input, imgW, imgH, pageW, pageH);
+        const w2 = h.latest();
+        w2.emitMessage({ type: 'result', id: w2.messages.at(-1).data.id, regions: expAfterCrash, backend: 'wasm' });
+        check(
+          w2 !== w1 && deepEqual(await pAfterCrash, expAfterCrash) && client.isReady() === true,
+          'ocr.layout-worker-postready-crash-propagates',
+          'respawn after post-ready crash failed',
+          { seed }
+        );
+
+        const pTerm1 = client.detect(makeRgbaFixture(r, 'full-clamped', imgW, imgH).input, imgW, imgH, pageW, pageH);
+        const pTerm2 = client.ping();
+        const termReason = `explicit-stop-${seed}`;
+        client.terminate(termReason);
+        client.terminate('idempotent-idle-stop');
+
+        let tErr1 = null;
+        let tErr2 = null;
+        try { await pTerm1; } catch (e) { tErr1 = e; }
+        try { await pTerm2; } catch (e) { tErr2 = e; }
+        check(
+          tErr1?.message === termReason && tErr2?.message === termReason &&
+          postFbCalls === 0 && w2.terminated === true &&
+          client.isReady() === false && client.pendingCount() === 0 && client.lastBackend() === null,
+          'ocr.layout-worker-terminate-drains-cleanly',
+          'client.terminate() did not cleanly drain pending promises or reset state',
+          { seed, tErr1: tErr1?.message, tErr2: tErr2?.message, postFbCalls, pending: client.pendingCount() }
+        );
+      }
+
+      {
+        const h = makeMockHarness();
+        const cap = r.int(2, 4);
+        const client = createLayoutWorkerClient({ WorkerCtor: h.WorkerCtor, maxPending: cap });
+        const activeJobs = [];
+        for (let i = 0; i < cap; i++) {
+          const isPing = i === cap - 1 && r.bool(0.5);
+          if (isPing) {
+            const p = client.ping();
+            const id = h.latest().messages.at(-1).data.id;
+            activeJobs.push({ kind: 'ping', id, p });
+          } else {
+            const exp = makeRegionList(r, `cap-${i}`, 2);
+            const p = client.detect(makeRgbaFixture(r, 'full-clamped', imgW, imgH).input, imgW, imgH, pageW, pageH);
+            const id = h.latest().messages.at(-1).data.id;
+            activeJobs.push({ kind: 'detect', id, p, exp });
+          }
+        }
+        const w = h.latest();
+        const msgCountAtCap = w.messages.length;
+
+        let overDetErr = null;
+        let overPingErr = null;
+        try { await client.detect(makeRgbaFixture(r, 'full-clamped', imgW, imgH).input, imgW, imgH, pageW, pageH); } catch (e) { overDetErr = e; }
+        try { await client.ping(); } catch (e) { overPingErr = e; }
+        check(
+          overDetErr instanceof Error && /pending capacity exceeded/i.test(overDetErr.message) &&
+          overPingErr instanceof Error && /pending capacity exceeded/i.test(overPingErr.message) &&
+          w.messages.length === msgCountAtCap &&
+          client.pendingCount() === cap,
+          'ocr.layout-worker-max-pending-reject',
+          `maxPending=${cap} bound failed to reject overflow cleanly`,
+          { seed, cap, pending: client.pendingCount(), msgsBefore: msgCountAtCap, msgsAfter: w.messages.length }
+        );
+
+        const firstJob = activeJobs.shift();
+        if (firstJob.kind === 'ping') {
+          w.emitMessage({ type: 'pong', id: firstJob.id });
+          check(deepEqual(await firstJob.p, { ok: true, id: firstJob.id }), 'ocr.layout-worker-max-pending-no-corrupt', 'active ping corrupted after overflow', { seed });
+        } else {
+          w.emitMessage({ type: 'result', id: firstJob.id, regions: firstJob.exp, backend: 'wasm' });
+          check(deepEqual(await firstJob.p, firstJob.exp), 'ocr.layout-worker-max-pending-no-corrupt', 'active detect corrupted after overflow', { seed });
+        }
+        check(client.pendingCount() === cap - 1, 'ocr.layout-worker-max-pending-no-corrupt', 'pendingCount did not drop after slot freed', { seed });
+
+        const expRefill = makeRegionList(r, 'cap-refill', 2);
+        const pRefill = client.detect(makeRgbaFixture(r, 'sub-tail', imgW, imgH).input, imgW, imgH, pageW, pageH);
+        const refillId = w.messages.at(-1).data.id;
+        activeJobs.push({ kind: 'detect', id: refillId, p: pRefill, exp: expRefill });
+
+        for (const j of activeJobs) {
+          if (j.kind === 'ping') {
+            w.emitMessage({ type: 'pong', id: j.id });
+            check(deepEqual(await j.p, { ok: true, id: j.id }), 'ocr.layout-worker-max-pending-no-corrupt', 'remaining ping corrupted after refill', { seed });
+          } else {
+            w.emitMessage({ type: 'result', id: j.id, regions: j.exp, backend: 'wasm' });
+            check(deepEqual(await j.p, j.exp), 'ocr.layout-worker-max-pending-no-corrupt', 'remaining detect corrupted after refill', { seed });
+          }
+        }
+        check(client.pendingCount() === 0, 'ocr.layout-worker-max-pending-no-corrupt', `pendingCount=${client.pendingCount()} after draining cap test`, { seed });
+        client.terminate('done-cap-check');
+      }
+
+      const fuzzCap = r.int(2, 4);
+      const fuzzSteps = 36;
+      const rgbaModes = ['full-clamped', 'full-u8', 'canvas-obj', 'sub-offset', 'sub-tail', 'copy-opt', 'plain-array'];
+      const fuzzActions = [];
+      for (let s = 0; s < fuzzSteps; s++) {
+        let kind;
+        if (s === 0) kind = 'detect';
+        else if (s === 1) kind = 'crash-worker';
+        else if (s === 2) kind = 'ping';
+        else if (s === 3) kind = 'emit-pong';
+        else if (s === 4) kind = 'detect';
+        else if (s === 5) kind = 'abort-job';
+        else if (s === 6) kind = 'detect';
+        else if (s === 7) kind = 'emit-result';
+        else {
+          kind = r.pick([
+            'detect', 'detect', 'detect', 'ping',
+            'emit-ready', 'emit-status', 'emit-progress',
+            'emit-result', 'emit-result', 'emit-pong',
+            'emit-job-error', 'abort-job', 'crash-worker',
+            'terminate-client', 'stale-dead-flood',
+          ]);
+        }
+        if (kind === 'detect') {
+          fuzzActions.push({
+            kind,
+            step: s,
+            rgbaMode: r.pick(rgbaModes),
+            preAborted: s > 7 && r.bool(0.10),
+            useWorkerFalse: s > 7 && r.bool(0.08),
+            spawnThrow: s > 7 && r.bool(0.16) ? `fuzz-spawn-err-${seed}-${s}` : null,
+            postThrow: s > 7 && r.bool(0.12) ? `fuzz-post-err-${seed}-${s}` : null,
+            expRegions: makeRegionList(r, `w-${s}`, r.int(1, 3)),
+            fbRegions: makeRegionList(r, `fb-${s}`, r.int(1, 2)),
+          });
+        } else if (kind === 'ping') {
+          fuzzActions.push({
+            kind,
+            step: s,
+            preAborted: s > 7 && r.bool(0.12),
+            spawnThrow: s > 7 && r.bool(0.15) ? `fuzz-ping-spawn-${seed}-${s}` : null,
+            postThrow: s > 7 && r.bool(0.12) ? `fuzz-ping-post-${seed}-${s}` : null,
+          });
+        } else if (kind === 'emit-ready') {
+          fuzzActions.push({ kind, step: s, backend: r.pick(['wasm', 'webgpu']) });
+        } else if (kind === 'emit-status') {
+          fuzzActions.push({ kind, step: s, target: r.pick(['pending', 'pending', 'settled', 'unknown']), idx: r.int(0, 15), text: `st-${seed}-${s}` });
+        } else if (kind === 'emit-progress') {
+          const total = r.pick([0, 100, 250, 1000]);
+          const loaded = total > 0 ? r.int(0, total + 10) : r.int(0, 40);
+          fuzzActions.push({ kind, step: s, target: r.pick(['pending', 'pending', 'settled', 'unknown']), idx: r.int(0, 15), loaded, total, explicitPct: r.bool(0.4) ? r.int(0, 100) : undefined });
+        } else if (kind === 'emit-result') {
+          fuzzActions.push({ kind, step: s, mismatch: r.bool(0.15), idx: r.int(0, 15), backend: r.pick(['wasm', 'webgpu']) });
+        } else if (kind === 'emit-pong') {
+          fuzzActions.push({ kind, step: s, mismatch: r.bool(0.15), idx: r.int(0, 15) });
+        } else if (kind === 'emit-job-error') {
+          fuzzActions.push({ kind, step: s, idx: r.int(0, 15), errName: r.pick(['Error', 'HeronRuntimeError', 'TypeError']), errMsg: `jerr-${seed}-${s}` });
+        } else if (kind === 'abort-job') {
+          fuzzActions.push({ kind, step: s, preferDetect: s === 5 || r.bool(0.65), idx: r.int(0, 15) });
+        } else if (kind === 'crash-worker') {
+          fuzzActions.push({ kind, step: s, mode: r.pick(['onerror', 'onmessageerror', 'fatal']), msg: `crash-${seed}-${s}` });
+        } else if (kind === 'terminate-client') {
+          fuzzActions.push({ kind, step: s, reason: `term-${seed}-${s}` });
+        } else {
+          fuzzActions.push({ kind: 'stale-dead-flood', step: s, idx: r.int(0, 15) });
+        }
+      }
+
+      const runStatefulBridgeTrace = async (actions, cap, verifyAssertions) => {
+        const h = makeMockHarness();
+        const fRng = createRng('ocr:layout-worker-bridge-payloads', seed);
+        let actualFallbackCalls = 0;
+        const client = createLayoutWorkerClient({
+          WorkerCtor: h.WorkerCtor,
+          maxPending: cap,
+          fallbackDetect: async (args) => {
+            actualFallbackCalls++;
+            return args.opts._fbRegions;
+          },
+        });
+
+        const oracle = {
+          activeWorker: null,
+          deadWorkers: [],
+          ready: false,
+          lastBackend: null,
+          seq: 0,
+          pending: new Map(),
+          settledIds: [],
+          allJobs: [],
+          fallbackCalls: 0,
+        };
+        const transcript = [];
+
+        const trackJob = (job, promise) => {
+          oracle.allJobs.push(job);
+          promise.then(
+            (val) => { job.settled = true; job.actualOutcome = { ok: true, value: val }; },
+            (err) => { job.settled = true; job.actualOutcome = { ok: false, name: err?.name || 'Error', message: err?.message || String(err) }; }
+          );
+        };
+
+        for (let stepIdx = 0; stepIdx < actions.length; stepIdx++) {
+          const act = actions[stepIdx];
+          if (act.kind === 'detect') {
+            const fx = makeRgbaFixture(fRng, act.rgbaMode, imgW, imgH);
+            const ac = new AbortController();
+            if (act.preAborted) ac.abort();
+            const job = {
+              id: null,
+              kind: 'detect',
+              step: act.step,
+              ac,
+              expRegions: act.expRegions,
+              fbRegions: act.fbRegions,
+              statusLog: [],
+              progressLog: [],
+              oracleStatus: [],
+              oracleProgress: [],
+              settled: false,
+              actualOutcome: null,
+              oracleOutcome: null,
+            };
+            const detOpts = {
+              signal: ac.signal,
+              copyBuffer: fx.copyBuffer,
+              useWorker: act.useWorkerFalse ? false : undefined,
+              onStatus: (t) => job.statusLog.push(t),
+              onProgress: (info) => job.progressLog.push(info),
+              _fbRegions: act.fbRegions,
+            };
+
+            const willHitWorker = !act.preAborted && !act.useWorkerFalse && oracle.pending.size < cap;
+            const willSpawnThrow = willHitWorker && oracle.activeWorker === null && Boolean(act.spawnThrow);
+            const willPostThrow = willHitWorker && !willSpawnThrow && Boolean(act.postThrow);
+            if (willSpawnThrow) h.armSpawnThrow(act.spawnThrow);
+            if (willPostThrow) h.armPostThrow(act.postThrow);
+
+            const p = fx.asCanvas
+              ? client.detect(fx.input, pageW, pageH, detOpts)
+              : client.detect(fx.input, imgW, imgH, pageW, pageH, detOpts);
+            h.clearArmed();
+            trackJob(job, p);
+
+            if (act.preAborted) {
+              job.oracleOutcome = { ok: false, name: 'AbortError', msgSub: 'Aborted' };
+            } else if (act.useWorkerFalse) {
+              oracle.fallbackCalls++;
+              job.oracleOutcome = { ok: true, value: act.fbRegions };
+            } else if (oracle.pending.size >= cap) {
+              job.oracleOutcome = { ok: false, name: 'Error', msgSub: 'pending capacity exceeded' };
+            } else if (willSpawnThrow) {
+              oracle.fallbackCalls++;
+              job.oracleOutcome = { ok: true, value: act.fbRegions };
+            } else {
+              if (oracle.activeWorker === null) {
+                oracle.activeWorker = h.latest();
+                oracle.ready = false;
+                oracle.lastBackend = null;
+              }
+              job.id = ++oracle.seq;
+              const lastRec = oracle.activeWorker.messages.at(-1);
+              if (verifyAssertions) {
+                const transferOk = lastRec &&
+                  lastRec.data.type === 'detect' &&
+                  lastRec.data.id === job.id &&
+                  lastRec.data.opts._fbRegions === undefined &&
+                  lastRec.transfer?.length === 1 &&
+                  lastRec.transfer[0] === lastRec.data.rgbaBuffer &&
+                  (fx.zeroCopy
+                    ? lastRec.data.rgbaBuffer === fx.backing
+                    : lastRec.data.rgbaBuffer !== fx.backing) &&
+                  deepEqual(lastRec.rgbaCopy, fx.expected);
+                check(
+                  transferOk,
+                  'ocr.layout-worker-oracle-state',
+                  `fuzz detect transfer mismatch at step ${stepIdx} (${act.rgbaMode})`,
+                  { seed, stepIdx, rgbaMode: act.rgbaMode, zeroCopy: fx.zeroCopy }
+                );
+              }
+              if (willPostThrow) {
+                if (!oracle.ready) {
+                  oracle.deadWorkers.push(oracle.activeWorker);
+                  oracle.activeWorker = null;
+                  oracle.ready = false;
+                  oracle.lastBackend = null;
+                  for (const other of oracle.pending.values()) {
+                    oracle.settledIds.push(other.id);
+                    other.oracleOutcome = { ok: false, name: 'Error', msgSub: 'postMessage failed before readiness' };
+                  }
+                  oracle.pending.clear();
+                  oracle.fallbackCalls++;
+                  oracle.settledIds.push(job.id);
+                  job.oracleOutcome = { ok: true, value: act.fbRegions };
+                } else {
+                  oracle.settledIds.push(job.id);
+                  job.oracleOutcome = { ok: false, name: 'Error', msgSub: act.postThrow };
+                }
+              } else {
+                oracle.pending.set(job.id, job);
+              }
+            }
+          } else if (act.kind === 'ping') {
+            const ac = new AbortController();
+            if (act.preAborted) ac.abort();
+            const job = {
+              id: null,
+              kind: 'ping',
+              step: act.step,
+              ac,
+              statusLog: [],
+              progressLog: [],
+              oracleStatus: [],
+              oracleProgress: [],
+              settled: false,
+              actualOutcome: null,
+              oracleOutcome: null,
+            };
+            const willHitWorker = !act.preAborted && oracle.pending.size < cap;
+            const willSpawnThrow = willHitWorker && oracle.activeWorker === null && Boolean(act.spawnThrow);
+            const willPostThrow = willHitWorker && !willSpawnThrow && Boolean(act.postThrow);
+            if (willSpawnThrow) h.armSpawnThrow(act.spawnThrow);
+            if (willPostThrow) h.armPostThrow(act.postThrow);
+
+            const p = client.ping({ signal: ac.signal });
+            h.clearArmed();
+            trackJob(job, p);
+
+            if (act.preAborted) {
+              job.oracleOutcome = { ok: false, name: 'AbortError', msgSub: 'Aborted' };
+            } else if (oracle.pending.size >= cap) {
+              job.oracleOutcome = { ok: false, name: 'Error', msgSub: 'pending capacity exceeded' };
+            } else if (willSpawnThrow) {
+              job.oracleOutcome = { ok: false, name: 'Error', msgSub: act.spawnThrow };
+            } else {
+              if (oracle.activeWorker === null) {
+                oracle.activeWorker = h.latest();
+                oracle.ready = false;
+                oracle.lastBackend = null;
+              }
+              job.id = ++oracle.seq;
+              if (willPostThrow) {
+                oracle.settledIds.push(job.id);
+                job.oracleOutcome = { ok: false, name: 'Error', msgSub: act.postThrow };
+              } else {
+                oracle.pending.set(job.id, job);
+              }
+            }
+          } else if (act.kind === 'emit-ready' && oracle.activeWorker) {
+            oracle.activeWorker.emitMessage({ type: 'ready', backend: act.backend });
+            oracle.ready = true;
+            if (act.backend) oracle.lastBackend = act.backend;
+          } else if (act.kind === 'emit-status' && oracle.activeWorker) {
+            let targetId = 999000 + act.idx;
+            if (act.target === 'pending' && oracle.pending.size > 0) {
+              const arr = [...oracle.pending.values()];
+              const target = arr[act.idx % arr.length];
+              targetId = target.id;
+              if (target.kind === 'detect') target.oracleStatus.push(act.text);
+            } else if (act.target === 'settled' && oracle.settledIds.length > 0) {
+              targetId = oracle.settledIds[act.idx % oracle.settledIds.length];
+            }
+            oracle.activeWorker.emitMessage({ type: 'status', id: targetId, text: act.text });
+          } else if (act.kind === 'emit-progress' && oracle.activeWorker) {
+            let targetId = 999000 + act.idx;
+            if (act.target === 'pending' && oracle.pending.size > 0) {
+              const arr = [...oracle.pending.values()];
+              const target = arr[act.idx % arr.length];
+              targetId = target.id;
+              if (target.kind === 'detect') {
+                const expPct = act.explicitPct !== undefined
+                  ? act.explicitPct
+                  : (act.total > 0 ? Math.min(100, Math.round((act.loaded / act.total) * 100)) : null);
+                target.oracleProgress.push({ loaded: act.loaded, total: act.total, pct: expPct });
+              }
+            } else if (act.target === 'settled' && oracle.settledIds.length > 0) {
+              targetId = oracle.settledIds[act.idx % oracle.settledIds.length];
+            }
+            const payload = { type: 'progress', id: targetId, loaded: act.loaded, total: act.total };
+            if (act.explicitPct !== undefined) payload.pct = act.explicitPct;
+            oracle.activeWorker.emitMessage(payload);
+          } else if (act.kind === 'emit-result' && oracle.activeWorker) {
+            const pendArr = [...oracle.pending.values()];
+            if (act.mismatch) {
+              const pings = pendArr.filter((j) => j.kind === 'ping');
+              if (pings.length > 0) {
+                oracle.activeWorker.emitMessage({ type: 'result', id: pings[act.idx % pings.length].id, regions: [] });
+              }
+            } else {
+              const dets = pendArr.filter((j) => j.kind === 'detect');
+              if (dets.length > 0) {
+                const target = dets[act.idx % dets.length];
+                oracle.activeWorker.emitMessage({ type: 'result', id: target.id, regions: target.expRegions, backend: act.backend });
+                oracle.ready = true;
+                if (act.backend) oracle.lastBackend = act.backend;
+                oracle.pending.delete(target.id);
+                oracle.settledIds.push(target.id);
+                target.oracleOutcome = { ok: true, value: target.expRegions };
+              }
+            }
+          } else if (act.kind === 'emit-pong' && oracle.activeWorker) {
+            const pendArr = [...oracle.pending.values()];
+            if (act.mismatch) {
+              const dets = pendArr.filter((j) => j.kind === 'detect');
+              if (dets.length > 0) {
+                oracle.activeWorker.emitMessage({ type: 'pong', id: dets[act.idx % dets.length].id });
+              }
+            } else {
+              const pings = pendArr.filter((j) => j.kind === 'ping');
+              if (pings.length > 0) {
+                const target = pings[act.idx % pings.length];
+                oracle.activeWorker.emitMessage({ type: 'pong', id: target.id });
+                oracle.ready = true;
+                oracle.pending.delete(target.id);
+                oracle.settledIds.push(target.id);
+                target.oracleOutcome = { ok: true, value: { ok: true, id: target.id } };
+              }
+            }
+          } else if (act.kind === 'emit-job-error' && oracle.activeWorker && oracle.pending.size > 0) {
+            const arr = [...oracle.pending.values()];
+            const target = arr[act.idx % arr.length];
+            oracle.activeWorker.emitMessage({ type: 'error', id: target.id, message: act.errMsg, name: act.errName });
+            oracle.pending.delete(target.id);
+            oracle.settledIds.push(target.id);
+            target.oracleOutcome = { ok: false, name: act.errName, msgSub: act.errMsg };
+          } else if (act.kind === 'abort-job' && oracle.pending.size > 0) {
+            const arr = [...oracle.pending.values()];
+            const dets = arr.filter((j) => j.kind === 'detect');
+            const pool = act.preferDetect && dets.length > 0 ? dets : arr;
+            const target = pool[act.idx % pool.length];
+            const prevW = oracle.activeWorker;
+            target.ac.abort();
+            oracle.pending.delete(target.id);
+            oracle.settledIds.push(target.id);
+            target.oracleOutcome = { ok: false, name: 'AbortError', msgSub: 'Aborted' };
+            if (target.kind === 'detect') {
+              if (verifyAssertions && prevW) {
+                const hasCancel = prevW.messages.some((m) => m.data?.type === 'cancel' && m.data?.id === target.id);
+                check(hasCancel && prevW.terminated, 'ocr.layout-worker-oracle-state', `fuzz abort detect did not cancel+terminate at step ${stepIdx}`, { seed, stepIdx, id: target.id });
+              }
+              if (prevW) oracle.deadWorkers.push(prevW);
+              oracle.activeWorker = null;
+              oracle.ready = false;
+              oracle.lastBackend = null;
+              for (const other of oracle.pending.values()) {
+                oracle.settledIds.push(other.id);
+                other.oracleOutcome = { ok: false, name: 'Error', msgSub: 'restarted after cancellation' };
+              }
+              oracle.pending.clear();
+            }
+          } else if (act.kind === 'crash-worker' && oracle.activeWorker) {
+            const wasReady = oracle.ready;
+            const w = oracle.activeWorker;
+            let expErr = act.msg;
+            if (act.mode === 'onerror') w.emitError(act.msg);
+            else if (act.mode === 'onmessageerror') {
+              expErr = 'message deserialization error';
+              w.emitMessageError();
+            } else {
+              w.emitMessage({ type: 'fatal', message: act.msg });
+            }
+            oracle.deadWorkers.push(w);
+            oracle.activeWorker = null;
+            oracle.ready = false;
+            oracle.lastBackend = null;
+            for (const entry of oracle.pending.values()) {
+              oracle.settledIds.push(entry.id);
+              if (entry.kind === 'detect' && !wasReady) {
+                oracle.fallbackCalls++;
+                entry.oracleOutcome = { ok: true, value: entry.fbRegions };
+              } else {
+                entry.oracleOutcome = { ok: false, name: 'Error', msgSub: expErr };
+              }
+            }
+            oracle.pending.clear();
+          } else if (act.kind === 'terminate-client') {
+            client.terminate(act.reason);
+            if (oracle.activeWorker) {
+              oracle.deadWorkers.push(oracle.activeWorker);
+              oracle.activeWorker = null;
+            }
+            oracle.ready = false;
+            oracle.lastBackend = null;
+            for (const entry of oracle.pending.values()) {
+              oracle.settledIds.push(entry.id);
+              entry.oracleOutcome = { ok: false, name: 'Error', msgSub: act.reason };
+            }
+            oracle.pending.clear();
+          } else if (act.kind === 'stale-dead-flood' && oracle.deadWorkers.length > 0) {
+            const dw = oracle.deadWorkers[act.idx % oracle.deadWorkers.length];
+            const activeIds = [...oracle.pending.keys()];
+            const targetId = activeIds.length > 0
+              ? activeIds[act.idx % activeIds.length]
+              : (oracle.settledIds.length > 0 ? oracle.settledIds[act.idx % oracle.settledIds.length] : 1);
+            dw.emitStaleMessage({ type: 'status', id: targetId, text: 'dead-flood-status' });
+            dw.emitStaleMessage({ type: 'progress', id: targetId, loaded: 77, total: 100 });
+            dw.emitStaleMessage({ type: 'ready', backend: 'dead-backend' });
+            dw.emitStaleMessage({ type: 'result', id: targetId, regions: [], backend: 'dead-backend' });
+            dw.emitStaleMessage({ type: 'pong', id: targetId });
+            dw.emitStaleError('dead-flood-error');
+          }
+
+          await flushMicrotasks(4);
+
+          if (verifyAssertions) {
+            check(
+              client.isReady() === oracle.ready &&
+              client.pendingCount() === oracle.pending.size &&
+              client.lastBackend() === oracle.lastBackend &&
+              client.pendingCount() <= cap &&
+              actualFallbackCalls === oracle.fallbackCalls,
+              'ocr.layout-worker-oracle-state',
+              `state diverged from reference oracle at step ${stepIdx} (${act.kind}): got(ready=${client.isReady()},pending=${client.pendingCount()},backend=${client.lastBackend()},fb=${actualFallbackCalls}) exp(ready=${oracle.ready},pending=${oracle.pending.size},backend=${oracle.lastBackend},fb=${oracle.fallbackCalls})`,
+              { seed, stepIdx, kind: act.kind }
+            );
+          }
+          transcript.push({
+            step: stepIdx,
+            kind: act.kind,
+            ready: client.isReady(),
+            pending: client.pendingCount(),
+            backend: client.lastBackend(),
+            spawns: h.instances.length,
+            fbCalls: actualFallbackCalls,
+          });
+        }
+
+        const drainReason = `fuzz-end-drain-${seed}`;
+        client.terminate(drainReason);
+        for (const entry of oracle.pending.values()) {
+          entry.oracleOutcome = { ok: false, name: 'Error', msgSub: drainReason };
+        }
+        oracle.pending.clear();
+        oracle.ready = false;
+        oracle.lastBackend = null;
+        await flushMicrotasks(4);
+
+        for (const j of oracle.allJobs) {
+          j.ac.abort();
+        }
+        await flushMicrotasks(2);
+
+        if (verifyAssertions) {
+          check(
+            client.pendingCount() === 0 && client.isReady() === false,
+            'ocr.layout-worker-oracle-state',
+            `fuzz drain left residual state: pending=${client.pendingCount()} ready=${client.isReady()}`,
+            { seed }
+          );
+          for (const j of oracle.allJobs) {
+            const o = j.oracleOutcome;
+            const a = j.actualOutcome;
+            const outcomeOk = j.settled && a !== null && o !== null && (
+              o.ok
+                ? (a.ok === true && deepEqual(a.value, o.value))
+                : (a.ok === false && a.name === o.name && String(a.message).includes(o.msgSub))
+            );
+            check(
+              outcomeOk && deepEqual(j.statusLog, j.oracleStatus) && deepEqual(j.progressLog, j.oracleProgress),
+              'ocr.layout-worker-oracle-settlement-and-callbacks',
+              `fuzz job (step ${j.step}, ${j.kind}, id=${j.id}) diverged from oracle: actual=${JSON.stringify(a)} exp=${JSON.stringify(o)}`,
+              { seed, step: j.step, kind: j.kind, id: j.id, st: j.statusLog, expSt: j.oracleStatus, pr: j.progressLog, expPr: j.oracleProgress }
+            );
+          }
+        }
+
+        return {
+          transcript,
+          outcomes: oracle.allJobs.map((j) => ({
+            step: j.step,
+            kind: j.kind,
+            id: j.id,
+            out: j.actualOutcome,
+            st: j.statusLog,
+            pr: j.progressLog,
+          })),
+        };
+      };
+
+      const run1 = await runStatefulBridgeTrace(fuzzActions, fuzzCap, true);
+      const run2 = await runStatefulBridgeTrace(fuzzActions, fuzzCap, false);
+      check(
+        deepEqual(run1, run2),
+        'ocr.layout-worker-deterministic-replay',
+        'replaying identical stateful layout-worker-bridge trace produced divergent outcomes',
+        { seed, fuzzCap }
+      );
+
+      {
+        terminateLayoutWorker('pre-bridge-reset');
+        check(isLayoutWorkerReady() === false, 'ocr.layout-worker-detectLayoutRegions-bridge', 'isLayoutWorkerReady not false after terminateLayoutWorker', { seed });
+
+        const dlH = makeMockHarness();
+        const useCtxCanvas = seed % 2 === 1;
+        const fx1 = makeRgbaFixture(r, useCtxCanvas ? 'sub-offset' : 'full-clamped', imgW, imgH);
+        const canvas1 = useCtxCanvas
+          ? { width: imgW, height: imgH, getContext: () => ({ getImageData: () => ({ data: fx1.input }) }) }
+          : { data: fx1.input, width: imgW, height: imgH };
+        const st1 = [];
+        const pr1 = [];
+        const expR1 = makeRegionList(r, 'dlr-1', 2);
+
+        const p1 = detectLayoutRegions(canvas1, pageW, pageH, {
+          WorkerCtor: dlH.WorkerCtor,
+          scoreThreshold: 0.42,
+          onStatus: (t) => st1.push(t),
+          onProgress: (info) => pr1.push(info),
+        });
+        await flushMicrotasks(2);
+        const w1 = dlH.latest();
+        const m1 = w1.messages.at(-1);
+        check(
+          dlH.instances.length === 1 &&
+          m1.data.type === 'detect' &&
+          m1.data.opts.scoreThreshold === 0.42 &&
+          m1.transfer?.length === 1 &&
+          m1.transfer[0] === m1.data.rgbaBuffer &&
+          (fx1.zeroCopy ? m1.data.rgbaBuffer === fx1.backing : m1.data.rgbaBuffer !== fx1.backing) &&
+          deepEqual(m1.rgbaCopy, fx1.expected),
+          'ocr.layout-worker-detectLayoutRegions-bridge',
+          'detectLayoutRegions({ WorkerCtor }) transfer or wire message mismatch',
+          { seed, useCtxCanvas }
+        );
+        w1.emitMessage({ type: 'status', id: m1.data.id, text: 'dlr-status' });
+        w1.emitMessage({ type: 'progress', id: m1.data.id, loaded: 40, total: 80 });
+        w1.emitMessage({ type: 'result', id: m1.data.id, regions: expR1, backend: 'wasm' });
+        const gotR1 = await p1;
+        check(
+          deepEqual(gotR1, expR1) &&
+          deepEqual(st1, ['dlr-status']) &&
+          deepEqual(pr1, [{ loaded: 40, total: 80, pct: 50 }]) &&
+          isLayoutWorkerReady() === true,
+          'ocr.layout-worker-detectLayoutRegions-bridge',
+          'detectLayoutRegions({ WorkerCtor }) did not resolve exact regions, callbacks, or readiness',
+          { seed, gotR1, st1, pr1, ready: isLayoutWorkerReady() }
+        );
+
+        const ac2 = new AbortController();
+        const fx2 = makeRgbaFixture(r, 'full-clamped', imgW, imgH);
+        const p2 = detectLayoutRegions({ data: fx2.input, width: imgW, height: imgH }, pageW, pageH, {
+          WorkerCtor: dlH.WorkerCtor,
+          signal: ac2.signal,
+        });
+        await flushMicrotasks(2);
+        check(dlH.instances.length === 1, 'ocr.layout-worker-detectLayoutRegions-bridge', 'consecutive detectLayoutRegions did not reuse ready worker', { seed });
+        const id2 = w1.messages.at(-1).data.id;
+        ac2.abort();
+        let err2 = null;
+        try { await p2; } catch (e) { err2 = e; }
+        w1.emitStaleMessage({ type: 'result', id: id2, regions: makeRegionList(r, 'stale-dlr', 1), backend: 'wasm' });
+        check(
+          err2?.name === 'AbortError' &&
+          w1.terminated === true &&
+          w1.messages.some((m) => m.data?.type === 'cancel' && m.data?.id === id2) &&
+          isLayoutWorkerReady() === false,
+          'ocr.layout-worker-detectLayoutRegions-bridge',
+          'detectLayoutRegions mid-flight abort failed cancel/terminate/readiness reset',
+          { seed, err2: err2?.name, terminated: w1.terminated, ready: isLayoutWorkerReady() }
+        );
+
+        const expR3 = makeRegionList(r, 'dlr-respawn', 2);
+        const fx3 = makeRgbaFixture(r, 'full-clamped', imgW, imgH);
+        const p3 = detectLayoutRegions({ data: fx3.input, width: imgW, height: imgH }, pageW, pageH, {
+          WorkerCtor: dlH.WorkerCtor,
+        });
+        await flushMicrotasks(2);
+        const w2 = dlH.latest();
+        w2.emitMessage({ type: 'result', id: w2.messages.at(-1).data.id, regions: expR3, backend: 'wasm' });
+        const gotR3 = await p3;
+        check(
+          dlH.instances.length === 2 && w2 !== w1 && deepEqual(gotR3, expR3) && isLayoutWorkerReady() === true,
+          'ocr.layout-worker-detectLayoutRegions-bridge',
+          'detectLayoutRegions failed clean respawn after abort',
+          { seed, spawns: dlH.instances.length }
+        );
+
+        const dlThrowH = makeMockHarness();
+        dlThrowH.armSpawnThrow(`dlr-ctor-fail-${seed}`);
+        const expDlrFb = makeRegionList(r, 'dlr-fb', 2);
+        const fx4 = makeRgbaFixture(r, 'copy-opt', imgW, imgH);
+        const gotDlrFb = await detectLayoutRegions({ data: fx4.input, width: imgW, height: imgH }, pageW, pageH, {
+          WorkerCtor: dlThrowH.WorkerCtor,
+          fallbackDetect: async () => expDlrFb,
+        });
+        check(
+          deepEqual(gotDlrFb, expDlrFb) && w2.terminated === true && isLayoutWorkerReady() === false,
+          'ocr.layout-worker-detectLayoutRegions-bridge',
+          'detectLayoutRegions constructor throw fallback or WorkerCtor replacement failed',
+          { seed, gotDlrFb }
+        );
+
+        const hadGlobalWorker = Object.prototype.hasOwnProperty.call(globalThis, 'Worker');
+        const prevGlobalWorker = globalThis.Worker;
+        const gH = makeMockHarness();
+        try {
+          globalThis.Worker = gH.WorkerCtor;
+          const pGlobalPing = pingLayoutWorker();
+          await flushMicrotasks(2);
+          const gw = gH.latest();
+          const pingId = gw.messages.at(-1).data.id;
+          gw.emitMessage({ type: 'pong', id: pingId });
+          const pongRes = await pGlobalPing;
+          check(
+            deepEqual(pongRes, { ok: true, id: pingId }) && isLayoutWorkerReady() === true,
+            'ocr.layout-worker-global-lifecycle-helpers',
+            `pingLayoutWorker() handshake failed: ${JSON.stringify(pongRes)} ready=${isLayoutWorkerReady()}`,
+            { seed, pongRes }
+          );
+          terminateLayoutWorker('global-teardown');
+          check(
+            gw.terminated === true && isLayoutWorkerReady() === false,
+            'ocr.layout-worker-global-lifecycle-helpers',
+            'terminateLayoutWorker() did not terminate global worker or clear readiness',
+            { seed, terminated: gw.terminated, ready: isLayoutWorkerReady() }
+          );
+        } finally {
+          terminateLayoutWorker('global-finally');
+          if (hadGlobalWorker) globalThis.Worker = prevGlobalWorker;
+          else delete globalThis.Worker;
+        }
+      }
+
+      await new Promise((res) => setImmediate(res));
+      check(
+        unhandled.length === 0,
+        'ocr.layout-worker-zero-unhandled',
+        `observed ${unhandled.length} unhandled rejection(s) in layout-worker-bridge DST`,
+        { seed, count: unhandled.length, first: unhandled[0]?.message || String(unhandled[0] || '') }
+      );
+    } finally {
+      terminateLayoutWorker('dst-finally-cleanup');
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 }
 
 function createReferencePageCache(maxEntries = 24, { onEvict } = {}) {
