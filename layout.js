@@ -1,5 +1,33 @@
-// Pure layout extraction & page-level typographic harmonization in top-left PDF points.
-// Handles both born-digital PDFs (pdf.js getTextContent) and full-page PP-OCRv6 scans.
+const MAX_MONO_PROMOTE_ITERS = 128;
+const MAX_READING_ORDER_DEPTH = 8;
+
+function invariant(cond, msg) {
+  if (!cond) throw new Error(`layout invariant failed: ${msg}`);
+}
+
+function assertValidBlocks(blocks, pageW, pageH) {
+  invariant(Array.isArray(blocks), 'emitted blocks must be an array');
+  for (const b of blocks) {
+    invariant(b && typeof b === 'object', 'emitted block must be an object');
+    invariant(b.box && typeof b.box === 'object', 'emitted block missing box');
+    const { x, y, w, h } = b.box;
+    invariant(
+      Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(h),
+      'emitted block box must have finite x, y, w, h'
+    );
+    invariant(
+      w >= 0 && h >= 0 && x >= -1e-6 && y >= -1e-6 && x + w <= pageW + 1e-4 && y + h <= pageH + 1e-4,
+      'emitted block box out of valid page bounds'
+    );
+    invariant(
+      Number.isFinite(b.size) && b.size > 0 &&
+      Number.isFinite(b.lineHeight) && b.lineHeight > 0 &&
+      Number.isFinite(b.pitch) && b.pitch > 0 &&
+      Number.isFinite(b.indent) && b.indent >= 0,
+      'emitted block typography fields must be valid finite numbers'
+    );
+  }
+}
 
 const URL_ONLY_RE = /^(?:https?:\/\/|www\.)\S+$/i;
 const URL_ANY_RE = /(?:https?:\/\/|www\.)\S+/i;
@@ -89,12 +117,10 @@ export function isNoiseText(text, score = 1) {
   if (letters === 1 && CJK_SINGLE_RE.test(t)) return false;
   if (letters < 2) return true;
   if (letters / nonSpace >= 0.45) return false;
-  // Preserve short alphanumeric/unit labels like "120 kg" or "100% bio" containing a real word.
   if (/\p{L}{2,}/u.test(t)) {
     const digits = (t.match(/\p{Nd}/gu) || []).length;
     if ((letters + digits) / nonSpace >= 0.75) return false;
   }
-  // Preserve genuine mathematical formulas and symbol-dense code expressions.
   if (UNI_MATH_OPS_RE.test(t)) {
     UNI_MATH_OPS_RE.lastIndex = 0;
     return false;
@@ -102,15 +128,12 @@ export function isNoiseText(text, score = 1) {
   if (letters >= 4 && /=/.test(t) && (/(?:=>|->|===|!==|\b[A-Za-z_]\w*\(|\b[A-Za-z]_[A-Za-z0-9])/.test(t))) {
     return false;
   }
-  // Preserve multi-variable asymptotic complexity cells like "O(n2 · d)" or "O(k · n · d2)"
-  // while keeping constant "O(1)" (letters < 2) dropped as noise / invisible slack obstacle.
   if (letters >= 3 && /^[OΩΘ]\([^)\n]+\)$/.test(t)) {
     return false;
   }
   return true;
 }
 
-// Conservative line-break dehyphenation (ported from pdf-translator-rs/text.rs).
 export function dehyphenate(lines) {
   let out = '';
   for (const raw of lines) {
@@ -208,7 +231,6 @@ function inferAlign(lines, pageW) {
   if (rSpread <= Math.max(8, h * 0.8) && lSpread > rSpread * 2.2 && lSpread > h * 1.2) {
     return 'right';
   }
-  // Full-justified prose: >= 3 lines where non-last lines align cleanly on both left and right edges.
   if (lines.length >= 3 && blockW >= pageW * 0.3) {
     const firstIndented = lefts[0] - lefts[1] > h * 0.7;
     const bodyStart = firstIndented ? 1 : 0;
@@ -234,7 +256,6 @@ function inferIndent(lines, align, fontSize) {
   return 0;
 }
 
-// Measure real inter-line pitch and calibrated optical fontSize from per-line boxes.
 export function measureTypography(lines, source) {
   const rawH = median(lines.map((l) => l.h), 11);
   const pitches = [];
@@ -251,8 +272,6 @@ export function measureTypography(lines, source) {
   if (source === 'pdf') {
     fontSize = rawH;
   } else if (hasPitch) {
-    // In scanned books, inter-line pitch is far steadier than OCR single-line y1-y0 jitter;
-    // anchor optical fontSize around 0.86 * pitch while capping against loose/double-spaced lines.
     const lo = Math.min(pitch * 0.82, rawH * 0.96);
     const hi = Math.min(pitch * 0.90, rawH * 1.08);
     fontSize = clamp(rawH * 0.88, lo, Math.max(lo, hi));
@@ -320,10 +339,6 @@ function clusterTierPool(pool, startTierId, assignTier = true, { maxRatio = 1.28
   return nextTierId;
 }
 
-// Snap same-size prose blocks on a page into uniform typographic tiers so OCR box jitter
-// and single-line vs multi-line blocks never render at distracting mismatched font sizes.
-// Uses heaviest-first diameter-bounded complete-linkage clustering to prevent transitive drift.
-// Isolates marginalia, vertical-rl, and preserved technical blocks into disjoint tier pools.
 export function harmonizeTiers(blocks) {
   const list = blocks || [];
   const prose = list.filter((b) => b.kind === 'prose');
@@ -344,9 +359,6 @@ export function harmonizeTiers(blocks) {
       else regularOcrPool.push(b);
     }
     let nextTierId = 0;
-    // Born-digital PDFs carry exact native point sizes; keep distinct hierarchy tiers
-    // (e.g. 15pt title, 12pt heading, 10pt body, 9pt footnote) separate while keeping OCR jitter tolerance.
-    // Isolate table cells so cramped table cells never drag body-prose tier sizes down.
     nextTierId = clusterTierPool(regularPdfPool, nextTierId, true, { maxRatio: 1.07, maxRelDist: 0.06 });
     nextTierId = clusterTierPool(regularOcrPool, nextTierId, true, { maxRatio: 1.28, maxRelDist: 0.22 });
     nextTierId = clusterTierPool(tablePdfPool, nextTierId, true, { maxRatio: 1.07, maxRelDist: 0.06 });
@@ -356,7 +368,6 @@ export function harmonizeTiers(blocks) {
     clusterTierPool(preservePool, nextTierId, true);
   }
 
-  // Harmonize sibling OCR label sizes within tight diameter without assigning .tier to labels.
   const ocrLabels = list.filter((b) => b.kind === 'label' && b.source === 'ocr');
   if (ocrLabels.length >= 2) {
     clusterTierPool(ocrLabels, 0, false);
@@ -364,8 +375,6 @@ export function harmonizeTiers(blocks) {
   return blocks;
 }
 
-// Compute safe empty vertical slack immediately below each prose block so slightly longer
-// translations can breathe before shrinking font size (without ever colliding with blocks below).
 export function computeSafeSlack(blocks, pageH) {
   const slack = new Map();
   const list = blocks || [];
@@ -376,7 +385,6 @@ export function computeSafeSlack(blocks, pageH) {
     }
     const bottom = b.box.y + b.box.h;
     let nextTop = pageH - 18;
-    // Respect invisible isNoiseText-dropped obstacles (e.g. O(1), numeric cells) recorded on the block.
     if (typeof b.obstacleY === 'number' && Number.isFinite(b.obstacleY) && b.obstacleY < nextTop) {
       nextTop = b.obstacleY;
     }
@@ -396,9 +404,6 @@ export function computeSafeSlack(blocks, pageH) {
   return slack;
 }
 
-// Compute coordinated per-tier target sizes from individually fitted block sizes.
-// Harmonizes modest sibling shrinks down to a sensible floor (82% of canonical tier size)
-// while keeping extreme cramped outliers isolated so they never crush the whole page.
 export function coordinateTierSizes(blocks, fittedById, minRatio = 0.82) {
   const byTier = new Map();
   for (const b of blocks || []) {
@@ -424,8 +429,6 @@ export function coordinateTierSizes(blocks, fittedById, minRatio = 0.82) {
   return out;
 }
 
-// Harmonize boldness across scan blocks relative to each tier's body ink density so identical
-// regular paragraphs never randomly flip bold while genuinely heavy subheadings stand out.
 export function harmonizeBlockWeights(blocks) {
   const byTier = new Map();
   for (const b of blocks || []) {
@@ -457,7 +460,6 @@ export function harmonizeBlockWeights(blocks) {
       } else if (questionOrExclSubhead) {
         b.bold = r >= Math.max(0.38, bodyInk * 1.22);
       } else {
-        // Body sentences & multi-line prose stay uniformly regular unless clearly bolded relative to the tier.
         b.bold = r >= Math.max(0.45, bodyInk * 1.38);
       }
     }
@@ -488,10 +490,8 @@ export function parseFontHints(fontName = '', style = null) {
     /(?:italic|oblique|slanted|ital(?:$|[-_\s0-9])|cmti|cmsl|lmti)/i.test(nameCombined) ||
     /italic|oblique|slanted/.test(familyFallback);
   const vertical = Boolean(style?.vertical);
-  // Never rely on style.isSymbolicFont: pdf-lib/Acrobat set Symbolic on ordinary Identity-H prose CIDFonts.
   const isMathFont = nameTokens.some((tok) => MATH_FONT_RE.test(tok));
 
-  // Resolve explicit font-name tokens before generic style.fontFamily (pdf.js defaults Type1 fonts to 'sans-serif').
   let family = 'serif';
   if (style?.isMonospace || MONO_FONT_RE.test(nameCombined) || MONO_FONT_RE.test(familyFallback)) {
     family = 'mono';
@@ -546,8 +546,6 @@ function countCodeSignals(text) {
     if (re.test(text)) signals++;
   }
   if (CODE_CLI_RE.test(text)) signals += 2;
-  // Trailing semicolon only reinforces code when paired with another syntax/operator cue
-  // (protects French prose rendered in Courier-Bold that ends with ';').
   if (hasSemiEnd && (signals > 0 || hasAssign)) signals++;
 
   if (/[{}]|=>|->|===|!==|;\s*$|#include\b|^\s*def\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:/.test(text)) {
@@ -565,9 +563,7 @@ export function classifyTechnicalLine(line) {
   const { signals: codeSignals, strongDelimiter, hasStartKw, hasUnambigKw } = countCodeSignals(text);
   const proseWordCount = countNonGreekProseWords(text);
 
-  // 1. Code detection (checked before math for monospace lines so `scores = matmul(x, w_proj)` stays 'code').
   if (monoCharRatio >= 0.70 && codeSignals >= 1) {
-    // Reject accidental single-signal match on pure prose (e.g. a lone `=` or camelCase brand name in long prose)
     if (codeSignals >= 2 || hasUnambigKw || hasStartKw || strongDelimiter || proseWordCount <= 3) {
       return 'code';
     }
@@ -579,18 +575,15 @@ export function classifyTechnicalLine(line) {
     proseWordCount <= 4 &&
     !/[?!]\s*$/.test(text)
   ) {
-    // Distinguish pure display math equations like `L(x_i) = softmax(...)` (no code keywords/delimiters) from code.
     if (hasUnambigKw || hasStartKw || /[{}]|=>|->|;\s*$|#include\b/.test(text)) {
       return 'code';
     }
   }
 
-  // 2. Math detection with Greek-prose & inline-math anti-false-positive guards.
   const greekLongWords = (text.match(/\p{Script=Greek}{3,}/gu) || []).length;
   const uniMathOps = (text.match(UNI_MATH_OPS_RE) || []).length;
   const asciiMathOps = (text.match(ASCII_MATH_OPS_RE) || []).length;
 
-  // Greek prose guard: multi-letter Greek words without math operators or math fonts must never trigger math.
   if (greekLongWords >= 2 && uniMathOps === 0 && mathCharRatio < 0.40) {
     return null;
   }
@@ -616,9 +609,6 @@ export function classifyTechnicalLine(line) {
     if (exprMatches.length >= 2) return 'math';
   }
 
-  // Multi-function display equations (e.g. `MultiHead(Q,K,V) = Concat(head1,...,headh)W`,
-  // `where headi = Attention(QWi, KWi, VWi)`) where function names and indexed args carry
-  // CamelCase/Roman identifiers even under plain Helvetica (`mathCharRatio === 0`).
   if (MATH_REL_RE.test(text) && !/[.!?]\s*$/.test(text)) {
     const fnCallRe = /\b[A-Za-z][A-Za-z0-9_]*\s*\([^)\n]{1,64}\)/g;
     const fnCalls = text.match(fnCallRe) || [];
@@ -666,7 +656,6 @@ function isMonoCodeCompanionLine(line) {
   const t = String(line.text || '').trim();
   if (!t) return false;
   if (CODE_COMMENT_RE.test(t) || CODE_BRACE_ONLY_RE.test(t)) return true;
-  // Short code continuation (e.g. closing paren or argument list), not a long prose sentence ending in '.'
   const proseWords = countNonGreekProseWords(t);
   if (proseWords >= 5 && /[.!?]$/.test(t) && countCodeSignals(t).signals === 0) return false;
   return proseWords <= 3 || countCodeSignals(t).signals >= 1;
@@ -675,8 +664,9 @@ function isMonoCodeCompanionLine(line) {
 function promoteAdjacentMonoCodeLines(lines) {
   const monoCandidates = lines.filter((l) => (l.monoCharRatio || 0) >= 0.80);
   if (monoCandidates.length < 2) return;
+  const maxIters = Math.min(monoCandidates.length, MAX_MONO_PROMOTE_ITERS);
   let changed = true;
-  while (changed) {
+  for (let iter = 0; changed && iter < maxIters; iter++) {
     changed = false;
     for (const l of monoCandidates) {
       if (l.techKind != null) continue;
@@ -774,7 +764,6 @@ function findBestGutter(lines, regionX0 = 0, regionW = 0) {
       spanCount <= lines.length * 0.35 &&
       gutterW >= minGutter;
 
-    // Singleton outer-margin marginalia support (1-line note in outer 28% / 72% strip beside >=4-line wide body).
     const isLeftSingleton = regionW > 0 &&
       leftCount === 1 && rightCount >= 4 && spanCount === 0 &&
       gutterW >= minSingletonGutter &&
@@ -816,10 +805,8 @@ const byTableRowMajor = (a, b) =>
   (a.tableRow - b.tableRow) || (a.tableCol - b.tableCol) || (a.y0 - b.y0) || (a.x0 - b.x0);
 
 function sortReadingOrder(lines, regionW, depth = 0, regionX0 = 0) {
-  if (lines.length <= 1 || depth >= 8) return [...lines].sort(byY);
+  if (lines.length <= 1 || depth >= MAX_READING_ORDER_DEPTH) return [...lines].sort(byY);
 
-  // Preserve strict row-major order inside detected table bands, partitioning
-  // surrounding prose above/between/below tables vertically before column gutter splits.
   const tablesById = new Map();
   const nonTable = [];
   for (const l of lines) {
@@ -921,8 +908,6 @@ function sortReadingOrder(lines, regionW, depth = 0, regionX0 = 0) {
     return out;
   }
 
-  // Fallback for pages whose upper and lower sections use incompatible column counts
-  // (e.g., 2-col above a full-width heading and 3-col below): split at isolated full-width dividers.
   if (lines.length >= 6) {
     const sorted = [...lines].sort(byY);
     const minX = Math.min(...sorted.map((l) => l.x0));
@@ -1024,8 +1009,6 @@ function trySplitPairAlongAxis(a, b, ra, rb, axis, rawSepX, rawSepY, minW, minH)
   return false;
 }
 
-// HN Stage 3 non-overlapping surface maximization: resolves ALL pairwise overlaps
-// (including tightly stacked display headlines where ox > 8 && oy > 8) to <= 0.5 pt^2.
 function resolveBoxOverlaps(blocks, rawBoxes, pageW, pageH) {
   const minW = Math.min(1, pageW);
   const minH = Math.min(1, pageH);
@@ -1077,7 +1060,6 @@ function estimateLocalBodyGapRatio(ordered, line) {
     const hMax = Math.max(prev.h, cur.h, line.h);
     const hMin = Math.min(prev.h, cur.h, line.h);
     if (hMax / Math.max(1, hMin) > 1.20) continue;
-    // Same horizontal column region as target line
     if (Math.abs(prev.x0 - line.x0) > hMax * 3.0 || Math.abs(cur.x0 - prev.x0) > hMax * 2.5) continue;
     const minW = Math.min(prev.x1 - prev.x0, cur.x1 - cur.x0);
     const xOv = Math.min(prev.x1, cur.x1) - Math.max(prev.x0, cur.x0);
@@ -1124,7 +1106,6 @@ function estimatePeerColumnRight(ordered, first, cur, refH, lineHasRowSibling, i
     const hMin = Math.min(o.h, refH);
     if (hMax / Math.max(1, hMin) > 1.25) continue;
     const oLeft = o.dropCapLeft ?? o.x0;
-    // Allow list/bullet indent up to ~2.2em right of surrounding body prose.
     if (oLeft < firstLeft - refH * 2.2 || oLeft > firstLeft + refH * 1.2) continue;
     if (Math.abs(o.by - first.by) > refH * 12) continue;
     peers.push(o);
@@ -1137,8 +1118,6 @@ function estimatePeerColumnRight(ordered, first, cur, refH, lineHasRowSibling, i
   const wideXs = widePeers.map((o) => o.x1).sort((a, b) => a - b);
   const colRight = wideXs[Math.min(wideXs.length - 1, Math.floor(wideXs.length * 0.85))];
 
-  // Anti-figure-contour guard: if nearby lines align tightly to first.x1 while stopping well short
-  // of colRight (and no nearby narrow line breaks past first.x1), first sits beside a figure edge.
   let alignedToFirst = Math.abs(cur.x1 - first.x1) <= refH * 0.75 ? 1 : 0;
   let narrowExceedsFirst = false;
   for (const o of peers) {
@@ -1158,9 +1137,6 @@ function estimatePeerColumnRight(ordered, first, cur, refH, lineHasRowSibling, i
   return null;
 }
 
-// Typesetting-proof zero-gap paragraph & bullet-list separation ("Next-Word-Fits" invariant):
-// if prev ends with terminal punctuation/semicolon and cur's first word clearly would have fit
-// before the column's established right edge, the typesetter deliberately ended the paragraph/item.
 function shouldBreakZeroGapParagraph({ b, last, cur, bx0, bx1, refH, source, regionW, centered, ordered, lineHasRowSibling }) {
   const prevText = last.text.trim();
   const curText = cur.text.trim();
@@ -1170,7 +1146,6 @@ function shouldBreakZeroGapParagraph({ b, last, cur, bx0, bx1, refH, source, reg
   const isSentenceEnd = !isSemicolon && ZERO_GAP_SENT_END_RE.test(prevText);
   if (!isSemicolon && !isSentenceEnd) return false;
 
-  // Never split centered headings/callouts or centered closing lines.
   if (centered) return false;
   if (b.lines.length >= 2 && inferAlign(b.lines, regionW) === 'center') return false;
   if (inferAlign([...b.lines, cur], regionW) === 'center') return false;
@@ -1182,7 +1157,6 @@ function shouldBreakZeroGapParagraph({ b, last, cur, bx0, bx1, refH, source, reg
     return false;
   }
 
-  // Never split mid-sentence on common abbreviations.
   if (HARD_ABBREV_END_RE.test(prevText)) return false;
   if (SOFT_ABBREV_END_RE.test(prevText) && /^[\p{Ll}\p{Nd}(]/u.test(curText)) return false;
 
@@ -1192,12 +1166,10 @@ function shouldBreakZeroGapParagraph({ b, last, cur, bx0, bx1, refH, source, reg
   let colW = 0;
 
   if (b.lines.length >= 2) {
-    // If last already reaches b's own right edge, do not inflate colRight across a figure-contour widening.
     if (last.x1 >= bx1 - refH * 0.5) return false;
     colRight = cur.x1 <= bx1 + refH * 1.0 ? Math.max(bx1, cur.x1) : bx1;
     colW = colRight - bx0;
   } else {
-    // Single-line block: require flush-left alignment with cur (guards centered titles & indented openings).
     if (Math.abs(cur.x0 - firstLeft) > Math.max(10, refH * 0.9)) return false;
     const peerRight = estimatePeerColumnRight(ordered, last, cur, refH, lineHasRowSibling, isSemicolon);
     const candRight = Math.max(cur.x1, peerRight || 0);
@@ -1214,8 +1186,6 @@ function shouldBreakZeroGapParagraph({ b, last, cur, bx0, bx1, refH, source, reg
     : Math.max(refH * 1.35, colW * 0.12);
   if (rightGap < minGap) return false;
 
-  // Guard wrapped OCR typo periods mid-sentence: require uppercase/digit/quote/list-marker start
-  // unless rightGap is a genuinely huge short-line break (>= 2.5*refH). Semicolon bullets allow lowercase.
   if (!isSemicolon && !NEW_PARA_START_RE.test(curText) && rightGap < refH * 2.5) return false;
 
   const firstWord = curText.split(/\s+/)[0] || '';
@@ -1286,7 +1256,6 @@ function clusterHorizontalLines(lines, pageW, pageH, { source, maxGapFactor, ske
     for (let i = blocks.length - 1; i >= 0; i--) {
       const b = blocks[i];
       if (b.standalone || b.tableId != null) continue;
-      // Pre-clustering barriers: never merge math/code with prose, or dark brushstroke callouts with white-paper prose.
       if ((b.techKind || null) !== (l.techKind || null)) continue;
       if (Boolean(b.dark) !== Boolean(l.dark)) continue;
 
@@ -1306,10 +1275,6 @@ function clusterHorizontalLines(lines, pageW, pageH, { source, maxGapFactor, ske
       const bW = bx1 - bx0;
       if (l.x1 < bx0 || l.x0 > bx1) continue;
 
-      // Prevent multi-choice row swallowing (e.g. wide prompt absorbing a) beside b)/c))
-      // and Y-interleaved paragraph zippering: forbid merge if expanded bbox envelops any other line.
-      // Ignore overlap with a subsequent line `o` that already overlapped `l` on both axes before merging
-      // (tightly-leaded PP-OCRv6 prose lines where h > pitch).
       const newBx0 = Math.min(bx0, l.x0);
       const newBx1 = Math.max(bx1, l.x1);
       const newBy0 = Math.min(by0, l.y0);
@@ -1332,11 +1297,8 @@ function clusterHorizontalLines(lines, pageW, pageH, { source, maxGapFactor, ske
       }
       if (collidesOther) continue;
 
-      // Also guard narrow multi-choice row directly under a wider no-sibling prompt.
       if (curHasSibling && !lineHasRowSibling.get(last) && bW > (l.x1 - l.x0) * 1.45) continue;
 
-      // In born-digital PDFs font size is exact, so a significant size drop (e.g. 11pt body -> 8.5pt footnote)
-      // always starts a distinct block. In OCR, allow shorter lowercase closing lines to stay attached.
       const normalGap = b.gaps.length ? median(b.gaps, refH * 0.25) : refH * 0.25;
       const flushLeftCont = Math.abs(l.x0 - bx0) < refH * 1.2 && gap <= normalGap + 4;
       const ocrLowerCont = source === 'ocr' && flushLeftCont &&
@@ -1351,7 +1313,6 @@ function clusterHorizontalLines(lines, pageW, pageH, { source, maxGapFactor, ske
         break;
       }
 
-      // Code listings allow nested indentation and short closing lines (e.g. `}`).
       if (b.techKind === 'code') {
         if (gap > Math.max(refH * 0.85, normalGap + refH * 0.55)) continue;
         const codeIndentOk = l.x0 >= bx0 - refH * 2.0 && l.x0 <= bx0 + refH * 6.5;
@@ -1368,8 +1329,6 @@ function clusterHorizontalLines(lines, pageW, pageH, { source, maxGapFactor, ske
       const centered = Math.abs(curCenter - firstCenter) < Math.max(16, refH * 1.8) &&
         Math.abs(l.x0 - firstLeft) > refH * 0.8;
 
-      // Paragraph & subheading break detection: pitch-adaptive 1-line threshold prevents
-      // generous-leading body shatter while still splitting blank-line breaks and subheadings.
       if (b.lines.length === 1) {
         const estGap = getBodyGapRatio(first) * refH;
         if (gap > Math.max(refH * 0.68, estGap + refH * 0.22)) continue;
@@ -1544,7 +1503,6 @@ function detectMarginalia(blocks, regionX0, regionW) {
     const inRightMargin = relX0 >= regionW * 0.70;
     if (!inLeftMargin && !inRightMargin) continue;
 
-    // Must sit beside at least one wide main body block vertically without horizontally overlapping it.
     const besideBody = bodyBlocks.some((body) => {
       const yOv = Math.min(b.box.y + b.box.h, body.box.y + body.box.h) - Math.max(b.box.y, body.box.y);
       const xSep = b.box.x + b.box.w <= body.box.x + 2 || body.box.x + body.box.w <= b.box.x + 2;
@@ -1553,8 +1511,6 @@ function detectMarginalia(blocks, regionX0, regionW) {
     if (besideBody) b.role = 'marginalia';
   }
 }
-
-// --- Vertical CJK Extraction & Clustering ---
 
 function extractStackedVerticalCjk(uprightSpans) {
   if (uprightSpans.length < 3) return { keptHoriz: uprightSpans, stackedVert: [] };
@@ -1567,7 +1523,6 @@ function extractStackedVerticalCjk(uprightSpans) {
     return isCjkVerticalText(t) || CJK_PUNCT_ONLY_RE.test(t);
   };
 
-  // Mark spans that have a tight same-baseline horizontal neighbor (protects horizontal CJK lines).
   const tightHoriz = new Set();
   for (let i = 0; i < uprightSpans.length; i++) {
     const a = uprightSpans[i];
@@ -1593,7 +1548,6 @@ function extractStackedVerticalCjk(uprightSpans) {
   }
   if (candIndices.length < 3) return { keptHoriz: uprightSpans, stackedVert: [] };
 
-  // Bucket candidates by horizontal center cx.
   const sortedCand = [...candIndices].sort((ia, ib) => {
     const a = uprightSpans[ia], b = uprightSpans[ib];
     return ((a.x0 + a.x1) / 2 - (b.x0 + b.x1) / 2) || (a.by - b.by);
@@ -1760,7 +1714,6 @@ function clusterVerticalCjkColumns(cols, pageW, pageH, source) {
   const groups = [];
 
   for (const band of bands) {
-    // Vertical-rl reading order: rightmost column first (cx descending).
     const ordered = [...band].sort((a, b) => (b.cx - a.cx) || (a.y0 - b.y0));
     const bandGroups = [];
     for (const col of ordered) {
@@ -1851,8 +1804,6 @@ function clusterVerticalCjkColumns(cols, pageW, pageH, source) {
   return { blocks: out, rawBoxes };
 }
 
-// --- Two-Up Landscape Spread Splitting ---
-
 function detectSpreadSplit(horizLines, vertCols, pageW, pageH) {
   if (!(pageW > 0) || !(pageH > 0) || pageW / pageH < 1.15) return null;
   const allItems = [
@@ -1866,7 +1817,6 @@ function detectSpreadSplit(horizLines, vertCols, pageW, pageH) {
   const spineLo = pageW * 0.42;
   const spineHi = pageW * 0.58;
 
-  // Never split a detected table across its own columns.
   const tableBounds = new Map();
   for (const it of allItems) {
     if (it.tableId == null) continue;
@@ -1879,7 +1829,6 @@ function detectSpreadSplit(horizLines, vertCols, pageW, pageH) {
     }
   }
 
-  // Test candidate cut positions inside [spineLo, spineHi] (midpoints of sorted item boundaries plus pageW/2).
   const coords = [...new Set(allItems.flatMap((it) => [it.x0, it.x1]))].sort((a, b) => a - b);
   const candidates = [pageW / 2];
   for (let i = 0; i < coords.length - 1; i++) {
@@ -1995,7 +1944,6 @@ function finalizePageLayout(horizLines, vertCols, pageW, pageH, opts) {
   for (let i = 0; i < allBlocks.length; i++) allBlocks[i].id = i;
   resolveBoxOverlaps(allBlocks, allRawBoxes, pageW, pageH);
   if (allDroppedObstacles.length) {
-    // Trim padded block boxes so padX/padY never intrude onto dropped noise cells (e.g. O(1) in tight tables).
     const minW = Math.min(1, pageW);
     const minH = Math.min(1, pageH);
     for (let i = 0; i < allBlocks.length; i++) {
@@ -2069,8 +2017,6 @@ const DEFAULT_PDF_OPS = Object.freeze({
   paintImageXObjectRepeat: 88,
 });
 
-// Detect whether a PDF operator list paints any image covering >= 65% of the page area.
-// Pure Core: walks a 2D affine CTM stack without importing pdf.js or touching browser globals.
 export function detectFullPageImage(opList, pageW, pageH, OPS = DEFAULT_PDF_OPS) {
   if (
     !opList ||
@@ -2128,8 +2074,6 @@ export function detectFullPageImage(opList, pageW, pageH, OPS = DEFAULT_PDF_OPS)
   return false;
 }
 
-// Detect whether a PDF operator list paints >= 85% of its text operations under invisible
-// text rendering mode (3 Tr — typical OCRmyPDF / Tesseract invisible search layer).
 export function detectInvisibleOcrLayer(opList, OPS = DEFAULT_PDF_OPS) {
   if (!opList || !Array.isArray(opList.fnArray) || !Array.isArray(opList.argsArray)) {
     return false;
@@ -2194,11 +2138,6 @@ function buildDigitalLines(spanList, pageW, pageH, scale) {
     else rawLinesInit.push({ by: s.by, refH: s.h, spans: [s] });
   }
 
-  // Pass 2: Attach lifted LaTeX superscripts/exponents (-3.4..-5.5pt, ~0.65-0.75x),
-  // lowered subscripts (+1.8..+2.5pt), and lifted radical/surd glyphs (-7.5pt √) back onto
-  // their horizontally-adjacent host baseline before column-gap detection runs.
-  // Cluster each raw line horizontally first so multiple superscripts sharing one lifted y
-  // (e.g. `d^2 ... 10^{-9}` or multi-column table cells `n^2 ... 10^{20}`) attach independently.
   const refreshRawMeta = (rl) => {
     rl.spans.sort((a, b) => (a.x0 - b.x0) || (a.x1 - b.x1) || a.str.localeCompare(b.str));
     const baseSpans = rl.spans.filter((s) => !s._isScript);
@@ -2219,7 +2158,6 @@ function buildDigitalLines(spanList, pageW, pageH, scale) {
     const baseSpans = sub.spans.filter((s) => !s._isScript);
     if (!baseSpans.length) continue;
 
-    // Split into horizontally contiguous span clusters (gap <= max(1.5*medH, 10*scale)).
     const maxClusterGap = Math.max(sub.medH * 1.5, 10 * scale);
     const clusters = [[baseSpans[0]]];
     for (let k = 1; k < baseSpans.length; k++) {
@@ -2310,7 +2248,6 @@ function buildDigitalLines(spanList, pageW, pageH, scale) {
     }
   }
 
-  // Helper: check whether a vertical cut at cutX is crossed by any span on a nearby same-size line.
   const hasCrossingLine = (ri, rl, cutX, bandMinY, bandMaxY) => {
     const medH = rl.medH;
     const isNarrow = rl.w < Math.max(240 * scale, medH * 24);
@@ -2334,8 +2271,6 @@ function buildDigitalLines(spanList, pageW, pageH, scale) {
     return false;
   };
 
-  // Precompute whether each candidate gap on a line is crossed by a nearby same-column line
-  // (signature of stretched justified inter-word spaces in narrow columns).
   for (let ri = 0; ri < rawLines.length; ri++) {
     const rl = rawLines[ri];
     for (const g of rl.candGaps) {
@@ -2362,7 +2297,6 @@ function buildDigitalLines(spanList, pageW, pageH, scale) {
         let shouldSplit = gap >= hardColGap;
 
         if (!shouldSplit && gap >= minAlignedGap) {
-          // Require multi-line vertical channel alignment with no crossing prose and no justified-word-stretch signature.
           const alignedWidths = [gap];
           let bandMinY = rl.by;
           let bandMaxY = rl.by;
@@ -2391,7 +2325,6 @@ function buildDigitalLines(spanList, pageW, pageH, scale) {
             const cutX = chanX1 > chanX0 ? (chanX0 + chanX1) / 2 : (prev.x1 + s.x0) / 2;
             const crossed = hasCrossingLine(ri, rl, cutX, bandMinY, bandMaxY);
             if (!crossed) {
-              // Guard narrow justified columns whose other unaligned inter-word spaces are equally wide.
               const isNarrowLine = rl.w < Math.max(240 * scale, medH * 24);
               const hasEquallyWideCrossedGap = isNarrowLine && rl.candGaps.some(
                 (og) => og.idx !== i && og.crossed && og.w >= Math.max(medH * 1.15, gap * 0.70)
@@ -2440,7 +2373,6 @@ function buildDigitalLines(spanList, pageW, pageH, scale) {
 
       const mathCharRatio = nonSpaceTotal > 0 ? mathChars / nonSpaceTotal : 0;
       const monoCharRatio = nonSpaceTotal > 0 ? monoChars / nonSpaceTotal : 0;
-      // Strip single/pure-punctuation gutter noise (e.g. `|`, `\`) before clustering.
       if (GUTTER_PUNCT_RE.test(text) && mathCharRatio === 0 && monoCharRatio === 0) continue;
 
       const x0 = seg[0].x0;
@@ -2629,14 +2561,12 @@ function detectTableBands(lines, { source = 'pdf' } = {}) {
         (hasHeaderRow || (medCellChars <= 24 && shortCellFrac >= 0.75));
       let pitchOk;
       if (source === 'ocr') {
-        // OCR line box height is ~1.15x optical font size, so adjust row-pitch thresholds accordingly.
         if (cols.length >= 3 && run.length >= 3 && fillRatio >= 0.85 && !hasColCont) {
           pitchOk = minPitch >= cellH * 1.25 && medPitch >= cellH * 1.32;
         } else {
           pitchOk = !(hasColCont && cols.length === 2) && minPitch >= cellH * 1.35 && medPitch >= cellH * 1.45;
         }
       } else if (compactBooktabsGrid) {
-        // LaTeX booktabs / dense academic 3+ column tables routinely pack rows at 1.10-1.25x font height.
         pitchOk = minPitch >= cellH * 1.05 && medPitch >= cellH * 1.08;
       } else {
         pitchOk = hasHeaderRow
@@ -2669,7 +2599,6 @@ function detectTableBands(lines, { source = 'pdf' } = {}) {
   }
 }
 
-// Digital PDF text extraction using real item widths, baseline grouping, and PDF font styles.
 export function extractDigitalBlocks(textContent, viewport, opts = {}) {
   const pageW = viewport?.width;
   const pageH = viewport?.height;
@@ -2697,14 +2626,13 @@ export function extractDigitalBlocks(textContent, viewport, opts = {}) {
     const isUpright = tx[0] > 0 && Math.abs(tx[1]) <= tx[0] * 0.5;
     const isRot90 = Math.abs(tx[0]) <= Math.abs(tx[1]) * 0.35 && Math.abs(tx[1]) > 0;
 
-    // Encoding 1: Native PDF WMode = 1 (style.vertical === true || it.dir === 'ttb').
     if (isUpright && (hints.vertical || it.dir === 'ttb')) {
       const trimmed = it.str.trim();
       if (isCjkVerticalText(trimmed) || CJK_PUNCT_ONLY_RE.test(trimmed)) {
-        const colW = (typeof it.width === 'number' && it.width > 0)
+        const colW = (typeof it.width === 'number' && Number.isFinite(it.width) && it.width > 0)
           ? it.width * scale
           : (Math.hypot(tx[0], tx[1]) || 12);
-        const runH = (typeof it.height === 'number' && it.height > 0)
+        const runH = (typeof it.height === 'number' && Number.isFinite(it.height) && it.height > 0)
           ? it.height * scale
           : Math.max(colW, [...trimmed].length * colW);
         const ascent = (typeof style?.ascent === 'number' && style.ascent > 0 && style.ascent <= 1) ? style.ascent : 0.85;
@@ -2723,13 +2651,12 @@ export function extractDigitalBlocks(textContent, viewport, opts = {}) {
       continue;
     }
 
-    // Encoding 2: ±90°-rotated CJK spans (strictly drop rotated/diagonal/180° Latin watermarks).
     if (isRot90) {
       const trimmed = it.str.trim();
       if (isCjkVerticalText(trimmed)) {
         const colW = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12;
-        const rawW = (typeof it.width === 'number' && it.width > 0) ? it.width * scale : 0;
-        const rawH = (typeof it.height === 'number' && it.height > 0) ? it.height * scale : 0;
+        const rawW = (typeof it.width === 'number' && Number.isFinite(it.width) && it.width > 0) ? it.width * scale : 0;
+        const rawH = (typeof it.height === 'number' && Number.isFinite(it.height) && it.height > 0) ? it.height * scale : 0;
         const rawRun = Math.max(rawW, rawH);
         const runH = rawRun > colW * 1.15 ? rawRun : Math.max(colW, [...trimmed].length * colW);
         const downward = tx[1] > 0;
@@ -2748,17 +2675,15 @@ export function extractDigitalBlocks(textContent, viewport, opts = {}) {
       continue;
     }
 
-    // Reject diagonal and 180-deg upside-down text transforms.
     if (!isUpright) continue;
 
     const h = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 10;
-    const w = (typeof it.width === 'number' && it.width > 0)
+    const w = (typeof it.width === 'number' && Number.isFinite(it.width) && it.width > 0)
       ? it.width * scale
       : Math.max(h * 0.5, it.str.length * h * 0.52);
     uprightSpans.push({ str: it.str, x0: tx[4], x1: tx[4] + w, by: tx[5], h, ...hints });
   }
 
-  // Encoding 3: Upright single/double-glyph stacked CJK columns (with horizontal CJK control guard).
   const { keptHoriz: spans, stackedVert } = extractStackedVerticalCjk(uprightSpans);
   if (stackedVert.length) vertSpans.push(...stackedVert);
 
@@ -2830,8 +2755,6 @@ export function extractDigitalBlocks(textContent, viewport, opts = {}) {
     }
     promoteAdjacentMonoCodeLines(lines);
 
-    // Demote flush-left sentence-ending inline math tails (e.g. `warmup_steps = 4000.`) sitting
-    // immediately below a wider non-terminal prose line so they stay attached to prose (`preserve: false`).
     const byTop = [...lines].sort(byY);
     for (let i = 0; i < byTop.length; i++) {
       const l = byTop[i];
@@ -2864,14 +2787,11 @@ export function extractDigitalBlocks(textContent, viewport, opts = {}) {
   const alphaChars = lines.reduce((sum, l) => sum + ((l.text.match(/\p{L}/gu) || []).length), 0) +
     vertCols.reduce((sum, c) => sum + ((c.text.match(/\p{L}/gu) || []).length), 0);
 
-  // Full-page scans carrying an invisible 3 Tr OCR layer must route to PP-OCRv6.
   if (hasFullPageImage && hasInvisibleOcrLayer) {
     return { isDigital: false, alphaChars, blocks: [] };
   }
 
   if (alphaChars < 40) {
-    // Distinguish short born-digital cover/chapter pages (4-39 alpha chars) from image-only scans
-    // carrying stray URL/page-number/tiny (<=10pt) top/bottom 8% edge stamps or full-page scan artwork.
     if (hasFullPageImage || alphaChars < 4) {
       return { isDigital: false, alphaChars, blocks: [] };
     }
@@ -2895,6 +2815,7 @@ export function extractDigitalBlocks(textContent, viewport, opts = {}) {
   }
 
   const blocks = finalizePageLayout(lines, vertCols, pageW, pageH, { source: 'pdf', maxGapFactor: 1.05 });
+  assertValidBlocks(blocks, pageW, pageH);
   if (!blocks.length) return { isDigital: false, alphaChars, blocks: [] };
   return { isDigital: true, alphaChars, blocks };
 }
@@ -2958,7 +2879,6 @@ function isVerticalPoly(it) {
   return (it.y1 - it.y0) > 1.8 * Math.max(1, it.x1 - it.x0);
 }
 
-// Group full-page PP-OCRv6 line detections into prose paragraphs, tables, vertical CJK & isolated labels.
 export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn = null, opts = {}) {
   if (!(canvasW > 0) || !(canvasH > 0) || !(pageW > 0) || !(pageH > 0)) return [];
   if (!Number.isFinite(canvasW) || !Number.isFinite(canvasH) || !Number.isFinite(pageW) || !Number.isFinite(pageH)) return [];
@@ -2973,17 +2893,14 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
     if (!Number.isFinite(rx0) || !Number.isFinite(ry0) || !Number.isFinite(rx1) || !Number.isFinite(ry1)) continue;
     const nx0 = Math.min(rx0, rx1), nx1 = Math.max(rx0, rx1);
     const ny0 = Math.min(ry0, ry1), ny1 = Math.max(ry0, ry1);
-    if (nx1 <= nx0 || ny1 <= ny0) continue;
+    if (nx1 <= nx0 || ny1 <= ny0 || !Number.isFinite(nx1 - nx0) || !Number.isFinite(ny1 - ny0)) continue;
     const score = it.score ?? 1;
     if (score < 0.65) continue;
     const text = String(it.text || '').replace(/\s+/g, ' ').trim();
     if (!text || URL_ONLY_RE.test(text) || GUTTER_PUNCT_RE.test(text)) continue;
     const chunkNoise = isNoiseText(text, score);
-    // Defer dropping high-confidence single-letter/short alphanumeric tokens (e.g. "à", "a", "I", "2")
-    // until after horizontal row joining so justified OCR lines never lose 1-letter words mid-sentence.
     if (chunkNoise && !(score >= 0.75 && OCR_INLINE_TOKEN_RE.test(text))) continue;
     const vertical = isVerticalPoly({ ...it, x0: nx0, y0: ny0, x1: nx1, y1: ny1 });
-    // Encoding 4: keep vertical CJK OCR boxes; strictly drop vertical Latin margin stamps.
     if (vertical && (chunkNoise || !isCjkVerticalText(text))) continue;
     const dark = (!vertical && isDarkFn) ? !!isDarkFn({ x: nx0, y: ny0, w: nx1 - nx0, h: ny1 - ny0 }) : false;
     if (dark && chunkNoise) continue;
@@ -3053,7 +2970,6 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
     }
   }
 
-  // Group non-dark chunks onto deskewed horizontal lines and join intra-line word chunks left-to-right.
   proseChunks.sort(
     (a, b) => (a.cy - b.cy) || (a.x0 - b.x0) || (a.x1 - b.x1) || a.text.localeCompare(b.text)
   );
@@ -3080,8 +2996,6 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
     }
   }
 
-  // Cluster wide (w > 0.45*pageW) multi-line stacked dark brushstroke OCR callouts into dark prose
-  // (including an aligned shorter closing dark line), while keeping narrow dark badges standalone labels.
   if (darkLines.length >= 2) {
     darkLines.sort((a, b) => (a.y0 - b.y0) || (a.x0 - b.x0));
     const darkStacks = [];
@@ -3193,7 +3107,6 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
   const lines = [...darkLines];
   for (let ri = 0; ri < rows.length; ri++) {
     const r = rows[ri];
-    // Partition into coarse runs bounded by hardGap so justified-column span bounds stay column-local.
     const runs = [[r.chunks[0]]];
     for (let i = 1; i < r.chunks.length; i++) {
       const prev = r.chunks[i - 1];
@@ -3273,9 +3186,11 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
     }
   }
 
-  return finalizePageLayout(lines, vertCols, pageW, pageH, {
+  const blocks = finalizePageLayout(lines, vertCols, pageW, pageH, {
     source: 'ocr',
     maxGapFactor: 1.15,
     skew: skewRad ? { rad: skewRad, cx, cy, sx, sy } : null,
   });
+  assertValidBlocks(blocks, pageW, pageH);
+  return blocks;
 }

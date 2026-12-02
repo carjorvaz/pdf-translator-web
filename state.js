@@ -1,8 +1,11 @@
-// Pure Core module: content-addressed document identity (sync FIPS 180-4 SHA-256),
-// immutable reader UI state machine with race-safe navSeq guards, and bounded LRU page cache.
-// Zero browser, network, or Node-builtin dependencies.
+const DOC_SAMPLE_BYTES = 16384;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const READER_MODES = new Set(['idle', 'ready', 'translating', 'batch', 'exporting']);
+const MAX_EVICT_BASE = 64;
 
-const DOC_SAMPLE_BYTES = 16384; // 16 KB per sampled region (head / mid / tail)
+function invariant(cond, msg) {
+  if (!cond) throw new Error(`state invariant failed: ${msg}`);
+}
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -94,11 +97,10 @@ function toByteView(input) {
   return new Uint8Array(0);
 }
 
-// Content-addressed, rename-invariant 64-char hex SHA-256 over byteLength + up to 3x16KB slices
-// (full buffer when <= 48KB; head [0..16KB), centered middle around floor(len/2), tail [len-16KB..len) otherwise).
 export function computeDocId(bytes) {
   const view = toByteView(bytes);
   const len = view.byteLength;
+  let digest;
 
   if (len <= DOC_SAMPLE_BYTES * 3) {
     const sample = new Uint8Array(8 + len);
@@ -106,19 +108,22 @@ export function computeDocId(bytes) {
     dv.setUint32(0, Math.floor(len / 0x100000000), false);
     dv.setUint32(4, len >>> 0, false);
     if (len > 0) sample.set(view, 8);
-    return sha256Hex(sample);
+    digest = sha256Hex(sample);
+  } else {
+    const midStart = Math.floor(len / 2) - (DOC_SAMPLE_BYTES >>> 1);
+    const tailStart = len - DOC_SAMPLE_BYTES;
+    const sample = new Uint8Array(8 + DOC_SAMPLE_BYTES * 3);
+    const dv = new DataView(sample.buffer);
+    dv.setUint32(0, Math.floor(len / 0x100000000), false);
+    dv.setUint32(4, len >>> 0, false);
+    sample.set(view.subarray(0, DOC_SAMPLE_BYTES), 8);
+    sample.set(view.subarray(midStart, midStart + DOC_SAMPLE_BYTES), 8 + DOC_SAMPLE_BYTES);
+    sample.set(view.subarray(tailStart, len), 8 + DOC_SAMPLE_BYTES * 2);
+    digest = sha256Hex(sample);
   }
 
-  const midStart = Math.floor(len / 2) - (DOC_SAMPLE_BYTES >>> 1);
-  const tailStart = len - DOC_SAMPLE_BYTES;
-  const sample = new Uint8Array(8 + DOC_SAMPLE_BYTES * 3);
-  const dv = new DataView(sample.buffer);
-  dv.setUint32(0, Math.floor(len / 0x100000000), false);
-  dv.setUint32(4, len >>> 0, false);
-  sample.set(view.subarray(0, DOC_SAMPLE_BYTES), 8);
-  sample.set(view.subarray(midStart, midStart + DOC_SAMPLE_BYTES), 8 + DOC_SAMPLE_BYTES);
-  sample.set(view.subarray(tailStart, len), 8 + DOC_SAMPLE_BYTES * 2);
-  return sha256Hex(sample);
+  invariant(typeof digest === 'string' && SHA256_HEX_RE.test(digest), 'computeDocId must emit 64-char lowercase hex');
+  return digest;
 }
 
 export function createReaderState() {
@@ -159,6 +164,41 @@ function clampPage(page, totalPages, fallback = 1) {
   return Math.max(1, Math.min(totalPages, v));
 }
 
+function deriveReaderMode(s) {
+  if (s.batchRunning && s.exporting) return 'invalid';
+  if (s.batchRunning) return 'batch';
+  if (s.exporting) return 'exporting';
+  if (s.translating) return 'translating';
+  return s.docId ? 'ready' : 'idle';
+}
+
+function assertTransitionResult(prev, next) {
+  invariant(next !== null && typeof next === 'object', 'transition must return a state object');
+  invariant(next !== prev, 'transition must return a new immutable state object');
+  invariant(!(next.batchRunning && next.exporting), 'batchRunning and exporting are mutually exclusive');
+  invariant(
+    typeof next.translating === 'boolean' &&
+    typeof next.batchRunning === 'boolean' &&
+    typeof next.exporting === 'boolean',
+    'reader flags must be booleans'
+  );
+  invariant(Number.isInteger(next.navSeq) && next.navSeq >= prev.navSeq, 'navSeq must be monotonic');
+  invariant(Number.isInteger(next.pageVersion) && next.pageVersion >= prev.pageVersion, 'pageVersion must be monotonic');
+  invariant(
+    next.translating ? next.activeTranslateNavSeq === next.navSeq : next.activeTranslateNavSeq === null,
+    'activeTranslateNavSeq must match translating state'
+  );
+  if (next.docId !== null && next.totalPages >= 1) {
+    invariant(
+      Number.isInteger(next.currentPage) && next.currentPage >= 1 && next.currentPage <= next.totalPages,
+      'currentPage out of bounds'
+    );
+  }
+  const mode = deriveReaderMode(next);
+  invariant(READER_MODES.has(mode), `invalid reader mode: ${mode}`);
+  return next;
+}
+
 export function transition(state, event) {
   if (!state || !event || typeof event.type !== 'string') return state;
 
@@ -169,7 +209,7 @@ export function transition(state, event) {
       const totalPages = Number.isFinite(rawTotal) && rawTotal > 0 ? Math.trunc(rawTotal) : 0;
       const startPage = Number.isInteger(event.startPage) ? event.startPage : 1;
       const currentPage = clampPage(startPage, totalPages, 1);
-      return {
+      return assertTransitionResult(state, {
         ...state,
         docId: event.docId ?? null,
         totalPages,
@@ -178,100 +218,100 @@ export function transition(state, event) {
         translating: false,
         activeTranslateNavSeq: null,
         prefetchingPage: null,
-      };
+      });
     }
 
     case 'NAVIGATE': {
       if (!state.docId || state.totalPages < 1) return state;
       const currentPage = clampPage(event.page, state.totalPages, state.currentPage);
-      return {
+      return assertTransitionResult(state, {
         ...state,
         currentPage,
         navSeq: state.navSeq + 1,
         translating: false,
         activeTranslateNavSeq: null,
         prefetchingPage: null,
-      };
+      });
     }
 
     case 'START_TRANSLATE': {
       if (!state.docId || state.batchRunning || state.exporting) return state;
       if (!isNavCurrent(state, event.navSeq)) return state;
-      return {
+      return assertTransitionResult(state, {
         ...state,
         translating: true,
         activeTranslateNavSeq: state.navSeq,
-      };
+      });
     }
 
     case 'FINISH_TRANSLATE': {
       if (!isNavCurrent(state, event.navSeq)) return state;
       if (!state.translating && state.activeTranslateNavSeq === null) return state;
-      return {
+      return assertTransitionResult(state, {
         ...state,
         translating: false,
         activeTranslateNavSeq: null,
-      };
+      });
     }
 
     case 'CANCEL_ACTIVE': {
-      return {
+      return assertTransitionResult(state, {
         ...state,
         navSeq: state.navSeq + 1,
         translating: false,
         activeTranslateNavSeq: null,
         prefetchingPage: null,
-      };
+      });
     }
 
     case 'INVALIDATE_TRANSLATIONS': {
-      return {
+      return assertTransitionResult(state, {
         ...state,
         navSeq: state.navSeq + 1,
         pageVersion: state.pageVersion + 1,
         translating: false,
         activeTranslateNavSeq: null,
         prefetchingPage: null,
-      };
+      });
     }
 
     case 'START_BATCH': {
       if (!canStartBatch(state)) return state;
-      return {
+      return assertTransitionResult(state, {
         ...state,
         batchRunning: true,
         translating: false,
         activeTranslateNavSeq: null,
         prefetchingPage: null,
-      };
+      });
     }
 
     case 'FINISH_BATCH':
     case 'CANCEL_BATCH': {
       if (!state.batchRunning) return state;
-      return {
+      return assertTransitionResult(state, {
         ...state,
         batchRunning: false,
-      };
+      });
     }
 
     case 'START_EXPORT': {
       if (!canStartExport(state)) return state;
-      return {
+      return assertTransitionResult(state, {
         ...state,
         exporting: true,
         translating: false,
         activeTranslateNavSeq: null,
         prefetchingPage: null,
-      };
+      });
     }
 
     case 'FINISH_EXPORT': {
       if (!state.exporting) return state;
-      return {
+      return assertTransitionResult(state, {
         ...state,
         exporting: false,
-      };
+      });
     }
 
     case 'START_PREFETCH': {
@@ -279,20 +319,20 @@ export function transition(state, event) {
       if (!isNavCurrent(state, event.navSeq)) return state;
       const p = event.page;
       if (!Number.isInteger(p) || p < 1 || p > state.totalPages) return state;
-      return {
+      return assertTransitionResult(state, {
         ...state,
         prefetchingPage: p,
-      };
+      });
     }
 
     case 'FINISH_PREFETCH': {
       if (event.navSeq !== undefined && !isNavCurrent(state, event.navSeq)) return state;
       if (event.page !== undefined && event.page !== state.prefetchingPage) return state;
       if (state.prefetchingPage === null) return state;
-      return {
+      return assertTransitionResult(state, {
         ...state,
         prefetchingPage: null,
-      };
+      });
     }
 
     default:
@@ -300,16 +340,26 @@ export function transition(state, event) {
   }
 }
 
-// Bounded LRU page cache with active-page pinning and synchronous capacity-eviction callback.
 export function createPageCache(maxEntries = 24, opts = {}) {
   const rawCap = Number(maxEntries);
   const cap = Math.max(1, Number.isFinite(rawCap) ? Math.floor(rawCap) : 24);
   const onEvict = typeof opts?.onEvict === 'function' ? opts.onEvict : null;
-  const map = new Map(); // oldest (LRU) -> newest (MRU)
+  const map = new Map();
   const pinned = new Set();
   let hits = 0;
   let misses = 0;
   let evictions = 0;
+  let evicting = false;
+
+  const pickVictim = (excludeKey) => {
+    for (const k of map.keys()) {
+      if (k !== excludeKey && !pinned.has(k)) return { found: true, key: k };
+    }
+    for (const k of map.keys()) {
+      if (k !== excludeKey) return { found: true, key: k };
+    }
+    return { found: false, key: undefined };
+  };
 
   return {
     get(key) {
@@ -331,32 +381,33 @@ export function createPageCache(maxEntries = 24, opts = {}) {
         return value;
       }
       map.set(key, value);
-      while (map.size > cap) {
-        let victim;
-        let found = false;
-        for (const k of map.keys()) {
-          if (k !== key && !pinned.has(k)) {
-            victim = k;
-            found = true;
-            break;
-          }
+      if (evicting) return value;
+      evicting = true;
+      try {
+        const maxEvictIters = Math.max(MAX_EVICT_BASE, cap * 2);
+        let evictIters = 0;
+        while (map.size > cap && evictIters < maxEvictIters) {
+          evictIters++;
+          const victim = pickVictim(key);
+          if (!victim.found) break;
+          const evictedVal = map.get(victim.key);
+          map.delete(victim.key);
+          pinned.delete(victim.key);
+          evictions++;
+          if (onEvict) onEvict(victim.key, evictedVal);
         }
-        if (!found) {
-          for (const k of map.keys()) {
-            if (k !== key) {
-              victim = k;
-              found = true;
-              break;
-            }
-          }
+        const maxTrimIters = map.size;
+        for (let trim = 0; map.size > cap && trim < maxTrimIters; trim++) {
+          const victim = pickVictim(key);
+          if (!victim.found) break;
+          map.delete(victim.key);
+          pinned.delete(victim.key);
+          evictions++;
         }
-        if (!found) break;
-        const evictedVal = map.get(victim);
-        map.delete(victim);
-        pinned.delete(victim);
-        evictions++;
-        if (onEvict) onEvict(victim, evictedVal);
+      } finally {
+        evicting = false;
       }
+      invariant(map.size <= cap, 'pageCache size exceeded maxEntries');
       return value;
     },
 
@@ -402,7 +453,6 @@ export function createPageCache(maxEntries = 24, opts = {}) {
   };
 }
 
-// Pure immutable per-block edit & hide overrides (plain JSON-serializable object).
 export function createBlockOverrides() {
   return { edited: {}, hidden: {} };
 }
@@ -560,8 +610,6 @@ function buildFoldedWithMap(raw) {
     const clusterStart = i;
     const cp = src.codePointAt(i);
     i += cp > 0xffff ? 2 : 1;
-    // Group any trailing NFD Latin combining marks with their base character so match spans
-    // stay intact on both NFC and NFD inputs.
     while (i < len) {
       const nextCode = src.charCodeAt(i);
       if (nextCode >= 0x0300 && nextCode <= 0x036f) {
@@ -594,7 +642,6 @@ function matchFoldedText(raw, foldedQuery, contextChars) {
   let winStart = Math.max(0, origStart - contextChars);
   let winEnd = Math.min(raw.length, origEnd + contextChars);
 
-  // Avoid splitting UTF-16 surrogate pairs or starting on a stray combining mark.
   if (winStart > 0) {
     while (winStart > 0 && raw.charCodeAt(winStart) >= 0x0300 && raw.charCodeAt(winStart) <= 0x036f) {
       winStart--;

@@ -1,4 +1,3 @@
-# Exclude non-runtime files from Cloudflare Workers Static Assets deployment
 .git/
 .jj/
 .wrangler/

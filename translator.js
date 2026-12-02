@@ -1,7 +1,3 @@
-// Two clean translation providers with live token streaming, concurrent API cancellation,
-// explicit phase events, and stall recovery:
-// 1. 'local': Browser WebGPU TranslateGemma-4B (Transformers.js v4 in a dedicated worker).
-// 2. 'api':   Generic OpenAI-compatible HTTP client (DeepSeek, OpenAI, OpenRouter, Ollama, Custom).
 import {
   LOCAL_MODEL, API_PRESETS, PROMPT_VERSION,
   lookupGlossaryExact, glossaryNoteFor, buildSystemPrompt, cleanOutput, estimateMaxTokens,
@@ -9,6 +5,10 @@ import {
 } from './prompt.js';
 
 export { PROMPT_VERSION };
+
+function invariant(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
 
 const STALL_TIMEOUT_MS = 120000;
 const DEFAULT_API_TIMEOUT_MS = 45000;
@@ -47,8 +47,10 @@ export function resetWorker(reason = 'worker reset') {
   clearStallWatch();
   workerReady = false;
   if (worker) { worker.terminate(); worker = null; }
-  for (const p of pending.values()) p.reject(new Error(reason));
+  const toReject = [...pending.values()];
   pending.clear();
+  invariant(worker === null && !workerReady && pending.size === 0, 'resetWorker failed to clear worker state');
+  for (const p of toReject) p.reject(new Error(reason));
 }
 
 export function cancelActive(reason = 'Cancelled', { keepWorker = false } = {}) {
@@ -66,14 +68,12 @@ export function cancelActive(reason = 'Cancelled', { keepWorker = false } = {}) 
   const toReject = [...pending.values()];
   pending.clear();
   clearStallWatch();
+  invariant(pending.size === 0, 'cancelActive failed to drain pending requests');
   for (const p of toReject) p.reject(new Error(reason));
 }
 
-// Bounded concurrent worker pool (used for 5x API concurrency, 1x local WebGPU).
-// Accepts either an AbortSignal or legacy () => boolean predicate as 4th arg;
-// passes a per-run poolSignal as 3rd arg to workerFn(item, idx, poolSignal)
-// and immediately aborts poolSignal on firstErr or external AbortSignal abort.
 export async function runConcurrentPool(items, concurrency, workerFn, signalOrShouldStop = null) {
+  invariant(typeof workerFn === 'function', 'runConcurrentPool requires a worker function');
   const list = items || [];
   const isSignal = Boolean(
     signalOrShouldStop &&
@@ -96,13 +96,26 @@ export async function runConcurrentPool(items, concurrency, workerFn, signalOrSh
     extSignal.addEventListener('abort', onExtAbort, { once: true });
   }
 
-  const limit = Math.max(1, Math.min(Number(concurrency) || 1, list.length));
+  const requested = Number(concurrency);
+  const maxConcurrency = Math.max(1, Math.min(requested > 0 ? Math.floor(requested) : 1, list.length));
+  invariant(Number.isInteger(maxConcurrency) && maxConcurrency >= 1 && maxConcurrency <= list.length, 'Invalid pool maxConcurrency');
   let cursor = 0;
+  let active = 0;
+  let dispatched = 0;
+  let settled = 0;
+  let stoppedEarly = false;
   let firstErr = null;
-  const runners = Array.from({ length: limit }, async () => {
+  const runners = Array.from({ length: maxConcurrency }, async () => {
     while (cursor < list.length) {
-      if (firstErr || poolSignal.aborted || shouldStop()) return;
+      if (firstErr || poolSignal.aborted || shouldStop()) {
+        stoppedEarly = true;
+        return;
+      }
       const idx = cursor++;
+      invariant(idx >= 0 && idx < list.length, 'Pool item index out of bounds');
+      active++;
+      dispatched++;
+      invariant(active <= maxConcurrency, 'Pool active count exceeded maxConcurrency');
       try {
         await workerFn(list[idx], idx, poolSignal);
       } catch (err) {
@@ -111,6 +124,11 @@ export async function runConcurrentPool(items, concurrency, workerFn, signalOrSh
           if (!poolCtrl.signal.aborted) poolCtrl.abort(err);
         }
         return;
+      } finally {
+        active--;
+        settled++;
+        invariant(active >= 0, 'Pool active count underflow');
+        invariant(settled <= dispatched && settled <= list.length, 'Pool settled count out of bounds');
       }
     }
   });
@@ -118,6 +136,11 @@ export async function runConcurrentPool(items, concurrency, workerFn, signalOrSh
     await Promise.all(runners);
   } finally {
     if (extSignal) extSignal.removeEventListener('abort', onExtAbort);
+  }
+  invariant(active === 0, 'Pool exited with active workers');
+  invariant(settled === dispatched && settled <= list.length, 'Pool settled count mismatch');
+  if (!firstErr && !stoppedEarly) {
+    invariant(settled === list.length, 'Pool finished without processing all items');
   }
   if (firstErr) throw firstErr;
 }
@@ -266,7 +289,7 @@ async function requestApiChatCompletion(sys, user, cfg, { signal = null, timeout
   const payload = JSON.stringify(body);
   try {
     let res;
-    for (let attempt = 0; ; attempt++) {
+    for (let attempt = 0; attempt <= API_MAX_RETRIES; attempt++) {
       if (ctrl.signal.aborted) {
         throw timedOut ? makeTimeoutError(resolvedTimeoutMs) : new Error('Cancelled');
       }
@@ -391,8 +414,6 @@ export async function translateText(text, cfg, glossary = [], { onToken = null, 
   });
 }
 
-// Context-aware batched translation with 0-ms exact glossary fast-path, concurrent API batching,
-// and automatic selective per-block fallback for null/missing/malformed slots (zero index shift).
 export async function translateBatch(blocks, cfg, glossary = [], opts = {}) {
   const list = Array.isArray(blocks) ? blocks : [];
   if (!list.length) return [];
