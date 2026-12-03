@@ -7,14 +7,23 @@ import {
 export { PROMPT_VERSION };
 
 function invariant(cond, msg) {
-  if (!cond) throw new Error(msg);
+  if (!cond) {
+    try {
+      throw new Error(`[invariant] translator: ${msg}`);
+    } catch (err) {
+      err.isInvariant = true;
+      throw err;
+    }
+  }
 }
 
 const STALL_TIMEOUT_MS = 120000;
 const DEFAULT_API_TIMEOUT_MS = 45000;
 const API_MAX_RETRIES = 2;
-const RETRYABLE_STATUSES = new Set([429, 503]);
+const MAX_CONFIGURABLE_RETRIES = 8;
+const RETRYABLE_STATUSES = new Set([429, 500, 502, 503]);
 const MAX_RETRY_DELAY_MS = 10000;
+const NUMERIC_RETRY_AFTER_RE = /^[+-]?\d+(?:\.\d+)?$/;
 
 let worker = null;
 let workerReady = false;
@@ -150,7 +159,8 @@ function getWorker() {
     workerReady = false;
     worker = new Worker(new URL('./workers/translate.worker.js', import.meta.url), { type: 'module' });
     worker.onmessage = (e) => {
-      const d = e.data;
+      const d = e?.data;
+      if (!d || typeof d !== 'object') return;
       if (d.type === 'progress') {
         bumpStallWatch();
         if (progressCb) progressCb(d.p);
@@ -191,26 +201,61 @@ export function providerCacheId(cfg) {
   return `api:${(cfg.endpoint || '').replace(/\/+$/, '')}:${cfg.model || ''}`;
 }
 
-function parseRetryAfterMs(headerVal, attempt) {
+export function parseRetryAfterMs(headerVal, attempt = 0, now = Date.now) {
+  const safeAttempt = Number.isFinite(attempt) && attempt >= 0 ? Math.min(10, Math.floor(attempt)) : 0;
   if (headerVal !== null && headerVal !== undefined) {
     const raw = String(headerVal).trim();
     if (raw) {
-      const secs = Number(raw);
-      if (Number.isFinite(secs) && secs >= 0) {
-        return Math.min(MAX_RETRY_DELAY_MS, Math.round(secs * 1000));
-      }
-      const dateMs = Date.parse(raw);
-      if (Number.isFinite(dateMs)) {
-        return Math.max(0, Math.min(MAX_RETRY_DELAY_MS, dateMs - Date.now()));
+      if (NUMERIC_RETRY_AFTER_RE.test(raw)) {
+        const secs = Number(raw);
+        if (Number.isFinite(secs) && secs >= 0) {
+          return Math.min(MAX_RETRY_DELAY_MS, Math.round(secs * 1000));
+        }
+      } else {
+        const dateMs = Date.parse(raw);
+        if (Number.isFinite(dateMs)) {
+          const currentMs = typeof now === 'function' ? Number(now()) : Number(now);
+          const baseNow = Number.isFinite(currentMs) ? currentMs : Date.now();
+          return Math.max(0, Math.min(MAX_RETRY_DELAY_MS, dateMs - baseNow));
+        }
       }
     }
   }
-  return Math.min(MAX_RETRY_DELAY_MS, 250 * Math.pow(2, attempt));
+  return Math.min(MAX_RETRY_DELAY_MS, 250 * Math.pow(2, safeAttempt));
 }
 
-function abortableDelay(ms, signal) {
+function abortableDelay(ms, signal, sleepFn = null) {
   if (signal?.aborted) return Promise.reject(new Error('Cancelled'));
-  if (ms <= 0) {
+  const delayMs = Number.isFinite(ms) ? Math.max(0, ms) : 0;
+  if (typeof sleepFn === 'function') {
+    if (!signal) return Promise.resolve(sleepFn(delayMs, null)).then(() => {});
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('Cancelled'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      Promise.resolve().then(() => sleepFn(delayMs, signal)).then(
+        () => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          if (signal.aborted) reject(new Error('Cancelled'));
+          else resolve();
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          if (signal.aborted) reject(new Error('Cancelled'));
+          else reject(err);
+        }
+      );
+    });
+  }
+  if (delayMs <= 0) {
     return Promise.resolve().then(() => {
       if (signal?.aborted) throw new Error('Cancelled');
     });
@@ -223,7 +268,7 @@ function abortableDelay(ms, signal) {
     const timer = setTimeout(() => {
       if (signal) signal.removeEventListener('abort', onAbort);
       resolve();
-    }, ms);
+    }, delayMs);
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -234,9 +279,77 @@ function makeTimeoutError(ms) {
   return err;
 }
 
-async function requestApiChatCompletion(sys, user, cfg, { signal = null, timeoutMs = DEFAULT_API_TIMEOUT_MS, maxTokens = 256 } = {}) {
-  const endpoint = String(cfg.endpoint || '').trim().replace(/\/+$/, '');
-  const model = String(cfg.model || '').trim();
+function createConcurrencyGate(limit) {
+  invariant(Number.isInteger(limit) && limit >= 1, `Invalid concurrency gate limit: ${limit}`);
+  let active = 0;
+  const waiters = [];
+  const acquire = (sig) => {
+    if (sig?.aborted) return Promise.reject(new Error('Cancelled'));
+    if (active < limit) {
+      active++;
+      invariant(active <= limit, 'Concurrency gate active count exceeded limit');
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      const entry = {
+        done: false,
+        onAbort: null,
+        grant() {
+          if (this.done) return false;
+          this.done = true;
+          if (sig && this.onAbort) sig.removeEventListener('abort', this.onAbort);
+          active++;
+          invariant(active <= limit, 'Concurrency gate active count exceeded limit');
+          resolve();
+          return true;
+        },
+      };
+      if (sig) {
+        entry.onAbort = () => {
+          if (entry.done) return;
+          entry.done = true;
+          const idx = waiters.indexOf(entry);
+          if (idx >= 0) waiters.splice(idx, 1);
+          reject(new Error('Cancelled'));
+        };
+        sig.addEventListener('abort', entry.onAbort, { once: true });
+      }
+      waiters.push(entry);
+    });
+  };
+  const release = () => {
+    active--;
+    invariant(active >= 0, 'Concurrency gate active count underflow');
+    while (active < limit && waiters.length > 0) {
+      const next = waiters.shift();
+      if (next.grant()) break;
+    }
+  };
+  return {
+    async run(sig, fn) {
+      await acquire(sig);
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    },
+    assertDrained() {
+      invariant(active === 0 && waiters.length === 0, `Concurrency gate leaked state: active=${active} waiters=${waiters.length}`);
+    },
+  };
+}
+
+export async function fetchChat(sys, user, cfg, {
+  signal = null,
+  timeoutMs,
+  maxTokens = 256,
+  maxRetries,
+  now = Date.now,
+  sleep = null,
+} = {}) {
+  const endpoint = String(cfg?.endpoint || '').trim().replace(/\/+$/, '');
+  const model = String(cfg?.model || '').trim();
   if (!endpoint || !model) throw new Error('Set API endpoint and model in Settings');
   const preset = API_PRESETS[cfg.preset] || API_PRESETS.custom;
   const headers = { 'Content-Type': 'application/json' };
@@ -254,8 +367,16 @@ async function requestApiChatCompletion(sys, user, cfg, { signal = null, timeout
   if (mode === 'deepseek') body.thinking = { type: 'disabled' };
   else if (mode === 'chat_template') body.chat_template_kwargs = { enable_thinking: false };
 
-  const resolvedTimeoutMs = timeoutMs ?? cfg?.timeoutMs ?? DEFAULT_API_TIMEOUT_MS;
+  const resolvedTimeoutMs = timeoutMs !== undefined ? timeoutMs : (cfg?.timeoutMs ?? DEFAULT_API_TIMEOUT_MS);
   const hasTimeout = typeof resolvedTimeoutMs === 'number' && Number.isFinite(resolvedTimeoutMs) && resolvedTimeoutMs > 0;
+  const rawRetries = maxRetries !== undefined ? maxRetries : (cfg?.maxRetries ?? API_MAX_RETRIES);
+  const resolvedMaxRetries = Number.isFinite(Number(rawRetries))
+    ? Math.max(0, Math.min(MAX_CONFIGURABLE_RETRIES, Math.floor(Number(rawRetries))))
+    : API_MAX_RETRIES;
+  invariant(
+    Number.isInteger(resolvedMaxRetries) && resolvedMaxRetries >= 0 && resolvedMaxRetries <= MAX_CONFIGURABLE_RETRIES,
+    `Invalid resolvedMaxRetries: ${resolvedMaxRetries}`
+  );
 
   const ctrl = new AbortController();
   let timedOut = false;
@@ -289,7 +410,7 @@ async function requestApiChatCompletion(sys, user, cfg, { signal = null, timeout
   const payload = JSON.stringify(body);
   try {
     let res;
-    for (let attempt = 0; attempt <= API_MAX_RETRIES; attempt++) {
+    for (let attempt = 0; attempt <= resolvedMaxRetries; attempt++) {
       if (ctrl.signal.aborted) {
         throw timedOut ? makeTimeoutError(resolvedTimeoutMs) : new Error('Cancelled');
       }
@@ -308,13 +429,13 @@ async function requestApiChatCompletion(sys, user, cfg, { signal = null, timeout
         throw new Error(`API network/CORS error (${e.message})`);
       }
 
-      if (RETRYABLE_STATUSES.has(res.status) && attempt < API_MAX_RETRIES) {
+      if (RETRYABLE_STATUSES.has(res.status) && attempt < resolvedMaxRetries) {
         const retryAfter = res.headers?.get?.('retry-after');
         await res.text().catch(() => '');
         clearRequestTimeout();
         if (timedOut) throw makeTimeoutError(resolvedTimeoutMs);
-        const delayMs = parseRetryAfterMs(retryAfter, attempt);
-        await abortableDelay(delayMs, ctrl.signal);
+        const delayMs = parseRetryAfterMs(retryAfter, attempt, now);
+        await abortableDelay(delayMs, ctrl.signal, sleep);
         continue;
       }
       break;
@@ -348,7 +469,13 @@ async function requestApiChatCompletion(sys, user, cfg, { signal = null, timeout
     if (!j || typeof j !== 'object') {
       throw new Error('API returned invalid JSON response');
     }
-    return String(j?.choices?.[0]?.message?.content || '');
+    const choices = j.choices;
+    const content = Array.isArray(choices) && choices.length > 0 ? choices[0]?.message?.content : undefined;
+    if (typeof content !== 'string') {
+      const errMsg = typeof j.error?.message === 'string' ? `: ${j.error.message.slice(0, 120)}` : '';
+      throw new Error(`API returned invalid response: missing choices[0].message.content${errMsg}`);
+    }
+    return content;
   } finally {
     clearRequestTimeout();
     activeFetchCtrls.delete(ctrl);
@@ -356,24 +483,40 @@ async function requestApiChatCompletion(sys, user, cfg, { signal = null, timeout
   }
 }
 
-async function translateApi(text, cfg, glossaryNote, signal = null, timeoutMs = DEFAULT_API_TIMEOUT_MS) {
+async function translateApi(text, cfg, glossaryNote, opts = {}) {
   const sys = buildSystemPrompt({ sourceLang: cfg.sourceLang, targetLang: cfg.targetLang, glossaryNote });
-  const raw = await requestApiChatCompletion(sys, text, cfg, {
-    signal,
-    timeoutMs,
+  const raw = await fetchChat(sys, text, cfg, {
+    signal: opts.signal ?? null,
+    timeoutMs: opts.timeoutMs,
     maxTokens: estimateMaxTokens(text),
+    maxRetries: opts.maxRetries,
+    now: opts.now,
+    sleep: opts.sleep,
   });
   return cleanOutput(raw);
 }
 
-export async function translateText(text, cfg, glossary = [], { onToken = null, signal = null, timeoutMs } = {}) {
+export async function translateText(text, cfg, glossary = [], {
+  onToken = null,
+  signal = null,
+  timeoutMs,
+  maxRetries,
+  now,
+  sleep,
+} = {}) {
   const exact = lookupGlossaryExact(text, glossary);
   if (exact !== null) return exact;
 
   const glossaryNote = glossaryNoteFor(text, glossary);
   if (cfg.provider === 'api') {
     const resolvedTimeoutMs = timeoutMs ?? cfg?.timeoutMs ?? DEFAULT_API_TIMEOUT_MS;
-    return translateApi(text, cfg, glossaryNote, signal, resolvedTimeoutMs);
+    return translateApi(text, cfg, glossaryNote, {
+      signal,
+      timeoutMs: resolvedTimeoutMs,
+      maxRetries,
+      now,
+      sleep,
+    });
   }
 
   if (cfg.sourceLang === 'auto') {
@@ -426,6 +569,9 @@ export async function translateBatch(blocks, cfg, glossary = [], opts = {}) {
     concurrency = 5,
     maxBlocks = 6,
     maxChars = 1400,
+    maxRetries,
+    now,
+    sleep,
   } = opts || {};
 
   if (signal?.aborted) throw new Error('Cancelled');
@@ -462,70 +608,85 @@ export async function translateBatch(blocks, cfg, glossary = [], opts = {}) {
   }
 
   const batches = packTranslationBatches(remaining, { maxBlocks, maxChars });
-  const poolConc = Math.max(1, Number(concurrency) || 5);
+  const rawConc = Number(concurrency);
+  const poolConc = Math.max(1, Math.floor(Number.isFinite(rawConc) && rawConc !== 0 ? rawConc : 5));
+  const gate = createConcurrencyGate(poolConc);
 
-  await runConcurrentPool(batches, poolConc, async (batch, _batchIdx, poolSignal) => {
-    if (poolSignal?.aborted || signal?.aborted) throw new Error('Cancelled');
-
-    if (batch.length === 1) {
-      const entry = batch[0];
-      const tr = await translateText(entry.text, cfg, glossary, {
-        signal: poolSignal,
-        timeoutMs: resolvedTimeoutMs,
-      });
-      results[entry.idx] = tr;
-      if (onBlockDone) onBlockDone(entry.idx, tr);
-      return;
-    }
-
-    const combinedText = batch.map((b) => b.text).join('\n');
-    const glossaryNote = glossaryNoteFor(combinedText, glossary);
-    const { system, user } = buildBatchPrompt(batch, {
-      sourceLang: cfg.sourceLang,
-      targetLang: cfg.targetLang,
-      glossaryNote,
-      pageContext,
-    });
-    const maxTokens = Math.min(
-      4096,
-      batch.reduce((sum, b) => sum + estimateMaxTokens(b.text), 0) + batch.length * 16
-    );
-    const raw = await requestApiChatCompletion(system, user, cfg, {
-      signal: poolSignal,
-      timeoutMs: resolvedTimeoutMs,
-      maxTokens,
-    });
-
-    const parsed = parseBatchOutput(raw, batch.length);
-    const failed = [];
-    if (Array.isArray(parsed) && parsed.length === batch.length) {
-      for (let k = 0; k < batch.length; k++) {
-        const slot = parsed[k];
-        if (slot !== null && slot !== undefined) {
-          results[batch[k].idx] = slot;
-          if (onBlockDone) onBlockDone(batch[k].idx, slot);
-        } else {
-          failed.push(batch[k]);
-        }
-      }
-    } else {
-      failed.push(...batch);
-    }
-
-    if (failed.length > 0) {
+  try {
+    await runConcurrentPool(batches, poolConc, async (batch, _batchIdx, poolSignal) => {
       if (poolSignal?.aborted || signal?.aborted) throw new Error('Cancelled');
-      await runConcurrentPool(failed, poolConc, async (entry, _fi, fbSignal) => {
-        if (fbSignal?.aborted || poolSignal?.aborted || signal?.aborted) throw new Error('Cancelled');
-        const tr = await translateText(entry.text, cfg, glossary, {
-          signal: fbSignal,
+
+      if (batch.length === 1) {
+        const entry = batch[0];
+        const tr = await gate.run(poolSignal, () => translateText(entry.text, cfg, glossary, {
+          signal: poolSignal,
           timeoutMs: resolvedTimeoutMs,
-        });
+          maxRetries,
+          now,
+          sleep,
+        }));
         results[entry.idx] = tr;
         if (onBlockDone) onBlockDone(entry.idx, tr);
-      }, poolSignal);
-      if (poolSignal?.aborted || signal?.aborted) throw new Error('Cancelled');
-    }
-  }, signal);
+        return;
+      }
+
+      const combinedText = batch.map((b) => b.text).join('\n');
+      const glossaryNote = glossaryNoteFor(combinedText, glossary);
+      const { system, user } = buildBatchPrompt(batch, {
+        sourceLang: cfg.sourceLang,
+        targetLang: cfg.targetLang,
+        glossaryNote,
+        pageContext,
+      });
+      const maxTokens = Math.min(
+        4096,
+        batch.reduce((sum, b) => sum + estimateMaxTokens(b.text), 0) + batch.length * 16
+      );
+      const raw = await gate.run(poolSignal, () => fetchChat(system, user, cfg, {
+        signal: poolSignal,
+        timeoutMs: resolvedTimeoutMs,
+        maxTokens,
+        maxRetries,
+        now,
+        sleep,
+      }));
+
+      const parsed = parseBatchOutput(raw, batch.length);
+      const failed = [];
+      if (Array.isArray(parsed) && parsed.length === batch.length) {
+        for (let k = 0; k < batch.length; k++) {
+          const slot = parsed[k];
+          if (slot !== null && slot !== undefined) {
+            results[batch[k].idx] = slot;
+            if (onBlockDone) onBlockDone(batch[k].idx, slot);
+          } else {
+            failed.push(batch[k]);
+          }
+        }
+      } else {
+        failed.push(...batch);
+      }
+
+      if (failed.length > 0) {
+        if (poolSignal?.aborted || signal?.aborted) throw new Error('Cancelled');
+        await runConcurrentPool(failed, poolConc, async (entry, _fi, fbSignal) => {
+          if (fbSignal?.aborted || poolSignal?.aborted || signal?.aborted) throw new Error('Cancelled');
+          const tr = await gate.run(fbSignal, () => translateText(entry.text, cfg, glossary, {
+            signal: fbSignal,
+            timeoutMs: resolvedTimeoutMs,
+            maxRetries,
+            now,
+            sleep,
+          }));
+          results[entry.idx] = tr;
+          if (onBlockDone) onBlockDone(entry.idx, tr);
+        }, poolSignal);
+        if (poolSignal?.aborted || signal?.aborted) throw new Error('Cancelled');
+      }
+    }, signal);
+  } finally {
+    gate.assertDrained();
+  }
 
   if (signal?.aborted) throw new Error('Cancelled');
   return results;

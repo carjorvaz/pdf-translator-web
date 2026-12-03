@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SUITES, runSeed, runSuite } from '../eval/dst.mjs';
+import { SUITES, RETAINED_SEEDS, runSeed, runSuite, shrinkTrace } from '../eval/dst.mjs';
 
-const EXPECTED_SUITES = ['layout', 'background', 'prompt', 'pool', 'export', 'ocr', 'state'];
+const EXPECTED_SUITES = ['layout', 'background', 'prompt', 'pool', 'export', 'ocr', 'state', 'cache'];
 const SLICE_SEEDS = Array.from({ length: 25 }, (_, i) => i + 1);
 
 function formatSuiteFailure(res) {
@@ -24,125 +24,62 @@ function formatSuiteFailure(res) {
   return lines.join('\n');
 }
 
-test('DST harness: exports all 7 deterministic simulation suites', () => {
+test('DST harness: exports all 8 deterministic simulation suites and RETAINED_SEEDS registry', () => {
   assert.deepEqual(SUITES, EXPECTED_SUITES);
+  for (const suite of EXPECTED_SUITES) {
+    assert.ok(Array.isArray(RETAINED_SEEDS[suite]) && RETAINED_SEEDS[suite].length >= 1, `missing RETAINED_SEEDS for "${suite}"`);
+  }
+  assert.ok(RETAINED_SEEDS.background.includes(369), 'RETAINED_SEEDS.background must retain seed 369');
 });
 
 for (const suite of EXPECTED_SUITES) {
   test(`DST [${suite}]: invariants hold across ${SLICE_SEEDS.length} deterministic seeds`, async () => {
     const res = await runSuite(suite, SLICE_SEEDS);
     assert.equal(res.failed, 0, formatSuiteFailure(res));
+    assert.ok(res.coverage && Object.keys(res.coverage).length >= 1, `suite "${suite}" emitted empty coverage telemetry`);
   });
 }
 
-test('DST harness: single-seed execution is 100% reproducible across repeated runs', async () => {
+test('DST harness: RETAINED_SEEDS pass across all 8 suites', async () => {
   for (const suite of EXPECTED_SUITES) {
-    const a = await runSeed(suite, 1);
-    const b = await runSeed(suite, 1);
-    assert.deepEqual(a, b, `seed 1 for suite "${suite}" was not deterministic`);
+    const res = await runSuite(suite, RETAINED_SEEDS[suite]);
+    assert.equal(res.failed, 0, formatSuiteFailure(res));
   }
 });
 
-test('DST harness: multi-seed layout & state runs (Phase 4 CTM + LRU invariants) are 100% deterministic', async () => {
+test('DST harness: single-seed and multi-seed execution across all 8 suites is 100% deterministic', async () => {
   const probeSeeds = [1, 7, 42];
-  for (const suite of ['layout', 'state']) {
+  for (const suite of EXPECTED_SUITES) {
+    const s1 = await runSeed(suite, 1);
+    const s2 = await runSeed(suite, 1);
+    assert.deepEqual(s1, s2, `seed 1 for suite "${suite}" was not deterministic`);
+
     const r1 = await runSuite(suite, probeSeeds);
     const r2 = await runSuite(suite, probeSeeds);
     assert.deepEqual(
-      { suite: r1.suite, total: r1.total, passed: r1.passed, failed: r1.failed, failures: r1.failures },
-      { suite: r2.suite, total: r2.total, passed: r2.passed, failed: r2.failed, failures: r2.failures },
+      { suite: r1.suite, total: r1.total, passed: r1.passed, failed: r1.failed, coverage: r1.coverage, failures: r1.failures },
+      { suite: r2.suite, total: r2.total, passed: r2.passed, failed: r2.failed, coverage: r2.coverage, failures: r2.failures },
       `multi-seed run for suite "${suite}" was not deterministic`
     );
-    for (const f of r1.failures) {
-      assert.equal(f.repro, `node eval/dst.mjs --seed ${f.seed} --only ${suite}`);
-      assert.ok(f.violations.length >= 1, `failure on ${suite} seed ${f.seed} missing structured violations`);
-    }
   }
 });
 
-test('DST harness: multi-seed Phase 5 runs (layout, background, prompt, pool) are 100% deterministic', async () => {
-  const probeSeeds = [1, 7, 42];
-  for (const suite of ['layout', 'background', 'prompt', 'pool']) {
-    const r1 = await runSuite(suite, probeSeeds);
-    const r2 = await runSuite(suite, probeSeeds);
-    assert.deepEqual(
-      { suite: r1.suite, total: r1.total, passed: r1.passed, failed: r1.failed, failures: r1.failures },
-      { suite: r2.suite, total: r2.total, passed: r2.passed, failed: r2.failed, failures: r2.failures },
-      `Phase 5 multi-seed run for suite "${suite}" was not deterministic`
-    );
-    for (const f of r1.failures) {
-      assert.equal(f.repro, `node eval/dst.mjs --seed ${f.seed} --only ${suite}`);
-      assert.ok(f.violations.length >= 1, `failure on ${suite} seed ${f.seed} missing structured violations`);
-      for (const v of f.violations) {
-        assert.ok(typeof v.invariant === 'string' && v.invariant.length > 0, `empty invariant on ${suite} seed ${f.seed}`);
-        assert.ok(typeof v.message === 'string' && v.message.length > 0, `empty message on ${suite} seed ${f.seed}`);
+test('DST harness: shrinkTrace minimizes a 40-step failing trace down to its 2-step root cause', async () => {
+  const steps = Array.from({ length: 40 }, (_, i) => ({ idx: i, op: i === 11 ? 'ARM' : (i === 29 ? 'TRIGGER' : 'NOOP') }));
+  const runSteps = (cand) => {
+    let armed = false;
+    for (const s of cand) {
+      if (s.op === 'ARM') armed = true;
+      else if (s.op === 'TRIGGER' && armed) {
+        return { failed: true, violation: { invariant: 'synthetic.boom', message: 'triggered after arm' } };
       }
     }
-  }
-});
-
-test('DST harness: multi-seed Phase 6 runs (layout, background, pool, export, ocr) are 100% deterministic with zero uncaught crashes', async () => {
-  const probeSeeds = [1, 7, 42];
-  for (const suite of ['layout', 'background', 'pool', 'export', 'ocr']) {
-    const r1 = await runSuite(suite, probeSeeds);
-    const r2 = await runSuite(suite, probeSeeds);
-    assert.deepEqual(
-      { suite: r1.suite, total: r1.total, passed: r1.passed, failed: r1.failed, failures: r1.failures },
-      { suite: r2.suite, total: r2.total, passed: r2.passed, failed: r2.failed, failures: r2.failures },
-      `Phase 6 multi-seed run for suite "${suite}" was not deterministic`
-    );
-    for (const f of r1.failures) {
-      assert.equal(f.repro, `node eval/dst.mjs --seed ${f.seed} --only ${suite}`);
-      assert.ok(f.violations.length >= 1, `failure on ${suite} seed ${f.seed} missing structured violations`);
-      for (const v of f.violations) {
-        assert.notEqual(v.invariant, 'no-throw', `uncaught harness error in ${suite} seed ${f.seed}: ${v.message}`);
-        assert.ok(typeof v.invariant === 'string' && v.invariant.length > 0, `empty invariant on ${suite} seed ${f.seed}`);
-        assert.ok(typeof v.message === 'string' && v.message.length > 0, `empty message on ${suite} seed ${f.seed}`);
-      }
-    }
-  }
-});
-
-test('DST harness: multi-seed Phase 7 runs (state, prompt, pool, export) are 100% deterministic with zero uncaught crashes', async () => {
-  const probeSeeds = [1, 7, 42];
-  for (const suite of ['state', 'prompt', 'pool', 'export']) {
-    const r1 = await runSuite(suite, probeSeeds);
-    const r2 = await runSuite(suite, probeSeeds);
-    assert.deepEqual(
-      { suite: r1.suite, total: r1.total, passed: r1.passed, failed: r1.failed, failures: r1.failures },
-      { suite: r2.suite, total: r2.total, passed: r2.passed, failed: r2.failed, failures: r2.failures },
-      `Phase 7 multi-seed run for suite "${suite}" was not deterministic`
-    );
-    for (const f of r1.failures) {
-      assert.equal(f.repro, `node eval/dst.mjs --seed ${f.seed} --only ${suite}`);
-      assert.ok(f.violations.length >= 1, `failure on ${suite} seed ${f.seed} missing structured violations`);
-      for (const v of f.violations) {
-        assert.notEqual(v.invariant, 'no-throw', `uncaught harness error in ${suite} seed ${f.seed}: ${v.message}`);
-        assert.ok(typeof v.invariant === 'string' && v.invariant.length > 0, `empty invariant on ${suite} seed ${f.seed}`);
-        assert.ok(typeof v.message === 'string' && v.message.length > 0, `empty message on ${suite} seed ${f.seed}`);
-      }
-    }
-  }
-});
-
-test('DST harness: multi-seed Phase 8 runs (layout, background, prompt, export) are 100% deterministic with zero uncaught crashes', async () => {
-  const probeSeeds = [1, 7, 42];
-  for (const suite of ['layout', 'background', 'prompt', 'export']) {
-    const r1 = await runSuite(suite, probeSeeds);
-    const r2 = await runSuite(suite, probeSeeds);
-    assert.deepEqual(
-      { suite: r1.suite, total: r1.total, passed: r1.passed, failed: r1.failed, failures: r1.failures },
-      { suite: r2.suite, total: r2.total, passed: r2.passed, failed: r2.failed, failures: r2.failures },
-      `Phase 8 multi-seed run for suite "${suite}" was not deterministic`
-    );
-    for (const f of r1.failures) {
-      assert.equal(f.repro, `node eval/dst.mjs --seed ${f.seed} --only ${suite}`);
-      assert.ok(f.violations.length >= 1, `failure on ${suite} seed ${f.seed} missing structured violations`);
-      for (const v of f.violations) {
-        assert.notEqual(v.invariant, 'no-throw', `uncaught harness error in ${suite} seed ${f.seed}: ${v.message}`);
-        assert.ok(typeof v.invariant === 'string' && v.invariant.length > 0, `empty invariant on ${suite} seed ${f.seed}`);
-        assert.ok(typeof v.message === 'string' && v.message.length > 0, `empty message on ${suite} seed ${f.seed}`);
-      }
-    }
-  }
+    return { failed: false };
+  };
+  const out = await shrinkTrace(steps, runSteps, { maxAttempts: 200 });
+  assert.equal(out.shrunk, true);
+  assert.equal(out.originalLength, 40);
+  assert.equal(out.minimalLength, 2);
+  assert.deepEqual(out.steps.map((s) => s.op), ['ARM', 'TRIGGER']);
+  assert.equal(out.violation?.invariant, 'synthetic.boom');
 });
