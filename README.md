@@ -2,7 +2,7 @@
 
 A minimal, zero-backend, zero-build-step PDF translator that runs entirely in your browser for both **born-digital PDFs** and **image-only scanned books with figures and embedded labels**.
 
-Your PDF files never leave your browser.
+Your PDF files never leave your browser. Live at **https://pdf.carlosvaz.com**.
 
 ## Features
 
