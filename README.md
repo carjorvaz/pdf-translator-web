@@ -39,7 +39,7 @@ Open `http://127.0.0.1:8765` and drop or select any local PDF.
 npx wrangler deploy
 ```
 
-> **Note**: `index.html` includes a placeholder `mailto:` link in the Provider panel for hosted-tier inquiries. Update its `href` before deploying publicly.
+> **Note**: If self-hosting, update the hosted-access `mailto:` links in `index.html` to your own contact address (or remove them).
 
 ## Development & Verification
 
