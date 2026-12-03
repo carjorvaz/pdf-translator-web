@@ -18,7 +18,6 @@ import {
 import {
   createCacheStore, hashKeySync,
 } from './cache.js';
-import { exportPdf, downloadBytes } from './export.js';
 import { isSupportedTrueType, parseTrueType, needsComplexShaping, canUseVectorUnicodeFont } from './truetype.js';
 import {
   LAYOUT_CACHE_REV, computeDocId,
@@ -92,6 +91,7 @@ let glossaryEntries = [];
 let cachedGlossaryRaw = '';
 let cachedGlossaryHash = '0';
 let activePopoverBlock = null;
+let exportModPromise = null;
 let harfBuzzModPromise = null;
 const harfBuzzFontCache = new Map();
 let fitMeasureCtx = null;
@@ -2901,6 +2901,30 @@ async function renderUnicodeBlockCanvas(block, spec = {}) {
   }
 }
 
+function loadExportModule() {
+  if (!exportModPromise) {
+    const p = (async () => {
+      const loadSpan = telemetry.startSpan('export.load');
+      try {
+        const mod = await import('./export.js');
+        invariant(
+          mod && typeof mod.exportPdf === 'function' && typeof mod.downloadBytes === 'function',
+          'export.js missing required exportPdf/downloadBytes exports'
+        );
+        telemetry.incCounter('exportModuleLoads');
+        return mod;
+      } catch (err) {
+        if (exportModPromise === p) exportModPromise = null;
+        throw err;
+      } finally {
+        loadSpan.end();
+      }
+    })();
+    exportModPromise = p;
+  }
+  return exportModPromise;
+}
+
 async function loadHarfBuzzModule() {
   if (!harfBuzzModPromise) {
     const p = import(HARFBUZZ_CDN_URL).catch((err) => {
@@ -3182,7 +3206,10 @@ async function doExport() {
     }
 
     checkAbort();
-    const pdfBytes = await doc.getData();
+    const [{ exportPdf, downloadBytes }, pdfBytes] = await Promise.all([
+      loadExportModule(),
+      doc.getData(),
+    ]);
     checkAbort();
     invariant(pdfBytes instanceof Uint8Array && pdfBytes.byteLength > 0, 'doc.getData() returned empty PDF bytes');
     reportExportProgress(0, Math.max(totalDocPages, exportTotalPages), 45, 'Building lossless PDF…');

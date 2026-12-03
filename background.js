@@ -47,20 +47,45 @@ const HIST_B = new Uint32Array(256);
 const HIST_D = new Uint32Array(256);
 
 const OCR_GLOBAL_HIST = new Uint32Array(256);
-const OCR_TILE_HISTS = new Uint32Array(36 * 256);
-const OCR_TILE_COUNTS = new Uint32Array(36);
+const OCR_HIST_0 = new Uint32Array(256);
+const OCR_HIST_1 = new Uint32Array(256);
+const OCR_HIST_2 = new Uint32Array(256);
+const OCR_HIST_3 = new Uint32Array(256);
 const OCR_TILE_BG = new Float32Array(36);
 const OCR_ROW_BG = new Float64Array(6);
 const OCR_ROW_DIFF = new Float64Array(6);
 const OCR_TILE_X_BOUNDS = new Int32Array(7);
+const OCR_TILE_Y_BOUNDS = new Int32Array(7);
 const OCR_SEG_START = new Int32Array(6);
 const OCR_SEG_END = new Int32Array(6);
 const OCR_STRETCH_LUT = new Uint8Array(256);
 
+const OCR_GAIN_SHIFT = 4;
+const OCR_GAIN_LUT_MAX = 255 << OCR_GAIN_SHIFT;
+const OCR_GAIN_Q16 = new Int32Array(OCR_GAIN_LUT_MAX + 1);
+{
+  const targetBg = 248;
+  const minLocalB = targetBg / 3.5;
+  const maxGainAt255 = targetBg / 255;
+  for (let k = 0; k <= OCR_GAIN_LUT_MAX; k++) {
+    const b = k / (1 << OCR_GAIN_SHIFT);
+    const g = b <= minLocalB ? 3.5 : (b >= 255 ? maxGainAt255 : targetBg / b);
+    OCR_GAIN_Q16[k] = Math.round(g * 65536);
+  }
+}
+
+const LAYOUT_NORM_LUT_R = new Float32Array(256);
+const LAYOUT_NORM_LUT_G = new Float32Array(256);
+const LAYOUT_NORM_LUT_B = new Float32Array(256);
+
 let layoutX0Buf = new Int32Array(LAYOUT_DEFAULT_SIZE);
-let layoutX1Buf = new Int32Array(LAYOUT_DEFAULT_SIZE);
-let layoutW0Buf = new Float64Array(LAYOUT_DEFAULT_SIZE);
-let layoutW1Buf = new Float64Array(LAYOUT_DEFAULT_SIZE);
+let layoutW0Buf32 = new Float32Array(LAYOUT_DEFAULT_SIZE);
+let layoutW1Buf32 = new Float32Array(LAYOUT_DEFAULT_SIZE);
+let layoutW0Buf64 = new Float64Array(LAYOUT_DEFAULT_SIZE);
+let layoutW1Buf64 = new Float64Array(LAYOUT_DEFAULT_SIZE);
+let layoutY0Buf = new Int32Array(LAYOUT_DEFAULT_SIZE);
+let layoutY1Buf = new Int32Array(LAYOUT_DEFAULT_SIZE);
+let layoutFyBuf = new Float64Array(LAYOUT_DEFAULT_SIZE);
 let layoutRowAR32 = new Float32Array(LAYOUT_DEFAULT_SIZE);
 let layoutRowAG32 = new Float32Array(LAYOUT_DEFAULT_SIZE);
 let layoutRowAB32 = new Float32Array(LAYOUT_DEFAULT_SIZE);
@@ -126,13 +151,12 @@ function nextCap(cur, needed) {
   return cap;
 }
 
-function ensureLayoutCap(needed, needF64) {
-  if (needed > layoutX0Buf.length) {
-    const cap = nextCap(layoutX0Buf.length, needed);
+function ensureLayoutCap(neededW, neededH, needF64) {
+  if (neededW > layoutX0Buf.length) {
+    const cap = nextCap(layoutX0Buf.length, neededW);
     layoutX0Buf = new Int32Array(cap);
-    layoutX1Buf = new Int32Array(cap);
-    layoutW0Buf = new Float64Array(cap);
-    layoutW1Buf = new Float64Array(cap);
+    layoutW0Buf32 = new Float32Array(cap);
+    layoutW1Buf32 = new Float32Array(cap);
     layoutRowAR32 = new Float32Array(cap);
     layoutRowAG32 = new Float32Array(cap);
     layoutRowAB32 = new Float32Array(cap);
@@ -140,8 +164,16 @@ function ensureLayoutCap(needed, needF64) {
     layoutRowBG32 = new Float32Array(cap);
     layoutRowBB32 = new Float32Array(cap);
   }
-  if (needF64 && needed > layoutRowAR64.length) {
-    const cap = nextCap(layoutRowAR64.length, needed);
+  if (neededH > layoutY0Buf.length) {
+    const cap = nextCap(layoutY0Buf.length, neededH);
+    layoutY0Buf = new Int32Array(cap);
+    layoutY1Buf = new Int32Array(cap);
+    layoutFyBuf = new Float64Array(cap);
+  }
+  if (needF64 && neededW > layoutRowAR64.length) {
+    const cap = nextCap(layoutRowAR64.length, neededW);
+    layoutW0Buf64 = new Float64Array(cap);
+    layoutW1Buf64 = new Float64Array(cap);
     layoutRowAR64 = new Float64Array(cap);
     layoutRowAG64 = new Float64Array(cap);
     layoutRowAB64 = new Float64Array(cap);
@@ -1304,116 +1336,187 @@ function percentileFromHist(hist, total, q) {
   return 255;
 }
 
-function sampleOcrHistograms(rgbaU8, width, height, cols, rows, step) {
-  const step4 = step << 2;
-  const step16 = step4 << 2;
+function mergeOcrTileBanks(cnt, tIdx, globalHist) {
+  const h0 = OCR_HIST_0;
+  const h1 = OCR_HIST_1;
+  const h2 = OCR_HIST_2;
+  const h3 = OCR_HIST_3;
+  const target85 = Math.max(1, Math.ceil(cnt * 0.85));
+  let acc = 0;
+  let bgVal = 255;
+  let found = false;
+  for (let v = 0; v < 256; v++) {
+    const sum = h0[v] + h1[v] + h2[v] + h3[v];
+    if (sum !== 0) {
+      globalHist[v] += sum;
+      if (!found) {
+        acc += sum;
+        if (acc >= target85) {
+          bgVal = v;
+          found = true;
+        }
+      }
+    }
+  }
+  OCR_TILE_BG[tIdx] = bgVal;
+  return bgVal;
+}
+
+function sampleAndTileOcrU32(inU32, width, height, cols, rows, step) {
+  const h0 = OCR_HIST_0;
+  const h1 = OCR_HIST_1;
+  const h2 = OCR_HIST_2;
+  const h3 = OCR_HIST_3;
+  const globalHist = OCR_GLOBAL_HIST;
   let sampleCount = 0;
-  for (let y = 0; y < height; y += step) {
-    const tyRaw = ((y * rows) / height) | 0;
-    const tyBase = (tyRaw < rows ? tyRaw : rows - 1) * cols;
-    const rowOff = y * width;
+  let minTile = 255;
+  let maxTile = 0;
+  let hasEmpty = false;
+
+  for (let ty = 0; ty < rows; ty++) {
+    const y0Raw = OCR_TILE_Y_BOUNDS[ty];
+    const y1 = OCR_TILE_Y_BOUNDS[ty + 1];
+    const y0 = step === 2 ? ((y0Raw + 1) & ~1) : y0Raw;
+    const tyBase = ty * cols;
     for (let tx = 0; tx < cols; tx++) {
       const xs0 = OCR_TILE_X_BOUNDS[tx];
       const xe = OCR_TILE_X_BOUNDS[tx + 1];
       const xs = step === 2 ? ((xs0 + 1) & ~1) : xs0;
-      if (xs >= xe) continue;
       const tIdx = tyBase + tx;
-      const tBase = tIdx << 8;
-      let o = (rowOff + xs) << 2;
-      const oEnd = (rowOff + xe) << 2;
-      const cnt = step === 1 ? (xe - xs) : (((xe - 1 - xs) >> 1) + 1);
-      const oEnd4 = oEnd - step16 + step4;
-      for (; o < oEnd4; o += step16) {
-        const o1 = o + step4;
-        const o2 = o1 + step4;
-        const o3 = o2 + step4;
-        OCR_TILE_HISTS[tBase + ((19595 * rgbaU8[o] + 38470 * rgbaU8[o + 1] + 7471 * rgbaU8[o + 2] + 32768) >> 16)]++;
-        OCR_TILE_HISTS[tBase + ((19595 * rgbaU8[o1] + 38470 * rgbaU8[o1 + 1] + 7471 * rgbaU8[o1 + 2] + 32768) >> 16)]++;
-        OCR_TILE_HISTS[tBase + ((19595 * rgbaU8[o2] + 38470 * rgbaU8[o2 + 1] + 7471 * rgbaU8[o2 + 2] + 32768) >> 16)]++;
-        OCR_TILE_HISTS[tBase + ((19595 * rgbaU8[o3] + 38470 * rgbaU8[o3 + 1] + 7471 * rgbaU8[o3 + 2] + 32768) >> 16)]++;
+      if (y0 >= y1 || xs >= xe) {
+        OCR_TILE_BG[tIdx] = -1;
+        hasEmpty = true;
+        continue;
       }
-      for (; o < oEnd; o += step4) {
-        OCR_TILE_HISTS[tBase + ((19595 * rgbaU8[o] + 38470 * rgbaU8[o + 1] + 7471 * rgbaU8[o + 2] + 32768) >> 16)]++;
+      h0.fill(0);
+      h1.fill(0);
+      h2.fill(0);
+      h3.fill(0);
+      if (step === 1) {
+        for (let y = y0; y < y1; y++) {
+          const rowOff = y * width;
+          let p = rowOff + xs;
+          const pEnd = rowOff + xe;
+          const pEnd4 = pEnd - 3;
+          for (; p < pEnd4; p += 4) {
+            let px = inU32[p];
+            h0[(77 * (px & 255) + 150 * ((px >>> 8) & 255) + 29 * ((px >>> 16) & 255) + 128) >> 8]++;
+            px = inU32[p + 1];
+            h1[(77 * (px & 255) + 150 * ((px >>> 8) & 255) + 29 * ((px >>> 16) & 255) + 128) >> 8]++;
+            px = inU32[p + 2];
+            h2[(77 * (px & 255) + 150 * ((px >>> 8) & 255) + 29 * ((px >>> 16) & 255) + 128) >> 8]++;
+            px = inU32[p + 3];
+            h3[(77 * (px & 255) + 150 * ((px >>> 8) & 255) + 29 * ((px >>> 16) & 255) + 128) >> 8]++;
+          }
+          for (; p < pEnd; p++) {
+            const px = inU32[p];
+            h0[(77 * (px & 255) + 150 * ((px >>> 8) & 255) + 29 * ((px >>> 16) & 255) + 128) >> 8]++;
+          }
+        }
+      } else {
+        for (let y = y0; y < y1; y += 2) {
+          const rowOff = y * width;
+          let p = rowOff + xs;
+          const pEnd = rowOff + xe;
+          const pEnd4 = pEnd - 6;
+          for (; p < pEnd4; p += 8) {
+            let px = inU32[p];
+            h0[(77 * (px & 255) + 150 * ((px >>> 8) & 255) + 29 * ((px >>> 16) & 255) + 128) >> 8]++;
+            px = inU32[p + 2];
+            h1[(77 * (px & 255) + 150 * ((px >>> 8) & 255) + 29 * ((px >>> 16) & 255) + 128) >> 8]++;
+            px = inU32[p + 4];
+            h2[(77 * (px & 255) + 150 * ((px >>> 8) & 255) + 29 * ((px >>> 16) & 255) + 128) >> 8]++;
+            px = inU32[p + 6];
+            h3[(77 * (px & 255) + 150 * ((px >>> 8) & 255) + 29 * ((px >>> 16) & 255) + 128) >> 8]++;
+          }
+          for (; p < pEnd; p += 2) {
+            const px = inU32[p];
+            h0[(77 * (px & 255) + 150 * ((px >>> 8) & 255) + 29 * ((px >>> 16) & 255) + 128) >> 8]++;
+          }
+        }
       }
-      OCR_TILE_COUNTS[tIdx] += cnt;
+      const rowCnt = step === 1 ? (y1 - y0) : (((y1 - 1 - y0) >> 1) + 1);
+      const colCnt = step === 1 ? (xe - xs) : (((xe - 1 - xs) >> 1) + 1);
+      const cnt = rowCnt * colCnt;
       sampleCount += cnt;
+      const bgVal = mergeOcrTileBanks(cnt, tIdx, globalHist);
+      if (bgVal < minTile) minTile = bgVal;
+      if (bgVal > maxTile) maxTile = bgVal;
     }
   }
-  return sampleCount;
+  return { sampleCount, minTile, maxTile, hasEmpty };
 }
 
-function applyOcrIllumStep1(rgbaU8, out, width, height, cols, rows, numSegs) {
-  const targetBg = 248;
-  const minLocalB = targetBg / 3.5;
-  const maxGainAt255 = targetBg / 255;
+function sampleAndTileOcrBytes(rgbaU8, width, height, cols, rows, step) {
+  const h0 = OCR_HIST_0;
+  const h1 = OCR_HIST_1;
+  const h2 = OCR_HIST_2;
+  const h3 = OCR_HIST_3;
+  const globalHist = OCR_GLOBAL_HIST;
+  const step4 = step << 2;
+  const step16 = step4 << 2;
+  let sampleCount = 0;
+  let minTile = 255;
+  let maxTile = 0;
+  let hasEmpty = false;
+
+  for (let ty = 0; ty < rows; ty++) {
+    const y0Raw = OCR_TILE_Y_BOUNDS[ty];
+    const y1 = OCR_TILE_Y_BOUNDS[ty + 1];
+    const y0 = step === 2 ? ((y0Raw + 1) & ~1) : y0Raw;
+    const tyBase = ty * cols;
+    for (let tx = 0; tx < cols; tx++) {
+      const xs0 = OCR_TILE_X_BOUNDS[tx];
+      const xe = OCR_TILE_X_BOUNDS[tx + 1];
+      const xs = step === 2 ? ((xs0 + 1) & ~1) : xs0;
+      const tIdx = tyBase + tx;
+      if (y0 >= y1 || xs >= xe) {
+        OCR_TILE_BG[tIdx] = -1;
+        hasEmpty = true;
+        continue;
+      }
+      h0.fill(0);
+      h1.fill(0);
+      h2.fill(0);
+      h3.fill(0);
+      for (let y = y0; y < y1; y += step) {
+        const rowOff = y * width;
+        let o = (rowOff + xs) << 2;
+        const oEnd = (rowOff + xe) << 2;
+        const oEnd4 = oEnd - step16 + step4;
+        for (; o < oEnd4; o += step16) {
+          const o1 = o + step4;
+          const o2 = o1 + step4;
+          const o3 = o2 + step4;
+          h0[(77 * rgbaU8[o] + 150 * rgbaU8[o + 1] + 29 * rgbaU8[o + 2] + 128) >> 8]++;
+          h1[(77 * rgbaU8[o1] + 150 * rgbaU8[o1 + 1] + 29 * rgbaU8[o1 + 2] + 128) >> 8]++;
+          h2[(77 * rgbaU8[o2] + 150 * rgbaU8[o2 + 1] + 29 * rgbaU8[o2 + 2] + 128) >> 8]++;
+          h3[(77 * rgbaU8[o3] + 150 * rgbaU8[o3 + 1] + 29 * rgbaU8[o3 + 2] + 128) >> 8]++;
+        }
+        for (; o < oEnd; o += step4) {
+          h0[(77 * rgbaU8[o] + 150 * rgbaU8[o + 1] + 29 * rgbaU8[o + 2] + 128) >> 8]++;
+        }
+      }
+      const rowCnt = step === 1 ? (y1 - y0) : (((y1 - 1 - y0) >> 1) + 1);
+      const colCnt = step === 1 ? (xe - xs) : (((xe - 1 - xs) >> 1) + 1);
+      const cnt = rowCnt * colCnt;
+      sampleCount += cnt;
+      const bgVal = mergeOcrTileBanks(cnt, tIdx, globalHist);
+      if (bgVal < minTile) minTile = bgVal;
+      if (bgVal > maxTile) maxTile = bgVal;
+    }
+  }
+  return { sampleCount, minTile, maxTile, hasEmpty };
+}
+
+function applyOcrIllumU32(inU32, outU32, width, height, cols, rows, numSegs) {
   const invW = cols / width;
   const invH = rows / height;
   const maxIy = rows - 2;
-
-  for (let y = 0; y < height; y++) {
-    let iy0 = 0;
-    let iy1 = 0;
-    let fy = 0;
-    if (rows > 1) {
-      const v = (y + 0.5) * invH - 0.5;
-      iy0 = Math.floor(v);
-      if (iy0 < 0) iy0 = 0; else if (iy0 > maxIy) iy0 = maxIy;
-      iy1 = iy0 + 1;
-      fy = v - iy0;
-    }
-    const r0Base = iy0 * cols;
-    const r1Base = iy1 * cols;
-    for (let c = 0; c < cols; c++) {
-      const b0 = OCR_TILE_BG[r0Base + c];
-      OCR_ROW_BG[c] = b0 + (OCR_TILE_BG[r1Base + c] - b0) * fy;
-    }
-    if (cols > 1) {
-      for (let s = 0; s < numSegs; s++) {
-        OCR_ROW_DIFF[s] = OCR_ROW_BG[s + 1] - OCR_ROW_BG[s];
-      }
-    } else {
-      OCR_ROW_DIFF[0] = 0;
-    }
-
-    const rowOff = y * width;
-    for (let s = 0; s < numSegs; s++) {
-      const x0 = OCR_SEG_START[s];
-      const x1 = OCR_SEG_END[s];
-      if (x0 >= x1) continue;
-      const diff = OCR_ROW_DIFF[s];
-      let localB = cols > 1
-        ? (OCR_ROW_BG[s] + diff * ((x0 + 0.5) * invW - 0.5 - s))
-        : OCR_ROW_BG[0];
-      const stepB = cols > 1 ? diff * invW : 0;
-      let o = (rowOff + x0) << 2;
-      const oEnd = (rowOff + x1) << 2;
-      for (; o < oEnd; o += 4) {
-        const gain = localB <= minLocalB ? 3.5 : (localB >= 255 ? maxGainAt255 : targetBg / localB);
-        localB += stepB;
-        let nr = (rgbaU8[o] * gain + 0.5) | 0;
-        if (nr > 255) nr = 255;
-        let ng = (rgbaU8[o + 1] * gain + 0.5) | 0;
-        if (ng > 255) ng = 255;
-        let nb = (rgbaU8[o + 2] * gain + 0.5) | 0;
-        if (nb > 255) nb = 255;
-        out[o] = nr;
-        out[o + 1] = ng;
-        out[o + 2] = nb;
-        out[o + 3] = rgbaU8[o + 3];
-        OCR_GLOBAL_HIST[(19595 * nr + 38470 * ng + 7471 * nb + 32768) >> 16]++;
-      }
-    }
-  }
-  return width * height;
-}
-
-function applyOcrIllumStep2(rgbaU8, out, width, height, cols, rows, numSegs) {
-  const targetBg = 248;
-  const minLocalB = targetBg / 3.5;
-  const maxGainAt255 = targetBg / 255;
-  const invW = cols / width;
-  const invH = rows / height;
-  const maxIy = rows - 2;
+  const lutMax = OCR_GAIN_LUT_MAX;
+  const gainLut = OCR_GAIN_Q16;
+  const hist = OCR_GLOBAL_HIST;
+  const subHist = width >= 16 && height >= 16;
   let midCount = 0;
 
   for (let y = 0; y < height; y++) {
@@ -1442,50 +1545,175 @@ function applyOcrIllumStep2(rgbaU8, out, width, height, cols, rows, numSegs) {
     }
 
     const rowOff = y * width;
-    const sampleRow = (y & 1) === 0;
+    const sampleRow = !subHist || (y & 1) === 0;
     for (let s = 0; s < numSegs; s++) {
       const x0 = OCR_SEG_START[s];
       const x1 = OCR_SEG_END[s];
       if (x0 >= x1) continue;
       const diff = OCR_ROW_DIFF[s];
-      let localB = cols > 1
+      const bStart = cols > 1
         ? (OCR_ROW_BG[s] + diff * ((x0 + 0.5) * invW - 0.5 - s))
         : OCR_ROW_BG[0];
       const stepB = cols > 1 ? diff * invW : 0;
-      let o = (rowOff + x0) << 2;
-      if (sampleRow) {
-        for (let x = x0; x < x1; x++, o += 4) {
-          const gain = localB <= minLocalB ? 3.5 : (localB >= 255 ? maxGainAt255 : targetBg / localB);
-          localB += stepB;
-          let nr = (rgbaU8[o] * gain + 0.5) | 0;
-          if (nr > 255) nr = 255;
-          let ng = (rgbaU8[o + 1] * gain + 0.5) | 0;
-          if (ng > 255) ng = 255;
-          let nb = (rgbaU8[o + 2] * gain + 0.5) | 0;
-          if (nb > 255) nb = 255;
-          out[o] = nr;
-          out[o + 1] = ng;
-          out[o + 2] = nb;
-          out[o + 3] = rgbaU8[o + 3];
-          if ((x & 1) === 0) {
-            OCR_GLOBAL_HIST[(19595 * nr + 38470 * ng + 7471 * nb + 32768) >> 16]++;
-            midCount++;
+      const segLen = x1 - x0;
+      const bEnd = bStart + stepB * (segLen - 1);
+      let p = rowOff + x0;
+      const pEnd = rowOff + x1;
+
+      if (
+        subHist &&
+        bStart >= 0.25 && bStart <= 254.75 &&
+        bEnd >= 0.25 && bEnd <= 254.75 &&
+        stepB >= -0.4 && stepB <= 0.4
+      ) {
+        let lbFp = Math.round((bStart + 0.5 * stepB) * 65536);
+        const stFp2 = Math.round(stepB * 131072);
+        const pEnd2 = pEnd - 1;
+        if (sampleRow) {
+          for (; p < pEnd2; p += 2) {
+            const gq = gainLut[(lbFp + 2048) >> 12];
+            lbFp += stFp2;
+            let px = inU32[p];
+            let nr = ((px & 255) * gq + 32768) >> 16; if (nr > 255) nr = 255;
+            let ng = (((px >>> 8) & 255) * gq + 32768) >> 16; if (ng > 255) ng = 255;
+            let nb = (((px >>> 16) & 255) * gq + 32768) >> 16; if (nb > 255) nb = 255;
+            outU32[p] = (px & 0xff000000) | (nb << 16) | (ng << 8) | nr;
+            hist[(77 * nr + 150 * ng + 29 * nb + 128) >> 8]++;
+
+            px = inU32[p + 1];
+            nr = ((px & 255) * gq + 32768) >> 16; if (nr > 255) nr = 255;
+            ng = (((px >>> 8) & 255) * gq + 32768) >> 16; if (ng > 255) ng = 255;
+            nb = (((px >>> 16) & 255) * gq + 32768) >> 16; if (nb > 255) nb = 255;
+            outU32[p + 1] = (px & 0xff000000) | (nb << 16) | (ng << 8) | nr;
+          }
+          if (p < pEnd) {
+            let idx = (bEnd * 16 + 0.5) | 0;
+            if (idx < 0) idx = 0; else if (idx > lutMax) idx = lutMax;
+            const gq = gainLut[idx];
+            const px = inU32[p];
+            let nr = ((px & 255) * gq + 32768) >> 16; if (nr > 255) nr = 255;
+            let ng = (((px >>> 8) & 255) * gq + 32768) >> 16; if (ng > 255) ng = 255;
+            let nb = (((px >>> 16) & 255) * gq + 32768) >> 16; if (nb > 255) nb = 255;
+            outU32[p] = (px & 0xff000000) | (nb << 16) | (ng << 8) | nr;
+            hist[(77 * nr + 150 * ng + 29 * nb + 128) >> 8]++;
+          }
+          midCount += (segLen + 1) >> 1;
+        } else {
+          for (; p < pEnd2; p += 2) {
+            const gq = gainLut[(lbFp + 2048) >> 12];
+            lbFp += stFp2;
+            let px = inU32[p];
+            let nr = ((px & 255) * gq + 32768) >> 16; if (nr > 255) nr = 255;
+            let ng = (((px >>> 8) & 255) * gq + 32768) >> 16; if (ng > 255) ng = 255;
+            let nb = (((px >>> 16) & 255) * gq + 32768) >> 16; if (nb > 255) nb = 255;
+            outU32[p] = (px & 0xff000000) | (nb << 16) | (ng << 8) | nr;
+
+            px = inU32[p + 1];
+            nr = ((px & 255) * gq + 32768) >> 16; if (nr > 255) nr = 255;
+            ng = (((px >>> 8) & 255) * gq + 32768) >> 16; if (ng > 255) ng = 255;
+            nb = (((px >>> 16) & 255) * gq + 32768) >> 16; if (nb > 255) nb = 255;
+            outU32[p + 1] = (px & 0xff000000) | (nb << 16) | (ng << 8) | nr;
+          }
+          if (p < pEnd) {
+            let idx = (bEnd * 16 + 0.5) | 0;
+            if (idx < 0) idx = 0; else if (idx > lutMax) idx = lutMax;
+            const gq = gainLut[idx];
+            const px = inU32[p];
+            let nr = ((px & 255) * gq + 32768) >> 16; if (nr > 255) nr = 255;
+            let ng = (((px >>> 8) & 255) * gq + 32768) >> 16; if (ng > 255) ng = 255;
+            let nb = (((px >>> 16) & 255) * gq + 32768) >> 16; if (nb > 255) nb = 255;
+            outU32[p] = (px & 0xff000000) | (nb << 16) | (ng << 8) | nr;
           }
         }
       } else {
-        for (let x = x0; x < x1; x++, o += 4) {
-          const gain = localB <= minLocalB ? 3.5 : (localB >= 255 ? maxGainAt255 : targetBg / localB);
-          localB += stepB;
-          let nr = (rgbaU8[o] * gain + 0.5) | 0;
-          if (nr > 255) nr = 255;
-          let ng = (rgbaU8[o + 1] * gain + 0.5) | 0;
-          if (ng > 255) ng = 255;
-          let nb = (rgbaU8[o + 2] * gain + 0.5) | 0;
-          if (nb > 255) nb = 255;
-          out[o] = nr;
-          out[o + 1] = ng;
-          out[o + 2] = nb;
-          out[o + 3] = rgbaU8[o + 3];
+        let lb16 = bStart * 16 + 0.5;
+        const st16 = stepB * 16;
+        for (let k = 0; p < pEnd; p++, k++) {
+          let idx = lb16 | 0;
+          if (idx < 0) idx = 0; else if (idx > lutMax) idx = lutMax;
+          lb16 += st16;
+          const gq = gainLut[idx];
+          const px = inU32[p];
+          let nr = ((px & 255) * gq + 32768) >> 16; if (nr > 255) nr = 255;
+          let ng = (((px >>> 8) & 255) * gq + 32768) >> 16; if (ng > 255) ng = 255;
+          let nb = (((px >>> 16) & 255) * gq + 32768) >> 16; if (nb > 255) nb = 255;
+          outU32[p] = (px & 0xff000000) | (nb << 16) | (ng << 8) | nr;
+          if (sampleRow && (!subHist || (k & 1) === 0)) {
+            hist[(77 * nr + 150 * ng + 29 * nb + 128) >> 8]++;
+            midCount++;
+          }
+        }
+      }
+    }
+  }
+  return midCount;
+}
+
+function applyOcrIllumBytes(rgbaU8, out, width, height, cols, rows, numSegs) {
+  const invW = cols / width;
+  const invH = rows / height;
+  const maxIy = rows - 2;
+  const lutMax = OCR_GAIN_LUT_MAX;
+  const gainLut = OCR_GAIN_Q16;
+  const hist = OCR_GLOBAL_HIST;
+  const subHist = width >= 16 && height >= 16;
+  let midCount = 0;
+
+  for (let y = 0; y < height; y++) {
+    let iy0 = 0;
+    let iy1 = 0;
+    let fy = 0;
+    if (rows > 1) {
+      const v = (y + 0.5) * invH - 0.5;
+      iy0 = Math.floor(v);
+      if (iy0 < 0) iy0 = 0; else if (iy0 > maxIy) iy0 = maxIy;
+      iy1 = iy0 + 1;
+      fy = v - iy0;
+    }
+    const r0Base = iy0 * cols;
+    const r1Base = iy1 * cols;
+    for (let c = 0; c < cols; c++) {
+      const b0 = OCR_TILE_BG[r0Base + c];
+      OCR_ROW_BG[c] = b0 + (OCR_TILE_BG[r1Base + c] - b0) * fy;
+    }
+    if (cols > 1) {
+      for (let s = 0; s < numSegs; s++) {
+        OCR_ROW_DIFF[s] = OCR_ROW_BG[s + 1] - OCR_ROW_BG[s];
+      }
+    } else {
+      OCR_ROW_DIFF[0] = 0;
+    }
+
+    const rowOff = y * width;
+    const sampleRow = !subHist || (y & 1) === 0;
+    for (let s = 0; s < numSegs; s++) {
+      const x0 = OCR_SEG_START[s];
+      const x1 = OCR_SEG_END[s];
+      if (x0 >= x1) continue;
+      const diff = OCR_ROW_DIFF[s];
+      const bStart = cols > 1
+        ? (OCR_ROW_BG[s] + diff * ((x0 + 0.5) * invW - 0.5 - s))
+        : OCR_ROW_BG[0];
+      const stepB = cols > 1 ? diff * invW : 0;
+      let lb16 = bStart * 16 + 0.5;
+      const st16 = stepB * 16;
+      let o = (rowOff + x0) << 2;
+      const oEnd = (rowOff + x1) << 2;
+      for (let k = 0; o < oEnd; o += 4, k++) {
+        let idx = lb16 | 0;
+        if (idx < 0) idx = 0; else if (idx > lutMax) idx = lutMax;
+        lb16 += st16;
+        const gq = gainLut[idx];
+        let nr = (rgbaU8[o] * gq + 32768) >> 16; if (nr > 255) nr = 255;
+        let ng = (rgbaU8[o + 1] * gq + 32768) >> 16; if (ng > 255) ng = 255;
+        let nb = (rgbaU8[o + 2] * gq + 32768) >> 16; if (nb > 255) nb = 255;
+        out[o] = nr;
+        out[o + 1] = ng;
+        out[o + 2] = nb;
+        out[o + 3] = rgbaU8[o + 3];
+        if (sampleRow && (!subHist || (k & 1) === 0)) {
+          hist[(77 * nr + 150 * ng + 29 * nb + 128) >> 8]++;
+          midCount++;
         }
       }
     }
@@ -1512,9 +1740,14 @@ export function preprocessForOcr(rgba, w, h, opts = {}) {
   const totalPx = width * height;
   const byteLen = totalPx * 4;
   const step = totalPx > 250000 ? 2 : 1;
-  const rgbaU8 = (rgba instanceof Uint8Array || rgba instanceof Uint8ClampedArray)
-    ? new Uint8Array(rgba.buffer, rgba.byteOffset, byteLen)
-    : Uint8Array.from(rgba.slice(0, byteLen));
+  const isByteInput = (rgba instanceof Uint8Array) || (rgba instanceof Uint8ClampedArray);
+  const useU32 = IS_LITTLE_ENDIAN && isByteInput && (rgba.byteOffset & 3) === 0;
+  const inU32 = useU32 ? new Uint32Array(rgba.buffer, rgba.byteOffset, totalPx) : null;
+  const rgbaU8 = useU32
+    ? null
+    : (isByteInput
+      ? new Uint8Array(rgba.buffer, rgba.byteOffset, byteLen)
+      : Uint8Array.from(rgba.slice(0, byteLen)));
 
   const cols = Math.max(1, Math.min(width >= 48 ? 6 : 4, width));
   const rows = Math.max(1, Math.min(height >= 48 ? 6 : 4, height));
@@ -1522,24 +1755,22 @@ export function preprocessForOcr(rgba, w, h, opts = {}) {
   invariant(numTiles <= 36, `preprocessForOcr tile count overflow: ${numTiles}`);
 
   OCR_GLOBAL_HIST.fill(0);
-  OCR_TILE_HISTS.fill(0, 0, numTiles * 256);
-  OCR_TILE_COUNTS.fill(0, 0, numTiles);
-
   OCR_TILE_X_BOUNDS[0] = 0;
   for (let tx = 1; tx < cols; tx++) {
     OCR_TILE_X_BOUNDS[tx] = Math.ceil((tx * width) / cols);
   }
   OCR_TILE_X_BOUNDS[cols] = width;
 
-  const sampleCount = sampleOcrHistograms(rgbaU8, width, height, cols, rows, step);
-
-  for (let t = 0; t < numTiles; t++) {
-    if (OCR_TILE_COUNTS[t] === 0) continue;
-    const tBase = t << 8;
-    for (let v = 0; v < 256; v++) {
-      OCR_GLOBAL_HIST[v] += OCR_TILE_HISTS[tBase + v];
-    }
+  OCR_TILE_Y_BOUNDS[0] = 0;
+  for (let ty = 1; ty < rows; ty++) {
+    OCR_TILE_Y_BOUNDS[ty] = Math.ceil((ty * height) / rows);
   }
+  OCR_TILE_Y_BOUNDS[rows] = height;
+
+  const tileStats = useU32
+    ? sampleAndTileOcrU32(inU32, width, height, cols, rows, step)
+    : sampleAndTileOcrBytes(rgbaU8, width, height, cols, rows, step);
+  const sampleCount = tileStats.sampleCount;
 
   const p0 = percentileFromHist(OCR_GLOBAL_HIST, sampleCount, 0.002);
   const p1 = percentileFromHist(OCR_GLOBAL_HIST, sampleCount, 0.01);
@@ -1549,20 +1780,14 @@ export function preprocessForOcr(rgba, w, h, opts = {}) {
   const p99 = percentileFromHist(OCR_GLOBAL_HIST, sampleCount, 0.995);
   const dynamicRange = p95 - p5;
 
-  let minTile = 255;
-  let maxTile = 0;
-  for (let t = 0; t < numTiles; t++) {
-    const cnt = OCR_TILE_COUNTS[t];
-    if (cnt === 0) {
-      OCR_TILE_BG[t] = p95 || 240;
-      continue;
+  if (tileStats.hasEmpty) {
+    const emptyFill = p95 || 240;
+    for (let t = 0; t < numTiles; t++) {
+      if (OCR_TILE_BG[t] < 0) OCR_TILE_BG[t] = emptyFill;
     }
-    const sub = OCR_TILE_HISTS.subarray(t << 8, (t + 1) << 8);
-    const bgVal = percentileFromHist(sub, cnt, 0.85);
-    OCR_TILE_BG[t] = bgVal;
-    if (bgVal < minTile) minTile = bgVal;
-    if (bgVal > maxTile) maxTile = bgVal;
   }
+  const minTile = tileStats.minTile;
+  const maxTile = tileStats.maxTile;
   const illumSpread = maxTile >= minTile ? (maxTile - minTile) : 0;
   const metrics = { p5, p95, dynamicRange, illumSpread };
 
@@ -1592,6 +1817,7 @@ export function preprocessForOcr(rgba, w, h, opts = {}) {
   }
 
   const out = new Uint8ClampedArray(byteLen);
+  const outU32 = IS_LITTLE_ENDIAN ? new Uint32Array(out.buffer) : null;
   if (needsIllum) {
     const invW = cols / width;
     const numSegs = cols > 1 ? cols - 1 : 1;
@@ -1612,9 +1838,9 @@ export function preprocessForOcr(rgba, w, h, opts = {}) {
     }
 
     OCR_GLOBAL_HIST.fill(0);
-    const midCount = step === 1
-      ? applyOcrIllumStep1(rgbaU8, out, width, height, cols, rows, numSegs)
-      : applyOcrIllumStep2(rgbaU8, out, width, height, cols, rows, numSegs);
+    const midCount = useU32
+      ? applyOcrIllumU32(inU32, outU32, width, height, cols, rows, numSegs)
+      : applyOcrIllumBytes(rgbaU8, out, width, height, cols, rows, numSegs);
 
     const m0 = percentileFromHist(OCR_GLOBAL_HIST, midCount, 0.002);
     const m2 = percentileFromHist(OCR_GLOBAL_HIST, midCount, 0.02);
@@ -1624,10 +1850,18 @@ export function preprocessForOcr(rgba, w, h, opts = {}) {
     if ((m95 - m5) < 165 && (m99 - m0) >= 12 && (m95 - m2) >= 10) {
       const scale = Math.min(6.5, (248 - 16) / (m95 - m2));
       for (let v = 0; v < 256; v++) OCR_STRETCH_LUT[v] = clampByte(16 + (v - m2) * scale);
-      for (let o = 0; o < byteLen; o += 4) {
-        out[o] = OCR_STRETCH_LUT[out[o]];
-        out[o + 1] = OCR_STRETCH_LUT[out[o + 1]];
-        out[o + 2] = OCR_STRETCH_LUT[out[o + 2]];
+      const lut = OCR_STRETCH_LUT;
+      if (outU32) {
+        for (let p = 0; p < totalPx; p++) {
+          const px = outU32[p];
+          outU32[p] = (px & 0xff000000) | (lut[(px >>> 16) & 255] << 16) | (lut[(px >>> 8) & 255] << 8) | lut[px & 255];
+        }
+      } else {
+        for (let o = 0; o < byteLen; o += 4) {
+          out[o] = lut[out[o]];
+          out[o + 1] = lut[out[o + 1]];
+          out[o + 2] = lut[out[o + 2]];
+        }
       }
     }
   } else {
@@ -1636,11 +1870,19 @@ export function preprocessForOcr(rgba, w, h, opts = {}) {
     const span = Math.max(10, hi - lo);
     const scale = Math.min(6.5, (248 - 16) / span);
     for (let v = 0; v < 256; v++) OCR_STRETCH_LUT[v] = clampByte(16 + (v - lo) * scale);
-    for (let o = 0; o < byteLen; o += 4) {
-      out[o] = OCR_STRETCH_LUT[rgbaU8[o]];
-      out[o + 1] = OCR_STRETCH_LUT[rgbaU8[o + 1]];
-      out[o + 2] = OCR_STRETCH_LUT[rgbaU8[o + 2]];
-      out[o + 3] = rgbaU8[o + 3];
+    const lut = OCR_STRETCH_LUT;
+    if (useU32) {
+      for (let p = 0; p < totalPx; p++) {
+        const px = inU32[p];
+        outU32[p] = (px & 0xff000000) | (lut[(px >>> 16) & 255] << 16) | (lut[(px >>> 8) & 255] << 8) | lut[px & 255];
+      }
+    } else {
+      for (let o = 0; o < byteLen; o += 4) {
+        out[o] = lut[rgbaU8[o]];
+        out[o + 1] = lut[rgbaU8[o + 1]];
+        out[o + 2] = lut[rgbaU8[o + 2]];
+        out[o + 3] = rgbaU8[o + 3];
+      }
     }
   }
 
@@ -1820,138 +2062,635 @@ export function sampleBlockColors(rgba, imgW, imgH, boxPx, { preferSides = false
   return { bg, fg, dark: confident && lum < 95, confident, bold, inverted, inkRatio, splitBg };
 }
 
-function fillLayoutRowF32Scaled(rgba, rowBase, targetW, x0Arr, x1Arr, w0Arr, w1Arr, outR, outG, outB) {
+function fillLayoutRowF32U32_2xScaled(u32, rowBasePx, imgW, scale, outR, outG, outB) {
+  const pInit = u32[rowBasePx];
+  let r0 = (pInit & 255) * scale;
+  let g0 = ((pInit >>> 8) & 255) * scale;
+  let b0 = ((pInit >>> 16) & 255) * scale;
+  outR[0] = r0;
+  outG[0] = g0;
+  outB[0] = b0;
+  let d = 1;
+  let ix = 1;
+  const end2 = imgW - 1;
+  for (; ix < end2; ix += 2) {
+    let p1 = u32[rowBasePx + ix];
+    let r1 = (p1 & 255) * scale;
+    let g1 = ((p1 >>> 8) & 255) * scale;
+    let b1 = ((p1 >>> 16) & 255) * scale;
+    let dr = (r1 - r0) * 0.25;
+    let dg = (g1 - g0) * 0.25;
+    let db = (b1 - b0) * 0.25;
+    outR[d] = r0 + dr; outG[d] = g0 + dg; outB[d] = b0 + db;
+    outR[d + 1] = r1 - dr; outG[d + 1] = g1 - dg; outB[d + 1] = b1 - db;
+
+    p1 = u32[rowBasePx + ix + 1];
+    r0 = (p1 & 255) * scale;
+    g0 = ((p1 >>> 8) & 255) * scale;
+    b0 = ((p1 >>> 16) & 255) * scale;
+    dr = (r0 - r1) * 0.25;
+    dg = (g0 - g1) * 0.25;
+    db = (b0 - b1) * 0.25;
+    outR[d + 2] = r1 + dr; outG[d + 2] = g1 + dg; outB[d + 2] = b1 + db;
+    outR[d + 3] = r0 - dr; outG[d + 3] = g0 - dg; outB[d + 3] = b0 - db;
+    d += 4;
+  }
+  for (; ix < imgW; ix++) {
+    const p1 = u32[rowBasePx + ix];
+    const r1 = (p1 & 255) * scale;
+    const g1 = ((p1 >>> 8) & 255) * scale;
+    const b1 = ((p1 >>> 16) & 255) * scale;
+    const dr = (r1 - r0) * 0.25;
+    const dg = (g1 - g0) * 0.25;
+    const db = (b1 - b0) * 0.25;
+    outR[d] = r0 + dr; outG[d] = g0 + dg; outB[d] = b0 + db;
+    outR[d + 1] = r1 - dr; outG[d + 1] = g1 - dg; outB[d + 1] = b1 - db;
+    d += 2;
+    r0 = r1; g0 = g1; b0 = b1;
+  }
+  outR[d] = r0;
+  outG[d] = g0;
+  outB[d] = b0;
+}
+
+function fillLayoutRowF32U32_2x(u32, rowBasePx, imgW, lutR, lutG, lutB, outR, outG, outB) {
+  const pInit = u32[rowBasePx];
+  let r0 = lutR[pInit & 255];
+  let g0 = lutG[(pInit >>> 8) & 255];
+  let b0 = lutB[(pInit >>> 16) & 255];
+  outR[0] = r0;
+  outG[0] = g0;
+  outB[0] = b0;
+  let d = 1;
+  for (let ix = 1; ix < imgW; ix++) {
+    const p1 = u32[rowBasePx + ix];
+    const r1 = lutR[p1 & 255];
+    const g1 = lutG[(p1 >>> 8) & 255];
+    const b1 = lutB[(p1 >>> 16) & 255];
+    const dr = (r1 - r0) * 0.25;
+    const dg = (g1 - g0) * 0.25;
+    const db = (b1 - b0) * 0.25;
+    outR[d] = r0 + dr;
+    outG[d] = g0 + dg;
+    outB[d] = b0 + db;
+    outR[d + 1] = r1 - dr;
+    outG[d + 1] = g1 - dg;
+    outB[d + 1] = b1 - db;
+    d += 2;
+    r0 = r1;
+    g0 = g1;
+    b0 = b1;
+  }
+  outR[d] = r0;
+  outG[d] = g0;
+  outB[d] = b0;
+}
+
+function fillLayoutRowF32U32_1x(u32, rowBasePx, imgW, lutR, lutG, lutB, outR, outG, outB) {
   let dx = 0;
-  const end4 = targetW & ~3;
+  const end4 = imgW & ~3;
   for (; dx < end4; dx += 4) {
-    let i0 = rowBase + x0Arr[dx], i1 = rowBase + x1Arr[dx], w0 = w0Arr[dx], w1 = w1Arr[dx];
-    outR[dx] = rgba[i0] * w0 + rgba[i1] * w1;
-    outG[dx] = rgba[i0 + 1] * w0 + rgba[i1 + 1] * w1;
-    outB[dx] = rgba[i0 + 2] * w0 + rgba[i1 + 2] * w1;
-
-    i0 = rowBase + x0Arr[dx + 1]; i1 = rowBase + x1Arr[dx + 1]; w0 = w0Arr[dx + 1]; w1 = w1Arr[dx + 1];
-    outR[dx + 1] = rgba[i0] * w0 + rgba[i1] * w1;
-    outG[dx + 1] = rgba[i0 + 1] * w0 + rgba[i1 + 1] * w1;
-    outB[dx + 1] = rgba[i0 + 2] * w0 + rgba[i1 + 2] * w1;
-
-    i0 = rowBase + x0Arr[dx + 2]; i1 = rowBase + x1Arr[dx + 2]; w0 = w0Arr[dx + 2]; w1 = w1Arr[dx + 2];
-    outR[dx + 2] = rgba[i0] * w0 + rgba[i1] * w1;
-    outG[dx + 2] = rgba[i0 + 1] * w0 + rgba[i1 + 1] * w1;
-    outB[dx + 2] = rgba[i0 + 2] * w0 + rgba[i1 + 2] * w1;
-
-    i0 = rowBase + x0Arr[dx + 3]; i1 = rowBase + x1Arr[dx + 3]; w0 = w0Arr[dx + 3]; w1 = w1Arr[dx + 3];
-    outR[dx + 3] = rgba[i0] * w0 + rgba[i1] * w1;
-    outG[dx + 3] = rgba[i0 + 1] * w0 + rgba[i1 + 1] * w1;
-    outB[dx + 3] = rgba[i0 + 2] * w0 + rgba[i1 + 2] * w1;
+    let p = u32[rowBasePx + dx];
+    outR[dx] = lutR[p & 255]; outG[dx] = lutG[(p >>> 8) & 255]; outB[dx] = lutB[(p >>> 16) & 255];
+    p = u32[rowBasePx + dx + 1];
+    outR[dx + 1] = lutR[p & 255]; outG[dx + 1] = lutG[(p >>> 8) & 255]; outB[dx + 1] = lutB[(p >>> 16) & 255];
+    p = u32[rowBasePx + dx + 2];
+    outR[dx + 2] = lutR[p & 255]; outG[dx + 2] = lutG[(p >>> 8) & 255]; outB[dx + 2] = lutB[(p >>> 16) & 255];
+    p = u32[rowBasePx + dx + 3];
+    outR[dx + 3] = lutR[p & 255]; outG[dx + 3] = lutG[(p >>> 8) & 255]; outB[dx + 3] = lutB[(p >>> 16) & 255];
   }
-  for (; dx < targetW; dx++) {
-    const i0 = rowBase + x0Arr[dx];
-    const i1 = rowBase + x1Arr[dx];
-    const w0 = w0Arr[dx];
-    const w1 = w1Arr[dx];
-    outR[dx] = rgba[i0] * w0 + rgba[i1] * w1;
-    outG[dx] = rgba[i0 + 1] * w0 + rgba[i1 + 1] * w1;
-    outB[dx] = rgba[i0 + 2] * w0 + rgba[i1 + 2] * w1;
+  for (; dx < imgW; dx++) {
+    const p = u32[rowBasePx + dx];
+    outR[dx] = lutR[p & 255]; outG[dx] = lutG[(p >>> 8) & 255]; outB[dx] = lutB[(p >>> 16) & 255];
   }
 }
 
-function fillLayoutRowF32Norm(rgba, rowBase, targetW, x0Arr, x1Arr, w0Arr, w1Arr, mulR, mulG, mulB, addR, addG, addB, outR, outG, outB, isByteInput) {
-  let finite = true;
-  for (let dx = 0; dx < targetW; dx++) {
-    const i0 = rowBase + x0Arr[dx];
-    const i1 = rowBase + x1Arr[dx];
-    const w0 = w0Arr[dx];
-    const w1 = w1Arr[dx];
-    const vr = (rgba[i0] * w0 + rgba[i1] * w1) * mulR + addR;
-    const vg = (rgba[i0 + 1] * w0 + rgba[i1 + 1] * w1) * mulG + addG;
-    const vb = (rgba[i0 + 2] * w0 + rgba[i1 + 2] * w1) * mulB + addB;
-    if (!isByteInput && (!Number.isFinite(vr) || !Number.isFinite(vg) || !Number.isFinite(vb))) finite = false;
-    outR[dx] = vr;
-    outG[dx] = vg;
-    outB[dx] = vb;
+function fillLayoutRowF32ScaledU32(u32, rowBasePx, imgW, targetW, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, scale, outR, outG, outB) {
+  if (dxStart > 0) {
+    const p = u32[rowBasePx];
+    const r = (p & 255) * scale;
+    const g = ((p >>> 8) & 255) * scale;
+    const b = ((p >>> 16) & 255) * scale;
+    for (let dx = 0; dx < dxStart; dx++) {
+      outR[dx] = r; outG[dx] = g; outB[dx] = b;
+    }
   }
-  return finite;
-}
-
-function fillLayoutRowF32ScaledU32(u32, rowBasePx, targetW, x0Arr, x1Arr, w0Arr, w1Arr, outR, outG, outB) {
-  let dx = 0;
-  const end2 = targetW & ~1;
+  let dx = dxStart;
+  const end2 = dxStart + ((dxEnd - dxStart) & ~1);
   for (; dx < end2; dx += 2) {
-    let p0 = u32[rowBasePx + (x0Arr[dx] >> 2)];
-    let p1 = u32[rowBasePx + (x1Arr[dx] >> 2)];
+    let i0 = rowBasePx + x0Arr[dx];
+    let p0 = u32[i0];
+    let p1 = u32[i0 + 1];
     let w0 = w0Arr[dx];
     let w1 = w1Arr[dx];
     outR[dx] = (p0 & 255) * w0 + (p1 & 255) * w1;
     outG[dx] = ((p0 >>> 8) & 255) * w0 + ((p1 >>> 8) & 255) * w1;
     outB[dx] = ((p0 >>> 16) & 255) * w0 + ((p1 >>> 16) & 255) * w1;
 
-    p0 = u32[rowBasePx + (x0Arr[dx + 1] >> 2)];
-    p1 = u32[rowBasePx + (x1Arr[dx + 1] >> 2)];
+    i0 = rowBasePx + x0Arr[dx + 1];
+    p0 = u32[i0];
+    p1 = u32[i0 + 1];
     w0 = w0Arr[dx + 1];
     w1 = w1Arr[dx + 1];
     outR[dx + 1] = (p0 & 255) * w0 + (p1 & 255) * w1;
     outG[dx + 1] = ((p0 >>> 8) & 255) * w0 + ((p1 >>> 8) & 255) * w1;
     outB[dx + 1] = ((p0 >>> 16) & 255) * w0 + ((p1 >>> 16) & 255) * w1;
   }
-  for (; dx < targetW; dx++) {
-    const p0 = u32[rowBasePx + (x0Arr[dx] >> 2)];
-    const p1 = u32[rowBasePx + (x1Arr[dx] >> 2)];
+  for (; dx < dxEnd; dx++) {
+    const i0 = rowBasePx + x0Arr[dx];
+    const p0 = u32[i0];
+    const p1 = u32[i0 + 1];
     const w0 = w0Arr[dx];
     const w1 = w1Arr[dx];
     outR[dx] = (p0 & 255) * w0 + (p1 & 255) * w1;
     outG[dx] = ((p0 >>> 8) & 255) * w0 + ((p1 >>> 8) & 255) * w1;
     outB[dx] = ((p0 >>> 16) & 255) * w0 + ((p1 >>> 16) & 255) * w1;
   }
-}
-
-function blendLayoutRowF32(srcA, srcB, dst, dstOff, targetW, fy) {
-  let dx = 0;
-  let p = dstOff;
-  const end4 = targetW & ~3;
-  for (; dx < end4; dx += 4, p += 4) {
-    const a0 = srcA[dx], a1 = srcA[dx + 1], a2 = srcA[dx + 2], a3 = srcA[dx + 3];
-    dst[p] = a0 + (srcB[dx] - a0) * fy;
-    dst[p + 1] = a1 + (srcB[dx + 1] - a1) * fy;
-    dst[p + 2] = a2 + (srcB[dx + 2] - a2) * fy;
-    dst[p + 3] = a3 + (srcB[dx + 3] - a3) * fy;
-  }
-  for (; dx < targetW; dx++, p++) {
-    const a0 = srcA[dx];
-    dst[p] = a0 + (srcB[dx] - a0) * fy;
+  if (dxEnd < targetW) {
+    const p = u32[rowBasePx + imgW - 1];
+    const r = (p & 255) * scale;
+    const g = ((p >>> 8) & 255) * scale;
+    const b = ((p >>> 16) & 255) * scale;
+    for (let dx2 = dxEnd; dx2 < targetW; dx2++) {
+      outR[dx2] = r; outG[dx2] = g; outB[dx2] = b;
+    }
   }
 }
 
-function resizeLayoutF32Scaled(rgbaU8, imgW, imgH, targetW, targetH, tensor) {
+function fillLayoutRowF32ScaledBytes(rgba, rowBase, imgW, targetW, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, scale, outR, outG, outB) {
+  if (dxStart > 0) {
+    const r = rgba[rowBase] * scale;
+    const g = rgba[rowBase + 1] * scale;
+    const b = rgba[rowBase + 2] * scale;
+    for (let dx = 0; dx < dxStart; dx++) {
+      outR[dx] = r; outG[dx] = g; outB[dx] = b;
+    }
+  }
+  for (let dx = dxStart; dx < dxEnd; dx++) {
+    const i0 = rowBase + (x0Arr[dx] << 2);
+    const w0 = w0Arr[dx];
+    const w1 = w1Arr[dx];
+    outR[dx] = rgba[i0] * w0 + rgba[i0 + 4] * w1;
+    outG[dx] = rgba[i0 + 1] * w0 + rgba[i0 + 5] * w1;
+    outB[dx] = rgba[i0 + 2] * w0 + rgba[i0 + 6] * w1;
+  }
+  if (dxEnd < targetW) {
+    const iLast = rowBase + ((imgW - 1) << 2);
+    const r = rgba[iLast] * scale;
+    const g = rgba[iLast + 1] * scale;
+    const b = rgba[iLast + 2] * scale;
+    for (let dx = dxEnd; dx < targetW; dx++) {
+      outR[dx] = r; outG[dx] = g; outB[dx] = b;
+    }
+  }
+}
+
+function fillLayoutRowF32NormU32(u32, rowBasePx, imgW, targetW, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, mulR, mulG, mulB, addR, addG, addB, outR, outG, outB) {
+  if (dxStart > 0) {
+    const p = u32[rowBasePx];
+    const r = (p & 255) * mulR + addR;
+    const g = ((p >>> 8) & 255) * mulG + addG;
+    const b = ((p >>> 16) & 255) * mulB + addB;
+    for (let dx = 0; dx < dxStart; dx++) {
+      outR[dx] = r; outG[dx] = g; outB[dx] = b;
+    }
+  }
+  let dx = dxStart;
+  const end2 = dxStart + ((dxEnd - dxStart) & ~1);
+  for (; dx < end2; dx += 2) {
+    let i0 = rowBasePx + x0Arr[dx];
+    let p0 = u32[i0];
+    let p1 = u32[i0 + 1];
+    let w0 = w0Arr[dx];
+    let w1 = w1Arr[dx];
+    outR[dx] = ((p0 & 255) * w0 + (p1 & 255) * w1) * mulR + addR;
+    outG[dx] = (((p0 >>> 8) & 255) * w0 + ((p1 >>> 8) & 255) * w1) * mulG + addG;
+    outB[dx] = (((p0 >>> 16) & 255) * w0 + ((p1 >>> 16) & 255) * w1) * mulB + addB;
+
+    i0 = rowBasePx + x0Arr[dx + 1];
+    p0 = u32[i0];
+    p1 = u32[i0 + 1];
+    w0 = w0Arr[dx + 1];
+    w1 = w1Arr[dx + 1];
+    outR[dx + 1] = ((p0 & 255) * w0 + (p1 & 255) * w1) * mulR + addR;
+    outG[dx + 1] = (((p0 >>> 8) & 255) * w0 + ((p1 >>> 8) & 255) * w1) * mulG + addG;
+    outB[dx + 1] = (((p0 >>> 16) & 255) * w0 + ((p1 >>> 16) & 255) * w1) * mulB + addB;
+  }
+  for (; dx < dxEnd; dx++) {
+    const i0 = rowBasePx + x0Arr[dx];
+    const p0 = u32[i0];
+    const p1 = u32[i0 + 1];
+    const w0 = w0Arr[dx];
+    const w1 = w1Arr[dx];
+    outR[dx] = ((p0 & 255) * w0 + (p1 & 255) * w1) * mulR + addR;
+    outG[dx] = (((p0 >>> 8) & 255) * w0 + ((p1 >>> 8) & 255) * w1) * mulG + addG;
+    outB[dx] = (((p0 >>> 16) & 255) * w0 + ((p1 >>> 16) & 255) * w1) * mulB + addB;
+  }
+  if (dxEnd < targetW) {
+    const p = u32[rowBasePx + imgW - 1];
+    const r = (p & 255) * mulR + addR;
+    const g = ((p >>> 8) & 255) * mulG + addG;
+    const b = ((p >>> 16) & 255) * mulB + addB;
+    for (let dx2 = dxEnd; dx2 < targetW; dx2++) {
+      outR[dx2] = r; outG[dx2] = g; outB[dx2] = b;
+    }
+  }
+}
+
+function fillLayoutRowF32NormBytes(rgba, rowBase, imgW, targetW, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, mulR, mulG, mulB, addR, addG, addB, outR, outG, outB, isByteInput) {
+  let finite = true;
+  if (dxStart > 0) {
+    const r = rgba[rowBase] * mulR + addR;
+    const g = rgba[rowBase + 1] * mulG + addG;
+    const b = rgba[rowBase + 2] * mulB + addB;
+    if (!isByteInput && (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b))) finite = false;
+    for (let dx = 0; dx < dxStart; dx++) {
+      outR[dx] = r; outG[dx] = g; outB[dx] = b;
+    }
+  }
+  for (let dx = dxStart; dx < dxEnd; dx++) {
+    const i0 = rowBase + (x0Arr[dx] << 2);
+    const w0 = w0Arr[dx];
+    const w1 = w1Arr[dx];
+    const vr = (rgba[i0] * w0 + rgba[i0 + 4] * w1) * mulR + addR;
+    const vg = (rgba[i0 + 1] * w0 + rgba[i0 + 5] * w1) * mulG + addG;
+    const vb = (rgba[i0 + 2] * w0 + rgba[i0 + 6] * w1) * mulB + addB;
+    if (!isByteInput && (!Number.isFinite(vr) || !Number.isFinite(vg) || !Number.isFinite(vb))) finite = false;
+    outR[dx] = vr;
+    outG[dx] = vg;
+    outB[dx] = vb;
+  }
+  if (dxEnd < targetW) {
+    const iLast = rowBase + ((imgW - 1) << 2);
+    const r = rgba[iLast] * mulR + addR;
+    const g = rgba[iLast + 1] * mulG + addG;
+    const b = rgba[iLast + 2] * mulB + addB;
+    if (!isByteInput && (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b))) finite = false;
+    for (let dx = dxEnd; dx < targetW; dx++) {
+      outR[dx] = r; outG[dx] = g; outB[dx] = b;
+    }
+  }
+  return finite;
+}
+
+function fillLayoutRowU8U32_2x(u32, rowBasePx, imgW, outR, outG, outB) {
+  const pInit = u32[rowBasePx];
+  let r0 = pInit & 255;
+  let g0 = (pInit >>> 8) & 255;
+  let b0 = (pInit >>> 16) & 255;
+  outR[0] = r0;
+  outG[0] = g0;
+  outB[0] = b0;
+  let d = 1;
+  for (let ix = 1; ix < imgW; ix++) {
+    const p1 = u32[rowBasePx + ix];
+    const r1 = p1 & 255;
+    const g1 = (p1 >>> 8) & 255;
+    const b1 = (p1 >>> 16) & 255;
+    const dr = (r1 - r0) * 0.25;
+    const dg = (g1 - g0) * 0.25;
+    const db = (b1 - b0) * 0.25;
+    outR[d] = r0 + dr;
+    outG[d] = g0 + dg;
+    outB[d] = b0 + db;
+    outR[d + 1] = r1 - dr;
+    outG[d + 1] = g1 - dg;
+    outB[d + 1] = b1 - db;
+    d += 2;
+    r0 = r1;
+    g0 = g1;
+    b0 = b1;
+  }
+  outR[d] = r0;
+  outG[d] = g0;
+  outB[d] = b0;
+}
+
+function fillLayoutRowU8U32(u32, rowBasePx, imgW, targetW, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, outR, outG, outB) {
+  if (dxStart > 0) {
+    const p = u32[rowBasePx];
+    const r = p & 255;
+    const g = (p >>> 8) & 255;
+    const b = (p >>> 16) & 255;
+    for (let dx = 0; dx < dxStart; dx++) {
+      outR[dx] = r; outG[dx] = g; outB[dx] = b;
+    }
+  }
+  for (let dx = dxStart; dx < dxEnd; dx++) {
+    const i0 = rowBasePx + x0Arr[dx];
+    const p0 = u32[i0];
+    const p1 = u32[i0 + 1];
+    const w0 = w0Arr[dx];
+    const w1 = w1Arr[dx];
+    outR[dx] = (p0 & 255) * w0 + (p1 & 255) * w1;
+    outG[dx] = ((p0 >>> 8) & 255) * w0 + ((p1 >>> 8) & 255) * w1;
+    outB[dx] = ((p0 >>> 16) & 255) * w0 + ((p1 >>> 16) & 255) * w1;
+  }
+  if (dxEnd < targetW) {
+    const p = u32[rowBasePx + imgW - 1];
+    const r = p & 255;
+    const g = (p >>> 8) & 255;
+    const b = (p >>> 16) & 255;
+    for (let dx = dxEnd; dx < targetW; dx++) {
+      outR[dx] = r; outG[dx] = g; outB[dx] = b;
+    }
+  }
+}
+
+function fillLayoutRowU8Bytes(rgba, rowBase, imgW, targetW, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, outR, outG, outB, isByteInput) {
+  let finite = true;
+  if (dxStart > 0) {
+    const r = rgba[rowBase];
+    const g = rgba[rowBase + 1];
+    const b = rgba[rowBase + 2];
+    if (!isByteInput && (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b))) finite = false;
+    for (let dx = 0; dx < dxStart; dx++) {
+      outR[dx] = r; outG[dx] = g; outB[dx] = b;
+    }
+  }
+  for (let dx = dxStart; dx < dxEnd; dx++) {
+    const i0 = rowBase + (x0Arr[dx] << 2);
+    const w0 = w0Arr[dx];
+    const w1 = w1Arr[dx];
+    const r = rgba[i0] * w0 + rgba[i0 + 4] * w1;
+    const g = rgba[i0 + 1] * w0 + rgba[i0 + 5] * w1;
+    const b = rgba[i0 + 2] * w0 + rgba[i0 + 6] * w1;
+    if (!isByteInput && (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b))) finite = false;
+    outR[dx] = r;
+    outG[dx] = g;
+    outB[dx] = b;
+  }
+  if (dxEnd < targetW) {
+    const iLast = rowBase + ((imgW - 1) << 2);
+    const r = rgba[iLast];
+    const g = rgba[iLast + 1];
+    const b = rgba[iLast + 2];
+    if (!isByteInput && (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b))) finite = false;
+    for (let dx = dxEnd; dx < targetW; dx++) {
+      outR[dx] = r; outG[dx] = g; outB[dx] = b;
+    }
+  }
+  return finite;
+}
+
+function prepareLayoutYSchedule(imgH, targetH) {
+  const y0Arr = layoutY0Buf;
+  const y1Arr = layoutY1Buf;
+  const fyArr = layoutFyBuf;
+  const scaleY = imgH / targetH;
+  const maxSrcY = imgH - 1;
+  for (let dy = 0; dy < targetH; dy++) {
+    const sy = (dy + 0.5) * scaleY - 0.5;
+    if (sy <= 0) {
+      y0Arr[dy] = 0;
+      y1Arr[dy] = 0;
+      fyArr[dy] = 0;
+    } else if (sy >= maxSrcY) {
+      y0Arr[dy] = maxSrcY;
+      y1Arr[dy] = maxSrcY;
+      fyArr[dy] = 0;
+    } else {
+      const iy0 = Math.floor(sy);
+      y0Arr[dy] = iy0;
+      y1Arr[dy] = iy0 + 1;
+      fyArr[dy] = sy - iy0;
+    }
+  }
+}
+
+function blend3F32RGB(rA, rB, gA, gB, bA, bB, tensor, o0, gOff, bOff, w, fy0, fy1, fy2) {
+  const o1 = o0 + w;
+  const o2 = o1 + w;
+  for (let dx = 0; dx < w; dx++) {
+    const a = rA[dx], d = rB[dx] - a;
+    tensor[o0 + dx] = a + d * fy0;
+    tensor[o1 + dx] = a + d * fy1;
+    tensor[o2 + dx] = a + d * fy2;
+  }
+  const go0 = gOff + o0;
+  const go1 = go0 + w;
+  const go2 = go1 + w;
+  for (let dx = 0; dx < w; dx++) {
+    const a = gA[dx], d = gB[dx] - a;
+    tensor[go0 + dx] = a + d * fy0;
+    tensor[go1 + dx] = a + d * fy1;
+    tensor[go2 + dx] = a + d * fy2;
+  }
+  const bo0 = bOff + o0;
+  const bo1 = bo0 + w;
+  const bo2 = bo1 + w;
+  for (let dx = 0; dx < w; dx++) {
+    const a = bA[dx], d = bB[dx] - a;
+    tensor[bo0 + dx] = a + d * fy0;
+    tensor[bo1 + dx] = a + d * fy1;
+    tensor[bo2 + dx] = a + d * fy2;
+  }
+}
+
+function blend2F32RGB(rA, rB, gA, gB, bA, bB, tensor, o0, gOff, bOff, w, fy0, fy1) {
+  const o1 = o0 + w;
+  for (let dx = 0; dx < w; dx++) {
+    const a = rA[dx], d = rB[dx] - a;
+    tensor[o0 + dx] = a + d * fy0;
+    tensor[o1 + dx] = a + d * fy1;
+  }
+  const go0 = gOff + o0;
+  const go1 = go0 + w;
+  for (let dx = 0; dx < w; dx++) {
+    const a = gA[dx], d = gB[dx] - a;
+    tensor[go0 + dx] = a + d * fy0;
+    tensor[go1 + dx] = a + d * fy1;
+  }
+  const bo0 = bOff + o0;
+  const bo1 = bo0 + w;
+  for (let dx = 0; dx < w; dx++) {
+    const a = bA[dx], d = bB[dx] - a;
+    tensor[bo0 + dx] = a + d * fy0;
+    tensor[bo1 + dx] = a + d * fy1;
+  }
+}
+
+function blend1F32RGB(rA, rB, gA, gB, bA, bB, tensor, o0, gOff, bOff, w, fy0) {
+  const go0 = gOff + o0;
+  const bo0 = bOff + o0;
+  for (let dx = 0; dx < w; dx++) {
+    const a = rA[dx];
+    tensor[o0 + dx] = a + (rB[dx] - a) * fy0;
+  }
+  for (let dx = 0; dx < w; dx++) {
+    const a = gA[dx];
+    tensor[go0 + dx] = a + (gB[dx] - a) * fy0;
+  }
+  for (let dx = 0; dx < w; dx++) {
+    const a = bA[dx];
+    tensor[bo0 + dx] = a + (bB[dx] - a) * fy0;
+  }
+}
+
+function copyRowF32RGB(rA, gA, bA, tensor, o0, gOff, bOff, w) {
+  const go0 = gOff + o0;
+  const bo0 = bOff + o0;
+  for (let dx = 0; dx < w; dx++) tensor[o0 + dx] = rA[dx];
+  for (let dx = 0; dx < w; dx++) tensor[go0 + dx] = gA[dx];
+  for (let dx = 0; dx < w; dx++) tensor[bo0 + dx] = bA[dx];
+}
+
+function blend3U8RGB(rA, rB, gA, gB, bA, bB, tensor, o0, gOff, bOff, w, fy0, fy1, fy2) {
+  const o1 = o0 + w;
+  const o2 = o1 + w;
+  for (let dx = 0; dx < w; dx++) {
+    const a = rA[dx], d = rB[dx] - a;
+    tensor[o0 + dx] = (a + d * fy0 + 0.5) | 0;
+    tensor[o1 + dx] = (a + d * fy1 + 0.5) | 0;
+    tensor[o2 + dx] = (a + d * fy2 + 0.5) | 0;
+  }
+  const go0 = gOff + o0;
+  const go1 = go0 + w;
+  const go2 = go1 + w;
+  for (let dx = 0; dx < w; dx++) {
+    const a = gA[dx], d = gB[dx] - a;
+    tensor[go0 + dx] = (a + d * fy0 + 0.5) | 0;
+    tensor[go1 + dx] = (a + d * fy1 + 0.5) | 0;
+    tensor[go2 + dx] = (a + d * fy2 + 0.5) | 0;
+  }
+  const bo0 = bOff + o0;
+  const bo1 = bo0 + w;
+  const bo2 = bo1 + w;
+  for (let dx = 0; dx < w; dx++) {
+    const a = bA[dx], d = bB[dx] - a;
+    tensor[bo0 + dx] = (a + d * fy0 + 0.5) | 0;
+    tensor[bo1 + dx] = (a + d * fy1 + 0.5) | 0;
+    tensor[bo2 + dx] = (a + d * fy2 + 0.5) | 0;
+  }
+}
+
+function blend2U8RGB(rA, rB, gA, gB, bA, bB, tensor, o0, gOff, bOff, w, fy0, fy1) {
+  const o1 = o0 + w;
+  for (let dx = 0; dx < w; dx++) {
+    const a = rA[dx], d = rB[dx] - a;
+    tensor[o0 + dx] = (a + d * fy0 + 0.5) | 0;
+    tensor[o1 + dx] = (a + d * fy1 + 0.5) | 0;
+  }
+  const go0 = gOff + o0;
+  const go1 = go0 + w;
+  for (let dx = 0; dx < w; dx++) {
+    const a = gA[dx], d = gB[dx] - a;
+    tensor[go0 + dx] = (a + d * fy0 + 0.5) | 0;
+    tensor[go1 + dx] = (a + d * fy1 + 0.5) | 0;
+  }
+  const bo0 = bOff + o0;
+  const bo1 = bo0 + w;
+  for (let dx = 0; dx < w; dx++) {
+    const a = bA[dx], d = bB[dx] - a;
+    tensor[bo0 + dx] = (a + d * fy0 + 0.5) | 0;
+    tensor[bo1 + dx] = (a + d * fy1 + 0.5) | 0;
+  }
+}
+
+function blend1U8RGB(rA, rB, gA, gB, bA, bB, tensor, o0, gOff, bOff, w, fy0) {
+  const go0 = gOff + o0;
+  const bo0 = bOff + o0;
+  for (let dx = 0; dx < w; dx++) {
+    const a = rA[dx];
+    tensor[o0 + dx] = (a + (rB[dx] - a) * fy0 + 0.5) | 0;
+  }
+  for (let dx = 0; dx < w; dx++) {
+    const a = gA[dx];
+    tensor[go0 + dx] = (a + (gB[dx] - a) * fy0 + 0.5) | 0;
+  }
+  for (let dx = 0; dx < w; dx++) {
+    const a = bA[dx];
+    tensor[bo0 + dx] = (a + (bB[dx] - a) * fy0 + 0.5) | 0;
+  }
+}
+
+function copyLayout1To1F32ScaledU32(inU32, tensor, planeSize, scale) {
+  const lut = LAYOUT_NORM_LUT_R;
+  for (let i = 0; i < 256; i++) lut[i] = i * scale;
+  const gOff = planeSize;
+  const bOff = planeSize * 2;
+  let p = 0;
+  const end4 = planeSize & ~3;
+  for (; p < end4; p += 4) {
+    let px = inU32[p];
+    tensor[p] = lut[px & 255]; tensor[gOff + p] = lut[(px >>> 8) & 255]; tensor[bOff + p] = lut[(px >>> 16) & 255];
+    px = inU32[p + 1];
+    tensor[p + 1] = lut[px & 255]; tensor[gOff + p + 1] = lut[(px >>> 8) & 255]; tensor[bOff + p + 1] = lut[(px >>> 16) & 255];
+    px = inU32[p + 2];
+    tensor[p + 2] = lut[px & 255]; tensor[gOff + p + 2] = lut[(px >>> 8) & 255]; tensor[bOff + p + 2] = lut[(px >>> 16) & 255];
+    px = inU32[p + 3];
+    tensor[p + 3] = lut[px & 255]; tensor[gOff + p + 3] = lut[(px >>> 8) & 255]; tensor[bOff + p + 3] = lut[(px >>> 16) & 255];
+  }
+  for (; p < planeSize; p++) {
+    const px = inU32[p];
+    tensor[p] = lut[px & 255]; tensor[gOff + p] = lut[(px >>> 8) & 255]; tensor[bOff + p] = lut[(px >>> 16) & 255];
+  }
+}
+
+function copyLayout1To1F32NormU32(inU32, tensor, planeSize, mulR, mulG, mulB, addR, addG, addB) {
+  const lutR = LAYOUT_NORM_LUT_R;
+  const lutG = LAYOUT_NORM_LUT_G;
+  const lutB = LAYOUT_NORM_LUT_B;
+  for (let i = 0; i < 256; i++) {
+    lutR[i] = i * mulR + addR;
+    lutG[i] = i * mulG + addG;
+    lutB[i] = i * mulB + addB;
+  }
+  const gOff = planeSize;
+  const bOff = planeSize * 2;
+  let p = 0;
+  const end4 = planeSize & ~3;
+  for (; p < end4; p += 4) {
+    let px = inU32[p];
+    tensor[p] = lutR[px & 255]; tensor[gOff + p] = lutG[(px >>> 8) & 255]; tensor[bOff + p] = lutB[(px >>> 16) & 255];
+    px = inU32[p + 1];
+    tensor[p + 1] = lutR[px & 255]; tensor[gOff + p + 1] = lutG[(px >>> 8) & 255]; tensor[bOff + p + 1] = lutB[(px >>> 16) & 255];
+    px = inU32[p + 2];
+    tensor[p + 2] = lutR[px & 255]; tensor[gOff + p + 2] = lutG[(px >>> 8) & 255]; tensor[bOff + p + 2] = lutB[(px >>> 16) & 255];
+    px = inU32[p + 3];
+    tensor[p + 3] = lutR[px & 255]; tensor[gOff + p + 3] = lutG[(px >>> 8) & 255]; tensor[bOff + p + 3] = lutB[(px >>> 16) & 255];
+  }
+  for (; p < planeSize; p++) {
+    const px = inU32[p];
+    tensor[p] = lutR[px & 255]; tensor[gOff + p] = lutG[(px >>> 8) & 255]; tensor[bOff + p] = lutB[(px >>> 16) & 255];
+  }
+}
+
+function resizeLayoutF32Scaled(rgba, imgW, imgH, targetW, targetH, dxStart, dxEnd, scale, tensor) {
+  const w = targetW | 0;
+  const h = targetH | 0;
   const x0Arr = layoutX0Buf;
-  const x1Arr = layoutX1Buf;
-  const w0Arr = layoutW0Buf;
-  const w1Arr = layoutW1Buf;
+  const w0Arr = layoutW0Buf32;
+  const w1Arr = layoutW1Buf32;
+  const y0Arr = layoutY0Buf;
+  const y1Arr = layoutY1Buf;
+  const fyArr = layoutFyBuf;
   let rA = layoutRowAR32, gA = layoutRowAG32, bA = layoutRowAB32;
   let rB = layoutRowBR32, gB = layoutRowBG32, bB = layoutRowBB32;
   let yA = -1;
   let yB = -1;
-  const useU32 = IS_LITTLE_ENDIAN && (rgbaU8.byteOffset & 3) === 0;
-  const u32 = useU32 ? new Uint32Array(rgbaU8.buffer, rgbaU8.byteOffset, imgW * imgH) : null;
+  const useU32 = IS_LITTLE_ENDIAN && (rgba.byteOffset & 3) === 0;
+  const u32 = useU32 ? new Uint32Array(rgba.buffer, rgba.byteOffset, imgW * imgH) : null;
+  const rgbaU8 = useU32 ? null : new Uint8Array(rgba.buffer, rgba.byteOffset, imgW * imgH * 4);
+  const is2xW = useU32 && w === (imgW << 1) && imgW >= 2;
+  const is1xW = useU32 && w === imgW;
+  const lut = LAYOUT_NORM_LUT_R;
+  if (is1xW) {
+    for (let i = 0; i < 256; i++) lut[i] = i * scale;
+  }
   const srcStride = imgW << 2;
-  const planeSize = targetW * targetH;
+  const planeSize = Math.imul(w, h);
   const gOff = planeSize;
   const bOff = planeSize * 2;
-  const scaleY = imgH / targetH;
-  const maxSrcY = imgH - 1;
+  const w2 = w * 2;
+  const w3 = w * 3;
   let outIdx = 0;
+  let dy = 0;
 
-  for (let dy = 0; dy < targetH; dy++) {
-    const sy = (dy + 0.5) * scaleY - 0.5;
-    let iy0, iy1, fy;
-    if (sy <= 0) {
-      iy0 = 0; iy1 = 0; fy = 0;
-    } else if (sy >= maxSrcY) {
-      iy0 = maxSrcY; iy1 = maxSrcY; fy = 0;
-    } else {
-      iy0 = Math.floor(sy);
-      iy1 = iy0 + 1;
-      fy = sy - iy0;
-    }
+  for (let guard = 0; guard <= h && dy < h; guard++) {
+    const iy0 = y0Arr[dy];
+    const iy1 = y1Arr[dy];
+    const fy0 = fyArr[dy];
 
     if (yA !== iy0) {
       if (yB === iy0) {
@@ -1960,68 +2699,97 @@ function resizeLayoutF32Scaled(rgbaU8, imgW, imgH, targetW, targetH, tensor) {
         t = bA; bA = bB; bB = t;
         const ty = yA; yA = yB; yB = ty;
       } else {
-        if (useU32) {
-          fillLayoutRowF32ScaledU32(u32, iy0 * imgW, targetW, x0Arr, x1Arr, w0Arr, w1Arr, rA, gA, bA);
+        if (is2xW) {
+          fillLayoutRowF32U32_2xScaled(u32, iy0 * imgW, imgW, scale, rA, gA, bA);
+        } else if (is1xW) {
+          fillLayoutRowF32U32_1x(u32, iy0 * imgW, imgW, lut, lut, lut, rA, gA, bA);
+        } else if (useU32) {
+          fillLayoutRowF32ScaledU32(u32, iy0 * imgW, imgW, w, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, scale, rA, gA, bA);
         } else {
-          fillLayoutRowF32Scaled(rgbaU8, iy0 * srcStride, targetW, x0Arr, x1Arr, w0Arr, w1Arr, rA, gA, bA);
+          fillLayoutRowF32ScaledBytes(rgbaU8, iy0 * srcStride, imgW, w, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, scale, rA, gA, bA);
         }
         yA = iy0;
       }
     }
 
-    const gIdx = gOff + outIdx;
-    const bIdx = bOff + outIdx;
-    if (iy1 === iy0 || fy === 0) {
-      tensor.set(rA.subarray(0, targetW), outIdx);
-      tensor.set(gA.subarray(0, targetW), gIdx);
-      tensor.set(bA.subarray(0, targetW), bIdx);
-    } else {
-      if (yB !== iy1) {
-        if (useU32) {
-          fillLayoutRowF32ScaledU32(u32, iy1 * imgW, targetW, x0Arr, x1Arr, w0Arr, w1Arr, rB, gB, bB);
-        } else {
-          fillLayoutRowF32Scaled(rgbaU8, iy1 * srcStride, targetW, x0Arr, x1Arr, w0Arr, w1Arr, rB, gB, bB);
-        }
-        yB = iy1;
-      }
-      blendLayoutRowF32(rA, rB, tensor, outIdx, targetW, fy);
-      blendLayoutRowF32(gA, gB, tensor, gIdx, targetW, fy);
-      blendLayoutRowF32(bA, bB, tensor, bIdx, targetW, fy);
+    if (iy1 === iy0 || fy0 === 0) {
+      copyRowF32RGB(rA, gA, bA, tensor, outIdx, gOff, bOff, w);
+      dy++;
+      outIdx += w;
+      continue;
     }
-    outIdx += targetW;
+
+    if (yB !== iy1) {
+      if (is2xW) {
+        fillLayoutRowF32U32_2xScaled(u32, iy1 * imgW, imgW, scale, rB, gB, bB);
+      } else if (is1xW) {
+        fillLayoutRowF32U32_1x(u32, iy1 * imgW, imgW, lut, lut, lut, rB, gB, bB);
+      } else if (useU32) {
+        fillLayoutRowF32ScaledU32(u32, iy1 * imgW, imgW, w, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, scale, rB, gB, bB);
+      } else {
+        fillLayoutRowF32ScaledBytes(rgbaU8, iy1 * srcStride, imgW, w, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, scale, rB, gB, bB);
+      }
+      yB = iy1;
+    }
+
+    if (dy + 2 < h && y0Arr[dy + 1] === iy0 && y1Arr[dy + 1] === iy1 && y0Arr[dy + 2] === iy0 && y1Arr[dy + 2] === iy1) {
+      blend3F32RGB(rA, rB, gA, gB, bA, bB, tensor, outIdx, gOff, bOff, w, fy0, fyArr[dy + 1], fyArr[dy + 2]);
+      dy += 3;
+      outIdx += w3;
+    } else if (dy + 1 < h && y0Arr[dy + 1] === iy0 && y1Arr[dy + 1] === iy1) {
+      blend2F32RGB(rA, rB, gA, gB, bA, bB, tensor, outIdx, gOff, bOff, w, fy0, fyArr[dy + 1]);
+      dy += 2;
+      outIdx += w2;
+    } else {
+      blend1F32RGB(rA, rB, gA, gB, bA, bB, tensor, outIdx, gOff, bOff, w, fy0);
+      dy++;
+      outIdx += w;
+    }
   }
   return outIdx;
 }
 
-function resizeLayoutF32Norm(rgbaU8, imgW, imgH, targetW, targetH, tensor, mulR, mulG, mulB, addR, addG, addB) {
+function resizeLayoutF32Norm(rgba, imgW, imgH, targetW, targetH, dxStart, dxEnd, mulR, mulG, mulB, addR, addG, addB, tensor) {
+  const w = targetW | 0;
+  const h = targetH | 0;
   const x0Arr = layoutX0Buf;
-  const x1Arr = layoutX1Buf;
-  const w0Arr = layoutW0Buf;
-  const w1Arr = layoutW1Buf;
+  const w0Arr = layoutW0Buf32;
+  const w1Arr = layoutW1Buf32;
+  const y0Arr = layoutY0Buf;
+  const y1Arr = layoutY1Buf;
+  const fyArr = layoutFyBuf;
   let rA = layoutRowAR32, gA = layoutRowAG32, bA = layoutRowAB32;
   let rB = layoutRowBR32, gB = layoutRowBG32, bB = layoutRowBB32;
   let yA = -1;
   let yB = -1;
+  const useU32 = IS_LITTLE_ENDIAN && (rgba.byteOffset & 3) === 0;
+  const u32 = useU32 ? new Uint32Array(rgba.buffer, rgba.byteOffset, imgW * imgH) : null;
+  const rgbaU8 = useU32 ? null : new Uint8Array(rgba.buffer, rgba.byteOffset, imgW * imgH * 4);
+  const is2xW = useU32 && w === (imgW << 1) && imgW >= 2;
+  const is1xW = useU32 && w === imgW;
+  const lutR = LAYOUT_NORM_LUT_R;
+  const lutG = LAYOUT_NORM_LUT_G;
+  const lutB = LAYOUT_NORM_LUT_B;
+  if (is2xW || is1xW) {
+    for (let i = 0; i < 256; i++) {
+      lutR[i] = i * mulR + addR;
+      lutG[i] = i * mulG + addG;
+      lutB[i] = i * mulB + addB;
+    }
+  }
   const srcStride = imgW << 2;
-  const planeSize = targetW * targetH;
+  const planeSize = Math.imul(w, h);
   const gOff = planeSize;
   const bOff = planeSize * 2;
-  const scaleY = imgH / targetH;
-  const maxSrcY = imgH - 1;
+  const w2 = w * 2;
+  const w3 = w * 3;
   let outIdx = 0;
+  let dy = 0;
 
-  for (let dy = 0; dy < targetH; dy++) {
-    const sy = (dy + 0.5) * scaleY - 0.5;
-    let iy0, iy1, fy;
-    if (sy <= 0) {
-      iy0 = 0; iy1 = 0; fy = 0;
-    } else if (sy >= maxSrcY) {
-      iy0 = maxSrcY; iy1 = maxSrcY; fy = 0;
-    } else {
-      iy0 = Math.floor(sy);
-      iy1 = iy0 + 1;
-      fy = sy - iy0;
-    }
+  for (let guard = 0; guard <= h && dy < h; guard++) {
+    const iy0 = y0Arr[dy];
+    const iy1 = y1Arr[dy];
+    const fy0 = fyArr[dy];
 
     if (yA !== iy0) {
       if (yB === iy0) {
@@ -2030,27 +2798,141 @@ function resizeLayoutF32Norm(rgbaU8, imgW, imgH, targetW, targetH, tensor, mulR,
         t = bA; bA = bB; bB = t;
         const ty = yA; yA = yB; yB = ty;
       } else {
-        fillLayoutRowF32Norm(rgbaU8, iy0 * srcStride, targetW, x0Arr, x1Arr, w0Arr, w1Arr, mulR, mulG, mulB, addR, addG, addB, rA, gA, bA, true);
+        if (is2xW) {
+          fillLayoutRowF32U32_2x(u32, iy0 * imgW, imgW, lutR, lutG, lutB, rA, gA, bA);
+        } else if (is1xW) {
+          fillLayoutRowF32U32_1x(u32, iy0 * imgW, imgW, lutR, lutG, lutB, rA, gA, bA);
+        } else if (useU32) {
+          fillLayoutRowF32NormU32(u32, iy0 * imgW, imgW, w, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, mulR, mulG, mulB, addR, addG, addB, rA, gA, bA);
+        } else {
+          fillLayoutRowF32NormBytes(rgbaU8, iy0 * srcStride, imgW, w, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, mulR, mulG, mulB, addR, addG, addB, rA, gA, bA, true);
+        }
         yA = iy0;
       }
     }
 
-    const gIdx = gOff + outIdx;
-    const bIdx = bOff + outIdx;
-    if (iy1 === iy0 || fy === 0) {
-      tensor.set(rA.subarray(0, targetW), outIdx);
-      tensor.set(gA.subarray(0, targetW), gIdx);
-      tensor.set(bA.subarray(0, targetW), bIdx);
-    } else {
-      if (yB !== iy1) {
-        fillLayoutRowF32Norm(rgbaU8, iy1 * srcStride, targetW, x0Arr, x1Arr, w0Arr, w1Arr, mulR, mulG, mulB, addR, addG, addB, rB, gB, bB, true);
-        yB = iy1;
-      }
-      blendLayoutRowF32(rA, rB, tensor, outIdx, targetW, fy);
-      blendLayoutRowF32(gA, gB, tensor, gIdx, targetW, fy);
-      blendLayoutRowF32(bA, bB, tensor, bIdx, targetW, fy);
+    if (iy1 === iy0 || fy0 === 0) {
+      copyRowF32RGB(rA, gA, bA, tensor, outIdx, gOff, bOff, w);
+      dy++;
+      outIdx += w;
+      continue;
     }
-    outIdx += targetW;
+
+    if (yB !== iy1) {
+      if (is2xW) {
+        fillLayoutRowF32U32_2x(u32, iy1 * imgW, imgW, lutR, lutG, lutB, rB, gB, bB);
+      } else if (is1xW) {
+        fillLayoutRowF32U32_1x(u32, iy1 * imgW, imgW, lutR, lutG, lutB, rB, gB, bB);
+      } else if (useU32) {
+        fillLayoutRowF32NormU32(u32, iy1 * imgW, imgW, w, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, mulR, mulG, mulB, addR, addG, addB, rB, gB, bB);
+      } else {
+        fillLayoutRowF32NormBytes(rgbaU8, iy1 * srcStride, imgW, w, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, mulR, mulG, mulB, addR, addG, addB, rB, gB, bB, true);
+      }
+      yB = iy1;
+    }
+
+    if (dy + 2 < h && y0Arr[dy + 1] === iy0 && y1Arr[dy + 1] === iy1 && y0Arr[dy + 2] === iy0 && y1Arr[dy + 2] === iy1) {
+      blend3F32RGB(rA, rB, gA, gB, bA, bB, tensor, outIdx, gOff, bOff, w, fy0, fyArr[dy + 1], fyArr[dy + 2]);
+      dy += 3;
+      outIdx += w3;
+    } else if (dy + 1 < h && y0Arr[dy + 1] === iy0 && y1Arr[dy + 1] === iy1) {
+      blend2F32RGB(rA, rB, gA, gB, bA, bB, tensor, outIdx, gOff, bOff, w, fy0, fyArr[dy + 1]);
+      dy += 2;
+      outIdx += w2;
+    } else {
+      blend1F32RGB(rA, rB, gA, gB, bA, bB, tensor, outIdx, gOff, bOff, w, fy0);
+      dy++;
+      outIdx += w;
+    }
+  }
+  return outIdx;
+}
+
+function resizeLayoutU8Byte(rgba, imgW, imgH, targetW, targetH, dxStart, dxEnd, tensor) {
+  const w = targetW | 0;
+  const h = targetH | 0;
+  const x0Arr = layoutX0Buf;
+  const w0Arr = layoutW0Buf64;
+  const w1Arr = layoutW1Buf64;
+  const y0Arr = layoutY0Buf;
+  const y1Arr = layoutY1Buf;
+  const fyArr = layoutFyBuf;
+  let rA = layoutRowAR64, gA = layoutRowAG64, bA = layoutRowAB64;
+  let rB = layoutRowBR64, gB = layoutRowBG64, bB = layoutRowBB64;
+  let yA = -1;
+  let yB = -1;
+  const useU32 = IS_LITTLE_ENDIAN && (rgba.byteOffset & 3) === 0;
+  const u32 = useU32 ? new Uint32Array(rgba.buffer, rgba.byteOffset, imgW * imgH) : null;
+  const rgbaU8 = useU32 ? null : new Uint8Array(rgba.buffer, rgba.byteOffset, imgW * imgH * 4);
+  const is2xW = useU32 && w === (imgW << 1) && imgW >= 2;
+  const srcStride = imgW << 2;
+  const planeSize = Math.imul(w, h);
+  const gOff = planeSize;
+  const bOff = planeSize * 2;
+  const w2 = w * 2;
+  const w3 = w * 3;
+  let outIdx = 0;
+  let dy = 0;
+
+  for (let guard = 0; guard <= h && dy < h; guard++) {
+    const iy0 = y0Arr[dy];
+    const iy1 = y1Arr[dy];
+    const fy0 = fyArr[dy];
+
+    if (yA !== iy0) {
+      if (yB === iy0) {
+        let t = rA; rA = rB; rB = t;
+        t = gA; gA = gB; gB = t;
+        t = bA; bA = bB; bB = t;
+        const ty = yA; yA = yB; yB = ty;
+      } else {
+        if (is2xW) {
+          fillLayoutRowU8U32_2x(u32, iy0 * imgW, imgW, rA, gA, bA);
+        } else if (useU32) {
+          fillLayoutRowU8U32(u32, iy0 * imgW, imgW, w, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, rA, gA, bA);
+        } else {
+          fillLayoutRowU8Bytes(rgbaU8, iy0 * srcStride, imgW, w, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, rA, gA, bA, true);
+        }
+        yA = iy0;
+      }
+    }
+
+    if (iy1 === iy0 || fy0 === 0) {
+      const o0 = outIdx;
+      const go0 = gOff + o0;
+      const bo0 = bOff + o0;
+      for (let dx = 0; dx < w; dx++) tensor[o0 + dx] = (rA[dx] + 0.5) | 0;
+      for (let dx = 0; dx < w; dx++) tensor[go0 + dx] = (gA[dx] + 0.5) | 0;
+      for (let dx = 0; dx < w; dx++) tensor[bo0 + dx] = (bA[dx] + 0.5) | 0;
+      dy++;
+      outIdx += w;
+      continue;
+    }
+
+    if (yB !== iy1) {
+      if (is2xW) {
+        fillLayoutRowU8U32_2x(u32, iy1 * imgW, imgW, rB, gB, bB);
+      } else if (useU32) {
+        fillLayoutRowU8U32(u32, iy1 * imgW, imgW, w, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, rB, gB, bB);
+      } else {
+        fillLayoutRowU8Bytes(rgbaU8, iy1 * srcStride, imgW, w, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, rB, gB, bB, true);
+      }
+      yB = iy1;
+    }
+
+    if (dy + 2 < h && y0Arr[dy + 1] === iy0 && y1Arr[dy + 1] === iy1 && y0Arr[dy + 2] === iy0 && y1Arr[dy + 2] === iy1) {
+      blend3U8RGB(rA, rB, gA, gB, bA, bB, tensor, outIdx, gOff, bOff, w, fy0, fyArr[dy + 1], fyArr[dy + 2]);
+      dy += 3;
+      outIdx += w3;
+    } else if (dy + 1 < h && y0Arr[dy + 1] === iy0 && y1Arr[dy + 1] === iy1) {
+      blend2U8RGB(rA, rB, gA, gB, bA, bB, tensor, outIdx, gOff, bOff, w, fy0, fyArr[dy + 1]);
+      dy += 2;
+      outIdx += w2;
+    } else {
+      blend1U8RGB(rA, rB, gA, gB, bA, bB, tensor, outIdx, gOff, bOff, w, fy0);
+      dy++;
+      outIdx += w;
+    }
   }
   return outIdx;
 }
@@ -2129,8 +3011,38 @@ export function preprocessForLayout(rgba, imgW, imgH, opts = {}) {
 
   let allFinite = true;
   if (imgW === targetW && imgH === targetH) {
+    const useU32 = isByteInput && IS_LITTLE_ENDIAN && (rgba.byteOffset & 3) === 0;
     if (isUint8Out) {
-      if (isByteInput) {
+      if (useU32 && (planeSize & 3) === 0) {
+        const inU32 = new Uint32Array(rgba.buffer, rgba.byteOffset, planeSize);
+        const outU32 = new Uint32Array(tensor.buffer);
+        const gOff4 = planeSize >> 2;
+        const bOff4 = gOff4 * 2;
+        for (let q = 0, p = 0; q < gOff4; q++, p += 4) {
+          const a = inU32[p], b = inU32[p + 1], c = inU32[p + 2], d = inU32[p + 3];
+          outU32[q] = (a & 255) | ((b & 255) << 8) | ((c & 255) << 16) | ((d & 255) << 24);
+          outU32[gOff4 + q] = ((a >>> 8) & 255) | (((b >>> 8) & 255) << 8) | (((c >>> 8) & 255) << 16) | (((d >>> 8) & 255) << 24);
+          outU32[bOff4 + q] = ((a >>> 16) & 255) | (((b >>> 16) & 255) << 8) | (((c >>> 16) & 255) << 16) | (((d >>> 16) & 255) << 24);
+        }
+      } else if (useU32) {
+        const inU32 = new Uint32Array(rgba.buffer, rgba.byteOffset, planeSize);
+        let p = 0;
+        const end4 = planeSize & ~3;
+        for (; p < end4; p += 4) {
+          let px = inU32[p];
+          tensor[p] = px & 255; tensor[gOff + p] = (px >>> 8) & 255; tensor[bOff + p] = (px >>> 16) & 255;
+          px = inU32[p + 1];
+          tensor[p + 1] = px & 255; tensor[gOff + p + 1] = (px >>> 8) & 255; tensor[bOff + p + 1] = (px >>> 16) & 255;
+          px = inU32[p + 2];
+          tensor[p + 2] = px & 255; tensor[gOff + p + 2] = (px >>> 8) & 255; tensor[bOff + p + 2] = (px >>> 16) & 255;
+          px = inU32[p + 3];
+          tensor[p + 3] = px & 255; tensor[gOff + p + 3] = (px >>> 8) & 255; tensor[bOff + p + 3] = (px >>> 16) & 255;
+        }
+        for (; p < planeSize; p++) {
+          const px = inU32[p];
+          tensor[p] = px & 255; tensor[gOff + p] = (px >>> 8) & 255; tensor[bOff + p] = (px >>> 16) & 255;
+        }
+      } else if (isByteInput) {
         for (let p = 0, o = 0; p < planeSize; p++, o += 4) {
           tensor[p] = rgba[o];
           tensor[gOff + p] = rgba[o + 1];
@@ -2145,18 +3057,41 @@ export function preprocessForLayout(rgba, imgW, imgH, opts = {}) {
           tensor[bOff + p] = clampByte(b);
         }
       }
-    } else if (isByteInput && !doNormalize) {
-      for (let p = 0, o = 0; p < planeSize; p++, o += 4) {
-        tensor[p] = rgba[o] * scale;
-        tensor[gOff + p] = rgba[o + 1] * scale;
-        tensor[bOff + p] = rgba[o + 2] * scale;
+    } else if (isByteInput) {
+      if (useU32) {
+        const inU32 = new Uint32Array(rgba.buffer, rgba.byteOffset, planeSize);
+        if (doNormalize) {
+          copyLayout1To1F32NormU32(inU32, tensor, planeSize, mulR, mulG, mulB, addR, addG, addB);
+        } else {
+          copyLayout1To1F32ScaledU32(inU32, tensor, planeSize, scale);
+        }
+      } else {
+        const lutR = LAYOUT_NORM_LUT_R;
+        let lutG = lutR;
+        let lutB = lutR;
+        if (doNormalize) {
+          lutG = LAYOUT_NORM_LUT_G;
+          lutB = LAYOUT_NORM_LUT_B;
+          for (let i = 0; i < 256; i++) {
+            lutR[i] = i * mulR + addR;
+            lutG[i] = i * mulG + addG;
+            lutB[i] = i * mulB + addB;
+          }
+        } else {
+          for (let i = 0; i < 256; i++) lutR[i] = i * scale;
+        }
+        for (let p = 0, o = 0; p < planeSize; p++, o += 4) {
+          tensor[p] = lutR[rgba[o]];
+          tensor[gOff + p] = lutG[rgba[o + 1]];
+          tensor[bOff + p] = lutB[rgba[o + 2]];
+        }
       }
     } else {
       for (let p = 0, o = 0; p < planeSize; p++, o += 4) {
         const vr = rgba[o] * mulR + addR;
         const vg = rgba[o + 1] * mulG + addG;
         const vb = rgba[o + 2] * mulB + addB;
-        if (!isByteInput && (!Number.isFinite(vr) || !Number.isFinite(vg) || !Number.isFinite(vb))) allFinite = false;
+        if (!Number.isFinite(vr) || !Number.isFinite(vg) || !Number.isFinite(vb)) allFinite = false;
         tensor[p] = vr;
         tensor[gOff + p] = vg;
         tensor[bOff + p] = vb;
@@ -2167,190 +3102,153 @@ export function preprocessForLayout(rgba, imgW, imgH, opts = {}) {
     return { tensor, dims: [1, 3, targetH, targetW], srcW: imgW, srcH: imgH, targetW, targetH };
   }
 
-  ensureLayoutCap(targetW, isUint8Out);
+  const needF64 = isUint8Out || !isByteInput;
+  ensureLayoutCap(targetW, targetH, needF64);
   const x0Arr = layoutX0Buf;
-  const x1Arr = layoutX1Buf;
-  const w0Arr = layoutW0Buf;
-  const w1Arr = layoutW1Buf;
-  const scaleX = imgW / targetW;
-  const maxSrcX = imgW - 1;
+  const w0Arr = needF64 ? layoutW0Buf64 : layoutW0Buf32;
+  const w1Arr = needF64 ? layoutW1Buf64 : layoutW1Buf32;
   const premulX = !isUint8Out && isByteInput && !doNormalize;
   const xScale = premulX ? scale : 1;
-  for (let dx = 0; dx < targetW; dx++) {
-    const sx = (dx + 0.5) * scaleX - 0.5;
-    if (sx <= 0) {
-      x0Arr[dx] = 0;
-      x1Arr[dx] = 0;
-      w0Arr[dx] = xScale;
-      w1Arr[dx] = 0;
-    } else if (sx >= maxSrcX) {
-      const off = maxSrcX << 2;
-      x0Arr[dx] = off;
-      x1Arr[dx] = off;
-      w0Arr[dx] = xScale;
-      w1Arr[dx] = 0;
-    } else {
-      const ix0 = Math.floor(sx);
-      const fx = sx - ix0;
-      x0Arr[dx] = ix0 << 2;
-      x1Arr[dx] = (ix0 + 1) << 2;
-      w0Arr[dx] = (1 - fx) * xScale;
-      w1Arr[dx] = fx * xScale;
+  const skipXTable = isByteInput && IS_LITTLE_ENDIAN && (rgba.byteOffset & 3) === 0 && (
+    (targetW === (imgW << 1) && imgW >= 2) ||
+    (!isUint8Out && targetW === imgW)
+  );
+  let dxStart = 0;
+  let dxEnd = targetW;
+  if (!skipXTable) {
+    const scaleX = imgW / targetW;
+    const maxSrcX = imgW - 1;
+    for (let dx = 0; dx < targetW; dx++) {
+      const sx = (dx + 0.5) * scaleX - 0.5;
+      if (sx <= 0) {
+        x0Arr[dx] = 0;
+        w0Arr[dx] = xScale;
+        w1Arr[dx] = 0;
+        dxStart = dx + 1;
+      } else if (sx >= maxSrcX) {
+        x0Arr[dx] = maxSrcX;
+        w0Arr[dx] = xScale;
+        w1Arr[dx] = 0;
+        if (dx < dxEnd) dxEnd = dx;
+      } else {
+        const ix0 = Math.floor(sx);
+        const fx = sx - ix0;
+        x0Arr[dx] = ix0;
+        w0Arr[dx] = (1 - fx) * xScale;
+        w1Arr[dx] = fx * xScale;
+      }
     }
+    if (dxEnd < dxStart) dxEnd = dxStart;
   }
 
-  const srcStride = imgW << 2;
-  const scaleY = imgH / targetH;
-  const maxSrcY = imgH - 1;
+  prepareLayoutYSchedule(imgH, targetH);
   let outIdx = 0;
 
-  if (isUint8Out) {
-    let rA = layoutRowAR64, gA = layoutRowAG64, bA = layoutRowAB64;
-    let rB = layoutRowBR64, gB = layoutRowBG64, bB = layoutRowBB64;
-    let yA = -1;
-    let yB = -1;
-
-    const fillRowU8 = (sy, outR, outG, outB) => {
-      const rowBase = sy * srcStride;
-      for (let dx = 0; dx < targetW; dx++) {
-        const i0 = rowBase + x0Arr[dx];
-        const i1 = rowBase + x1Arr[dx];
-        const w0 = w0Arr[dx];
-        const w1 = w1Arr[dx];
-        const r = rgba[i0] * w0 + rgba[i1] * w1;
-        const g = rgba[i0 + 1] * w0 + rgba[i1 + 1] * w1;
-        const b = rgba[i0 + 2] * w0 + rgba[i1 + 2] * w1;
-        if (!isByteInput && (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b))) allFinite = false;
-        outR[dx] = r;
-        outG[dx] = g;
-        outB[dx] = b;
-      }
-    };
-
-    for (let dy = 0; dy < targetH; dy++) {
-      const sy = (dy + 0.5) * scaleY - 0.5;
-      let iy0, iy1, fy;
-      if (sy <= 0) {
-        iy0 = 0; iy1 = 0; fy = 0;
-      } else if (sy >= maxSrcY) {
-        iy0 = maxSrcY; iy1 = maxSrcY; fy = 0;
-      } else {
-        iy0 = Math.floor(sy);
-        iy1 = iy0 + 1;
-        fy = sy - iy0;
-      }
-
-      if (yA !== iy0) {
-        if (yB === iy0) {
-          let t = rA; rA = rB; rB = t;
-          t = gA; gA = gB; gB = t;
-          t = bA; bA = bB; bB = t;
-          const ty = yA; yA = yB; yB = ty;
-        } else {
-          fillRowU8(iy0, rA, gA, bA);
-          yA = iy0;
-        }
-      }
-
-      const gIdx = gOff + outIdx;
-      const bIdx = bOff + outIdx;
-      if (iy1 === iy0 || fy === 0) {
-        if (isByteInput) {
-          for (let dx = 0; dx < targetW; dx++) {
-            tensor[outIdx + dx] = (rA[dx] + 0.5) | 0;
-            tensor[gIdx + dx] = (gA[dx] + 0.5) | 0;
-            tensor[bIdx + dx] = (bA[dx] + 0.5) | 0;
+  if (isByteInput) {
+    if (isUint8Out) {
+      outIdx = resizeLayoutU8Byte(rgba, imgW, imgH, targetW, targetH, dxStart, dxEnd, tensor);
+    } else if (premulX) {
+      outIdx = resizeLayoutF32Scaled(rgba, imgW, imgH, targetW, targetH, dxStart, dxEnd, scale, tensor);
+    } else {
+      outIdx = resizeLayoutF32Norm(rgba, imgW, imgH, targetW, targetH, dxStart, dxEnd, mulR, mulG, mulB, addR, addG, addB, tensor);
+    }
+  } else {
+    const srcStride = imgW << 2;
+    const y0Arr = layoutY0Buf;
+    const y1Arr = layoutY1Buf;
+    const fyArr = layoutFyBuf;
+    if (isUint8Out) {
+      let rA = layoutRowAR64, gA = layoutRowAG64, bA = layoutRowAB64;
+      let rB = layoutRowBR64, gB = layoutRowBG64, bB = layoutRowBB64;
+      let yA = -1;
+      let yB = -1;
+      for (let dy = 0; dy < targetH; dy++) {
+        const iy0 = y0Arr[dy];
+        const iy1 = y1Arr[dy];
+        const fy = fyArr[dy];
+        if (yA !== iy0) {
+          if (yB === iy0) {
+            let t = rA; rA = rB; rB = t;
+            t = gA; gA = gB; gB = t;
+            t = bA; bA = bB; bB = t;
+            const ty = yA; yA = yB; yB = ty;
+          } else {
+            if (!fillLayoutRowU8Bytes(rgba, iy0 * srcStride, imgW, targetW, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, rA, gA, bA, false)) {
+              allFinite = false;
+            }
+            yA = iy0;
           }
-        } else {
+        }
+        const gIdx = gOff + outIdx;
+        const bIdx = bOff + outIdx;
+        if (iy1 === iy0 || fy === 0) {
           for (let dx = 0; dx < targetW; dx++) {
             tensor[outIdx + dx] = clampByte(rA[dx]);
             tensor[gIdx + dx] = clampByte(gA[dx]);
             tensor[bIdx + dx] = clampByte(bA[dx]);
           }
-        }
-      } else {
-        if (yB !== iy1) {
-          fillRowU8(iy1, rB, gB, bB);
-          yB = iy1;
-        }
-        const w0y = 1 - fy;
-        if (isByteInput) {
-          for (let dx = 0; dx < targetW; dx++) {
-            tensor[outIdx + dx] = (rA[dx] * w0y + rB[dx] * fy + 0.5) | 0;
-            tensor[gIdx + dx] = (gA[dx] * w0y + gB[dx] * fy + 0.5) | 0;
-            tensor[bIdx + dx] = (bA[dx] * w0y + bB[dx] * fy + 0.5) | 0;
-          }
         } else {
+          if (yB !== iy1) {
+            if (!fillLayoutRowU8Bytes(rgba, iy1 * srcStride, imgW, targetW, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, rB, gB, bB, false)) {
+              allFinite = false;
+            }
+            yB = iy1;
+          }
+          const w0y = 1 - fy;
           for (let dx = 0; dx < targetW; dx++) {
             tensor[outIdx + dx] = clampByte(rA[dx] * w0y + rB[dx] * fy);
             tensor[gIdx + dx] = clampByte(gA[dx] * w0y + gB[dx] * fy);
             tensor[bIdx + dx] = clampByte(bA[dx] * w0y + bB[dx] * fy);
           }
         }
+        outIdx += targetW;
       }
-      outIdx += targetW;
-    }
-  } else if (isByteInput) {
-    const rgbaU8 = new Uint8Array(rgba.buffer, rgba.byteOffset, imgW * imgH * 4);
-    outIdx = premulX
-      ? resizeLayoutF32Scaled(rgbaU8, imgW, imgH, targetW, targetH, tensor)
-      : resizeLayoutF32Norm(rgbaU8, imgW, imgH, targetW, targetH, tensor, mulR, mulG, mulB, addR, addG, addB);
-  } else {
-    let rA = layoutRowAR32, gA = layoutRowAG32, bA = layoutRowAB32;
-    let rB = layoutRowBR32, gB = layoutRowBG32, bB = layoutRowBB32;
-    let yA = -1;
-    let yB = -1;
-
-    for (let dy = 0; dy < targetH; dy++) {
-      const sy = (dy + 0.5) * scaleY - 0.5;
-      let iy0, iy1, fy;
-      if (sy <= 0) {
-        iy0 = 0; iy1 = 0; fy = 0;
-      } else if (sy >= maxSrcY) {
-        iy0 = maxSrcY; iy1 = maxSrcY; fy = 0;
-      } else {
-        iy0 = Math.floor(sy);
-        iy1 = iy0 + 1;
-        fy = sy - iy0;
-      }
-
-      if (yA !== iy0) {
-        if (yB === iy0) {
-          let t = rA; rA = rB; rB = t;
-          t = gA; gA = gB; gB = t;
-          t = bA; bA = bB; bB = t;
-          const ty = yA; yA = yB; yB = ty;
+    } else {
+      let rA = layoutRowAR32, gA = layoutRowAG32, bA = layoutRowAB32;
+      let rB = layoutRowBR32, gB = layoutRowBG32, bB = layoutRowBB32;
+      let yA = -1;
+      let yB = -1;
+      for (let dy = 0; dy < targetH; dy++) {
+        const iy0 = y0Arr[dy];
+        const iy1 = y1Arr[dy];
+        const fy = fyArr[dy];
+        if (yA !== iy0) {
+          if (yB === iy0) {
+            let t = rA; rA = rB; rB = t;
+            t = gA; gA = gB; gB = t;
+            t = bA; bA = bB; bB = t;
+            const ty = yA; yA = yB; yB = ty;
+          } else {
+            if (!fillLayoutRowF32NormBytes(rgba, iy0 * srcStride, imgW, targetW, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, mulR, mulG, mulB, addR, addG, addB, rA, gA, bA, false)) {
+              allFinite = false;
+            }
+            yA = iy0;
+          }
+        }
+        const gIdx = gOff + outIdx;
+        const bIdx = bOff + outIdx;
+        if (iy1 === iy0 || fy === 0) {
+          for (let dx = 0; dx < targetW; dx++) tensor[outIdx + dx] = rA[dx];
+          for (let dx = 0; dx < targetW; dx++) tensor[gIdx + dx] = gA[dx];
+          for (let dx = 0; dx < targetW; dx++) tensor[bIdx + dx] = bA[dx];
         } else {
-          if (!fillLayoutRowF32Norm(rgba, iy0 * srcStride, targetW, x0Arr, x1Arr, w0Arr, w1Arr, mulR, mulG, mulB, addR, addG, addB, rA, gA, bA, false)) {
-            allFinite = false;
+          if (yB !== iy1) {
+            if (!fillLayoutRowF32NormBytes(rgba, iy1 * srcStride, imgW, targetW, dxStart, dxEnd, x0Arr, w0Arr, w1Arr, mulR, mulG, mulB, addR, addG, addB, rB, gB, bB, false)) {
+              allFinite = false;
+            }
+            yB = iy1;
           }
-          yA = iy0;
-        }
-      }
-
-      const gIdx = gOff + outIdx;
-      const bIdx = bOff + outIdx;
-      if (iy1 === iy0 || fy === 0) {
-        tensor.set(rA.subarray(0, targetW), outIdx);
-        tensor.set(gA.subarray(0, targetW), gIdx);
-        tensor.set(bA.subarray(0, targetW), bIdx);
-      } else {
-        if (yB !== iy1) {
-          if (!fillLayoutRowF32Norm(rgba, iy1 * srcStride, targetW, x0Arr, x1Arr, w0Arr, w1Arr, mulR, mulG, mulB, addR, addG, addB, rB, gB, bB, false)) {
-            allFinite = false;
+          for (let dx = 0; dx < targetW; dx++) {
+            const a0 = rA[dx];
+            tensor[outIdx + dx] = a0 + (rB[dx] - a0) * fy;
+            const b0 = gA[dx];
+            tensor[gIdx + dx] = b0 + (gB[dx] - b0) * fy;
+            const c0 = bA[dx];
+            tensor[bIdx + dx] = c0 + (bB[dx] - c0) * fy;
           }
-          yB = iy1;
         }
-        for (let dx = 0; dx < targetW; dx++) {
-          const a0 = rA[dx];
-          tensor[outIdx + dx] = a0 + (rB[dx] - a0) * fy;
-          const b0 = gA[dx];
-          tensor[gIdx + dx] = b0 + (gB[dx] - b0) * fy;
-          const c0 = bA[dx];
-          tensor[bIdx + dx] = c0 + (bB[dx] - c0) * fy;
-        }
+        outIdx += targetW;
       }
-      outIdx += targetW;
     }
   }
 

@@ -8213,27 +8213,38 @@ async function evalHygiene() {
       'eval/dst.mjs', 'eval/scoreboard.mjs', 'eval/corpus.mjs',
       'test/dst.test.mjs', 'test/e2e.mjs',
     ];
-    const collectByExt = (dirRel, extRe) => {
+    const collectByExt = (dirRel, extRe, { recursive = false } = {}) => {
       const abs = dirRel ? resolve(REPO_ROOT, dirRel) : REPO_ROOT;
       if (!existsSync(abs)) return [];
       const found = [];
-      for (const ent of readdirSync(abs, { withFileTypes: true })) {
-        if (ent.isFile() && extRe.test(ent.name)) {
-          found.push(dirRel ? `${dirRel}/${ent.name}` : ent.name);
+      const walk = (curAbs, curRel, depth) => {
+        if (depth > 16) return;
+        let ents;
+        try { ents = readdirSync(curAbs, { withFileTypes: true }); } catch { return; }
+        for (const ent of ents) {
+          const nextRel = curRel ? `${curRel}/${ent.name}` : ent.name;
+          if (ent.isDirectory()) {
+            if (recursive && !SKIP_DEEP_DIRS.has(ent.name)) {
+              walk(resolve(curAbs, ent.name), nextRel, depth + 1);
+            }
+          } else if (ent.isFile() && extRe.test(ent.name)) {
+            found.push(nextRel);
+          }
         }
-      }
+      };
+      walk(abs, dirRel, 0);
       found.sort();
       return found;
     };
     const runtimeFiles = [...new Set([
       ...requiredRuntimeFiles,
       ...collectByExt('', /\.(?:js|mjs|html|css)$/i),
-      ...collectByExt('workers', /\.(?:js|mjs)$/i),
+      ...collectByExt('workers', /\.(?:js|mjs)$/i, { recursive: true }),
     ])].sort();
     const evalTestFiles = [...new Set([
       ...requiredEvalTestFiles,
-      ...collectByExt('eval', /\.(?:js|mjs)$/i),
-      ...collectByExt('test', /\.(?:js|mjs)$/i),
+      ...collectByExt('eval', /\.(?:js|mjs|html|css)$/i, { recursive: true }),
+      ...collectByExt('test', /\.(?:js|mjs|html|css)$/i, { recursive: true }),
     ])].sort();
     const scanFiles = (files) => {
       const violations = [];
