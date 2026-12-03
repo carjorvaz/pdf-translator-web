@@ -1187,6 +1187,8 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     const inflight = new Map();
     let recordModelRequests = false;
     const recordedModelUrls = [];
+    let recordAllRequests = false;
+    const recordedRequestUrls = [];
     let expectedHttpErrorStatus = null;
     let harfBuzzMockModuleSrc = null;
     const MODEL_URL_RE = /bcebos\.com|PP-OCRv6.*\.tar/i;
@@ -1205,6 +1207,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       } else if (d.method === 'Network.requestWillBeSent') {
         const reqUrl = d.params?.request?.url || '';
         if (recordModelRequests && MODEL_URL_RE.test(reqUrl)) recordedModelUrls.push(reqUrl);
+        if (recordAllRequests && reqUrl) recordedRequestUrls.push(reqUrl);
       } else if (d.method === 'Fetch.requestPaused') {
         const { requestId, request } = d.params;
         if (harfBuzzMockModuleSrc && /cdn\.jsdelivr\.net\/npm\/harfbuzzjs@1\.6\.4/i.test(request?.url || '')) {
@@ -5785,6 +5788,288 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
 
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
       assert.deepEqual(failures, [], `Cancellable PDF export E2E failures:\n- ${failures.join('\n- ')}`);
+    });
+
+    await subtest('33. lazy export.js + pdf-lib cold-start cut, live CDP network audit & browser observability/reflow budgets', async (st) => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      apiGate = null;
+      const failures = [];
+      const EXPORT_JS_RE = /\/export\.js(?:\?|$)/i;
+      const PDFLIB_JS_RE = /\/vendor\/pdf-lib\.esm\.min\.js(?:\?|$)/i;
+      const APP_JS_RE = /\/app\.js(?:\?|$)/i;
+      const PDFJS_RE = /\/vendor\/pdf\.js(?:\?|$)/i;
+      const STAGE_CEILING_MS = 15000;
+
+      const checkStageBudget = (metrics, stageName, label) => {
+        const st = metrics?.stages?.[stageName];
+        if (!st || !(st.count >= 1)) {
+          failures.push(`${label}: missing recorded stage "${stageName}" (got ${JSON.stringify(st)})`);
+          return;
+        }
+        const vals = [st.totalMs, st.minMs, st.maxMs, st.avgMs, st.p95Ms, st.lastMs];
+        if (vals.some((v) => !Number.isFinite(v) || v < 0) || st.totalMs >= STAGE_CEILING_MS || st.maxMs >= STAGE_CEILING_MS) {
+          failures.push(`${label}: stage "${stageName}" out of budget (< ${STAGE_CEILING_MS}ms): ${JSON.stringify(st)}`);
+        }
+      };
+
+      mockTranslate = makeBatchAwareMock((seg) => {
+        const s = String(seg || '').trim();
+        if (s.length > 48) {
+          return `${s} — expanded technical translation clause verifying bounded canvas-estimated font fitting across every line.`;
+        }
+        return `[EN] ${s}`;
+      });
+
+      const complexFx = buildComplexShapedFixture();
+      const ttfPath = path.join(userDataDir, 'budget-complex-shaped.ttf');
+      fs.writeFileSync(ttfPath, complexFx.ttfBytes);
+      const shaperDataJson = JSON.stringify({
+        cpEntries: [...complexFx.cpToGid.entries()],
+        advWidths: complexFx.advWidths,
+      });
+
+      try {
+        await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+        await clearIdb();
+
+        await cdp('Network.enable');
+        await cdp('Network.setCacheDisabled', { cacheDisabled: true });
+        recordedRequestUrls.length = 0;
+        recordAllRequests = true;
+
+        await navigateAndWait(
+          `${base}/?pdf=/fixtures/glossary-miner.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+          `document.getElementById('docTitle')?.textContent === 'glossary-miner.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 3') && !document.getElementById('btnTranslate').disabled`
+        );
+        await evalJs(installExportSpy);
+        await evalJs(`(() => {
+          window.__e2eCspViolations = [];
+          document.addEventListener('securitypolicyviolation', (ev) => {
+            window.__e2eCspViolations.push(\`\${ev.violatedDirective}:\${ev.blockedURI || ev.effectiveDirective || ''}\`);
+          });
+        })()`);
+
+        for (let pageNo = 1; pageNo <= 3; pageNo++) {
+          if (pageNo > 1) {
+            await evalJs(`document.getElementById('next').click()`);
+            await waitFor(
+              `document.getElementById('pageInput')?.value === '${pageNo}' && document.getElementById('status')?.textContent.includes('Page ${pageNo} / 3') && !document.getElementById('btnTranslate').disabled`,
+              15000
+            );
+          }
+          const alreadyRendered = await evalJs(`document.querySelectorAll('#overlay .blk').length > 0`);
+          if (!alreadyRendered) {
+            await evalJs(`document.getElementById('btnTranslate').click()`);
+            await waitFor(
+              `document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled && !document.getElementById('btnExport').disabled`,
+              15000
+            );
+          }
+          await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        }
+
+        const preExportCdpUrls = [...recordedRequestUrls];
+        const preExportPerf = await evalJs(`({
+          resources: performance.getEntriesByType('resource').map((e) => e.name),
+          metrics: window.__pdfTranslatorDiag?.getMetrics?.() || null,
+        })`);
+
+        if (!preExportCdpUrls.some((u) => APP_JS_RE.test(u)) || !preExportCdpUrls.some((u) => PDFJS_RE.test(u))) {
+          failures.push(`CDP network audit did not observe app.js/vendor/pdf.js on cold load: ${JSON.stringify(preExportCdpUrls)}`);
+        }
+        const preCdpExportLeaks = preExportCdpUrls.filter((u) => EXPORT_JS_RE.test(u) || PDFLIB_JS_RE.test(u));
+        if (preCdpExportLeaks.length > 0) {
+          failures.push(`cold-start violation: CDP saw export.js/pdf-lib requested before Export click: ${JSON.stringify(preCdpExportLeaks)}`);
+        }
+        const preResExportLeaks = (preExportPerf.resources || []).filter((u) => EXPORT_JS_RE.test(u) || PDFLIB_JS_RE.test(u));
+        if (preResExportLeaks.length > 0) {
+          failures.push(`cold-start violation: PerformanceResourceTiming saw export.js/pdf-lib before Export click: ${JSON.stringify(preResExportLeaks)}`);
+        }
+        if ((preExportPerf.metrics?.counters?.exportModuleLoads || 0) !== 0 || preExportPerf.metrics?.stages?.['export.load']) {
+          failures.push(`export.load telemetry fired before Export click: ${JSON.stringify(preExportPerf.metrics)}`);
+        }
+
+        await evalJs(`document.getElementById('btnExport').click()`);
+        await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`, 20000);
+
+        const postExportCdpUrls = [...recordedRequestUrls];
+        const postExportPerf = await evalJs(`({
+          resources: performance.getEntriesByType('resource').map((e) => e.name),
+          metrics: window.__pdfTranslatorDiag?.getMetrics?.() || null,
+          b64: window.__lastExportB64,
+          cspViolations: window.__e2eCspViolations || [],
+        })`);
+
+        if (postExportPerf.cspViolations.length > 0) {
+          failures.push(`CSP violations during lazy export.js load: ${JSON.stringify(postExportPerf.cspViolations)}`);
+        }
+
+        if (!postExportCdpUrls.some((u) => EXPORT_JS_RE.test(u))) {
+          failures.push(`clicking Export did not trigger CDP load of export.js: ${JSON.stringify(postExportCdpUrls)}`);
+        }
+        if (!postExportCdpUrls.some((u) => PDFLIB_JS_RE.test(u))) {
+          failures.push(`clicking Export did not trigger CDP load of vendor/pdf-lib.esm.min.js: ${JSON.stringify(postExportCdpUrls)}`);
+        }
+        if (
+          !(postExportPerf.resources || []).some((u) => EXPORT_JS_RE.test(u)) ||
+          !(postExportPerf.resources || []).some((u) => PDFLIB_JS_RE.test(u))
+        ) {
+          failures.push(`PerformanceResourceTiming missing lazy-loaded export.js/pdf-lib after Export click`);
+        }
+
+        const expBytes = Buffer.from(postExportPerf.b64 || '', 'base64');
+        const expDoc = await PDFDocument.load(expBytes);
+        if (expDoc.getPageCount() !== 3) {
+          failures.push(`lazy-loaded exported PDF expected 3 pages, got ${expDoc.getPageCount()}`);
+        }
+
+        const mpMetrics = postExportPerf.metrics;
+        const fitCalls = mpMetrics?.counters?.fitTextCalls || 0;
+        const fitChecks = mpMetrics?.counters?.fitTextDomChecks || 0;
+        const reflowRatio = fitCalls > 0 ? fitChecks / fitCalls : Infinity;
+        if (!(fitCalls > 0) || !(fitChecks > 0) || reflowRatio > 2.0) {
+          failures.push(`multi-page fitText reflow budget violated: calls=${fitCalls} checks=${fitChecks} ratio=${reflowRatio}`);
+        }
+        if ((mpMetrics?.counters?.idbQuotaErrors || 0) !== 0) {
+          failures.push(`expected idbQuotaErrors === 0 on multi-page PDF, got ${mpMetrics?.counters?.idbQuotaErrors}`);
+        }
+        if ((mpMetrics?.counters?.exportModuleLoads || 0) !== 1) {
+          failures.push(`expected exportModuleLoads === 1 after first Export, got ${mpMetrics?.counters?.exportModuleLoads}`);
+        }
+        checkStageBudget(mpMetrics, 'pdf.render', 'multi-page');
+        checkStageBudget(mpMetrics, 'layout.cluster', 'multi-page');
+        checkStageBudget(mpMetrics, 'export.load', 'multi-page');
+        checkStageBudget(mpMetrics, 'export.pdf', 'multi-page');
+
+        recordedRequestUrls.length = 0;
+        await evalJs(`window.__lastExportB64 = null`);
+        await evalJs(`document.getElementById('btnExport').click()`);
+        await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`, 20000);
+        const secondExportLeaks = recordedRequestUrls.filter((u) => EXPORT_JS_RE.test(u) || PDFLIB_JS_RE.test(u));
+        const afterSecondLoads = await evalJs(`window.__pdfTranslatorDiag?.getMetrics?.()?.counters?.exportModuleLoads || 0`);
+        if (secondExportLeaks.length > 0 || afterSecondLoads !== 1) {
+          failures.push(`second Export must reuse memoized export.js module without re-fetching: leaks=${JSON.stringify(secondExportLeaks)} loads=${afterSecondLoads}`);
+        }
+
+        mockTranslate = makeBatchAwareMock((seg) => {
+          const s = String(seg || '').trim();
+          if (s.includes('Bloc arabe')) return complexFx.arabicMixed;
+          if (s.includes('Bloc devanagari')) return complexFx.devanagariMatra;
+          if (s.includes('Bloc persan')) return complexFx.persianZwnj;
+          return complexFx.arabicMixed;
+        });
+
+        harfBuzzMockModuleSrc = [
+          `const cfg = ${shaperDataJson};`,
+          'const cpToGid = new Map(cfg.cpEntries);',
+          'const advWidths = cfg.advWidths;',
+          'export const Direction = { LTR: 4, RTL: 5 };',
+          'export class Blob { constructor(bytes) { this.bytes = bytes; } destroy() {} }',
+          'export class Face { constructor(blob) { this.blob = blob; } destroy() {} }',
+          'export class Font { constructor(face) { this.face = face; } destroy() {} }',
+          'export class Buffer {',
+          '  constructor() { this.text = ""; this.dir = 4; this.glyphs = []; }',
+          '  addText(t) { this.text += String(t || ""); }',
+          '  setDirection(d) { this.dir = d; }',
+          '  setScript() {}',
+          '  guessSegmentProperties() {}',
+          '  getGlyphInfos() { return this.glyphs.map((g) => ({ codepoint: g.gid, cluster: g.cluster })); }',
+          '  getGlyphPositions() { return this.glyphs.map((g) => ({ xAdvance: g.xAdvance, yAdvance: 0, xOffset: 0, yOffset: 0 })); }',
+          '  destroy() {}',
+          '}',
+          'export function shape(_font, buf) {',
+          '  const s = buf.text;',
+          '  const out = [];',
+          '  for (let pos = 0; pos < s.length;) {',
+          '    const cp = s.codePointAt(pos);',
+          '    const step = cp > 0xFFFF ? 2 : 1;',
+          '    const gid = (cp === 0x200C || cp === 0x200D) ? 0 : (cpToGid.get(cp) || 1);',
+          '    out.push({ gid, cluster: pos, xAdvance: (cp === 0x200C || cp === 0x200D) ? 0 : (advWidths[gid] || 600) });',
+          '    pos += step;',
+          '  }',
+          '  buf.glyphs = buf.dir === 5 ? out.reverse() : out;',
+          '}',
+        ].join('\n');
+
+        recordedRequestUrls.length = 0;
+        await navigateAndWait(
+          `${base}/?pdf=/fixtures/complex-vector.pdf&source=fr&target=ar&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+          `document.getElementById('docTitle')?.textContent === 'complex-vector.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`
+        );
+        await evalJs(installExportSpy);
+
+        await evalJs(`document.getElementById('btnSettings').click()`);
+        await waitFor(`document.getElementById('drawer')?.hidden === false`, 5000);
+        const docNode33 = await cdp('DOM.getDocument');
+        const fontInput33 = await cdp('DOM.querySelector', { nodeId: docNode33.root.nodeId, selector: '#exportFontFile' });
+        assert.ok(fontInput33.nodeId > 0, '#exportFontFile input must exist');
+        await cdp('DOM.setFileInputFiles', { nodeId: fontInput33.nodeId, files: [ttfPath] });
+        await waitFor(`(document.getElementById('exportScriptNote')?.textContent || '').toLowerCase().includes('using selectable vector font')`, 10000);
+        await evalJs(`document.getElementById('btnCloseDrawer').click()`);
+        await waitFor(`document.getElementById('drawer')?.hidden === true`, 5000);
+
+        await evalJs(`document.getElementById('btnTranslate').click()`);
+        await waitFor(
+          `document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled && !document.getElementById('btnExport').disabled`,
+          15000
+        );
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+        const preComplexLeaks = recordedRequestUrls.filter((u) => EXPORT_JS_RE.test(u) || PDFLIB_JS_RE.test(u));
+        if (preComplexLeaks.length > 0) {
+          failures.push(`complex-script flow requested export.js/pdf-lib before Export click: ${JSON.stringify(preComplexLeaks)}`);
+        }
+
+        await evalJs(`document.getElementById('btnExport').click()`);
+        await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`, 25000);
+
+        await evalJs(`document.getElementById('btnSettings').click()`);
+        await waitFor(`document.getElementById('drawer')?.hidden === false`, 5000);
+        await evalJs(`document.getElementById('btnClearExportFont').click()`);
+        await waitFor(`(window.__pdfTranslatorDiag?.getMetrics?.()?.gauges?.harfbuzzActiveFonts ?? -1) === 0`, 5000);
+        await evalJs(`document.getElementById('btnCloseDrawer').click()`);
+        await waitFor(`document.getElementById('drawer')?.hidden === true`, 5000);
+
+        const hbMetrics = await evalJs(`window.__pdfTranslatorDiag?.getMetrics?.() || null`);
+        const hbFitCalls = hbMetrics?.counters?.fitTextCalls || 0;
+        const hbFitChecks = hbMetrics?.counters?.fitTextDomChecks || 0;
+        if (!(hbFitCalls > 0) || hbFitChecks / hbFitCalls > 2.0) {
+          failures.push(`complex-script fitText reflow budget violated: calls=${hbFitCalls} checks=${hbFitChecks}`);
+        }
+        if ((hbMetrics?.counters?.idbQuotaErrors || 0) !== 0) {
+          failures.push(`complex-script idbQuotaErrors !== 0: ${hbMetrics?.counters?.idbQuotaErrors}`);
+        }
+        if (hbMetrics?.gauges?.harfbuzzActiveFonts !== 0) {
+          failures.push(`expected harfbuzzActiveFonts === 0 after clear, got ${hbMetrics?.gauges?.harfbuzzActiveFonts}`);
+        }
+        if (!(hbMetrics?.counters?.harfbuzzDestroyedBuffers > 0)) {
+          failures.push(`expected harfbuzzDestroyedBuffers > 0 after HarfBuzz export, got ${hbMetrics?.counters?.harfbuzzDestroyedBuffers}`);
+        }
+        checkStageBudget(hbMetrics, 'pdf.render', 'complex-script');
+        checkStageBudget(hbMetrics, 'layout.cluster', 'complex-script');
+        checkStageBudget(hbMetrics, 'export.load', 'complex-script');
+        checkStageBudget(hbMetrics, 'export.pdf', 'complex-script');
+        checkStageBudget(hbMetrics, 'export.harfbuzz', 'complex-script');
+
+        st.diagnostic(
+          `lazy-export CDP proof: preExportLeaks=0, postExportLoaded=export.js+pdf-lib, memoizedSecondExportLeaks=0 | ` +
+          `multi-page reflow: fitTextCalls=${fitCalls}, fitTextDomChecks=${fitChecks}, ratio=${reflowRatio.toFixed(3)}<=2.0 | ` +
+          `stages(ms): pdf.render=${mpMetrics.stages['pdf.render'].totalMs.toFixed(1)}, layout.cluster=${mpMetrics.stages['layout.cluster'].totalMs.toFixed(1)}, export.load=${mpMetrics.stages['export.load'].totalMs.toFixed(1)}, export.pdf=${mpMetrics.stages['export.pdf'].totalMs.toFixed(1)} | ` +
+          `harfbuzz: destroyedBuffers=${hbMetrics.counters.harfbuzzDestroyedBuffers}, activeFontsAfterClear=${hbMetrics.gauges.harfbuzzActiveFonts}, idbQuotaErrors=${mpMetrics.counters.idbQuotaErrors || 0}`
+        );
+      } finally {
+        recordAllRequests = false;
+        recordedRequestUrls.length = 0;
+        harfBuzzMockModuleSrc = null;
+        mockTranslate = defaultMockTranslate;
+        await cdp('Network.setCacheDisabled', { cacheDisabled: false }).catch(() => {});
+        await cdp('Network.disable').catch(() => {});
+      }
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `Lazy-export & browser perf budget E2E failures:\n- ${failures.join('\n- ')}`);
     });
   } finally {
     if (ws) ws.close();

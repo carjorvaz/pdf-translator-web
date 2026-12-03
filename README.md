@@ -6,13 +6,13 @@ Your PDF files never leave your browser.
 
 ## Features
 
-- **Digital + 100% Off-Main-Thread Scan Pipeline**: Extracts native text via minified vendored `pdf.js` (`pdfjs-dist@6.5.438`, single-copy worker transfer) and automatically detects image-only scans or invisible `3 Tr` OCR layers, offloading **PP-OCRv6** (48 Latin languages + CJK/Japanese) to `workers/ocr.worker.js` with zero-copy preprocessed RGBA transfer.
-  - **Opt-in Deep Scan Layout (`#chkDeepLayout`)**: Runs **Docling Heron ONNX** in parallel on `workers/layout.worker.js` (~171 MB commit-pinned, SHA-256 verified one-time download cached locally with explicit confirmation) to suppress diagram noise, preserve formulas/code, isolate tables, and keep prose regions cleanly separated.
+- **Digital + 100% Off-Main-Thread Scan Pipeline**: Extracts native text via minified vendored `pdf.js` (`pdfjs-dist@6.5.438`, single-copy worker transfer) and automatically detects image-only scans or invisible `3 Tr` OCR layers, offloading **PP-OCRv6** (48 Latin languages + CJK/Japanese) to `workers/ocr.worker.js` with packed zero-copy preprocessed RGBA transfer.
+  - **Opt-in Deep Scan Layout (`#chkDeepLayout`)**: Runs **Docling Heron ONNX** in parallel on `workers/layout.worker.js` (fast `640×640` float32 preprocessing; ~171 MB commit-pinned, SHA-256 verified one-time download cached locally with explicit confirmation) to suppress diagram noise, preserve formulas/code, isolate tables, and keep prose regions cleanly separated.
 - **Local WebGPU or BYOK API Translation**:
   - **Local Browser (WebGPU, Free, Private)**: Commit-pinned `TranslateGemma-4B` (`q4`) via Transformers.js v4 in `workers/translate.worker.js` (~3.0 GB one-time download, live token streaming, inline cancel & stall recovery).
   - **OpenAI-Compatible API**: Context-aware batched translation with selective per-block fallback and presets for DeepSeek, OpenAI, OpenRouter, Local/Ollama, and Custom endpoints (API keys stay in `sessionStorage`).
 - **Book-Grade Reader UX**: Preserves font size, line pitch, WCAG >= 4.5:1 sampled background/ink colors (gutter shadows, split banners, dark brushstrokes), alignment, RTL, vertical CJK (`vertical-rl`), math/code preservation, per-doc session resume, `⌘/Ctrl+F` accent-insensitive local search, side-by-side view (`S`), peek (`Space`), inline block edit/hide, outline sidebar, and NFD glossary with recurring-term auto-suggestions.
-- **Lossless, Cancellable Vector PDF Export**: Draws vector plates and translated text directly onto the original PDF via vendored `pdf-lib` (in-place or side-by-side spread) with live progress and inline cancel (`Cancel` / `Esc`). Load any local `.ttf`/`.ttc` font for selectable Type0/CIDFontType2 vector Unicode and **HarfBuzz/WASM** complex-script shaping (Arabic, Hebrew, Persian, Devanagari/Indic), with automatic 2× PNG plates when no font is loaded.
+- **Lossless, Lazy-Loaded, Cancellable Vector PDF Export**: Lazy-loads `export.js` + vendored `pdf-lib` on first Export (`-617 KB raw / -227 KB gzip` off initial page load) and draws vector plates and translated text directly onto the original PDF (in-place or side-by-side spread) with live progress and inline cancel (`Cancel` / `Esc`). Load any local `.ttf`/`.ttc` font for selectable Type0/CIDFontType2 vector Unicode and **HarfBuzz/WASM** complex-script shaping (Arabic, Hebrew, Persian, Devanagari/Indic), with automatic 2× PNG plates when no font is loaded.
 
 ## Run Locally
 
@@ -48,5 +48,8 @@ See [AGENTS.md](AGENTS.md) for module boundaries, invariants, and the full swarm
 ```bash
 node --test
 node eval/scoreboard.mjs
+node eval/quality.mjs
 node eval/dst.mjs --seeds 200
 ```
+
+Open `eval/dashboard.html` to inspect combined `scoreboard.mjs --bench --history` and `quality.mjs --history` JSONL loss-curve trajectories interactively.
