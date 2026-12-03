@@ -1,12 +1,17 @@
 import {
-  PDFDocument, StandardFonts, ParseSpeeds, PDFHexString, PDFContentStream,
-  PDFOperator, PDFOperatorNames, PDFArray, PDFNumber, PDFName,
-  pushGraphicsState, popGraphicsState, concatTransformationMatrix, drawObject,
-  setFillingRgbColor, rectangle, fill,
-  beginText, endText, setFontAndSize, setTextMatrix, setTextRise, showText, endMarkedContent,
+  PDFDocument, StandardFonts, ParseSpeeds, PDFName,
 } from './vendor/pdf-lib.esm.min.js';
 import * as layoutMod from './layout.js';
 import {
+  isRtlLang,
+  hasRtlChars,
+  hasCjkChars,
+} from './prompt.js';
+import {
+  NO_SPACE_COMPLEX_RE,
+  isWhitespaceOrIgnorable,
+  isViramaOrJoiner,
+  isClusterExtendCp,
   parseTrueType,
   isParsedTrueType,
   needsComplexShaping,
@@ -83,10 +88,10 @@ const STANDARD_FONT_BY_KEY = {
 
 const LOAD_OPTS = { parseSpeed: ParseSpeeds.Fast };
 const SAVE_OPTS = { useObjectStreams: false, objectsPerTick: 1500, updateFieldAppearances: false };
-const CONTENT_STREAM_COMPRESS_MIN_OPS = 160;
+const RAW_STREAM_COMPRESS_MIN_BYTES = 3400;
 const FLATE_MIN_BYTES = 384;
-const RAW_PUSH_OP = pushGraphicsState();
-const RAW_POP_OP = popGraphicsState();
+const RAW_PUSH_BYTES = Uint8Array.of(113, 10);
+const RAW_POP_BYTES = Uint8Array.of(81, 10);
 
 const MIN_PROSE_SIZE = 5.5;
 const MAX_PROSE_SIZE = 48;
@@ -100,7 +105,238 @@ const MAX_KERN_PAIR_CACHE = 4096;
 
 const STANDARD_METRICS_CACHE = new Map();
 const FONT_METRICS_WEAK = new WeakMap();
-const HEX_BYTE = Array.from({ length: 256 }, (_, i) => i.toString(16).toUpperCase().padStart(2, '0'));
+const HEX_DIGIT_CODES = Uint8Array.of(48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70);
+const HEX_HI = new Uint8Array(256);
+const HEX_LO = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+  HEX_HI[i] = HEX_DIGIT_CODES[i >> 4];
+  HEX_LO[i] = HEX_DIGIT_CODES[i & 15];
+}
+
+function pdfNameToken(nameOrStr) {
+  return nameOrStr instanceof PDFName ? nameOrStr.toString() : PDFName.of(String(nameOrStr)).toString();
+}
+
+class StreamBuf {
+  constructor(initialCap = 4096) {
+    this.buf = new Uint8Array(initialCap);
+    this.len = 0;
+  }
+
+  ensure(extra) {
+    const need = this.len + extra;
+    if (need <= this.buf.length) return;
+    let nextCap = this.buf.length * 2;
+    if (nextCap < need) nextCap = need;
+    const next = new Uint8Array(nextCap);
+    next.set(this.buf.subarray(0, this.len));
+    this.buf = next;
+  }
+
+  writeByte(b) {
+    if (this.len >= this.buf.length) this.ensure(1);
+    this.buf[this.len++] = b;
+  }
+
+  writeAscii(str) {
+    const n = str.length;
+    if (n === 0) return;
+    this.ensure(n);
+    const buf = this.buf;
+    let p = this.len;
+    for (let i = 0; i < n; i++) buf[p++] = str.charCodeAt(i) & 0xFF;
+    this.len = p;
+  }
+
+  writeNum(n) {
+    if (!Number.isFinite(n)) {
+      this.writeByte(48);
+      return;
+    }
+    let scaled = Math.round(n * 10000);
+    if (scaled === 0) {
+      this.writeByte(48);
+      return;
+    }
+    this.ensure(24);
+    const b = this.buf;
+    let p = this.len;
+    if (scaled < 0) {
+      b[p++] = 45;
+      scaled = -scaled;
+    }
+    if (scaled > 9007199254740991) {
+      this.len = p;
+      this.writeAscii(Math.abs(n).toFixed(4));
+      return;
+    }
+    let frac = scaled % 10000;
+    let whole = (scaled - frac) / 10000;
+    if (whole === 0) {
+      b[p++] = 48;
+    } else {
+      const start = p;
+      for (let it = 0; it < 20 && whole > 0; it++) {
+        const d = whole % 10;
+        b[p++] = 48 + d;
+        whole = (whole - d) / 10;
+      }
+      for (let l = start, r = p - 1; l < r; l++, r--) {
+        const t = b[l];
+        b[l] = b[r];
+        b[r] = t;
+      }
+    }
+    if (frac > 0) {
+      b[p++] = 46;
+      let digits = 4;
+      for (let it = 0; it < 3 && (frac % 10) === 0; it++) {
+        frac = frac / 10;
+        digits--;
+      }
+      const start = p;
+      for (let k = digits - 1; k >= 0; k--) {
+        const d = frac % 10;
+        b[start + k] = 48 + d;
+        frac = (frac - d) / 10;
+      }
+      p += digits;
+    }
+    this.len = p;
+  }
+
+  writeRgbFill(r, g, b) {
+    this.writeNum(r);
+    this.writeByte(32);
+    this.writeNum(g);
+    this.writeByte(32);
+    this.writeNum(b);
+    this.writeAscii(' rg\n');
+  }
+
+  writeRectFill(x, y, w, h) {
+    this.writeNum(x);
+    this.writeByte(32);
+    this.writeNum(y);
+    this.writeByte(32);
+    this.writeNum(w);
+    this.writeByte(32);
+    this.writeNum(h);
+    this.writeAscii(' re f\n');
+  }
+
+  writeCtm(a, b, c, d, tx, ty) {
+    this.writeNum(a);
+    this.writeByte(32);
+    this.writeNum(b);
+    this.writeByte(32);
+    this.writeNum(c);
+    this.writeByte(32);
+    this.writeNum(d);
+    this.writeByte(32);
+    this.writeNum(tx);
+    this.writeByte(32);
+    this.writeNum(ty);
+    this.writeAscii(' cm\n');
+  }
+
+  writeTm(a, b, c, d, x, y) {
+    this.writeNum(a);
+    this.writeByte(32);
+    this.writeNum(b);
+    this.writeByte(32);
+    this.writeNum(c);
+    this.writeByte(32);
+    this.writeNum(d);
+    this.writeByte(32);
+    this.writeNum(x);
+    this.writeByte(32);
+    this.writeNum(y);
+    this.writeAscii(' Tm\n');
+  }
+
+  writeTmTranslate(x, y) {
+    this.writeAscii('1 0 0 1 ');
+    this.writeNum(x);
+    this.writeByte(32);
+    this.writeNum(y);
+    this.writeAscii(' Tm\n');
+  }
+
+  writeFontSize(fontToken, size) {
+    this.writeAscii(fontToken);
+    this.writeByte(32);
+    this.writeNum(size);
+    this.writeAscii(' Tf\n');
+  }
+
+  writeWordSpacing(tw) {
+    this.writeNum(tw);
+    this.writeAscii(' Tw\n');
+  }
+
+  writeTextRise(rise) {
+    this.writeNum(rise);
+    this.writeAscii(' Ts\n');
+  }
+
+  writeDo(xobjToken) {
+    this.writeAscii(xobjToken);
+    this.writeAscii(' Do\n');
+  }
+
+  writeEncodedTj(font, metrics, str) {
+    if (metrics.kind === 'standard') {
+      const n = str.length;
+      this.ensure(n * 2 + 6);
+      const startLen = this.len;
+      const buf = this.buf;
+      const cpToByte = metrics.cpToByte;
+      const extraToByte = metrics.extraToByte;
+      let p = startLen;
+      buf[p++] = 60;
+      let ok = true;
+      for (let i = 0; i < n; i++) {
+        const c = str.charCodeAt(i);
+        const b = c < 256 ? cpToByte[c] : extraToByte.get(c);
+        if (b === undefined || b < 0) {
+          ok = false;
+          break;
+        }
+        buf[p++] = HEX_HI[b];
+        buf[p++] = HEX_LO[b];
+      }
+      if (ok) {
+        buf[p++] = 62;
+        buf[p++] = 32;
+        buf[p++] = 84;
+        buf[p++] = 106;
+        buf[p++] = 10;
+        this.len = p;
+        font.modified = true;
+        return;
+      }
+      this.len = startLen;
+    }
+    this.writeAscii(font.encodeText(str).toString());
+    this.writeAscii(' Tj\n');
+  }
+
+  toBytes() {
+    return this.len < this.buf.length - 512 ? this.buf.slice(0, this.len) : this.buf.subarray(0, this.len);
+  }
+}
+
+function inspectLatinFast(raw) {
+  const len = raw.length;
+  let hasNonWs = false;
+  for (let i = 0; i < len; i++) {
+    const c = raw.charCodeAt(i);
+    if (c < 32 || c > 126) return null;
+    if (c > 32) hasNonWs = true;
+  }
+  return hasNonWs ? raw : '';
+}
 
 function invariant(cond, msg) {
   if (!cond) {
@@ -262,6 +498,11 @@ function buildStandardMetrics(font) {
   const metrics = {
     kind: 'standard',
     isAdditive: !hasKerning,
+    cpToByte,
+    extraToByte,
+    spaceByte,
+    trailSpaceKern,
+    leadSpaceKern,
     widths,
     hasKerning,
     kernRows,
@@ -459,7 +700,67 @@ function splitLongWordFast(word, font, metrics, size, maxW) {
 
 function prepareWinAnsiProse(cleanText, font) {
   const metrics = getFontMetrics(font);
-  const words = cleanText ? cleanText.split(/\s+/).filter(Boolean) : [];
+  if (!cleanText) {
+    return { font, metrics, words: [], wordW: [], joinW: [] };
+  }
+  if (metrics.kind === 'standard') {
+    const { cpToByte, extraToByte, widths, hasKerning, kernRows, spaceW, trailSpaceKern, leadSpaceKern } = metrics;
+    const len = cleanText.length;
+    const words = [];
+    const wordW = [];
+    const joinW = [];
+    let prevLastB = -1;
+    let i = 0;
+    for (let guard = 0; guard <= len && i < len; guard++) {
+      for (; i < len; i++) {
+        const c = cleanText.charCodeAt(i);
+        if (c !== 32 && (c < 9 || c > 13) && c !== 160) break;
+      }
+      if (i >= len) break;
+      const start = i;
+      let total = 0;
+      let prevB = -1;
+      let firstB = -1;
+      let fallback = false;
+      for (; i < len; i++) {
+        const c = cleanText.charCodeAt(i);
+        if (c === 32 || (c >= 9 && c <= 13) || c === 160) break;
+        if (fallback) continue;
+        const b = c < 256 ? cpToByte[c] : extraToByte.get(c);
+        if (b === undefined || b < 0) {
+          fallback = true;
+          continue;
+        }
+        if (firstB < 0) firstB = b;
+        total += widths[b];
+        if (hasKerning && prevB >= 0) {
+          const row = kernRows[prevB];
+          if (row) total += row[b];
+        }
+        prevB = b;
+      }
+      const word = cleanText.slice(start, i);
+      if (fallback) {
+        total = metrics.measure1000(word, font);
+        firstB = metrics.byteOf(word.charCodeAt(0));
+        prevB = metrics.byteOf(word.charCodeAt(word.length - 1));
+      }
+      if (words.length === 0) {
+        joinW.push(0);
+      } else if (!hasKerning) {
+        joinW.push(spaceW);
+      } else {
+        const tk = prevLastB >= 0 ? trailSpaceKern[prevLastB] : 0;
+        const lk = firstB >= 0 ? leadSpaceKern[firstB] : 0;
+        joinW.push(spaceW + tk + lk);
+      }
+      words.push(word);
+      wordW.push(total);
+      prevLastB = prevB;
+    }
+    return { font, metrics, words, wordW, joinW };
+  }
+  const words = cleanText.split(/\s+/).filter(Boolean);
   const n = words.length;
   const wordW = new Float64Array(n);
   const joinW = new Float64Array(n);
@@ -502,13 +803,17 @@ function countWinAnsiWrap(prep, size, maxW, firstIndent) {
 function materializeWinAnsiWrap(prep, size, maxW, firstIndent, breakWords) {
   const { font, metrics, words, wordW, joinW } = prep;
   const n = words.length;
-  if (n === 0) return { lines: [], lineWidths1000: [], overflowed: false };
+  if (n === 0) return { lines: [], lineWidths1000: [], lineWordsW1000: [], lineSpaceCounts: [], overflowed: false };
   const scale = size / 1000;
   const avail0 = Math.max(24, maxW - firstIndent);
   const lines = [];
   const lineWidths1000 = [];
+  const lineWordsW1000 = [];
+  const lineSpaceCounts = [];
   let cur = '';
   let curW = 0;
+  let curWordsW = 0;
+  let curSpaces = 0;
   let overflowed = false;
   for (let i = 0; i < n; i++) {
     const w = words[i];
@@ -516,12 +821,22 @@ function materializeWinAnsiWrap(prep, size, maxW, firstIndent, breakWords) {
     const avail = lines.length === 0 ? avail0 : maxW;
     const candW = cur ? (curW + joinW[i] + ww) : ww;
     if (candW * scale <= avail) {
-      cur = cur ? `${cur} ${w}` : w;
+      if (cur) {
+        cur = `${cur} ${w}`;
+        curWordsW += ww;
+        curSpaces++;
+      } else {
+        cur = w;
+        curWordsW = ww;
+        curSpaces = 0;
+      }
       curW = candW;
     } else {
       if (cur) {
         lines.push(cur);
         lineWidths1000.push(curW);
+        lineWordsW1000.push(curWordsW);
+        lineSpaceCounts.push(curSpaces);
       }
       const nextAvail = lines.length === 0 ? avail0 : maxW;
       if (ww * scale > nextAvail) {
@@ -531,28 +846,35 @@ function materializeWinAnsiWrap(prep, size, maxW, firstIndent, breakWords) {
           for (let j = 0; j < chunks.length - 1; j++) {
             lines.push(chunks[j]);
             lineWidths1000.push(widths[j]);
+            lineWordsW1000.push(widths[j]);
+            lineSpaceCounts.push(0);
           }
           cur = chunks.length ? chunks[chunks.length - 1] : '';
           curW = widths.length ? widths[widths.length - 1] : 0;
+          curWordsW = curW;
+          curSpaces = 0;
           continue;
         }
       }
       cur = w;
       curW = ww;
+      curWordsW = ww;
+      curSpaces = 0;
     }
   }
   if (cur) {
     lines.push(cur);
     lineWidths1000.push(curW);
+    lineWordsW1000.push(curWordsW);
+    lineSpaceCounts.push(curSpaces);
   }
-  return { lines, lineWidths1000, overflowed };
+  return { lines, lineWidths1000, lineWordsW1000, lineSpaceCounts, overflowed };
 }
 
 const KINSOKU_NO_LINE_START = new Set([
   '。', '、', '．', '，', '！', '？', '）', '」', '』', '】', '》', '〉',
   '・', 'ー', '々', ':', ';', ',', '.', '!', '?', ')', ']', '}', '»', '”', '’',
 ]);
-const CJK_BREAKABLE_RE = /[\u3040-\u30FF\u3400-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]/;
 
 export function sanitizeUnicodeForPdf(text, opts = {}) {
   const stripRe = opts?.preserveJoiners ? /[\u00AD\u200B\uFEFF]/g : /[\u00AD\u200B\u200C\u200D\uFEFF]/g;
@@ -574,7 +896,7 @@ function prepareUnicodeProse(cleanText, font) {
   for (let i = 0; i < n; i++) {
     wordW[i] = metrics.measure1000(words[i], font);
     if (i > 0) joinW[i] = metrics.joinGap1000(words[i - 1], words[i]);
-    if (CJK_BREAKABLE_RE.test(words[i])) isCjkBreakable[i] = 1;
+    if (hasCjkChars(words[i])) isCjkBreakable[i] = 1;
   }
   return { font, metrics, words, wordW, joinW, isCjkBreakable, tokenSplits: new Array(n) };
 }
@@ -775,18 +1097,6 @@ function materializeUnicodeWrap(prep, size, maxW, firstIndent, breakWords) {
 
 const MAX_SHAPED_GLYPHS_PER_LINE = 16384;
 const MAX_SHAPED_CACHE = 4096;
-const WHITESPACE_OR_IGNORABLE_RE = /^[\s\u00AD\u200B\u200C\u200D\u200E\u200F\u061C\uFEFF]*$/;
-const RTL_CHAR_RE = /[\u0590-\u05FF\u0600-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
-const RTL_LANG_RE = /^(?:ar|he|iw|fa|ur|ps|sd|ug|yi|dv|ku)(?:$|[-_])/i;
-const NO_SPACE_COMPLEX_RE = /[\u0E00-\u0EFF\u1000-\u109F\u1780-\u17FF]/;
-
-function isRtlLangCode(lang) {
-  return RTL_LANG_RE.test(String(lang || '').trim());
-}
-
-function hasRtlChars(text) {
-  return RTL_CHAR_RE.test(String(text || ''));
-}
 
 function resolveShapeRunFn(shaper) {
   if (typeof shaper === 'function') return shaper;
@@ -794,28 +1104,6 @@ function resolveShapeRunFn(shaper) {
     return (fontBytes, text, opts) => shaper.shapeRun(fontBytes, text, opts);
   }
   return null;
-}
-
-function isViramaOrJoiner(cp) {
-  return (
-    cp === 0x200D ||
-    cp === 0x094D || cp === 0x09CD || cp === 0x0A4D || cp === 0x0ACD ||
-    cp === 0x0B4D || cp === 0x0BCD || cp === 0x0C4D || cp === 0x0CCD ||
-    cp === 0x0D4D || cp === 0x0DCA || cp === 0x1039 || cp === 0x17D2
-  );
-}
-
-function isClusterExtendCp(cp) {
-  if (cp === 0x200C || cp === 0x200D) return true;
-  if (cp >= 0x0300 && cp <= 0x036F) return true;
-  if ((cp >= 0x0591 && cp <= 0x05BD) || cp === 0x05BF || cp === 0x05C1 || cp === 0x05C2 || cp === 0x05C4 || cp === 0x05C5 || cp === 0x05C7) return true;
-  if ((cp >= 0x0610 && cp <= 0x061A) || (cp >= 0x064B && cp <= 0x065F) || cp === 0x0670 || (cp >= 0x06D6 && cp <= 0x06ED)) return true;
-  if (cp >= 0x0900 && cp <= 0x0903) return true;
-  if ((cp >= 0x093A && cp <= 0x094F) || (cp >= 0x0951 && cp <= 0x0957) || cp === 0x0962 || cp === 0x0963) return true;
-  if ((cp >= 0x0981 && cp <= 0x0983) || (cp >= 0x09BC && cp <= 0x09CD) || cp === 0x09D7) return true;
-  if ((cp >= 0x0B82 && cp <= 0x0B83) || (cp >= 0x0BBE && cp <= 0x0BCD) || cp === 0x0BD7) return true;
-  if (cp === 0x0E31 || (cp >= 0x0E34 && cp <= 0x0E3A) || (cp >= 0x0E47 && cp <= 0x0E4E)) return true;
-  return false;
 }
 
 function splitGraphemeClusters(word) {
@@ -843,7 +1131,7 @@ function splitGraphemeClusters(word) {
 function validateAndAnnotateShapedRun(rawGlyphs, runText, direction, parsed) {
   if (!Array.isArray(rawGlyphs) || rawGlyphs.length > MAX_SHAPED_GLYPHS_PER_LINE) return null;
   if (rawGlyphs.length === 0) {
-    if (!WHITESPACE_OR_IGNORABLE_RE.test(runText)) return null;
+    if (!isWhitespaceOrIgnorable(runText)) return null;
     return { glyphs: [], totalAdvUnits: 0 };
   }
 
@@ -901,7 +1189,7 @@ function validateAndAnnotateShapedRun(rawGlyphs, runText, direction, parsed) {
     for (let k = grp.startIdx; k < grp.endIdx; k++) {
       const item = raw[k];
       if (item.gid === 0) {
-        if (!WHITESPACE_OR_IGNORABLE_RE.test(clusterText)) return null;
+        if (!isWhitespaceOrIgnorable(clusterText)) return null;
         item.skipGlyph = true;
       } else {
         active.push(item);
@@ -1227,13 +1515,13 @@ async function fitShapedProseForPdf(b, maxH, cleanText, baseDir, customFontSessi
   };
 }
 
-function pushShapedLineOps(pdfDoc, ops, {
+function pushShapedLineOps(streamBuf, {
   shapedLine,
   x,
   y,
   boxW,
   size,
-  fontKey,
+  fontToken,
   curFontSize,
   pdfFont,
   parsed,
@@ -1250,40 +1538,58 @@ function pushShapedLineOps(pdfDoc, ops, {
   );
 
   if (Math.abs(effSize - curFontSize) > 1e-4) {
-    ops.push(setFontAndSize(fontKey, effSize));
+    streamBuf.writeFontSize(fontToken, effSize);
     curFontSize = effSize;
   }
 
-  const bdcDict = pdfDoc.context.obj({
-    ActualText: PDFHexString.of(encodeActualTextHex(shapedLine.text)),
-  });
-  ops.push(
-    setTextMatrix(1, 0, 0, 1, x, y),
-    PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [PDFName.of('Span'), bdcDict])
-  );
+  streamBuf.writeTmTranslate(x, y);
+  streamBuf.writeAscii('/Span << /ActualText <');
+  streamBuf.writeAscii(encodeActualTextHex(shapedLine.text));
+  streamBuf.writeAscii('> >> BDC\n');
 
   let curRise = 0;
   let penYUnits = 0;
   let adjCarry = 0;
-  let pendingHex = '';
-  let tjItems = [];
+  let inTj = false;
+  let inHex = false;
   let emittedAdv1000 = 0;
   let glyphCount = 0;
 
-  const flushHex = () => {
-    if (pendingHex) {
-      tjItems.push(PDFHexString.of(pendingHex));
-      pendingHex = '';
+  const openTj = () => {
+    if (!inTj) {
+      streamBuf.writeByte(91);
+      inTj = true;
     }
   };
 
+  const openHex = () => {
+    openTj();
+    if (!inHex) {
+      streamBuf.writeByte(60);
+      inHex = true;
+    }
+  };
+
+  const closeHex = () => {
+    if (inHex) {
+      streamBuf.writeByte(62);
+      inHex = false;
+    }
+  };
+
+  const writeTjAdj = (adj) => {
+    openTj();
+    closeHex();
+    streamBuf.writeByte(32);
+    streamBuf.writeNum(adj);
+    streamBuf.writeByte(32);
+  };
+
   const flushTj = () => {
-    flushHex();
-    if (!tjItems.length) return;
-    const arr = PDFArray.withContext(pdfDoc.context);
-    for (let i = 0; i < tjItems.length; i++) arr.push(tjItems[i]);
-    ops.push(PDFOperator.of(PDFOperatorNames.ShowTextAdjusted, [arr]));
-    tjItems = [];
+    if (!inTj) return;
+    closeHex();
+    streamBuf.writeAscii('] TJ\n');
+    inTj = false;
   };
 
   for (let ri = 0; ri < shapedLine.visualRuns.length; ri++) {
@@ -1296,7 +1602,7 @@ function pushShapedLineOps(pdfDoc, ops, {
       const targetRisePt = +(((penYUnits + g.yOffset) * (effSize / upem)).toFixed(3));
       if (Math.abs(targetRisePt - curRise) > 1e-4) {
         flushTj();
-        ops.push(setTextRise(targetRisePt));
+        streamBuf.writeTextRise(targetRisePt);
         curRise = targetRisePt;
       }
       if (g.skipGlyph) {
@@ -1305,8 +1611,7 @@ function pushShapedLineOps(pdfDoc, ops, {
           const adj = Math.round(exactAdj);
           adjCarry = exactAdj - adj;
           if (adj !== 0) {
-            flushHex();
-            tjItems.push(PDFNumber.of(adj));
+            writeTjAdj(adj);
             emittedAdv1000 -= adj;
           }
         }
@@ -1321,19 +1626,18 @@ function pushShapedLineOps(pdfDoc, ops, {
         const preAdj = Math.round(exactPre);
         adjCarry = exactPre - preAdj;
         if (preAdj !== 0) {
-          flushHex();
-          tjItems.push(PDFNumber.of(preAdj));
+          writeTjAdj(preAdj);
           emittedAdv1000 -= preAdj;
         }
       }
-      pendingHex += reg.hex;
+      openHex();
+      streamBuf.writeAscii(reg.hex);
       emittedAdv1000 += hmtx1000;
       const exactPost = ((hmtxAdv - g.xAdvance + g.xOffset) * 1000) / upem + adjCarry;
       const postAdj = Math.round(exactPost);
       adjCarry = exactPost - postAdj;
       if (postAdj !== 0) {
-        flushHex();
-        tjItems.push(PDFNumber.of(postAdj));
+        writeTjAdj(postAdj);
         emittedAdv1000 -= postAdj;
       }
       penYUnits += g.yAdvance;
@@ -1342,9 +1646,9 @@ function pushShapedLineOps(pdfDoc, ops, {
 
   flushTj();
   if (Math.abs(curRise) > 1e-4) {
-    ops.push(setTextRise(0));
+    streamBuf.writeAscii('0 Ts\n');
   }
-  ops.push(endMarkedContent());
+  streamBuf.writeAscii('EMC\n');
 
   const emittedAdvPt = emittedAdv1000 * (effSize / 1000);
   invariant(
@@ -1381,13 +1685,13 @@ function patchRawGStateStreams(ctx) {
   );
   ctx.getPushGraphicsStateContentStream = function getRawPushGraphicsStateContentStream() {
     if (this.pushGraphicsStateContentStreamRef) return this.pushGraphicsStateContentStreamRef;
-    const stream = PDFContentStream.of(this.obj({}), [RAW_PUSH_OP], false);
+    const stream = this.stream(RAW_PUSH_BYTES);
     this.pushGraphicsStateContentStreamRef = this.register(stream);
     return this.pushGraphicsStateContentStreamRef;
   };
   ctx.getPopGraphicsStateContentStream = function getRawPopGraphicsStateContentStream() {
     if (this.popGraphicsStateContentStreamRef) return this.popGraphicsStateContentStreamRef;
-    const stream = PDFContentStream.of(this.obj({}), [RAW_POP_OP], false);
+    const stream = this.stream(RAW_POP_BYTES);
     this.popGraphicsStateContentStreamRef = this.register(stream);
     return this.popGraphicsStateContentStreamRef;
   };
@@ -1400,8 +1704,8 @@ function patchRawGStateStreams(ctx) {
   };
 }
 
-function pushOpsToPage(page, ops) {
-  if (!ops.length) return;
+function pushStreamToPage(page, streamBuf) {
+  if (!streamBuf || streamBuf.len === 0) return;
   invariant(
     page &&
     page.doc &&
@@ -1411,7 +1715,10 @@ function pushOpsToPage(page, ops) {
     'pdf-lib PDFPage missing required node.addContentStream hook'
   );
   const ctx = page.doc.context;
-  const stream = PDFContentStream.of(ctx.obj({}), ops, ops.length > CONTENT_STREAM_COMPRESS_MIN_OPS);
+  const bytes = streamBuf.toBytes();
+  const stream = bytes.length > RAW_STREAM_COMPRESS_MIN_BYTES
+    ? ctx.flateStream(bytes)
+    : ctx.stream(bytes);
   page.node.addContentStream(ctx.register(stream));
 }
 
@@ -1454,22 +1761,11 @@ function pickFont(fonts, block, fontPref = 'auto') {
   return fonts.get(pickFontKey(block, fontPref));
 }
 
-function encodeFontText(font, metrics, str) {
-  if (metrics.kind !== 'standard') return font.encodeText(str);
-  let hex = '';
-  for (let i = 0; i < str.length; i++) {
-    const b = metrics.byteOf(str.charCodeAt(i));
-    if (b < 0) return font.encodeText(str);
-    hex += HEX_BYTE[b];
-  }
-  font.modified = true;
-  return PDFHexString.of(hex);
-}
-
-function pushJustifiedLineOps(ops, line, { x, y, width, size, font, metrics }) {
+function writeJustifiedLinePerWord(streamBuf, line, { x, y, width, size, font, metrics }) {
   const words = line.split(' ').filter(Boolean);
   if (words.length <= 1) {
-    ops.push(setTextMatrix(1, 0, 0, 1, x, y), showText(encodeFontText(font, metrics, line)));
+    streamBuf.writeTmTranslate(x, y);
+    streamBuf.writeEncodedTj(font, metrics, line);
     return;
   }
   const scale = size / 1000;
@@ -1482,12 +1778,14 @@ function pushJustifiedLineOps(ops, line, { x, y, width, size, font, metrics }) {
   }
   const gap = (width - wordsW) / (words.length - 1);
   if (gap <= 0 || gap > size * 1.4) {
-    ops.push(setTextMatrix(1, 0, 0, 1, x, y), showText(encodeFontText(font, metrics, line)));
+    streamBuf.writeTmTranslate(x, y);
+    streamBuf.writeEncodedTj(font, metrics, line);
     return;
   }
   let cx = x;
   for (let i = 0; i < words.length; i++) {
-    ops.push(setTextMatrix(1, 0, 0, 1, cx, y), showText(encodeFontText(font, metrics, words[i])));
+    streamBuf.writeTmTranslate(cx, y);
+    streamBuf.writeEncodedTj(font, metrics, words[i]);
     cx += wordWidths[i] + gap;
   }
 }
@@ -1554,6 +1852,8 @@ function fitProseForPdf(b, font, maxH, isUnicode = false, preClean = null) {
     size,
     lines: wrapped.lines,
     lineWidths1000: wrapped.lineWidths1000,
+    lineWordsW1000: wrapped.lineWordsW1000 || null,
+    lineSpaceCounts: wrapped.lineSpaceCounts || null,
     lh,
     indent,
     innerW,
@@ -1574,7 +1874,7 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
   customFontSession = null,
   targetLang = 'en',
   ctm = null,
-  prefixOps = null,
+  prefixBuf = null,
 }) {
   invariant(
     Number.isFinite(ox) && Number.isFinite(oy) && Number.isFinite(pageH) && pageH > 0,
@@ -1584,7 +1884,7 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
     (b && b.id !== undefined && b.id !== null) ? b : { ...b, id: `__exp_${idx}` }
   );
   if (!normBlocks.length) {
-    if (prefixOps && prefixOps.length) pushOpsToPage(page, prefixOps);
+    if (prefixBuf && prefixBuf.len > 0) pushStreamToPage(page, prefixBuf);
     return;
   }
 
@@ -1668,7 +1968,11 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
 
   for (const b of normBlocks) {
     if (b?.preserve || b?.hidden === true) continue;
-    if (!b?.tr || !String(b.tr).trim()) continue;
+    if (!b?.tr) continue;
+    const rawTr = typeof b.tr === 'string' ? b.tr : String(b.tr);
+    const fastLatin = inspectLatinFast(rawTr);
+    if (fastLatin === '') continue;
+    if (fastLatin === null && !rawTr.trim()) continue;
     const boxX = Number(b.box?.x);
     const boxY = Number(b.box?.y);
     const boxW = Number(b.box?.w);
@@ -1676,12 +1980,17 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
     if (!Number.isFinite(boxX) || !Number.isFinite(boxY) || !Number.isFinite(boxW) || !Number.isFinite(boxH)) continue;
     if (!(boxW > 0) || !(boxH > 0)) continue;
 
-    const effWM = layoutMod.resolveOverlayWritingMode(b, targetLang);
+    const effWM = b.writingMode === 'vertical-rl'
+      ? layoutMod.resolveOverlayWritingMode(b, targetLang)
+      : 'horizontal-tb';
     if (effWM === 'vertical-rl') {
       if (typeof renderUnicodeBlock === 'function') {
         await tryBuildUnicodePlate(b, boxW, boxH, 'vertical-rl');
-      } else if (!needsUnicodePlate(b.tr)) {
-        const clean = winAnsi(b.tr);
+      } else if (fastLatin !== null) {
+        cleanByBlock.set(b, fastLatin);
+        verticalWinAnsiBlocks.push(b);
+      } else if (!needsUnicodePlate(rawTr)) {
+        const clean = winAnsi(rawTr);
         if (clean.trim().length > 0) {
           cleanByBlock.set(b, clean);
           verticalWinAnsiBlocks.push(b);
@@ -1690,14 +1999,20 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
       continue;
     }
 
-    if (needsUnicodePlate(b.tr)) {
-      if (needsComplexShaping(b.tr)) {
-        if (customFontSession && customFontSession.canShape(b.tr)) {
-          const clean = sanitizeUnicodeForPdf(b.tr, { preserveJoiners: true });
+    if (fastLatin !== null) {
+      cleanByBlock.set(b, fastLatin);
+      latinBlocks.push(b);
+      continue;
+    }
+
+    if (needsUnicodePlate(rawTr)) {
+      if (needsComplexShaping(rawTr)) {
+        if (customFontSession && customFontSession.canShape(rawTr)) {
+          const clean = sanitizeUnicodeForPdf(rawTr, { preserveJoiners: true });
           if (clean.length > 0) {
             const baseDir = (b.dir === 'rtl' || b.dir === 'ltr')
               ? b.dir
-              : (isRtlLangCode(targetLang) && hasRtlChars(clean) ? 'rtl' : resolveBaseDirection(clean, 'auto'));
+              : (isRtlLang(targetLang) && hasRtlChars(clean) ? 'rtl' : resolveBaseDirection(clean, 'auto'));
             if (b.kind === 'label') {
               const shapedLine = await shapeLogicalLine(clean, baseDir, customFontSession);
               if (shapedLine) {
@@ -1727,12 +2042,12 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
         continue;
       }
 
-      if (customFontSession && customFontSession.canEncode(b.tr)) {
+      if (customFontSession && customFontSession.canEncode(rawTr)) {
         if (!customPdfFont) {
           customPdfFont = await customFontSession.getPdfFont();
         }
         if (customPdfFont) {
-          const clean = sanitizeUnicodeForPdf(b.tr);
+          const clean = sanitizeUnicodeForPdf(rawTr);
           if (clean.length > 0) {
             cleanByBlock.set(b, clean);
             vectorUnicodeBlocks.push(b);
@@ -1742,7 +2057,7 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
       }
       await tryBuildUnicodePlate(b, boxW, boxH, 'horizontal-tb');
     } else {
-      const clean = winAnsi(b.tr);
+      const clean = winAnsi(rawTr);
       if (clean.trim().length > 0) {
         cleanByBlock.set(b, clean);
         latinBlocks.push(b);
@@ -1757,7 +2072,7 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
     !verticalWinAnsiBlocks.length &&
     !unicodePlates.length
   ) {
-    if (prefixOps && prefixOps.length) pushOpsToPage(page, prefixOps);
+    if (prefixBuf && prefixBuf.len > 0) pushStreamToPage(page, prefixBuf);
     return;
   }
 
@@ -1787,6 +2102,8 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
           size: target,
           lines: wrapped.lines,
           lineWidths1000: wrapped.lineWidths1000,
+          lineWordsW1000: wrapped.lineWordsW1000,
+          lineSpaceCounts: wrapped.lineSpaceCounts,
           lh,
           indent,
           innerW,
@@ -1823,6 +2140,8 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
             size: target,
             lines: wrapped.lines,
             lineWidths1000: wrapped.lineWidths1000,
+            lineWordsW1000: null,
+            lineSpaceCounts: null,
             lh,
             indent,
             innerW,
@@ -1862,19 +2181,20 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
     }
   }
 
-  const ops = prefixOps ? prefixOps.slice() : [];
+  const streamBuf = prefixBuf || new StreamBuf(4096);
   if (ctm) {
     invariant(Array.isArray(ctm) && ctm.length === 6, 'Invalid overlay CTM');
-    ops.push(pushGraphicsState(), concatTransformationMatrix(...ctm));
+    streamBuf.writeAscii('q\n');
+    streamBuf.writeCtm(ctm[0], ctm[1], ctm[2], ctm[3], ctm[4], ctm[5]);
   }
-  const pageFontKeys = new Map();
-  const getPageFontKey = (font) => {
-    let key = pageFontKeys.get(font);
-    if (!key) {
-      key = page.node.newFontDictionary(font.name, font.ref);
-      pageFontKeys.set(font, key);
+  const pageFontTokens = new Map();
+  const getPageFontToken = (font) => {
+    let tok = pageFontTokens.get(font);
+    if (!tok) {
+      tok = pdfNameToken(page.node.newFontDictionary(font.name, font.ref));
+      pageFontTokens.set(font, tok);
     }
-    return key;
+    return tok;
   };
 
   let coverStateOpen = false;
@@ -1883,17 +2203,17 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
   let lastFillB = -1;
   const pushCoverRect = (rx, ry, rw, rh, rgbArr, fallback) => {
     if (!coverStateOpen) {
-      ops.push(pushGraphicsState());
+      streamBuf.writeAscii('q\n');
       coverStateOpen = true;
     }
     const [r, g, bCol] = toRgb01(rgbArr, fallback);
     if (r !== lastFillR || g !== lastFillG || bCol !== lastFillB) {
-      ops.push(setFillingRgbColor(r, g, bCol));
+      streamBuf.writeRgbFill(r, g, bCol);
       lastFillR = r;
       lastFillG = g;
       lastFillB = bCol;
     }
-    ops.push(rectangle(rx, ry, rw, rh), fill());
+    streamBuf.writeRectFill(rx, ry, rw, rh);
   };
 
   const drawCover = (b, coverH) => {
@@ -1948,8 +2268,55 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
     drawCover(plate.block, plate.height);
   }
   if (coverStateOpen) {
-    ops.push(popGraphicsState());
+    streamBuf.writeAscii('Q\n');
   }
+
+  let textStateOpen = false;
+  let lastTextR = -1;
+  let lastTextG = -1;
+  let lastTextB = -1;
+  let lastTextFont = '';
+  let lastTextSize = -1;
+  let curTw = 0;
+
+  const ensureTextState = (fgR, fgG, fgB, fontToken, size) => {
+    if (!textStateOpen) {
+      streamBuf.writeAscii('q\nBT\n');
+      textStateOpen = true;
+      lastTextR = -1;
+      lastTextG = -1;
+      lastTextB = -1;
+      lastTextFont = '';
+      lastTextSize = -1;
+      curTw = 0;
+    }
+    if (fgR !== lastTextR || fgG !== lastTextG || fgB !== lastTextB) {
+      streamBuf.writeRgbFill(fgR, fgG, fgB);
+      lastTextR = fgR;
+      lastTextG = fgG;
+      lastTextB = fgB;
+    }
+    if (fontToken !== lastTextFont || Math.abs(size - lastTextSize) > 1e-4) {
+      streamBuf.writeFontSize(fontToken, size);
+      lastTextFont = fontToken;
+      lastTextSize = size;
+    }
+  };
+
+  const resetTw = () => {
+    if (curTw !== 0) {
+      streamBuf.writeAscii('0 Tw\n');
+      curTw = 0;
+    }
+  };
+
+  const closeTextState = () => {
+    if (textStateOpen) {
+      streamBuf.writeAscii('ET\nQ\n');
+      textStateOpen = false;
+      curTw = 0;
+    }
+  };
 
   const drawHorizontalVectorBlock = (b, layoutMap, fontOverride, cleanLabelText) => {
     const x = ox + b.box.x;
@@ -1986,62 +2353,91 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
       const tw = w1000 * (size / 1000);
       const drawX = x + Math.max(0, Math.min(w - tw, (w - tw) / 2));
       const drawY = bandTopY - bandH / 2 - size * 0.34;
-      const fontKey = getPageFontKey(font);
-      ops.push(
-        pushGraphicsState(),
-        beginText(),
-        setFillingRgbColor(fgR, fgG, fgB),
-        setFontAndSize(fontKey, size),
-        setTextMatrix(1, 0, 0, 1, drawX, drawY),
-        showText(encodeFontText(font, metrics, cleanLabelText)),
-        endText(),
-        popGraphicsState()
-      );
+      const fontToken = getPageFontToken(font);
+      ensureTextState(fgR, fgG, fgB, fontToken, size);
+      resetTw();
+      streamBuf.writeTmTranslate(drawX, drawY);
+      streamBuf.writeEncodedTj(font, metrics, cleanLabelText);
     } else {
       const entry = layoutMap.get(b.id);
       if (!entry) return;
       const { font, fit, coverH } = entry;
-      const { size, lines, lineWidths1000, lh, indent, innerW, pad, prep } = fit;
+      const { size, lines, lineWidths1000, lineWordsW1000, lineSpaceCounts, lh, indent, innerW, pad, prep } = fit;
       if (!lines.length) return;
       const metrics = prep.metrics;
+      const scale = size / 1000;
       const proseH = split ? bandH : coverH;
       let y = bandTopY - pad - size * 0.86;
       const yFloor = bandTopY - proseH - 1;
-      const fontKey = getPageFontKey(font);
-      ops.push(
-        pushGraphicsState(),
-        beginText(),
-        setFillingRgbColor(fgR, fgG, fgB),
-        setFontAndSize(fontKey, size)
-      );
+      const fontToken = getPageFontToken(font);
+      ensureTextState(fgR, fgG, fgB, fontToken, size);
+      const canFastTw = metrics.kind === 'standard' && metrics.spaceByte === 32 && lineWordsW1000 && lineSpaceCounts;
+      let hasLinePos = false;
+      let curLineX = 0;
+      let curLineY = 0;
+      const writeLinePos = (lx, ly) => {
+        const qx = Math.round(lx * 10000) / 10000;
+        const qy = Math.round(ly * 10000) / 10000;
+        if (hasLinePos) {
+          streamBuf.writeNum(qx - curLineX);
+          streamBuf.writeByte(32);
+          streamBuf.writeNum(qy - curLineY);
+          streamBuf.writeAscii(' Td\n');
+        } else {
+          streamBuf.writeTmTranslate(qx, qy);
+          hasLinePos = true;
+        }
+        curLineX = qx;
+        curLineY = qy;
+      };
       for (let idx = 0; idx < lines.length; idx++) {
         if (idx > 0 && y < yFloor) break;
         const line = lines[idx];
         const lineIndent = idx === 0 ? indent : 0;
-        if (b.align === 'justify' && idx < lines.length - 1 && line.includes(' ')) {
-          pushJustifiedLineOps(ops, line, {
-            x: x + pad + lineIndent,
-            y,
-            width: innerW - lineIndent,
-            size,
-            font,
-            metrics,
-          });
-        } else {
-          let lx = x + pad + lineIndent;
-          if (b.align === 'center' || b.align === 'right') {
-            const lw = lineWidths1000[idx] * (size / 1000);
-            if (b.align === 'center') lx = x + Math.max(pad, (w - lw) / 2);
-            else lx = x + Math.max(pad, w - pad - lw);
+        if (b.align === 'justify' && idx < lines.length - 1) {
+          const spaces = lineSpaceCounts ? lineSpaceCounts[idx] : (line.includes(' ') ? 1 : 0);
+          if (spaces > 0) {
+            const availW = innerW - lineIndent;
+            if (canFastTw) {
+              const gap = (availW - lineWordsW1000[idx] * scale) / spaces;
+              if (gap > 0 && gap <= size * 1.4) {
+                const tw = gap - metrics.spaceW * scale;
+                if (Math.abs(tw - curTw) > 1e-4) {
+                  streamBuf.writeWordSpacing(tw);
+                  curTw = tw;
+                }
+              } else {
+                resetTw();
+              }
+              writeLinePos(x + pad + lineIndent, y);
+              streamBuf.writeEncodedTj(font, metrics, line);
+            } else {
+              resetTw();
+              writeJustifiedLinePerWord(streamBuf, line, {
+                x: x + pad + lineIndent,
+                y,
+                width: availW,
+                size,
+                font,
+                metrics,
+              });
+              hasLinePos = false;
+            }
+            y -= size * lh;
+            continue;
           }
-          ops.push(
-            setTextMatrix(1, 0, 0, 1, lx, y),
-            showText(encodeFontText(font, metrics, line))
-          );
         }
+        resetTw();
+        let lx = x + pad + lineIndent;
+        if (b.align === 'center' || b.align === 'right') {
+          const lw = lineWidths1000[idx] * scale;
+          if (b.align === 'center') lx = x + Math.max(pad, (w - lw) / 2);
+          else lx = x + Math.max(pad, w - pad - lw);
+        }
+        writeLinePos(lx, y);
+        streamBuf.writeEncodedTj(font, metrics, line);
         y -= size * lh;
       }
-      ops.push(endText(), popGraphicsState());
     }
   };
 
@@ -2055,6 +2451,7 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
     if (b.kind === 'label' && !labelText) continue;
     drawHorizontalVectorBlock(b, vectorLayouts, customPdfFont, labelText);
   }
+  closeTextState();
   const parsedCustomFont = customFontSession ? customFontSession.getParsed() : null;
   if (parsedCustomFont && shapedUnicodeBlocks.length) {
     const upem = parsedCustomFont.unitsPerEm;
@@ -2072,7 +2469,7 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
       const textRegion = split ? (split.textRegion || 'bottom') : 'bottom';
       const bandTopY = split && textRegion === 'bottom' ? (yTop - h * seamRatio) : yTop;
       const bandH = split ? (textRegion === 'top' ? h * seamRatio : h * (1 - seamRatio)) : h;
-      const fontKey = getPageFontKey(entry.font);
+      const fontToken = getPageFontToken(entry.font);
 
       if (entry.kind === 'label') {
         const { shapedLine } = entry;
@@ -2098,24 +2495,21 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
         const tw = advUnits * (effSize / upem);
         const drawX = x + Math.max(0, Math.min(w - tw, (w - tw) / 2));
         const drawY = bandTopY - bandH / 2 - effSize * 0.34;
-        ops.push(
-          pushGraphicsState(),
-          beginText(),
-          setFillingRgbColor(fgR, fgG, fgB),
-          setFontAndSize(fontKey, effSize)
-        );
-        pushShapedLineOps(pdfDoc, ops, {
+        streamBuf.writeAscii('q\nBT\n');
+        streamBuf.writeRgbFill(fgR, fgG, fgB);
+        streamBuf.writeFontSize(fontToken, effSize);
+        pushShapedLineOps(streamBuf, {
           shapedLine,
           x: drawX,
           y: drawY,
           boxW: w,
           size: effSize,
-          fontKey,
+          fontToken,
           curFontSize: effSize,
           pdfFont: entry.font,
           parsed: parsedCustomFont,
         });
-        ops.push(endText(), popGraphicsState());
+        streamBuf.writeAscii('ET\nQ\n');
       } else {
         const { font, fit, coverH } = entry;
         const { size, lines, lh, indent, pad, baseDir } = fit;
@@ -2128,12 +2522,9 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
         let y = bandTopY - pad - size * 0.86;
         const yFloor = bandTopY - proseH - 1;
         let curFontSize = size;
-        ops.push(
-          pushGraphicsState(),
-          beginText(),
-          setFillingRgbColor(fgR, fgG, fgB),
-          setFontAndSize(fontKey, size)
-        );
+        streamBuf.writeAscii('q\nBT\n');
+        streamBuf.writeRgbFill(fgR, fgG, fgB);
+        streamBuf.writeFontSize(fontToken, size);
         const maxFitW = Math.max(0.5, w * 0.995);
         for (let idx = 0; idx < lines.length; idx++) {
           if (idx > 0 && y < yFloor) break;
@@ -2147,20 +2538,20 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
           if (align === 'center') lx = x + Math.max(pad, (w - lw) / 2);
           else if (align === 'right') lx = x + Math.max(pad, w - pad - (isRtl ? lineIndent : 0) - lw);
           lx = Math.max(x, Math.min(x + Math.max(0, w - lw), lx));
-          curFontSize = pushShapedLineOps(pdfDoc, ops, {
+          curFontSize = pushShapedLineOps(streamBuf, {
             shapedLine,
             x: lx,
             y,
             boxW: w,
             size: effLineSize,
-            fontKey,
+            fontToken,
             curFontSize,
             pdfFont: font,
             parsed: parsedCustomFont,
           });
           y -= size * lh;
         }
-        ops.push(endText(), popGraphicsState());
+        streamBuf.writeAscii('ET\nQ\n');
       }
     }
   }
@@ -2180,17 +2571,13 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
     const maxVertH = Math.max(8, h - pad * 2);
     const w1000 = metrics.measure1000(text, font);
     const size = binarySearchSteppedSize(initSize, MIN_VERTICAL_SIZE, 0.4, (sz) => w1000 * (sz / 1000) <= maxVertH);
-    const fontKey = getPageFontKey(font);
-    ops.push(
-      pushGraphicsState(),
-      beginText(),
-      setFillingRgbColor(fgR, fgG, fgB),
-      setFontAndSize(fontKey, size),
-      setTextMatrix(0, -1, 1, 0, x + Math.max(pad, w / 2 - size * 0.34), yTop - pad),
-      showText(encodeFontText(font, metrics, text)),
-      endText(),
-      popGraphicsState()
-    );
+    const fontToken = getPageFontToken(font);
+    streamBuf.writeAscii('q\nBT\n');
+    streamBuf.writeRgbFill(fgR, fgG, fgB);
+    streamBuf.writeFontSize(fontToken, size);
+    streamBuf.writeTm(0, -1, 1, 0, x + Math.max(pad, w / 2 - size * 0.34), yTop - pad);
+    streamBuf.writeEncodedTj(font, metrics, text);
+    streamBuf.writeAscii('ET\nQ\n');
   }
 
   for (const { block: b, image, width, height } of unicodePlates) {
@@ -2200,19 +2587,17 @@ async function drawBlockOverlays(pdfDoc, page, blocks, {
       Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0,
       'Unicode plate dimensions must be positive finite numbers'
     );
-    const imgKey = page.node.newXObject('Image', image.ref);
-    ops.push(
-      pushGraphicsState(),
-      concatTransformationMatrix(width, 0, 0, height, x, yTop - height),
-      drawObject(imgKey),
-      popGraphicsState()
-    );
+    const imgToken = pdfNameToken(page.node.newXObject('Image', image.ref));
+    streamBuf.writeAscii('q\n');
+    streamBuf.writeCtm(width, 0, 0, height, x, yTop - height);
+    streamBuf.writeDo(imgToken);
+    streamBuf.writeAscii('Q\n');
   }
   if (ctm) {
-    ops.push(popGraphicsState());
+    streamBuf.writeAscii('Q\n');
   }
 
-  pushOpsToPage(page, ops);
+  pushStreamToPage(page, streamBuf);
 }
 
 function getPageBlocksFor(pageMap, n) {
@@ -2381,7 +2766,7 @@ export async function exportPdf(originalBytes, pageMap, {
   }
 }
 
-function pushSpreadEmbeddedPageOps(ops, xobjKey, w, h, offsetX, angle) {
+function writeSpreadEmbeddedPageOps(streamBuf, xobjToken, w, h, offsetX, angle) {
   let a = 1;
   let b = 0;
   let c = 0;
@@ -2410,12 +2795,10 @@ function pushSpreadEmbeddedPageOps(ops, xobjKey, w, h, offsetX, angle) {
     tx = offsetX + h;
     ty = 0;
   }
-  ops.push(
-    pushGraphicsState(),
-    concatTransformationMatrix(a, b, c, d, tx, ty),
-    drawObject(xobjKey),
-    popGraphicsState()
-  );
+  streamBuf.writeAscii('q\n');
+  streamBuf.writeCtm(a, b, c, d, tx, ty);
+  streamBuf.writeDo(xobjToken);
+  streamBuf.writeAscii('Q\n');
 }
 
 async function buildSpread(srcDoc, pageMap, title, fontPref, renderUnicodeBlock = null, customFontBytes = null, targetLang = 'en', shaper = null, stage = { current: 'setup' }, parsedFont = null) {
@@ -2454,14 +2837,14 @@ async function buildSpread(srcDoc, pageMap, title, fontPref, renderUnicodeBlock 
     const visH = (angle === 90 || angle === 270) ? rawW : rawH;
     stage.current = 'overlay';
     const page = out.addPage([visW * 2, visH]);
-    const spreadOps = [];
+    const blocks = getPageBlocksFor(pageMap, i + 1);
+    const spreadBuf = new StreamBuf(blocks?.length ? 4096 : 256);
     if (ep) {
       invariant(page.node && typeof page.node.newXObject === 'function', 'pdf-lib PDFPage missing node.newXObject hook');
-      const xobjKey = page.node.newXObject('EmbeddedPdfPage', ep.ref);
-      pushSpreadEmbeddedPageOps(spreadOps, xobjKey, rawW, rawH, 0, angle);
-      pushSpreadEmbeddedPageOps(spreadOps, xobjKey, rawW, rawH, visW, angle);
+      const xobjToken = pdfNameToken(page.node.newXObject('EmbeddedPdfPage', ep.ref));
+      writeSpreadEmbeddedPageOps(spreadBuf, xobjToken, rawW, rawH, 0, angle);
+      writeSpreadEmbeddedPageOps(spreadBuf, xobjToken, rawW, rawH, visW, angle);
     }
-    const blocks = getPageBlocksFor(pageMap, i + 1);
     if (blocks?.length) {
       await drawBlockOverlays(out, page, blocks, {
         ox: visW,
@@ -2474,10 +2857,10 @@ async function buildSpread(srcDoc, pageMap, title, fontPref, renderUnicodeBlock 
         renderUnicodeBlock,
         customFontSession,
         targetLang,
-        prefixOps: spreadOps,
+        prefixBuf: spreadBuf,
       });
-    } else if (spreadOps.length) {
-      pushOpsToPage(page, spreadOps);
+    } else if (spreadBuf.len > 0) {
+      pushStreamToPage(page, spreadBuf);
     }
   }
   stage.current = 'save-source';
@@ -2511,23 +2894,19 @@ async function exportJpegFallback(pageCount, pageMap, {
     const { jpegBytes, width, height } = await renderFallbackPage(n);
     const jpg = await out.embedJpg(jpegBytes);
     const page = out.addPage([isSpread ? width * 2 : width, height]);
-    const bgOps = [];
-    const jpgKey = page.node.newXObject('Image', jpg.ref);
-    bgOps.push(
-      pushGraphicsState(),
-      concatTransformationMatrix(width, 0, 0, height, 0, 0),
-      drawObject(jpgKey),
-      popGraphicsState()
-    );
-    if (isSpread) {
-      bgOps.push(
-        pushGraphicsState(),
-        concatTransformationMatrix(width, 0, 0, height, width, 0),
-        drawObject(jpgKey),
-        popGraphicsState()
-      );
-    }
     const blocks = getPageBlocksFor(pageMap, n);
+    const bgBuf = new StreamBuf(blocks?.length ? 4096 : 256);
+    const jpgToken = pdfNameToken(page.node.newXObject('Image', jpg.ref));
+    bgBuf.writeAscii('q\n');
+    bgBuf.writeCtm(width, 0, 0, height, 0, 0);
+    bgBuf.writeDo(jpgToken);
+    bgBuf.writeAscii('Q\n');
+    if (isSpread) {
+      bgBuf.writeAscii('q\n');
+      bgBuf.writeCtm(width, 0, 0, height, width, 0);
+      bgBuf.writeDo(jpgToken);
+      bgBuf.writeAscii('Q\n');
+    }
     if (blocks?.length) {
       await drawBlockOverlays(out, page, blocks, {
         ox: isSpread ? width : 0,
@@ -2540,10 +2919,10 @@ async function exportJpegFallback(pageCount, pageMap, {
         renderUnicodeBlock,
         customFontSession,
         targetLang,
-        prefixOps: bgOps,
+        prefixBuf: bgBuf,
       });
     } else {
-      pushOpsToPage(page, bgOps);
+      pushStreamToPage(page, bgBuf);
     }
   }
   const saved = await out.save(SAVE_OPTS);

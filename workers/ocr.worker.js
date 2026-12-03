@@ -14,7 +14,11 @@ const MAX_CANCELLED_IDS = 2048;
 const MAX_OCR_ITEMS = 65536;
 
 function invariant(cond, msg) {
-  if (!cond) throw new Error(msg);
+  if (!cond) {
+    const err = new Error(msg);
+    err.isInvariant = true;
+    throw err;
+  }
 }
 
 invariant(WORKER_PADDLEOCR_CDN_URL === PADDLEOCR_CDN_URL, 'OCR worker PADDLEOCR_CDN_URL mismatch');
@@ -266,6 +270,7 @@ export function createOcrWorkerHandler({
           id,
           message: err?.message || String(err),
           name: typeof err?.name === 'string' && err.name ? err.name : 'Error',
+          ...(typeof err?.code === 'string' && err.code ? { code: err.code } : {}),
         });
       }
     } finally {

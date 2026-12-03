@@ -2,6 +2,7 @@
 
 import { pathToFileURL } from 'node:url';
 import { availableParallelism } from 'node:os';
+import { createHash } from 'node:crypto';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { deflateSync, inflateSync } from 'node:zlib';
 import {
@@ -27,6 +28,7 @@ import * as translatorMod from '../translator.js';
 import { runConcurrentPool, translateText, cancelActive, isLocalWorkerReady, resetWorker } from '../translator.js';
 import * as exportMod from '../export.js';
 import { exportPdf, winAnsi } from '../export.js';
+import { VirtualClock, buildSyntheticTtfWithMeta, ttfChecksum, paintStripes } from './corpus.mjs';
 
 const ocrMod = await import('../ocr.js').catch(() => null);
 const stateMod = await import('../state.js').catch(() => null);
@@ -40,7 +42,7 @@ export const SUITES = ['layout', 'background', 'prompt', 'pool', 'export', 'ocr'
 
 export const RETAINED_SEEDS = Object.freeze({
   layout: Object.freeze([1, 7, 42]),
-  background: Object.freeze([1, 7, 42, 369]),
+  background: Object.freeze([1, 2, 7, 42, 369]),
   prompt: Object.freeze([1, 7, 42]),
   pool: Object.freeze([1, 7, 42]),
   export: Object.freeze([1, 7, 42]),
@@ -6154,13 +6156,18 @@ async function runBackgroundSeed(seed, rng, violations) {
     };
 
     const r = createRng('bg:heron-preprocess', seed);
+    const PRIME_DIMS = [1, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79];
+    const primeTargetW = r.pick([5, 7, 11, 13, 17, 19, 23, 29, 31, 37]);
+    const primeTargetH = r.pick([3, 5, 7, 11, 13, 17, 19, 23, 29]);
+    const oneToOneW = r.pick([1, 3, 7, 13, 17, 24, 31]);
+    const oneToOneH = r.pick([1, 3, 5, 11, 16, 23, 29]);
     const caseSpecs = [
       {
         tag: 'f32-rescale-norm',
-        imgW: r.int(7, 65),
-        imgH: r.int(9, 65),
-        targetW: r.int(16, 32),
-        targetH: r.int(16, 32),
+        imgW: r.pick(PRIME_DIMS),
+        imgH: r.pick(PRIME_DIMS),
+        targetW: primeTargetW,
+        targetH: primeTargetH,
         dtype: 'float32',
         doRescale: true,
         rescaleFactor: r.pick([1 / 255, 1 / 127.5]),
@@ -6168,27 +6175,31 @@ async function runBackgroundSeed(seed, rng, violations) {
         mean: [+r.float(0.3, 0.6).toFixed(3), +r.float(0.3, 0.6).toFixed(3), +r.float(0.3, 0.6).toFixed(3)],
         std: [+r.float(0.15, 0.4).toFixed(3), +r.float(0.15, 0.4).toFixed(3), +r.float(0.15, 0.4).toFixed(3)],
         snakeCase: r.bool(0.5),
+        padFront: r.pick([0, 1, 2, 3, 4, 7]),
+        pattern: 'random',
       },
       {
-        tag: 'f32-raw-or-rescale',
-        imgW: r.pick([1, 2, r.int(3, 15), r.int(33, 72)]),
-        imgH: r.pick([1, 2, r.int(3, 15), r.int(33, 72)]),
-        targetW: r.int(16, 32),
-        targetH: r.int(16, 32),
+        tag: 'f32-scaled-prime-unaligned',
+        imgW: r.pick([1, 2, 3, 7, 13, 29, 53, 71]),
+        imgH: r.pick([1, 2, 5, 11, 19, 37, 61]),
+        targetW: r.pick([1, 3, 5, 7, 11, 17, 25, 31]),
+        targetH: r.pick([1, 3, 5, 9, 13, 19, 27]),
         dtype: 'float32',
-        doRescale: r.bool(0.5),
-        rescaleFactor: 1 / 255,
+        doRescale: r.bool(0.65),
+        rescaleFactor: r.pick([1 / 255, 1 / 128, 2 / 255]),
         doNormalize: false,
         mean: [0, 0, 0],
         std: [1, 1, 1],
         snakeCase: r.bool(0.5),
+        padFront: r.pick([1, 2, 3, 5, 7, 11]),
+        pattern: 'extreme-corners',
       },
       {
-        tag: 'u8-direct',
-        imgW: r.int(5, 58),
-        imgH: r.int(5, 58),
-        targetW: r.int(16, 32),
-        targetH: r.int(16, 32),
+        tag: 'u8-direct-prime',
+        imgW: r.pick(PRIME_DIMS),
+        imgH: r.pick(PRIME_DIMS),
+        targetW: r.pick([3, 7, 11, 15, 19, 23, 29]),
+        targetH: r.pick([3, 7, 11, 15, 19, 23]),
         dtype: 'uint8',
         doRescale: false,
         rescaleFactor: 1 / 255,
@@ -6196,6 +6207,73 @@ async function runBackgroundSeed(seed, rng, violations) {
         mean: [0, 0, 0],
         std: [1, 1, 1],
         snakeCase: r.bool(0.5),
+        padFront: r.pick([0, 1, 3, 8]),
+        pattern: 'extreme-corners',
+      },
+      {
+        tag: 'one-to-one-u8',
+        imgW: oneToOneW,
+        imgH: oneToOneH,
+        targetW: oneToOneW,
+        targetH: oneToOneH,
+        dtype: 'uint8',
+        doRescale: false,
+        rescaleFactor: 1 / 255,
+        doNormalize: false,
+        mean: [0, 0, 0],
+        std: [1, 1, 1],
+        snakeCase: false,
+        padFront: r.pick([0, 2, 5]),
+        pattern: 'extreme-corners',
+      },
+      {
+        tag: 'one-to-one-f32-scaled',
+        imgW: oneToOneW,
+        imgH: oneToOneH,
+        targetW: oneToOneW,
+        targetH: oneToOneH,
+        dtype: 'float32',
+        doRescale: true,
+        rescaleFactor: 1 / 255,
+        doNormalize: false,
+        mean: [0, 0, 0],
+        std: [1, 1, 1],
+        snakeCase: false,
+        padFront: 0,
+        pattern: 'random',
+      },
+      {
+        tag: 'one-to-one-f32-norm',
+        imgW: oneToOneW,
+        imgH: oneToOneH,
+        targetW: oneToOneW,
+        targetH: oneToOneH,
+        dtype: 'float32',
+        doRescale: true,
+        rescaleFactor: 1 / 255,
+        doNormalize: true,
+        mean: [0.485, 0.456, 0.406],
+        std: [0.229, 0.224, 0.225],
+        snakeCase: true,
+        padFront: 0,
+        pattern: 'extreme-corners',
+      },
+      {
+        tag: 'nonbyte-f64-resize',
+        imgW: r.pick([5, 11, 17]),
+        imgH: r.pick([5, 13, 19]),
+        targetW: r.pick([7, 13, 21]),
+        targetH: r.pick([7, 11, 17]),
+        dtype: r.bool(0.5) ? 'uint8' : 'float32',
+        doRescale: true,
+        rescaleFactor: 1 / 255,
+        doNormalize: r.bool(0.5),
+        mean: [0.485, 0.456, 0.406],
+        std: [0.229, 0.224, 0.225],
+        snakeCase: false,
+        padFront: 0,
+        pattern: 'random',
+        nonByteInput: true,
       },
     ];
     if (seed % 10 === 1) {
@@ -6212,17 +6290,55 @@ async function runBackgroundSeed(seed, rng, violations) {
         mean: [0.485, 0.456, 0.406],
         std: [0.229, 0.224, 0.225],
         snakeCase: true,
+        padFront: 0,
+        pattern: 'random',
       });
     }
 
+    const EXTREME_CORNERS = [
+      [0, 0, 0], [255, 255, 255], [255, 0, 0], [0, 255, 0],
+      [0, 0, 255], [255, 255, 0], [0, 255, 255], [255, 0, 255],
+    ];
+
     for (const spec of caseSpecs) {
       const nPx = spec.imgW * spec.imgH;
-      const padFront = r.bool(0.35) ? r.int(4, 24) : 0;
-      const backing = new Uint8Array(padFront + nPx * 4 + 8);
-      for (let i = 0; i < nPx * 4; i++) backing[padFront + i] = r.int(0, 255);
-      const rgba = padFront > 0
-        ? backing.subarray(padFront, padFront + nPx * 4)
-        : new Uint8ClampedArray(backing.buffer, 0, nPx * 4);
+      const padFront = spec.padFront ?? 0;
+      let rgba;
+      if (spec.nonByteInput) {
+        rgba = new Float64Array(nPx * 4);
+        for (let i = 0; i < nPx * 4; i++) rgba[i] = r.int(0, 255);
+        recordCoverage('bg.layout-bilinear-nonbyte-input');
+      } else {
+        const backing = new Uint8Array(padFront + nPx * 4 + 8);
+        if (spec.pattern === 'extreme-corners') {
+          for (let p = 0; p < nPx; p++) {
+            const c = p < 4 || p >= nPx - 4 || r.bool(0.65)
+              ? EXTREME_CORNERS[(p + seed) % EXTREME_CORNERS.length]
+              : [r.int(0, 255), r.int(0, 255), r.int(0, 255)];
+            const o = padFront + p * 4;
+            backing[o] = c[0];
+            backing[o + 1] = c[1];
+            backing[o + 2] = c[2];
+            backing[o + 3] = 255;
+          }
+          recordCoverage('bg.layout-bilinear-extreme-rgb');
+        } else {
+          for (let i = 0; i < nPx * 4; i++) backing[padFront + i] = r.int(0, 255);
+        }
+        rgba = padFront > 0
+          ? backing.subarray(padFront, padFront + nPx * 4)
+          : new Uint8ClampedArray(backing.buffer, 0, nPx * 4);
+        if (padFront % 4 !== 0) recordCoverage('bg.layout-bilinear-unaligned-subarray');
+      }
+      if (spec.imgW === spec.targetW && spec.imgH === spec.targetH) {
+        recordCoverage('bg.layout-bilinear-1to1-fastpath');
+      } else {
+        recordCoverage('bg.layout-bilinear-prime-dims');
+      }
+      if (spec.dtype === 'uint8') recordCoverage('bg.layout-bilinear-u8');
+      else if (spec.doNormalize) recordCoverage('bg.layout-bilinear-f32-norm');
+      else recordCoverage('bg.layout-bilinear-f32-scaled');
+
       const rgbaSnap = new rgba.constructor(rgba);
 
       const opts = spec.snakeCase
@@ -6249,7 +6365,7 @@ async function runBackgroundSeed(seed, rng, violations) {
       const got = preprocessForLayout(rgba, spec.imgW, spec.imgH, opts);
       const got2 = preprocessForLayout(rgba, spec.imgW, spec.imgH, opts);
       const ref = refBilinearLayout(rgba, spec.imgW, spec.imgH, opts);
-      const ctx = { seed, tag: spec.tag, imgW: spec.imgW, imgH: spec.imgH, targetW: spec.targetW, targetH: spec.targetH, dtype: spec.dtype };
+      const ctx = { seed, tag: spec.tag, imgW: spec.imgW, imgH: spec.imgH, targetW: spec.targetW, targetH: spec.targetH, dtype: spec.dtype, padFront };
 
       check(deepEqual(rgba, rgbaSnap), 'bg.heron-preprocess-no-mutate', 'preprocessForLayout mutated input RGBA buffer', ctx);
       check(deepEqual(got, got2), 'bg.heron-preprocess-deterministic', 'preprocessForLayout is non-deterministic', ctx);
@@ -6270,6 +6386,7 @@ async function runBackgroundSeed(seed, rng, violations) {
         ctx
       );
 
+      const isOneToOne = spec.imgW === spec.targetW && spec.imgH === spec.targetH;
       const planeSize = spec.targetW * spec.targetH;
       const scale = spec.doRescale ? spec.rescaleFactor : 1;
       for (let c = 0; c < 3; c++) {
@@ -6292,7 +6409,7 @@ async function runBackgroundSeed(seed, rng, violations) {
           );
           if (spec.dtype === 'uint8') {
             const frac = ref.rawRgb[idx] - Math.floor(ref.rawRgb[idx]);
-            const maxDiff = Math.abs(frac - 0.5) < 1e-6 ? 1 : 0;
+            const maxDiff = (!isOneToOne && Math.abs(frac - 0.5) < 1e-6) ? 1 : 0;
             check(
               Math.abs(gv - rv) <= maxDiff,
               'bg.heron-preprocess-bilinear-oracle-u8',
@@ -6300,7 +6417,7 @@ async function runBackgroundSeed(seed, rng, violations) {
               { ...ctx, idx, c, gv, rv }
             );
           } else {
-            const tol = 1e-4 * Math.max(1, Math.abs(rv));
+            const tol = 1e-5 * Math.max(1, Math.abs(rv));
             check(
               Math.abs(gv - rv) <= tol,
               'bg.heron-preprocess-bilinear-oracle-f32',
@@ -6326,6 +6443,8 @@ async function runBackgroundSeed(seed, rng, violations) {
       }
     }
 
+    const badNonByte = new Float64Array(4 * 4 * 4).fill(128);
+    badNonByte[5] = Number.NaN;
     const badCalls = [
       () => preprocessForLayout(null, 8, 8, { targetW: 16, targetH: 16 }),
       () => preprocessForLayout(new Uint8Array(12), 4, 4, { targetW: 16, targetH: 16 }),
@@ -6333,12 +6452,41 @@ async function runBackgroundSeed(seed, rng, violations) {
       () => preprocessForLayout(new Uint8Array(64), 4, 4, { targetW: 0, targetH: 16 }),
       () => preprocessForLayout(new Uint8Array(64), 4, 4, { targetW: 16, targetH: 16, rescaleFactor: 0 }),
       () => preprocessForLayout(new Uint8Array(64), 4, 4, { targetW: 16, targetH: 16, doNormalize: true, std: [0.2, 0, 0.2] }),
+      () => preprocessForLayout(badNonByte, 4, 4, { targetW: 4, targetH: 4, dtype: 'float32' }),
     ];
     for (let bi = 0; bi < badCalls.length; bi++) {
-      let threw = false;
-      try { badCalls[bi](); } catch { threw = true; }
-      check(threw, 'bg.heron-preprocess-rejects-invalid', `preprocessForLayout failed to reject invalid case #${bi}`, { seed, bi });
+      let caught = null;
+      try { badCalls[bi](); } catch (e) { caught = e; }
+      check(
+        Boolean(caught && caught.isInvariant === true),
+        'bg.heron-preprocess-rejects-invalid',
+        `preprocessForLayout failed to fail-fast invariant on invalid case #${bi}`,
+        { seed, bi, err: caught?.message }
+      );
     }
+
+    const trimW = 64;
+    const trimH = 64;
+    const trimBg = [244, 240, 232];
+    const trimInk = [24, 26, 30];
+    const trimBuf = makeSolidBuf(trimW, trimH, trimBg);
+    paintStripes(trimBuf, trimW, trimH, { x: 4, y: 4, w: 56, h: 56 }, trimInk, 2, 1);
+    const smallProbeBox = { x: 8, y: 8, w: 48, h: 48 };
+    const smallProbeLine = [{ x: 10, y: 10, w: 44, h: 44 }];
+    const preTrimInk = sampleInkAndWeight(trimBuf, trimW, trimH, trimBg, smallProbeLine);
+    const preTrimBlock = sampleBlockColors(trimBuf, trimW, trimH, smallProbeBox, { lineBoxesPx: smallProbeLine });
+    const hugeLineBoxes = Array.from({ length: 24 }, () => ({ x: 8, y: 8, w: 48, h: 48 }));
+    const bigInk = sampleInkAndWeight(trimBuf, trimW, trimH, trimBg, hugeLineBoxes);
+    const postTrimInk = sampleInkAndWeight(trimBuf, trimW, trimH, trimBg, smallProbeLine);
+    const postTrimBlock = sampleBlockColors(trimBuf, trimW, trimH, smallProbeBox, { lineBoxesPx: smallProbeLine });
+    recordCoverage('bg.scratch-retention-trim');
+    check(
+      isValidRgb(bigInk.bg) && isValidRgb(bigInk.fg) && contrastRatio(bigInk.bg, bigInk.fg) >= 4.5 &&
+      deepEqual(postTrimInk, preTrimInk) && deepEqual(postTrimBlock, preTrimBlock),
+      'bg.scratch-retention-trim-parity',
+      'post-trimScratchBuffers sampleInkAndWeight/sampleBlockColors diverged from pre-trim baseline',
+      { seed, preTrimInk, postTrimInk, preTrimBlock, postTrimBlock }
+    );
   });
 }
 
@@ -9496,7 +9644,12 @@ const TIGER_CMAP4_CPS = [0x20, 0x41, 0x42, 0x43, 0x44, 0x61, 0x62, 0xE9, 0x4E2D,
 function getStaticTigerCmapTtf(locaFormat) {
   let bytes = staticTigerTtfCache.get(locaFormat);
   if (!bytes) {
-    bytes = buildDstSyntheticTtf(TIGER_CMAP4_CPS, { includeFormat12: false, locaFormat }).bytes;
+    bytes = buildSyntheticTtfWithMeta(TIGER_CMAP4_CPS, {
+      postscriptName: 'DstSynthSans',
+      includeFormat12: false,
+      locaFormat,
+      compositeCp: 0x00E9,
+    }).bytes;
     staticTigerTtfCache.set(locaFormat, bytes);
   }
   return bytes;
@@ -9507,7 +9660,7 @@ function getCachedDstSyntheticTtf(ttfCjk, locaFormat, includeFormat12, baseCps) 
   const key = `${ttfCjk}|${locaFormat}|${includeFormat12 ? 1 : 0}`;
   let entry = dstSyntheticTtfCache.get(key);
   if (!entry) {
-    entry = buildDstSyntheticTtf([...baseCps], {
+    entry = buildSyntheticTtfWithMeta([...baseCps], {
       postscriptName: `DstSynthL${locaFormat}F${includeFormat12 ? 12 : 4}`,
       locaFormat,
       includeFormat12,
@@ -11650,367 +11803,6 @@ async function runExportSeed(seed, rng, violations) {
   });
 }
 
-function calcTtfChecksum(bytes) {
-  let sum = 0;
-  const len = bytes.length;
-  for (let i = 0; i < len; i += 4) {
-    const b0 = bytes[i] || 0;
-    const b1 = i + 1 < len ? bytes[i + 1] : 0;
-    const b2 = i + 2 < len ? bytes[i + 2] : 0;
-    const b3 = i + 3 < len ? bytes[i + 3] : 0;
-    const val = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0;
-    sum = (sum + val) >>> 0;
-  }
-  return sum >>> 0;
-}
-
-function pad4(u8) {
-  const rem = u8.length % 4;
-  if (rem === 0) return u8;
-  const out = new Uint8Array(u8.length + (4 - rem));
-  out.set(u8, 0);
-  return out;
-}
-
-function makeSimpleGlyfRect(xMin, yMin, xMax, yMax) {
-  const out = new Uint8Array(36);
-  const dv = new DataView(out.buffer);
-  dv.setInt16(0, 1, false);
-  dv.setInt16(2, xMin, false);
-  dv.setInt16(4, yMin, false);
-  dv.setInt16(6, xMax, false);
-  dv.setInt16(8, yMax, false);
-  dv.setUint16(10, 3, false);
-  dv.setUint16(12, 0, false);
-  out[14] = 0x01; out[15] = 0x01; out[16] = 0x01; out[17] = 0x01;
-  const dx = xMax - xMin;
-  const dy = yMax - yMin;
-  dv.setInt16(18, xMin, false);
-  dv.setInt16(20, dx, false);
-  dv.setInt16(22, 0, false);
-  dv.setInt16(24, -dx, false);
-  dv.setInt16(26, yMin, false);
-  dv.setInt16(28, 0, false);
-  dv.setInt16(30, dy, false);
-  dv.setInt16(32, 0, false);
-  return out;
-}
-
-function makeCompositeGlyf(baseGid, accentGid) {
-  const out = new Uint8Array(28);
-  const dv = new DataView(out.buffer);
-  dv.setInt16(0, -1, false);
-  dv.setInt16(2, 50, false);
-  dv.setInt16(4, 0, false);
-  dv.setInt16(6, 550, false);
-  dv.setInt16(8, 820, false);
-  dv.setUint16(10, 0x0023, false);
-  dv.setUint16(12, baseGid, false);
-  dv.setInt16(14, 0, false);
-  dv.setInt16(16, 0, false);
-  dv.setUint16(18, 0x0003, false);
-  dv.setUint16(20, accentGid, false);
-  dv.setInt16(22, 80, false);
-  dv.setInt16(24, 720, false);
-  return out;
-}
-
-function buildCmapSubtableFmt4(bmpPairs) {
-  const runs = [];
-  for (const [cp, gid] of bmpPairs) {
-    const prev = runs.at(-1);
-    if (prev && cp === prev.end + 1 && gid === prev.startGid + (cp - prev.start)) {
-      prev.end = cp;
-    } else {
-      runs.push({ start: cp, end: cp, startGid: gid });
-    }
-  }
-  runs.push({ start: 0xFFFF, end: 0xFFFF, startGid: 0, isSentinel: true });
-
-  const segCount = runs.length;
-  const segCountX2 = segCount * 2;
-  const entrySelector = Math.floor(Math.log2(segCount));
-  const searchRange = (1 << entrySelector) * 2;
-  const rangeShift = segCountX2 - searchRange;
-  const length = 16 + segCount * 8;
-  const buf = new Uint8Array(length);
-  const dv = new DataView(buf.buffer);
-  dv.setUint16(0, 4, false);
-  dv.setUint16(2, length, false);
-  dv.setUint16(4, 0, false);
-  dv.setUint16(6, segCountX2, false);
-  dv.setUint16(8, searchRange, false);
-  dv.setUint16(10, entrySelector, false);
-  dv.setUint16(12, rangeShift, false);
-
-  let off = 14;
-  for (const r of runs) { dv.setUint16(off, r.end, false); off += 2; }
-  dv.setUint16(off, 0, false); off += 2;
-  for (const r of runs) { dv.setUint16(off, r.start, false); off += 2; }
-  for (const r of runs) {
-    const delta = r.isSentinel ? 1 : ((r.startGid - r.start) & 0xFFFF);
-    dv.setUint16(off, delta, false);
-    off += 2;
-  }
-  for (let i = 0; i < segCount; i++) { dv.setUint16(off, 0, false); off += 2; }
-  return buf;
-}
-
-function buildCmapSubtableFmt12(allPairs) {
-  const runs = [];
-  for (const [cp, gid] of allPairs) {
-    const prev = runs.at(-1);
-    if (prev && cp === prev.end + 1 && gid === prev.startGid + (cp - prev.start)) {
-      prev.end = cp;
-    } else {
-      runs.push({ start: cp, end: cp, startGid: gid });
-    }
-  }
-  const length = 16 + runs.length * 12;
-  const buf = new Uint8Array(length);
-  const dv = new DataView(buf.buffer);
-  dv.setUint16(0, 12, false);
-  dv.setUint16(2, 0, false);
-  dv.setUint32(4, length, false);
-  dv.setUint32(8, 0, false);
-  dv.setUint32(12, runs.length, false);
-  let off = 16;
-  for (const r of runs) {
-    dv.setUint32(off, r.start, false);
-    dv.setUint32(off + 4, r.end, false);
-    dv.setUint32(off + 8, r.startGid, false);
-    off += 12;
-  }
-  return buf;
-}
-
-function buildNameTable(psName) {
-  const entries = [
-    [1, psName],
-    [2, 'Regular'],
-    [4, psName],
-    [6, psName],
-  ];
-  const encoded = entries.map(([id, str]) => {
-    const b = new Uint8Array(str.length * 2);
-    for (let i = 0; i < str.length; i++) {
-      const c = str.charCodeAt(i);
-      b[i * 2] = (c >>> 8) & 0xFF;
-      b[i * 2 + 1] = c & 0xFF;
-    }
-    return { id, b };
-  });
-  const count = encoded.length;
-  const strOff = 6 + count * 12;
-  const strLen = encoded.reduce((s, e) => s + e.b.length, 0);
-  const out = new Uint8Array(strOff + strLen);
-  const dv = new DataView(out.buffer);
-  dv.setUint16(0, 0, false);
-  dv.setUint16(2, count, false);
-  dv.setUint16(4, strOff, false);
-  let curRec = 6;
-  let curStr = 0;
-  for (const e of encoded) {
-    dv.setUint16(curRec, 3, false);
-    dv.setUint16(curRec + 2, 1, false);
-    dv.setUint16(curRec + 4, 0x0409, false);
-    dv.setUint16(curRec + 6, e.id, false);
-    dv.setUint16(curRec + 8, e.b.length, false);
-    dv.setUint16(curRec + 10, curStr, false);
-    out.set(e.b, strOff + curStr);
-    curRec += 12;
-    curStr += e.b.length;
-  }
-  return out;
-}
-
-function buildDstSyntheticTtf(codePoints, {
-  postscriptName = 'DstSynthSans',
-  locaFormat = 1,
-  includeFormat12 = true,
-  compositeCp = 0x00E9,
-} = {}) {
-  const sortedCps = [...new Set(codePoints.filter((cp) => Number.isInteger(cp) && cp >= 0x20 && cp <= 0x10FFFF && (includeFormat12 || cp <= 0xFFFF)))].sort((a, b) => a - b);
-  const hasComp = compositeCp != null && sortedCps.includes(compositeCp);
-  const k = sortedCps.length;
-  const baseCompGid = k + 1;
-  const accentCompGid = k + 2;
-  const numGlyphs = hasComp ? (k + 3) : (k + 1);
-
-  const pairs = sortedCps.map((cp, idx) => [cp, idx + 1]);
-  const bmpPairs = pairs.filter(([cp]) => cp <= 0xFFFF);
-
-  const glyphBufs = [];
-  const advWidths = [];
-  glyphBufs.push(makeSimpleGlyfRect(50, 0, 550, 700));
-  advWidths.push(600);
-  for (let i = 0; i < sortedCps.length; i++) {
-    const cp = sortedCps[i];
-    if (hasComp && cp === compositeCp) {
-      glyphBufs.push(makeCompositeGlyf(baseCompGid, accentCompGid));
-      advWidths.push(560);
-    } else if (cp === 0x20) {
-      glyphBufs.push(new Uint8Array(0));
-      advWidths.push(280);
-    } else {
-      const isWide = cp >= 0x3000;
-      glyphBufs.push(makeSimpleGlyfRect(40, 0, isWide ? 900 : 520, 700));
-      advWidths.push(isWide ? 960 : 580);
-    }
-  }
-  if (hasComp) {
-    glyphBufs.push(makeSimpleGlyfRect(50, 0, 480, 620));
-    advWidths.push(540);
-    glyphBufs.push(makeSimpleGlyfRect(0, 0, 140, 90));
-    advWidths.push(240);
-  }
-
-  let glyfTotal = 0;
-  for (const g of glyphBufs) glyfTotal += g.length;
-  const glyf = new Uint8Array(glyfTotal);
-  const loca = new Uint8Array((numGlyphs + 1) * (locaFormat === 0 ? 2 : 4));
-  const locaDv = new DataView(loca.buffer);
-  let gOff = 0;
-  for (let gid = 0; gid < numGlyphs; gid++) {
-    if (locaFormat === 0) locaDv.setUint16(gid * 2, gOff >>> 1, false);
-    else locaDv.setUint32(gid * 4, gOff, false);
-    glyf.set(glyphBufs[gid], gOff);
-    gOff += glyphBufs[gid].length;
-  }
-  if (locaFormat === 0) locaDv.setUint16(numGlyphs * 2, gOff >>> 1, false);
-  else locaDv.setUint32(numGlyphs * 4, gOff, false);
-
-  const hmtx = new Uint8Array(numGlyphs * 4);
-  const hmtxDv = new DataView(hmtx.buffer);
-  for (let gid = 0; gid < numGlyphs; gid++) {
-    hmtxDv.setUint16(gid * 4, advWidths[gid], false);
-    hmtxDv.setInt16(gid * 4 + 2, 40, false);
-  }
-
-  const head = new Uint8Array(54);
-  const headDv = new DataView(head.buffer);
-  headDv.setUint32(0, 0x00010000, false);
-  headDv.setUint32(4, 0x00010000, false);
-  headDv.setUint32(8, 0, false);
-  headDv.setUint32(12, 0x5F0F3CF5, false);
-  headDv.setUint16(16, 0x000B, false);
-  headDv.setUint16(18, 1000, false);
-  headDv.setInt16(36, 0, false);
-  headDv.setInt16(38, -200, false);
-  headDv.setInt16(40, 1000, false);
-  headDv.setInt16(42, 900, false);
-  headDv.setUint16(44, 0, false);
-  headDv.setUint16(46, 8, false);
-  headDv.setInt16(48, 2, false);
-  headDv.setInt16(50, locaFormat, false);
-  headDv.setInt16(52, 0, false);
-
-  const hhea = new Uint8Array(36);
-  const hheaDv = new DataView(hhea.buffer);
-  hheaDv.setUint32(0, 0x00010000, false);
-  hheaDv.setInt16(4, 800, false);
-  hheaDv.setInt16(6, -200, false);
-  hheaDv.setInt16(8, 0, false);
-  hheaDv.setUint16(10, 1000, false);
-  hheaDv.setInt16(16, 940, false);
-  hheaDv.setInt16(18, 1, false);
-  hheaDv.setUint16(34, numGlyphs, false);
-
-  const maxp = new Uint8Array(32);
-  const maxpDv = new DataView(maxp.buffer);
-  maxpDv.setUint32(0, 0x00010000, false);
-  maxpDv.setUint16(4, numGlyphs, false);
-  maxpDv.setUint16(6, 8, false);
-  maxpDv.setUint16(8, 2, false);
-  maxpDv.setUint16(10, 16, false);
-  maxpDv.setUint16(12, 4, false);
-  maxpDv.setUint16(14, 1, false);
-  maxpDv.setUint16(28, 2, false);
-  maxpDv.setUint16(30, 1, false);
-
-  const os2 = new Uint8Array(78);
-  const os2Dv = new DataView(os2.buffer);
-  os2Dv.setUint16(0, 1, false);
-  os2Dv.setUint16(4, 400, false);
-  os2Dv.setUint16(6, 5, false);
-  os2Dv.setInt16(68, 800, false);
-  os2Dv.setInt16(70, -200, false);
-  os2Dv.setUint16(74, 800, false);
-  os2Dv.setUint16(76, 200, false);
-
-  const post = new Uint8Array(32);
-  const postDv = new DataView(post.buffer);
-  postDv.setUint32(0, 0x00030000, false);
-
-  const name = buildNameTable(postscriptName);
-
-  const fmt4 = buildCmapSubtableFmt4(bmpPairs);
-  const fmt12 = includeFormat12 ? buildCmapSubtableFmt12(pairs) : null;
-  const numCmapRecs = fmt12 ? 2 : 1;
-  const cmapHeaderLen = 4 + numCmapRecs * 8;
-  const cmap = new Uint8Array(cmapHeaderLen + fmt4.length + (fmt12 ? fmt12.length : 0));
-  const cmapDv = new DataView(cmap.buffer);
-  cmapDv.setUint16(0, 0, false);
-  cmapDv.setUint16(2, numCmapRecs, false);
-  cmapDv.setUint16(4, 3, false);
-  cmapDv.setUint16(6, 1, false);
-  cmapDv.setUint32(8, cmapHeaderLen, false);
-  cmap.set(fmt4, cmapHeaderLen);
-  if (fmt12) {
-    cmapDv.setUint16(12, 3, false);
-    cmapDv.setUint16(14, 10, false);
-    cmapDv.setUint32(16, cmapHeaderLen + fmt4.length, false);
-    cmap.set(fmt12, cmapHeaderLen + fmt4.length);
-  }
-
-  const tables = [
-    ['OS/2', os2],
-    ['cmap', cmap],
-    ['glyf', glyf],
-    ['head', head],
-    ['hhea', hhea],
-    ['hmtx', hmtx],
-    ['loca', loca],
-    ['maxp', maxp],
-    ['name', name],
-    ['post', post],
-  ].sort((a, b) => (a[0] < b[0] ? -1 : 1));
-
-  const numTables = tables.length;
-  const entrySelector = Math.floor(Math.log2(numTables));
-  const searchRange = (1 << entrySelector) * 16;
-  const rangeShift = numTables * 16 - searchRange;
-  const dirEnd = 12 + numTables * 16;
-
-  const padded = tables.map(([tag, data]) => ({ tag, rawLen: data.length, padded: pad4(data) }));
-  const totalLen = dirEnd + padded.reduce((s, t) => s + t.padded.length, 0);
-  const out = new Uint8Array(totalLen);
-  const dv = new DataView(out.buffer);
-  dv.setUint32(0, 0x00010000, false);
-  dv.setUint16(4, numTables, false);
-  dv.setUint16(6, searchRange, false);
-  dv.setUint16(8, entrySelector, false);
-  dv.setUint16(10, rangeShift, false);
-
-  let dataOff = dirEnd;
-  let headOff = -1;
-  for (let i = 0; i < numTables; i++) {
-    const t = padded[i];
-    const recOff = 12 + i * 16;
-    for (let c = 0; c < 4; c++) out[recOff + c] = t.tag.charCodeAt(c);
-    dv.setUint32(recOff + 4, calcTtfChecksum(t.padded), false);
-    dv.setUint32(recOff + 8, dataOff, false);
-    dv.setUint32(recOff + 12, t.rawLen, false);
-    out.set(t.padded, dataOff);
-    if (t.tag === 'head') headOff = dataOff;
-    dataOff += t.padded.length;
-  }
-  const adj = (0xB1B0AFBA - calcTtfChecksum(out)) >>> 0;
-  dv.setUint32(headOff + 8, adj, false);
-
-  return { bytes: out, numGlyphs, hasComp, compositeCp };
-}
-
 const staticComplexScriptTtfCache = new Map();
 function getStaticComplexScriptTtf(locaFormat = 1) {
   const key = locaFormat === 0 ? 0 : 1;
@@ -12034,17 +11826,7 @@ function getStaticComplexScriptTtf(locaFormat = 1) {
   for (let cp = 0x093E; cp <= 0x094D; cp++) cpSet.add(cp);
   cpSet.add(0x0964);
 
-  const sortedCps = [...cpSet].sort((a, b) => a - b);
   const compositeCp = 0x0623;
-  const k = sortedCps.length;
-  const baseCompGid = k + 1;
-  const accentCompGid = k + 2;
-  const ligComp1Gid = k + 3;
-  const ligComp2Gid = k + 4;
-  const ligLamAlefGid = k + 5;
-  const numGlyphs = k + 6;
-  const pairs = sortedCps.map((cp, idx) => [cp, idx + 1]);
-
   const isCombiningMark = (cp) => (
     (cp >= 0x05B0 && cp <= 0x05C7) ||
     (cp >= 0x064B && cp <= 0x0652) ||
@@ -12052,172 +11834,31 @@ function getStaticComplexScriptTtf(locaFormat = 1) {
     (cp >= 0x093E && cp <= 0x094D)
   );
 
-  const glyphBufs = [];
-  const advWidths = [];
-  glyphBufs.push(makeSimpleGlyfRect(50, 0, 550, 700));
-  advWidths.push(600);
-  for (let i = 0; i < sortedCps.length; i++) {
-    const cp = sortedCps[i];
-    if (cp === compositeCp) {
-      glyphBufs.push(makeCompositeGlyf(baseCompGid, accentCompGid));
-      advWidths.push(560);
-    } else if (cp === 0x20) {
-      glyphBufs.push(new Uint8Array(0));
-      advWidths.push(280);
-    } else if (isCombiningMark(cp)) {
-      glyphBufs.push(makeSimpleGlyfRect(20, 560, 180, 680));
-      advWidths.push(200);
-    } else {
-      glyphBufs.push(makeSimpleGlyfRect(40, 0, 520, 700));
-      advWidths.push(cp >= 0x0900 ? 600 : (cp >= 0x0590 ? 540 : 580));
-    }
-  }
-  glyphBufs.push(makeSimpleGlyfRect(50, 0, 480, 620));
-  advWidths.push(540);
-  glyphBufs.push(makeSimpleGlyfRect(0, 0, 140, 90));
-  advWidths.push(240);
-  glyphBufs.push(makeSimpleGlyfRect(30, 0, 380, 660));
-  advWidths.push(420);
-  glyphBufs.push(makeSimpleGlyfRect(30, 0, 340, 660));
-  advWidths.push(380);
-  glyphBufs.push(makeCompositeGlyf(ligComp1Gid, ligComp2Gid));
-  advWidths.push(740);
+  const built = buildSyntheticTtfWithMeta([...cpSet], {
+    postscriptName: `DstComplexSans${key}`,
+    locaFormat: key,
+    includeFormat12: true,
+    compositeCp,
+    glyphSpec: (cp) => (
+      isCombiningMark(cp)
+        ? { xMin: 20, yMin: 560, xMax: 180, yMax: 680, advanceWidth: 200, lsb: 30 }
+        : { xMin: 40, yMin: 0, xMax: 520, yMax: 700, advanceWidth: cp >= 0x0900 ? 600 : (cp >= 0x0590 ? 540 : 580), lsb: 30 }
+    ),
+    extraGlyphs: [
+      { name: 'ligComp1', xMin: 30, yMin: 0, xMax: 380, yMax: 660, advanceWidth: 420, lsb: 30 },
+      { name: 'ligComp2', xMin: 30, yMin: 0, xMax: 340, yMax: 660, advanceWidth: 380, lsb: 30 },
+      { name: 'ligLamAlef', advanceWidth: 740, lsb: 30, compositeOf: ['ligComp1', 'ligComp2'] },
+    ],
+  });
 
-  let glyfTotal = 0;
-  for (const g of glyphBufs) glyfTotal += g.length;
-  const glyf = new Uint8Array(glyfTotal);
-  const loca = new Uint8Array((numGlyphs + 1) * (key === 0 ? 2 : 4));
-  const locaDv = new DataView(loca.buffer);
-  let gOff = 0;
-  for (let gid = 0; gid < numGlyphs; gid++) {
-    if (key === 0) locaDv.setUint16(gid * 2, gOff >>> 1, false);
-    else locaDv.setUint32(gid * 4, gOff, false);
-    glyf.set(glyphBufs[gid], gOff);
-    gOff += glyphBufs[gid].length;
-  }
-  if (key === 0) locaDv.setUint16(numGlyphs * 2, gOff >>> 1, false);
-  else locaDv.setUint32(numGlyphs * 4, gOff, false);
-
-  const hmtx = new Uint8Array(numGlyphs * 4);
-  const hmtxDv = new DataView(hmtx.buffer);
-  for (let gid = 0; gid < numGlyphs; gid++) {
-    hmtxDv.setUint16(gid * 4, advWidths[gid], false);
-    hmtxDv.setInt16(gid * 4 + 2, 30, false);
-  }
-
-  const head = new Uint8Array(54);
-  const headDv = new DataView(head.buffer);
-  headDv.setUint32(0, 0x00010000, false);
-  headDv.setUint32(4, 0x00010000, false);
-  headDv.setUint32(8, 0, false);
-  headDv.setUint32(12, 0x5F0F3CF5, false);
-  headDv.setUint16(16, 0x000B, false);
-  headDv.setUint16(18, 1000, false);
-  headDv.setInt16(36, 0, false);
-  headDv.setInt16(38, -200, false);
-  headDv.setInt16(40, 1000, false);
-  headDv.setInt16(42, 900, false);
-  headDv.setUint16(46, 8, false);
-  headDv.setInt16(48, 2, false);
-  headDv.setInt16(50, key, false);
-
-  const hhea = new Uint8Array(36);
-  const hheaDv = new DataView(hhea.buffer);
-  hheaDv.setUint32(0, 0x00010000, false);
-  hheaDv.setInt16(4, 800, false);
-  hheaDv.setInt16(6, -200, false);
-  hheaDv.setUint16(10, 1000, false);
-  hheaDv.setInt16(16, 940, false);
-  hheaDv.setInt16(18, 1, false);
-  hheaDv.setUint16(34, numGlyphs, false);
-
-  const maxp = new Uint8Array(32);
-  const maxpDv = new DataView(maxp.buffer);
-  maxpDv.setUint32(0, 0x00010000, false);
-  maxpDv.setUint16(4, numGlyphs, false);
-  maxpDv.setUint16(6, 8, false);
-  maxpDv.setUint16(8, 2, false);
-  maxpDv.setUint16(10, 16, false);
-  maxpDv.setUint16(12, 4, false);
-  maxpDv.setUint16(14, 1, false);
-  maxpDv.setUint16(28, 2, false);
-  maxpDv.setUint16(30, 1, false);
-
-  const os2 = new Uint8Array(78);
-  const os2Dv = new DataView(os2.buffer);
-  os2Dv.setUint16(0, 1, false);
-  os2Dv.setUint16(4, 400, false);
-  os2Dv.setUint16(6, 5, false);
-  os2Dv.setInt16(68, 800, false);
-  os2Dv.setInt16(70, -200, false);
-  os2Dv.setUint16(74, 800, false);
-  os2Dv.setUint16(76, 200, false);
-
-  const post = new Uint8Array(32);
-  new DataView(post.buffer).setUint32(0, 0x00030000, false);
-  const name = buildNameTable(`DstComplexSans${key}`);
-
-  const fmt4 = buildCmapSubtableFmt4(pairs);
-  const fmt12 = buildCmapSubtableFmt12(pairs);
-  const cmapHeaderLen = 20;
-  const cmap = new Uint8Array(cmapHeaderLen + fmt4.length + fmt12.length);
-  const cmapDv = new DataView(cmap.buffer);
-  cmapDv.setUint16(0, 0, false);
-  cmapDv.setUint16(2, 2, false);
-  cmapDv.setUint16(4, 3, false);
-  cmapDv.setUint16(6, 1, false);
-  cmapDv.setUint32(8, cmapHeaderLen, false);
-  cmap.set(fmt4, cmapHeaderLen);
-  cmapDv.setUint16(12, 3, false);
-  cmapDv.setUint16(14, 10, false);
-  cmapDv.setUint32(16, cmapHeaderLen + fmt4.length, false);
-  cmap.set(fmt12, cmapHeaderLen + fmt4.length);
-
-  const tables = [
-    ['OS/2', os2],
-    ['cmap', cmap],
-    ['glyf', glyf],
-    ['head', head],
-    ['hhea', hhea],
-    ['hmtx', hmtx],
-    ['loca', loca],
-    ['maxp', maxp],
-    ['name', name],
-    ['post', post],
-  ].sort((a, b) => (a[0] < b[0] ? -1 : 1));
-
-  const numTables = tables.length;
-  const entrySelector = Math.floor(Math.log2(numTables));
-  const searchRange = (1 << entrySelector) * 16;
-  const rangeShift = numTables * 16 - searchRange;
-  const dirEnd = 12 + numTables * 16;
-  const padded = tables.map(([tag, data]) => ({ tag, rawLen: data.length, padded: pad4(data) }));
-  const totalLen = dirEnd + padded.reduce((s, t) => s + t.padded.length, 0);
-  const out = new Uint8Array(totalLen);
-  const dv = new DataView(out.buffer);
-  dv.setUint32(0, 0x00010000, false);
-  dv.setUint16(4, numTables, false);
-  dv.setUint16(6, searchRange, false);
-  dv.setUint16(8, entrySelector, false);
-  dv.setUint16(10, rangeShift, false);
-
-  let dataOff = dirEnd;
-  let headOff = -1;
-  for (let i = 0; i < numTables; i++) {
-    const t = padded[i];
-    const recOff = 12 + i * 16;
-    for (let c = 0; c < 4; c++) out[recOff + c] = t.tag.charCodeAt(c);
-    dv.setUint32(recOff + 4, calcTtfChecksum(t.padded), false);
-    dv.setUint32(recOff + 8, dataOff, false);
-    dv.setUint32(recOff + 12, t.rawLen, false);
-    out.set(t.padded, dataOff);
-    if (t.tag === 'head') headOff = dataOff;
-    dataOff += t.padded.length;
-  }
-  dv.setUint32(headOff + 8, (0xB1B0AFBA - calcTtfChecksum(out)) >>> 0, false);
-
-  const parsed = truetypeMod.parseTrueType(out);
-  const info = { bytes: out, parsed, numGlyphs, ligLamAlefGid, compositeCp };
+  const parsed = truetypeMod.parseTrueType(built.bytes);
+  const info = {
+    bytes: built.bytes,
+    parsed,
+    numGlyphs: built.numGlyphs,
+    ligLamAlefGid: built.extraGids.ligLamAlef,
+    compositeCp,
+  };
   staticComplexScriptTtfCache.set(key, info);
   return info;
 }
@@ -12537,7 +12178,7 @@ function validateSubsetFontFile2(bytes) {
       return { valid: false, error: `missing required table ${req}`, subsetNumGlyphs: 0, compositeGlyphsChecked: 0, compositeValid: false };
     }
   }
-  const wholeSum = calcTtfChecksum(bytes);
+  const wholeSum = ttfChecksum(bytes);
   if (wholeSum !== 0xB1B0AFBA) {
     return { valid: false, error: `head checkSumAdjustment mismatch (got 0x${wholeSum.toString(16)})`, subsetNumGlyphs: 0, compositeGlyphsChecked: 0, compositeValid: false };
   }
@@ -17844,6 +17485,379 @@ async function runOcrSeed(seed, rng, violations) {
       { seed, errEvents, statsBefore, statsAfter }
     );
   });
+
+  await runPart(violations, async () => {
+    const verifySha256Bytes = ocrMod?.verifySha256Bytes;
+    const createHeronEngineController = ocrMod?.createHeronEngineController;
+    const hasCachedLayoutModels = ocrMod?.hasCachedLayoutModels;
+    const HERON_MODEL_REVISION = ocrMod?.HERON_MODEL_REVISION;
+    const HERON_MODEL_BASE_URL = ocrMod?.HERON_MODEL_BASE_URL;
+    const HERON_MODEL_SHA256 = ocrMod?.HERON_MODEL_SHA256;
+    const HERON_MODEL_SIZES = ocrMod?.HERON_MODEL_SIZES;
+    const isFileCached = translateWorkerMod?.isFileCached;
+    const resolveLocalModelRevision = translateWorkerMod?.resolveLocalModelRevision;
+    const sha256Hex = stateMod?.sha256Hex;
+
+    check(
+      typeof verifySha256Bytes === 'function' &&
+      typeof createHeronEngineController === 'function' &&
+      typeof hasCachedLayoutModels === 'function' &&
+      typeof isFileCached === 'function' &&
+      typeof resolveLocalModelRevision === 'function' &&
+      typeof sha256Hex === 'function',
+      'ocr.supply-chain-exports',
+      'missing supply-chain verification exports (verifySha256Bytes, createHeronEngineController, hasCachedLayoutModels, isFileCached, resolveLocalModelRevision)',
+      { seed }
+    );
+
+    const sha40Re = /^[0-9a-f]{40}$/;
+    const sha64Re = /^[0-9a-f]{64}$/;
+    check(
+      typeof HERON_MODEL_REVISION === 'string' && sha40Re.test(HERON_MODEL_REVISION) &&
+      typeof HERON_MODEL_BASE_URL === 'string' &&
+      !HERON_MODEL_BASE_URL.includes('/resolve/main') &&
+      HERON_MODEL_BASE_URL.endsWith(`/resolve/${HERON_MODEL_REVISION}`) &&
+      HERON_MODEL_SHA256 &&
+      Object.entries(HERON_MODEL_SHA256).length >= 3 &&
+      Object.entries(HERON_MODEL_SHA256).every(([, h]) => typeof h === 'string' && sha64Re.test(h)) &&
+      HERON_MODEL_SIZES && Number.isInteger(HERON_MODEL_SIZES['model.onnx']) && HERON_MODEL_SIZES['model.onnx'] > 0,
+      'ocr.heron-immutable-pinning',
+      'HERON_MODEL_REVISION/BASE_URL/SHA256/SIZES pinning contract violated',
+      { seed, HERON_MODEL_REVISION, HERON_MODEL_BASE_URL }
+    );
+
+    const r = createRng('ocr:supply-chain-integrity', seed);
+    const lengths = [0, 1, 55, 56, 63, 64, 65, 128, r.int(2, 511), r.int(512, 2048)];
+    for (let li = 0; li < lengths.length; li++) {
+      const len = lengths[li];
+      const padBefore = r.int(0, 17);
+      const padAfter = r.int(0, 13);
+      const backing = new Uint8Array(padBefore + len + padAfter);
+      for (let i = 0; i < backing.length; i++) backing[i] = r.int(0, 255);
+      const slice = backing.subarray(padBefore, padBefore + len);
+      const refHex = createHash('sha256').update(slice).digest('hex');
+      const pureHex = sha256Hex(slice);
+      check(
+        refHex === pureHex,
+        'ocr.sha256-pure-vs-openssl-parity',
+        `state.sha256Hex diverged from OpenSSL on len=${len}, pad=${padBefore}`,
+        { seed, len, padBefore, refHex, pureHex }
+      );
+
+      const inputView = li === 1 ? slice.slice().buffer : (li === 3 && len % 2 === 0 && padBefore % 2 === 0 ? new Uint16Array(backing.buffer, padBefore, len / 2) : slice);
+      const okSubtle = await verifySha256Bytes(inputView, li % 2 === 0 ? refHex : refHex.toUpperCase(), {
+        label: `fuzz-${li}`,
+        expectedSize: len,
+      });
+      const okFallback = await verifySha256Bytes(slice, refHex, {
+        label: `fuzz-fb-${li}`,
+        forceFallback: true,
+        expectedSize: len,
+      });
+      check(
+        okSubtle?.ok === true && okSubtle.sha256 === refHex && okSubtle.byteLength === len &&
+        okFallback?.ok === true && okFallback.sha256 === refHex && okFallback.byteLength === len,
+        'ocr.verifySha256Bytes-valid-pass',
+        `verifySha256Bytes failed on valid buffer len=${len}`,
+        { seed, len, okSubtle, okFallback }
+      );
+
+      if (len > 0) {
+        const tampered = new Uint8Array(slice);
+        const flipIdx = r.int(0, len - 1);
+        const flipBit = r.int(0, 7);
+        tampered[flipIdx] ^= (1 << flipBit);
+
+        let errSubtle = null;
+        try {
+          await verifySha256Bytes(tampered, refHex, { label: `tamper-${li}` });
+        } catch (e) {
+          errSubtle = e;
+        }
+        let errFallback = null;
+        try {
+          await verifySha256Bytes(tampered, refHex, { label: `tamper-fb-${li}`, forceFallback: true });
+        } catch (e) {
+          errFallback = e;
+        }
+        check(
+          errSubtle?.code === 'INTEGRITY_MISMATCH' && errSubtle.expected === refHex && errSubtle.actual !== refHex &&
+          errFallback?.code === 'INTEGRITY_MISMATCH' && errFallback.expected === refHex && errFallback.actual !== refHex &&
+          errSubtle.actual === errFallback.actual,
+          'ocr.verifySha256Bytes-single-bit-tamper',
+          `single-bit tamper at idx=${flipIdx} bit=${flipBit} did not throw INTEGRITY_MISMATCH in both WebCrypto and fallback`,
+          { seed, len, flipIdx, flipBit, sCode: errSubtle?.code, fCode: errFallback?.code }
+        );
+      }
+    }
+    recordCoverage('ocr.sha256-webcrypto-and-fallback-parity');
+    recordCoverage('ocr.sha256-single-bit-tamper-mismatch');
+
+    let sizeMismatchErr = null;
+    try {
+      const sample = new Uint8Array([1, 2, 3, 4]);
+      const h = createHash('sha256').update(sample).digest('hex');
+      await verifySha256Bytes(sample, h, { expectedSize: 5 });
+    } catch (e) {
+      sizeMismatchErr = e;
+    }
+    let badHexErr = null;
+    try {
+      await verifySha256Bytes(new Uint8Array([1, 2]), 'not-a-valid-sha256');
+    } catch (e) {
+      badHexErr = e;
+    }
+    let abortErr = null;
+    try {
+      const ac = new AbortController();
+      ac.abort();
+      await verifySha256Bytes(new Uint8Array([1]), createHash('sha256').update(new Uint8Array([1])).digest('hex'), { signal: ac.signal });
+    } catch (e) {
+      abortErr = e;
+    }
+    check(
+      sizeMismatchErr?.code === 'INTEGRITY_MISMATCH' &&
+      badHexErr?.isInvariant === true &&
+      abortErr?.name === 'AbortError',
+      'ocr.verifySha256Bytes-negative-space',
+      `negative-space check failed: size=${sizeMismatchErr?.code} badHex=${badHexErr?.isInvariant} abort=${abortErr?.name}`,
+      { seed }
+    );
+
+    const makeMockCache = () => {
+      const entries = new Map();
+      const putUrls = [];
+      const deletedUrls = [];
+      const cache = {
+        async match(req) {
+          const u = typeof req === 'string' ? req : String(req?.url || '');
+          const bytes = entries.get(u);
+          if (!bytes) return null;
+          return new Response(new Uint8Array(bytes), { status: 200, headers: { 'content-length': String(bytes.byteLength) } });
+        },
+        async put(req, res) {
+          const u = typeof req === 'string' ? req : String(req?.url || '');
+          putUrls.push(u);
+          const ab = await res.arrayBuffer();
+          entries.set(u, new Uint8Array(ab));
+        },
+        async delete(req) {
+          const u = typeof req === 'string' ? req : String(req?.url || '');
+          deletedUrls.push(u);
+          return entries.delete(u);
+        },
+        async keys() {
+          return [...entries.keys()].map((url) => ({ url }));
+        },
+      };
+      return { cache, entries, putUrls, deletedUrls };
+    };
+
+    const modelLen = r.int(64, 512);
+    const modelBytes = new Uint8Array(modelLen);
+    for (let i = 0; i < modelLen; i++) modelBytes[i] = r.int(0, 255);
+    const cfgBytes = new TextEncoder().encode(JSON.stringify({ id2label: { 0: 'Text', 1: 'Picture' } }));
+    const prepBytes = new TextEncoder().encode(JSON.stringify({ size: { width: 64, height: 64 } }));
+    const shaMap = Object.freeze({
+      'model.onnx': createHash('sha256').update(modelBytes).digest('hex'),
+      'config.json': createHash('sha256').update(cfgBytes).digest('hex'),
+      'preprocessor_config.json': createHash('sha256').update(prepBytes).digest('hex'),
+    });
+    const fakeRev = createHash('sha256').update(`rev-${seed}`).digest('hex').slice(0, 40);
+    const fakeBase = `https://huggingface.co/docling-project/docling-layout-heron-onnx/resolve/${fakeRev}`;
+    const modelUrl = `${fakeBase}/model.onnx`;
+    const cfgUrl = `${fakeBase}/config.json`;
+    const prepUrl = `${fakeBase}/preprocessor_config.json`;
+
+    let sessionCreates = 0;
+    const mockImportOrt = async () => ({
+      env: { logLevel: 'warning', wasm: {} },
+      InferenceSession: {
+        async create(bytes) {
+          sessionCreates++;
+          return {
+            inputNames: ['pixel_values'],
+            outputNames: ['logits', 'pred_boxes'],
+            bytesLen: bytes?.byteLength || 0,
+            async release() {},
+          };
+        },
+      },
+    });
+
+    const flipOneBit = (src) => {
+      const copy = new Uint8Array(src);
+      const pos = r.int(0, copy.length - 1);
+      copy[pos] ^= (1 << r.int(0, 7));
+      return copy;
+    };
+
+    const mc1 = makeMockCache();
+    mc1.entries.set(cfgUrl, new Uint8Array(cfgBytes));
+    mc1.entries.set(prepUrl, new Uint8Array(prepBytes));
+    mc1.entries.set(modelUrl, flipOneBit(modelBytes));
+    const ctrl1 = createHeronEngineController({ importOrt: mockImportOrt });
+    let errCachedModel = null;
+    try {
+      await ctrl1.getEngine({
+        modelBaseUrl: fakeBase,
+        openCache: async () => mc1.cache,
+        fetchImpl: async () => { throw new Error('network should not run on cached mismatch'); },
+        expectedSha256: shaMap,
+      });
+    } catch (e) {
+      errCachedModel = e;
+    }
+    recordCoverage('ocr.heron-tampered-cache-evict-model');
+    check(
+      errCachedModel?.code === 'INTEGRITY_MISMATCH' &&
+      mc1.deletedUrls.includes(modelUrl) &&
+      !mc1.entries.has(modelUrl) &&
+      sessionCreates === 0,
+      'ocr.heron-tampered-cached-model-evicted',
+      `tampered cached model.onnx was not rejected/evicted: code=${errCachedModel?.code} del=${JSON.stringify(mc1.deletedUrls)} sessions=${sessionCreates}`,
+      { seed, code: errCachedModel?.code, deletedUrls: mc1.deletedUrls, sessionCreates }
+    );
+
+    const mc2 = makeMockCache();
+    mc2.entries.set(cfgUrl, flipOneBit(cfgBytes));
+    mc2.entries.set(prepUrl, new Uint8Array(prepBytes));
+    mc2.entries.set(modelUrl, new Uint8Array(modelBytes));
+    const ctrl2 = createHeronEngineController({ importOrt: mockImportOrt });
+    let errCachedCfg = null;
+    try {
+      await ctrl2.getEngine({
+        modelBaseUrl: fakeBase,
+        openCache: async () => mc2.cache,
+        fetchImpl: async () => { throw new Error('network should not run on cached config mismatch'); },
+        expectedSha256: shaMap,
+      });
+    } catch (e) {
+      errCachedCfg = e;
+    }
+    recordCoverage('ocr.heron-tampered-cache-evict-config');
+    check(
+      errCachedCfg?.code === 'INTEGRITY_MISMATCH' &&
+      mc2.deletedUrls.includes(cfgUrl) &&
+      !mc2.entries.has(cfgUrl) &&
+      sessionCreates === 0,
+      'ocr.heron-tampered-cached-config-evicted',
+      `tampered cached config.json was swallowed or not evicted: code=${errCachedCfg?.code} del=${JSON.stringify(mc2.deletedUrls)}`,
+      { seed, code: errCachedCfg?.code, deletedUrls: mc2.deletedUrls }
+    );
+
+    const mc3 = makeMockCache();
+    const tamperConfigOverNet = r.bool(0.5);
+    const ctrl3 = createHeronEngineController({ importOrt: mockImportOrt });
+    let errNetTamper = null;
+    try {
+      await ctrl3.getEngine({
+        modelBaseUrl: fakeBase,
+        openCache: async () => mc3.cache,
+        expectedSha256: shaMap,
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u === cfgUrl) return new Response(tamperConfigOverNet ? flipOneBit(cfgBytes) : new Uint8Array(cfgBytes), { status: 200 });
+          if (u === prepUrl) return new Response(new Uint8Array(prepBytes), { status: 200 });
+          if (u === modelUrl) return new Response(tamperConfigOverNet ? new Uint8Array(modelBytes) : flipOneBit(modelBytes), { status: 200 });
+          return new Response(null, { status: 404 });
+        },
+      });
+    } catch (e) {
+      errNetTamper = e;
+    }
+    const tamperedNetUrl = tamperConfigOverNet ? cfgUrl : modelUrl;
+    recordCoverage('ocr.heron-tampered-network-no-cache-put');
+    check(
+      errNetTamper?.code === 'INTEGRITY_MISMATCH' &&
+      !mc3.putUrls.includes(tamperedNetUrl) &&
+      !mc3.entries.has(tamperedNetUrl) &&
+      sessionCreates === 0,
+      'ocr.heron-tampered-network-rejected-before-cache-put',
+      `tampered network artifact (${tamperConfigOverNet ? 'config.json' : 'model.onnx'}) was cached or not rejected: code=${errNetTamper?.code} puts=${JSON.stringify(mc3.putUrls)}`,
+      { seed, tamperConfigOverNet, code: errNetTamper?.code, putUrls: mc3.putUrls }
+    );
+
+    const mc4 = makeMockCache();
+    let netCalls4 = 0;
+    const ctrl4 = createHeronEngineController({ importOrt: mockImportOrt });
+    const eng4 = await ctrl4.getEngine({
+      modelBaseUrl: fakeBase,
+      openCache: async () => mc4.cache,
+      expectedSha256: shaMap,
+      fetchImpl: async (url) => {
+        netCalls4++;
+        const u = String(url);
+        if (u === cfgUrl) return new Response(new Uint8Array(cfgBytes), { status: 200 });
+        if (u === prepUrl) return new Response(new Uint8Array(prepBytes), { status: 200 });
+        if (u === modelUrl) return new Response(new Uint8Array(modelBytes), { status: 200 });
+        return new Response(null, { status: 404 });
+      },
+    });
+    let netCalls4Reload = 0;
+    const ctrl4Reload = createHeronEngineController({ importOrt: mockImportOrt });
+    const eng4Reload = await ctrl4Reload.getEngine({
+      modelBaseUrl: fakeBase,
+      openCache: async () => mc4.cache,
+      expectedSha256: shaMap,
+      fetchImpl: async () => {
+        netCalls4Reload++;
+        throw new Error('should load verified artifacts from cache');
+      },
+    });
+    recordCoverage('ocr.heron-verified-cache-roundtrip');
+    check(
+      Boolean(eng4?.session && eng4Reload?.session) &&
+      netCalls4 === 3 && netCalls4Reload === 0 &&
+      mc4.entries.has(modelUrl) && mc4.entries.has(cfgUrl) && mc4.entries.has(prepUrl) &&
+      eng4.modelBytes === null && eng4Reload.modelBytes === null,
+      'ocr.heron-verified-cache-roundtrip-ok',
+      `verified Heron cache roundtrip failed: net4=${netCalls4} reloadNet=${netCalls4Reload} cachedKeys=${mc4.entries.size}`,
+      { seed, netCalls4, netCalls4Reload }
+    );
+
+    const makeCacheStorageWithUrls = (urls) => ({
+      async open() {
+        return { async keys() { return urls.map((url) => ({ url })); } };
+      },
+    });
+    const staleMainHeron = 'https://huggingface.co/docling-project/docling-layout-heron-onnx/resolve/main/model.onnx';
+    const wrongRevHeron = `https://huggingface.co/docling-project/docling-layout-heron-onnx/resolve/${'a'.repeat(40)}/model.onnx`;
+    const pinnedHeron = `${HERON_MODEL_BASE_URL}/model.onnx`;
+    const unpinnedCustom = 'https://example.invalid/custom/model.onnx';
+
+    const hitMainHeron = await hasCachedLayoutModels(makeCacheStorageWithUrls([staleMainHeron]));
+    const hitWrongHeron = await hasCachedLayoutModels(makeCacheStorageWithUrls([wrongRevHeron]));
+    const hitPinnedHeron = await hasCachedLayoutModels(makeCacheStorageWithUrls([pinnedHeron]));
+    const hitStrictCustom = await hasCachedLayoutModels(makeCacheStorageWithUrls([unpinnedCustom]), undefined, { strict: true });
+    const hitStrictPinned = await hasCachedLayoutModels(makeCacheStorageWithUrls([pinnedHeron]), undefined, { strict: true });
+    recordCoverage('ocr.reject-stale-main-heron-cache');
+    check(
+      hitMainHeron === false && hitWrongHeron === false && hitPinnedHeron === true &&
+      hitStrictCustom === false && hitStrictPinned === true,
+      'ocr.hasCachedLayoutModels-rejects-stale-main',
+      `hasCachedLayoutModels pin check failed: main=${hitMainHeron} wrong=${hitWrongHeron} pinned=${hitPinnedHeron} strictCustom=${hitStrictCustom} strictPinned=${hitStrictPinned}`,
+      { seed, hitMainHeron, hitWrongHeron, hitPinnedHeron, hitStrictCustom, hitStrictPinned }
+    );
+
+    const localRev = resolveLocalModelRevision();
+    const localModelHf = promptMod.LOCAL_MODEL.hf;
+    const shardFile = 'onnx/model_q4.onnx_data';
+    const staleMainLocal = new Set([`https://huggingface.co/${localModelHf}/resolve/main/${shardFile}`]);
+    const wrongRevLocal = new Set([`https://huggingface.co/${localModelHf}/resolve/${'b'.repeat(40)}/${shardFile}`]);
+    const pinnedLocal = new Set([`https://huggingface.co/${localModelHf}/resolve/${localRev}/${shardFile}`]);
+    recordCoverage('ocr.reject-stale-main-translate-cache');
+    check(
+      sha40Re.test(localRev) &&
+      localRev === promptMod.LOCAL_MODEL.revision &&
+      isFileCached(staleMainLocal, shardFile) === false &&
+      isFileCached(wrongRevLocal, shardFile) === false &&
+      isFileCached(pinnedLocal, shardFile) === true,
+      'ocr.translate-worker-isFileCached-rejects-stale-main',
+      `translate.worker isFileCached failed pin check for revision ${localRev}`,
+      { seed, localRev }
+    );
+  });
 }
 
 function createReferencePageCache(maxEntries = 24, { onEvict } = {}) {
@@ -20353,6 +20367,728 @@ async function runStateSeed(seed, rng, violations) {
       'strict:true transition/appTransition did not fail-fast with isInvariant=true',
       { seed, rStrict: rStrictErr?.message, aStrict: aStrictErr?.message }
     );
+  });
+
+  await runPart(violations, async () => {
+    const {
+      VALID_APP_EVENTS,
+      createUnifiedAppState,
+      isUnifiedAppState,
+      deriveReaderState,
+      assertAppLifecycleInvariants,
+      appTransition,
+      canLoadDoc,
+      canStartBatch,
+      canStartExport,
+      canCancelExport,
+      isExportActive,
+      isExportCurrent,
+      isNavCurrent,
+      canMutateConfig,
+      shouldAbortPageOp,
+      activeCancelAction,
+      deriveTransitionEffects,
+      planNextAppAction,
+      createOrchestrationReducer,
+    } = stateMod || {};
+
+    check(
+      VALID_APP_EVENTS instanceof Set && VALID_APP_EVENTS.size === 52 &&
+      typeof createUnifiedAppState === 'function' &&
+      typeof isUnifiedAppState === 'function' &&
+      typeof deriveReaderState === 'function' &&
+      typeof assertAppLifecycleInvariants === 'function' &&
+      typeof canCancelExport === 'function' &&
+      typeof isExportActive === 'function' &&
+      typeof isExportCurrent === 'function' &&
+      typeof deriveTransitionEffects === 'function' &&
+      typeof planNextAppAction === 'function' &&
+      typeof createOrchestrationReducer === 'function',
+      'state.unified-orchestration-exports',
+      `missing unified orchestration exports or VALID_APP_EVENTS.size=${VALID_APP_EVENTS?.size} (expected 52)`,
+      { seed, eventCount: VALID_APP_EVENTS?.size }
+    );
+
+    const ALLOWED_PLAN_KINDS = new Set([
+      'load_doc', 'abort_export', 'run_export', 'await_confirm', 'abort_batch',
+      'open_confirm', 'extract_page', 'translate_page', 'start_batch_page',
+      'finish_batch', 'render_page', 'probe_cached_pages', 'build_outline',
+      'start_translate', 'run_prefetch', 'fire_prefetch', 'schedule_prefetch', 'idle',
+    ]);
+    const ALLOWED_EFFECT_TYPES = new Set([
+      'ABORT_CONFIRM', 'CLEANUP_PREFETCH', 'ABORT_PAGE_OP', 'ABORT_EXPORT',
+      'ABORT_SEARCH_INDEX', 'ABORT_GLOSSARY_MINE',
+    ]);
+
+    const r = createRng('state:unified-orchestration', seed);
+    const maxHistory = r.int(8, 32);
+    const docPool = [`doc-a-${seed}`, `doc-b-${seed}`, `doc-c-${seed}`];
+    const modePool = ['overlay|fr|en|dl0', 'overlay|fr|ja|dl1', 'side|de|en|dl0'];
+    const allEventsArr = [...VALID_APP_EVENTS];
+
+    const verifyStep = (prev, next, reader, effects, nextAction, ev, ctx, reducer, stepIdx) => {
+      if (!isUnifiedAppState(next)) {
+        return { failed: true, violation: { invariant: 'state.unified-shape', message: `non-unified state at step ${stepIdx} (${ev.type})` } };
+      }
+      assertAppLifecycleInvariants(prev, next);
+      const derived = deriveReaderState(next);
+      if (!deepEqual(derived, reader)) {
+        return { failed: true, violation: { invariant: 'state.deriveReaderState-parity', message: `deriveReaderState mismatch at step ${stepIdx}` } };
+      }
+      const ex = next.exportOp;
+      const se = next.session;
+      const expActive = ex.phase !== 'idle';
+      if (
+        isExportActive(next) !== expActive ||
+        canCancelExport(next) !== (ex.phase === 'running') ||
+        reader.exporting !== expActive ||
+        reader.exportCancelRequested !== (ex.phase === 'cancelling') ||
+        reader.exportPhase !== ex.phase ||
+        reader.exportSeq !== ex.exportSeq ||
+        reader.hasTranslatedPages !== (se.translatedPages.length > 0)
+      ) {
+        return { failed: true, violation: { invariant: 'state.unified-export-guards', message: `export guard mismatch at step ${stepIdx} (phase=${ex.phase})` } };
+      }
+      if (expActive) {
+        if (
+          canLoadDoc(next) !== false ||
+          canStartBatch(next) !== false ||
+          canStartExport(next) !== false ||
+          canMutateConfig(next) !== false ||
+          se.batchRunning !== false ||
+          se.translating !== false ||
+          next.pageOp.phase !== 'idle' ||
+          next.prefetch.phase !== 'idle' ||
+          next.confirmGate.kind !== 'none' ||
+          next.glossaryMine.running !== false
+        ) {
+          return { failed: true, violation: { invariant: 'state.unified-export-mutex', message: `export mutual exclusion broken at step ${stepIdx} (${ev.type})` } };
+        }
+      }
+      const cancelAct = activeCancelAction(next);
+      const expectedCancel = ex.phase === 'running'
+        ? 'export'
+        : (ex.phase === 'cancelling'
+          ? 'none'
+          : (se.batchRunning
+            ? 'batch'
+            : ((se.translating || next.pageOp.phase !== 'idle' || next.confirmGate.kind !== 'none') ? 'page' : 'none')));
+      if (cancelAct !== expectedCancel) {
+        return { failed: true, violation: { invariant: 'state.unified-activeCancelAction', message: `activeCancelAction got "${cancelAct}", expected "${expectedCancel}" at step ${stepIdx}` } };
+      }
+      const pureEffects = deriveTransitionEffects(prev, next, ev);
+      if (!deepEqual(pureEffects, effects) || !effects.every((e) => ALLOWED_EFFECT_TYPES.has(e.type))) {
+        return { failed: true, violation: { invariant: 'state.deriveTransitionEffects-valid', message: `deriveTransitionEffects mismatch at step ${stepIdx}` } };
+      }
+      if (prev.exportOp.phase === 'running' && next.exportOp.phase === 'cancelling') {
+        if (!effects.some((e) => e.type === 'ABORT_EXPORT' && e.exportSeq === next.exportOp.exportSeq)) {
+          return { failed: true, violation: { invariant: 'state.export-cancel-emits-abort-effect', message: `missing ABORT_EXPORT effect at step ${stepIdx}` } };
+        }
+      }
+      const purePlan = planNextAppAction(next, ctx);
+      if (!deepEqual(purePlan, nextAction) || !ALLOWED_PLAN_KINDS.has(nextAction.kind)) {
+        return { failed: true, violation: { invariant: 'state.planNextAppAction-valid', message: `invalid planNextAppAction "${nextAction?.kind}" at step ${stepIdx}` } };
+      }
+      if (next.docLoad.phase === 'loading' && nextAction.kind !== 'load_doc') {
+        return { failed: true, violation: { invariant: 'state.plan-priority-doc-load', message: `expected load_doc priority, got ${nextAction.kind}` } };
+      }
+      if (next.docLoad.phase === 'ready' && ex.phase === 'cancelling' && nextAction.kind !== 'abort_export') {
+        return { failed: true, violation: { invariant: 'state.plan-priority-abort-export', message: `expected abort_export priority, got ${nextAction.kind}` } };
+      }
+      if (next.docLoad.phase === 'ready' && ex.phase === 'running' && nextAction.kind !== 'run_export') {
+        return { failed: true, violation: { invariant: 'state.plan-priority-run-export', message: `expected run_export priority, got ${nextAction.kind}` } };
+      }
+      if (isNavCurrent(next, next.pageOp.navSeq) !== true || isNavCurrent(next, next.pageOp.navSeq + 1) !== false) {
+        return { failed: true, violation: { invariant: 'state.unified-isNavCurrent', message: `isNavCurrent mismatch at step ${stepIdx}` } };
+      }
+      if (ex.phase === 'running') {
+        if (
+          !isExportCurrent(next, ex.exportSeq) ||
+          isExportCurrent(next, ex.exportSeq - 1) ||
+          !reducer.canCommit('export', { exportSeq: ex.exportSeq, exportId: ex.exportId, docId: ex.docId }) ||
+          reducer.canCommit('export', { exportSeq: ex.exportSeq - 1, exportId: 'stale-id' })
+        ) {
+          return { failed: true, violation: { invariant: 'state.canCommit-export', message: `canCommit('export') failed at step ${stepIdx}` } };
+        }
+      } else if (ex.phase === 'cancelling') {
+        if (reducer.canCommit('export', { exportSeq: ex.exportSeq, exportId: ex.exportId })) {
+          return { failed: true, violation: { invariant: 'state.canCommit-export-cancelling', message: `canCommit('export') allowed commit during cancelling at step ${stepIdx}` } };
+        }
+      }
+      if (next.pageOp.phase !== 'idle') {
+        const liveStamp = {
+          opToken: next.pageOp.opToken,
+          docId: next.pageOp.docId,
+          modeKey: next.pageOp.modeKey,
+          pageVersion: next.pageOp.pageVersion,
+          navSeq: next.pageOp.navSeq,
+        };
+        const staleStamp = { ...liveStamp, opToken: next.pageOp.opToken + 99 };
+        if (shouldAbortPageOp(next, liveStamp) !== false || shouldAbortPageOp(next, staleStamp) !== true) {
+          return { failed: true, violation: { invariant: 'state.unified-shouldAbortPageOp', message: `shouldAbortPageOp failed at step ${stepIdx}` } };
+        }
+        if (reducer.canCommit('pageOp', liveStamp) !== true || reducer.canCommit('pageOp', staleStamp) !== false) {
+          return { failed: true, violation: { invariant: 'state.canCommit-pageOp', message: `canCommit('pageOp') failed at step ${stepIdx}` } };
+        }
+      }
+      if (next.docLoad.phase === 'ready') {
+        const outLive = { docId: next.docLoad.docId, loadToken: next.docLoad.loadToken };
+        const outStale = { docId: next.docLoad.docId, loadToken: next.docLoad.loadToken + 5 };
+        if (reducer.canCommit('outline', outLive) !== true || reducer.canCommit('outline', outStale) !== false) {
+          return { failed: true, violation: { invariant: 'state.canCommit-outline', message: `canCommit('outline') failed at step ${stepIdx}` } };
+        }
+      }
+      if (next.prefetch.phase === 'running') {
+        const pfLive = { token: next.prefetch.token, docId: next.docLoad.docId, pageVersion: next.pageOp.pageVersion, navSeq: next.pageOp.navSeq };
+        const pfStale = { ...pfLive, token: next.prefetch.token + 7 };
+        if (reducer.canCommit('prefetch', pfLive) !== true || reducer.canCommit('prefetch', pfStale) !== false) {
+          return { failed: true, violation: { invariant: 'state.canCommit-prefetch', message: `canCommit('prefetch') failed at step ${stepIdx}` } };
+        }
+      }
+      if (next.search.phase === 'indexing') {
+        const srLive = { buildToken: next.search.buildToken, docId: next.search.docId, pageVersion: next.search.pageVersion };
+        const srStale = { ...srLive, buildToken: next.search.buildToken + 3 };
+        if (reducer.canCommit('search', srLive) !== true || reducer.canCommit('search', srStale) !== false) {
+          return { failed: true, violation: { invariant: 'state.canCommit-search', message: `canCommit('search') failed at step ${stepIdx}` } };
+        }
+      }
+      if (next.glossaryMine.running) {
+        const gmLive = { token: next.glossaryMine.token, docId: next.glossaryMine.docId };
+        const gmStale = { ...gmLive, token: next.glossaryMine.token + 3 };
+        if (reducer.canCommit('glossaryMine', gmLive) !== true || reducer.canCommit('glossaryMine', gmStale) !== false) {
+          return { failed: true, violation: { invariant: 'state.canCommit-glossaryMine', message: `canCommit('glossaryMine') failed at step ${stepIdx}` } };
+        }
+      }
+      if (reducer.snapshot().history.length > maxHistory) {
+        return { failed: true, violation: { invariant: 'state.orchestration-history-cap', message: `history exceeded maxHistory=${maxHistory}` } };
+      }
+      return { failed: false };
+    };
+
+    const makeEventForType = (type, st, seqTracker) => {
+      const dl = st.docLoad;
+      const po = st.pageOp;
+      const pf = st.prefetch;
+      const cg = st.confirmGate;
+      const sr = st.search;
+      const gm = st.glossaryMine;
+      const ex = st.exportOp;
+      const se = st.session;
+      const docId = dl.docId || r.pick(docPool);
+      const totalPages = se.totalPages || r.int(3, 12);
+      const page = r.int(1, Math.max(1, totalPages));
+      const modeKey = r.pick(modePool);
+
+      switch (type) {
+        case 'BEGIN_DOC_LOAD': return { type, loadToken: dl.loadToken + 1 };
+        case 'COMMIT_DOC_LOAD': return { type, loadToken: r.bool(0.8) ? dl.loadToken : dl.loadToken + 1, docId: r.pick(docPool), totalPages: r.int(3, 12), initialPage: r.int(1, 3) };
+        case 'LOAD_DOC': return { type, docId: r.pick(docPool), totalPages: r.int(3, 12), initialPage: 1 };
+        case 'FAIL_DOC_LOAD': return { type, loadToken: r.bool(0.8) ? dl.loadToken : dl.loadToken + 1, error: 'load-err' };
+        case 'COMMIT_OUTLINE': return { type, docId, loadToken: r.bool(0.8) ? dl.loadToken : dl.loadToken + 1 };
+        case 'NAVIGATE': return { type, page };
+        case 'START_PAGE_OP': return { type, page, modeKey, phase: r.pick(['rendering', 'extracting', 'translating']), translating: r.bool(0.5) };
+        case 'SET_PAGE_OP_PHASE': return { type, opToken: r.bool(0.8) ? po.opToken : po.opToken + 1, phase: r.pick(['extracting', 'translating']) };
+        case 'FINISH_PAGE_OP': return { type, opToken: r.bool(0.8) ? po.opToken : po.opToken + 1, advanceBatch: r.bool(0.5) };
+        case 'CANCEL_PAGE_OP': return { type };
+        case 'CANCEL_BATCH_OP': return { type };
+        case 'CANCEL_ACTIVE': return { type };
+        case 'TOGGLE_MODE': return { type, clearEdits: r.bool(0.3) };
+        case 'INVALIDATE_TRANSLATIONS': return { type, clearEdits: r.bool(0.3) };
+        case 'INVALIDATE': return { type };
+        case 'START_BATCH': return { type, from: 1, to: Math.min(totalPages, 3) };
+        case 'FINISH_BATCH': return { type };
+        case 'CANCEL_BATCH': return { type };
+        case 'START_EXPORT': return { type, mode: r.pick(['overlay', 'spread']) };
+        case 'FINISH_EXPORT': return { type };
+        case 'START_TRANSLATE': return { type, navSeq: r.bool(0.8) ? po.navSeq : po.navSeq + 1, modeKey: r.bool(0.5) ? modeKey : undefined, page };
+        case 'FINISH_TRANSLATE': return { type, navSeq: r.bool(0.8) ? po.navSeq : po.navSeq + 1 };
+        case 'EXPORT_START': {
+          const stale = r.bool(0.25) && ex.exportSeq > 0;
+          const nextSeq = stale ? ex.exportSeq : Math.max(ex.exportSeq + 1, ++seqTracker.exportSeq);
+          return { type, mode: r.pick(['overlay', 'spread']), exportSeq: nextSeq, exportId: `exp-${nextSeq}`, totalPages };
+        }
+        case 'EXPORT_PROGRESS': {
+          const stale = r.bool(0.25);
+          const seq = stale ? Math.max(0, ex.exportSeq - 1) : ex.exportSeq;
+          return { type, exportSeq: seq, exportId: stale ? 'exp-stale' : ex.exportId, completedPages: Math.min(ex.totalPages, ex.completedPages + 1), totalPages: ex.totalPages };
+        }
+        case 'EXPORT_CANCEL': {
+          const stale = r.bool(0.2);
+          return stale ? { type, exportSeq: Math.max(0, ex.exportSeq - 1), exportId: 'exp-stale' } : { type, exportSeq: ex.exportSeq, exportId: ex.exportId };
+        }
+        case 'EXPORT_DONE': {
+          const stale = r.bool(0.25);
+          return { type, exportSeq: stale ? Math.max(0, ex.exportSeq - 1) : ex.exportSeq, exportId: stale ? 'exp-stale' : ex.exportId };
+        }
+        case 'EXPORT_ERROR': {
+          const stale = r.bool(0.25);
+          return { type, exportSeq: stale ? Math.max(0, ex.exportSeq - 1) : ex.exportSeq, exportId: stale ? 'exp-stale' : ex.exportId, error: `exp-fail-${seed}` };
+        }
+        case 'EXPORT_CANCELLED': {
+          const stale = r.bool(0.25);
+          return { type, exportSeq: stale ? Math.max(0, ex.exportSeq - 1) : ex.exportSeq, exportId: stale ? 'exp-stale' : ex.exportId };
+        }
+        case 'SET_BLOCK_OVERRIDE': return { type, page, blockId: r.int(1, 5), patch: r.bool(0.5) ? { text: `ed-${seed}-${page}` } : { hidden: r.bool(0.5) } };
+        case 'SET_OVERRIDES': return { type, overrides: { edited: { [`${page}:1`]: `ov-${seed}` }, hidden: { [`${page}:2`]: true } } };
+        case 'SET_PAGE_TRANSLATED': return { type, page, translated: r.bool(0.75), docId: r.bool(0.8) ? docId : 'stale-doc', pageVersion: r.bool(0.8) ? po.pageVersion : po.pageVersion + 1 };
+        case 'CLEAR_TRANSLATED_PAGES': return { type };
+        case 'START_PREFETCH_TIMER': return { type, page: Math.min(totalPages, se.currentPage + 1), navSeq: po.navSeq };
+        case 'FIRE_PREFETCH': return { type, token: r.bool(0.8) ? pf.token : pf.token + 1, navSeq: po.navSeq };
+        case 'FINISH_PREFETCH': return { type, token: r.bool(0.8) ? pf.token : pf.token + 1 };
+        case 'CANCEL_PREFETCH': return { type };
+        case 'OPEN_CONFIRM': return { type, kind: r.pick(['local', 'heron']), navSeq: po.navSeq };
+        case 'RESOLVE_CONFIRM': return { type, token: r.bool(0.8) ? cg.token : cg.token + 1, accepted: r.bool(0.5) };
+        case 'CANCEL_CONFIRM': return { type };
+        case 'MARK_CONFIRMED': return { type, kind: r.pick(['local', 'heron']), confirmed: true };
+        case 'OPEN_SEARCH': return { type };
+        case 'CLOSE_SEARCH': return { type };
+        case 'START_SEARCH_INDEX': return { type, docId, pageVersion: po.pageVersion };
+        case 'COMMIT_SEARCH_INDEX': return { type, buildToken: r.bool(0.8) ? sr.buildToken : sr.buildToken + 1, docId, pageVersion: po.pageVersion };
+        case 'FAIL_SEARCH_INDEX': return { type, buildToken: r.bool(0.8) ? sr.buildToken : sr.buildToken + 1 };
+        case 'MARK_PAGE_DIRTY': return { type };
+        case 'START_GLOSSARY_MINE': return { type, docId };
+        case 'FINISH_GLOSSARY_MINE': return { type, token: r.bool(0.8) ? gm.token : gm.token + 1 };
+        case 'WORKER_INIT': return { type };
+        case 'WORKER_PROGRESS': return { type, pct: r.int(1, 99) };
+        case 'WORKER_READY': return { type };
+        case 'WORKER_RESET': return { type };
+        default: return { type };
+      }
+    };
+
+    const executeUnifiedSteps = (steps) => {
+      const red = createOrchestrationReducer({ maxHistory });
+      for (let i = 0; i < steps.length; i++) {
+        const { event, ctx } = steps[i];
+        const res = red.dispatch(event, ctx);
+        const v = verifyStep(res.prev, res.state, res.reader, res.effects, res.nextAction, event, ctx, red, i);
+        if (v.failed) return v;
+      }
+      return { failed: false, finalState: red.getState(), snapshot: red.snapshot() };
+    };
+
+    const red = createOrchestrationReducer({ maxHistory });
+    const traceSteps = [];
+    const seqTracker = { exportSeq: 0 };
+    const scriptedPrefix = [
+      'LOAD_DOC',
+      'SET_BLOCK_OVERRIDE',
+      'SET_PAGE_TRANSLATED',
+      'START_PAGE_OP',
+      'EXPORT_START',
+      'NAVIGATE',
+      'START_BATCH',
+      'SET_BLOCK_OVERRIDE',
+      'EXPORT_PROGRESS',
+      'EXPORT_CANCEL',
+      'EXPORT_DONE',
+      'EXPORT_CANCELLED',
+      'EXPORT_START',
+      'EXPORT_PROGRESS',
+      'EXPORT_DONE',
+      'EXPORT_START',
+      'EXPORT_ERROR',
+    ];
+    const remainingTypes = r.shuffle(allEventsArr);
+    const planTypes = [...scriptedPrefix, ...remainingTypes];
+
+    for (let i = 0; i < planTypes.length; i++) {
+      const type = planTypes[i];
+      const st = red.getState();
+      let event;
+      if (i === 4) {
+        seqTracker.exportSeq = st.exportOp.exportSeq + 1;
+        event = { type: 'EXPORT_START', mode: 'overlay', exportSeq: seqTracker.exportSeq, exportId: `exp-${seqTracker.exportSeq}`, totalPages: st.session.totalPages };
+      } else if (i === 8) {
+        event = { type: 'EXPORT_PROGRESS', exportSeq: st.exportOp.exportSeq, exportId: st.exportOp.exportId, completedPages: 1, totalPages: st.exportOp.totalPages };
+      } else if (i === 9) {
+        event = { type: 'EXPORT_CANCEL', exportSeq: st.exportOp.exportSeq, exportId: st.exportOp.exportId };
+      } else if (i === 10) {
+        event = { type: 'EXPORT_DONE', exportSeq: st.exportOp.exportSeq, exportId: st.exportOp.exportId };
+      } else if (i === 11) {
+        event = { type: 'EXPORT_CANCELLED', exportSeq: st.exportOp.exportSeq, exportId: st.exportOp.exportId };
+      } else if (i === 12) {
+        seqTracker.exportSeq = st.exportOp.exportSeq + 1;
+        event = { type: 'EXPORT_START', mode: 'spread', exportSeq: seqTracker.exportSeq, exportId: `exp-${seqTracker.exportSeq}`, totalPages: st.session.totalPages };
+      } else if (i === 13) {
+        event = { type: 'EXPORT_PROGRESS', exportSeq: st.exportOp.exportSeq, exportId: st.exportOp.exportId, completedPages: 1, totalPages: st.exportOp.totalPages };
+      } else if (i === 14) {
+        event = { type: 'EXPORT_DONE', exportSeq: st.exportOp.exportSeq, exportId: st.exportOp.exportId };
+      } else if (i === 15) {
+        seqTracker.exportSeq = st.exportOp.exportSeq + 1;
+        event = { type: 'EXPORT_START', mode: 'overlay', exportSeq: seqTracker.exportSeq, exportId: `exp-${seqTracker.exportSeq}`, totalPages: st.session.totalPages };
+      } else if (i === 16) {
+        event = { type: 'EXPORT_ERROR', exportSeq: st.exportOp.exportSeq, exportId: st.exportOp.exportId, error: `io-err-${seed}` };
+      } else {
+        event = makeEventForType(type, st, seqTracker);
+      }
+      const ctx = {
+        modeKey: modePool[i % modePool.length],
+        needsCacheProbe: r.bool(0.25),
+        cacheProbed: r.bool(0.5),
+        needsOutline: r.bool(0.3),
+        autoTranslate: r.bool(0.4),
+        autoTranslateTried: r.bool(0.5),
+        prefetchEnabled: r.bool(0.5),
+        needsHeronConfirm: r.bool(0.2),
+        needsLocalConfirm: r.bool(0.2),
+      };
+      traceSteps.push({ event, ctx });
+      const res = red.dispatch(event, ctx);
+      const checkRes = verifyStep(res.prev, res.state, res.reader, res.effects, res.nextAction, event, ctx, red, i);
+      if (checkRes.failed) {
+        const shrunk = await shrinkTrace(traceSteps, (cand) => executeUnifiedSteps(cand), { maxAttempts: 120 });
+        check(
+          false,
+          checkRes.violation.invariant,
+          checkRes.violation.message,
+          { seed, step: i, minimalSteps: shrunk.steps.map((s) => s.event) }
+        );
+      }
+      if (i === 5 || i === 6 || i === 7) {
+        check(
+          res.changed === false && res.state.exportOp.phase === 'running',
+          'state.unified-export-blocks-mutations',
+          `${event.type} mutated state while exportOp was running`,
+          { seed, event }
+        );
+        recordCoverage('state.unified-export-mutex');
+      }
+      if (i === 10) {
+        check(
+          res.changed === false && res.state.exportOp.phase === 'cancelling',
+          'state.unified-export-done-blocked-while-cancelling',
+          'EXPORT_DONE succeeded while exportOp was cancelling',
+          { seed }
+        );
+      }
+      if (i === 11) {
+        check(
+          res.state.exportOp.phase === 'idle' && res.state.exportOp.lastOutcome === 'cancelled',
+          'state.unified-export-cancelled-outcome',
+          `EXPORT_CANCELLED failed to settle idle/cancelled: ${JSON.stringify(res.state.exportOp)}`,
+          { seed }
+        );
+        recordCoverage('state.unified-export-cancel');
+      }
+      if (i === 14) {
+        check(
+          res.state.exportOp.phase === 'idle' && res.state.exportOp.lastOutcome === 'done',
+          'state.unified-export-done-outcome',
+          `EXPORT_DONE failed to settle idle/done: ${JSON.stringify(res.state.exportOp)}`,
+          { seed }
+        );
+        recordCoverage('state.unified-export-done');
+      }
+      if (i === 16) {
+        check(
+          res.state.exportOp.phase === 'idle' && res.state.exportOp.lastOutcome === 'error' && res.state.exportOp.lastError === `io-err-${seed}`,
+          'state.unified-export-error-outcome',
+          `EXPORT_ERROR failed to settle idle/error: ${JSON.stringify(res.state.exportOp)}`,
+          { seed }
+        );
+        recordCoverage('state.unified-export-error');
+      }
+    }
+
+    const replay = executeUnifiedSteps(traceSteps);
+    check(
+      !replay.failed && deepEqual(replay.finalState, red.getState()),
+      'state.unified-trace-deterministic-replay',
+      'replaying unified orchestration trace diverged',
+      { seed }
+    );
+
+    const staleRed = createOrchestrationReducer();
+    staleRed.dispatch({ type: 'LOAD_DOC', docId: `doc-stale-${seed}`, totalPages: 5, initialPage: 1 });
+    const sStart1 = staleRed.dispatch({ type: 'EXPORT_START', exportSeq: 3, exportId: 'exp-3', mode: 'overlay', totalPages: 5 });
+    const sBadStart = staleRed.dispatch({ type: 'EXPORT_START', exportSeq: 2, exportId: 'exp-2', mode: 'overlay', totalPages: 5 });
+    const sBadProg = staleRed.dispatch({ type: 'EXPORT_PROGRESS', exportSeq: 2, exportId: 'exp-2', completedPages: 1, totalPages: 5 });
+    const sBadDone = staleRed.dispatch({ type: 'EXPORT_DONE', exportSeq: 2, exportId: 'exp-2' });
+    const sGoodDone = staleRed.dispatch({ type: 'EXPORT_DONE', exportSeq: 3, exportId: 'exp-3' });
+    const sNonMonoStart = staleRed.dispatch({ type: 'EXPORT_START', exportSeq: 3, exportId: 'exp-3-dup', mode: 'overlay', totalPages: 5 });
+    const sOv = staleRed.dispatch({ type: 'SET_BLOCK_OVERRIDE', page: 2, blockId: 7, patch: { text: `ov-${seed}` } });
+    const sTrGood = staleRed.dispatch({ type: 'SET_PAGE_TRANSLATED', pages: [4, 2, 2, 1], translated: true, docId: `doc-stale-${seed}`, pageVersion: sOv.state.pageOp.pageVersion });
+    const sTrStale = staleRed.dispatch({ type: 'SET_PAGE_TRANSLATED', page: 5, translated: true, docId: 'wrong-doc', pageVersion: sOv.state.pageOp.pageVersion });
+    check(
+      sStart1.changed === true &&
+      sBadStart.changed === false &&
+      sBadProg.changed === false &&
+      sBadDone.changed === false &&
+      sGoodDone.state.exportOp.phase === 'idle' &&
+      sGoodDone.state.exportOp.lastOutcome === 'done' &&
+      sNonMonoStart.changed === false &&
+      sOv.state.search.dirty === true &&
+      deepEqual(sTrGood.state.session.translatedPages, [1, 2, 4]) &&
+      sTrStale.changed === false,
+      'state.unified-stale-exportSeq-and-overrides',
+      'stale exportSeq or override/translatedPages invariant failed',
+      { seed }
+    );
+    recordCoverage('state.unified-app-lifecycle');
+    recordCoverage('state.unified-export-stale-reject');
+    recordCoverage('state.unified-overrides-and-translated');
+    recordCoverage('state.orchestration-reducer-effects');
+    recordCoverage('state.orchestration-plan-actions');
+    recordCoverage('state.orchestration-can-commit');
+
+    const asyncClock = new VirtualClock();
+    const asyncRed = createOrchestrationReducer({ maxHistory: 64 });
+    asyncRed.dispatch({ type: 'LOAD_DOC', docId: `async-doc-${seed}`, totalPages: 4, initialPage: 1 });
+    const opRes = asyncRed.dispatch({ type: 'START_PAGE_OP', page: 1, modeKey: modePool[0], phase: 'translating', translating: true });
+    const opStamp = {
+      opToken: opRes.state.pageOp.opToken,
+      docId: opRes.state.pageOp.docId,
+      modeKey: opRes.state.pageOp.modeKey,
+      pageVersion: opRes.state.pageOp.pageVersion,
+      navSeq: opRes.state.pageOp.navSeq,
+    };
+    const cancelDuringExport = r.bool(0.5);
+    const delayOp = r.int(1, 5);
+    const delayExpStart = r.int(1, 4);
+    const delayExpEnd = delayExpStart + r.int(2, 6);
+    const fiberLog = [];
+    let activeExportStamp = null;
+
+    const fiberPageOp = (async () => {
+      await asyncClock.delay(delayOp);
+      if (asyncRed.canCommit('pageOp', opStamp)) {
+        asyncRed.dispatch({ type: 'FINISH_PAGE_OP', opToken: opStamp.opToken });
+        asyncRed.dispatch({ type: 'SET_PAGE_TRANSLATED', page: 1, translated: true, docId: opStamp.docId, pageVersion: opStamp.pageVersion });
+        fiberLog.push('page-committed');
+      } else {
+        fiberLog.push('page-aborted');
+      }
+    })();
+
+    const fiberExport = (async () => {
+      await asyncClock.delay(delayExpStart);
+      const start = asyncRed.dispatch({ type: 'EXPORT_START', mode: 'overlay', totalPages: 4 });
+      if (start.changed) {
+        activeExportStamp = { exportSeq: start.state.exportOp.exportSeq, exportId: start.state.exportOp.exportId, docId: start.state.exportOp.docId };
+        fiberLog.push('export-started');
+      }
+      await asyncClock.delay(Math.max(1, delayExpEnd - delayExpStart));
+      if (activeExportStamp) {
+        if (asyncRed.canCommit('export', activeExportStamp)) {
+          asyncRed.dispatch({ type: 'EXPORT_DONE', exportSeq: activeExportStamp.exportSeq, exportId: activeExportStamp.exportId });
+          fiberLog.push('export-done');
+        } else {
+          asyncRed.dispatch({ type: 'EXPORT_CANCELLED', exportSeq: activeExportStamp.exportSeq, exportId: activeExportStamp.exportId });
+          fiberLog.push('export-cancelled');
+        }
+      }
+    })();
+
+    const fiberCancel = (async () => {
+      if (!cancelDuringExport) return;
+      await asyncClock.delay(delayExpStart + 1);
+      if (canCancelExport(asyncRed.getState())) {
+        const cRes = asyncRed.dispatch({ type: 'EXPORT_CANCEL' });
+        if (cRes.effects.some((e) => e.type === 'ABORT_EXPORT')) fiberLog.push('export-cancel-req');
+      }
+    })();
+
+    await Promise.all([fiberPageOp, fiberExport, fiberCancel]);
+    const finalAsync = asyncRed.getState();
+    assertAppLifecycleInvariants(null, finalAsync);
+    recordCoverage('state.orchestration-async-interleaving');
+    check(
+      finalAsync.exportOp.phase === 'idle' &&
+      finalAsync.pageOp.phase === 'idle' &&
+      (cancelDuringExport ? finalAsync.exportOp.lastOutcome === 'cancelled' : finalAsync.exportOp.lastOutcome === 'done') &&
+      fiberLog.includes('export-started'),
+      'state.orchestration-concurrent-async-interleaving',
+      `concurrent async orchestration ended in unexpected state: outcome=${finalAsync.exportOp.lastOutcome} log=${JSON.stringify(fiberLog)}`,
+      { seed, cancelDuringExport, fiberLog, exportOp: finalAsync.exportOp }
+    );
+  });
+
+  await runPart(violations, () => {
+    const computeDisplayWidth = stateMod?.computeDisplayWidth;
+    const wrapLinesToWidth = stateMod?.wrapLinesToWidth;
+    const planVerticalCanvasColumns = stateMod?.planVerticalCanvasColumns;
+    check(
+      typeof computeDisplayWidth === 'function' &&
+      typeof wrapLinesToWidth === 'function' &&
+      typeof planVerticalCanvasColumns === 'function',
+      'state.geometry-exports',
+      'state.js missing computeDisplayWidth, wrapLinesToWidth, or planVerticalCanvasColumns',
+      { seed }
+    );
+
+    const r = createRng('state:geometry', seed);
+    const zoomModes = ['fit-width', 'fit-page', '0.5', '0.75', '1', '1.25', '1.5', '2', '', null, 'bogus'];
+    for (let i = 0; i < 16; i++) {
+      const pageW = r.float(120, 1200);
+      const pageH = r.float(150, 1400);
+      const containerW = r.int(0, 2400);
+      const containerH = r.int(200, 1600);
+      const zoom = zoomModes[i % zoomModes.length];
+      const sideBySide = r.bool(0.5);
+      const opts = { containerH, sideBySide, padW: r.int(0, 80), padH: r.int(0, 100), splitGap: r.int(0, 40) };
+
+      const wPos = computeDisplayWidth(pageW, pageH, containerW, zoom, opts);
+      const wObj = computeDisplayWidth(pageW, pageH, { containerW, zoom, ...opts });
+      const wPos2 = computeDisplayWidth(pageW, pageH, containerW, zoom, opts);
+      check(
+        Number.isInteger(wPos) && Number.isFinite(wPos) && wPos >= 1 &&
+        wPos === wObj && wPos === wPos2,
+        'state.geometry-computeDisplayWidth-valid',
+        `computeDisplayWidth invalid/non-deterministic: pos=${wPos} obj=${wObj}`,
+        { seed, i, pageW, pageH, containerW, zoom, sideBySide, wPos, wObj }
+      );
+      if (zoom === 'fit-width') {
+        const cap = sideBySide ? 680 : 880;
+        check(
+          wPos <= cap,
+          'state.geometry-computeDisplayWidth-fit-width-cap',
+          `fit-width ${wPos} exceeded cap ${cap}`,
+          { seed, wPos, cap, sideBySide }
+        );
+      }
+    }
+    let badDispErr = null;
+    try { computeDisplayWidth(0, 792, 1000, 'fit-width'); } catch (e) { badDispErr = e; }
+    check(
+      badDispErr?.isInvariant === true,
+      'state.geometry-computeDisplayWidth-invariant',
+      'computeDisplayWidth did not throw invariant on pageW=0',
+      { seed }
+    );
+    recordCoverage('state.geometry-display-width');
+
+    const measureFn = (str) => {
+      let w = 0;
+      for (const ch of String(str)) {
+        const cp = ch.codePointAt(0);
+        w += cp === 0x20 ? 3.5 : (cp >= 0x2E80 ? 12 : 7);
+      }
+      return w;
+    };
+    const wordPool = [
+      'alpha', 'beta', 'synchronization', 'supercalifragilisticexpialidocious',
+      'café', 'résumé', '日本語テスト', '漢字列', '🚀✨', '42px',
+    ];
+    for (let i = 0; i < 12; i++) {
+      const nWords = r.int(2, 18);
+      const parts = [];
+      for (let k = 0; k < nWords; k++) {
+        parts.push(r.pick(wordPool));
+        if (r.bool(0.15)) parts.push('\n');
+      }
+      const text = parts.join(' ').replace(/ \n /g, '\n');
+      const maxWidth = r.float(28, 220);
+      const firstIndent = r.bool(0.5) ? r.float(0, Math.min(40, maxWidth * 0.4)) : 0;
+      const minFirstLineWidth = Math.min(maxWidth, 16);
+      const maxLines = r.int(2, 40);
+
+      const lines1 = wrapLinesToWidth(text, maxWidth, measureFn, { firstIndent, minFirstLineWidth, maxLines });
+      const lines2 = wrapLinesToWidth(text, maxWidth, measureFn, { firstIndent, minFirstLineWidth, maxLines });
+      check(
+        Array.isArray(lines1) && deepEqual(lines1, lines2) && lines1.length <= maxLines,
+        'state.geometry-wrapLinesToWidth-deterministic-and-bounded',
+        `wrapLinesToWidth non-deterministic or exceeded maxLines=${maxLines}`,
+        { seed, i, len: lines1?.length, maxLines }
+      );
+      for (let li = 0; li < lines1.length; li++) {
+        const line = lines1[li];
+        const avail = li === 0 ? Math.max(minFirstLineWidth, maxWidth - firstIndent) : maxWidth;
+        const charLen = Array.from(line).length;
+        const measured = measureFn(line);
+        check(
+          line.length > 0 && (charLen <= 1 || measured <= avail + 1e-9),
+          'state.geometry-wrapLinesToWidth-no-overflow',
+          `wrapped line #${li} "${line}" width=${measured} exceeded avail=${avail}`,
+          { seed, i, li, line, measured, avail }
+        );
+      }
+      if (lines1.length < maxLines) {
+        const expectedCompact = text.replace(/\s+/g, '');
+        const actualCompact = lines1.join('').replace(/\s+/g, '');
+        check(
+          actualCompact === expectedCompact,
+          'state.geometry-wrapLinesToWidth-text-preserved',
+          'wrapLinesToWidth dropped or altered characters when uncapped',
+          { seed, i, expectedLen: expectedCompact.length, actualLen: actualCompact.length }
+        );
+      }
+    }
+    let badWrapErr = null;
+    try { wrapLinesToWidth('hello', -5, measureFn); } catch (e) { badWrapErr = e; }
+    check(
+      badWrapErr?.isInvariant === true,
+      'state.geometry-wrapLinesToWidth-invariant',
+      'wrapLinesToWidth did not throw invariant on negative maxWidth',
+      { seed }
+    );
+    recordCoverage('state.geometry-wrap-lines');
+
+    const vertSamples = [
+      '日本語縦書本文の検証です\n第二列も正しく配置されます',
+      '第一章\nHello 123 縦書混在テキスト確認用サンプル文字列',
+      '縦書長文'.repeat(18),
+      'ABC-42',
+      '',
+    ];
+    for (let i = 0; i < 10; i++) {
+      const text = vertSamples[i % vertSamples.length];
+      const boxW = r.float(24, 240);
+      const boxH = r.float(30, 320);
+      const fontSize = r.float(8, 28);
+      const topOffset = r.float(0, boxH * 0.2);
+      const lineHeight = r.float(1.05, 1.8);
+      const pad = r.float(0, 6);
+      const opts = { topOffset, lineHeight, pad };
+
+      const plan1 = planVerticalCanvasColumns(text, boxW, boxH, fontSize, opts);
+      const plan2 = planVerticalCanvasColumns(text, boxW, boxH, fontSize, opts);
+      check(
+        deepEqual(plan1, plan2) &&
+        Number.isFinite(plan1.fontSize) && plan1.fontSize > 0 &&
+        Number.isFinite(plan1.stepY) && plan1.stepY > 0 &&
+        Number.isFinite(plan1.colStep) && plan1.colStep > 0,
+        'state.geometry-vertical-deterministic',
+        'planVerticalCanvasColumns non-deterministic or invalid metrics',
+        { seed, i, boxW, boxH, fontSize }
+      );
+
+      const half = plan1.fontSize * 0.5;
+      for (let gi = 0; gi < plan1.glyphs.length; gi++) {
+        const g = plan1.glyphs[gi];
+        check(
+          Number.isFinite(g.x) && Number.isFinite(g.y) &&
+          g.x - half >= -1e-4 && g.x + half <= boxW + 1e-4 &&
+          g.y - half >= topOffset - 1e-4 && g.y + half <= boxH + 1e-4,
+          'state.geometry-vertical-no-overflow',
+          `vertical glyph "${g.ch}" at (${g.x},${g.y}) overflowed box ${boxW}x${boxH} (topOffset=${topOffset})`,
+          { seed, i, g, boxW, boxH, topOffset, sz: plan1.fontSize }
+        );
+      }
+      for (let a = 0; a < plan1.glyphs.length; a++) {
+        const ga = plan1.glyphs[a];
+        for (let b = a + 1; b < plan1.glyphs.length; b++) {
+          const gb = plan1.glyphs[b];
+          const sepX = Math.abs(ga.x - gb.x);
+          const sepY = Math.abs(ga.y - gb.y);
+          check(
+            sepX >= plan1.fontSize - 1e-4 || sepY >= plan1.fontSize - 1e-4,
+            'state.geometry-vertical-no-glyph-overlap',
+            `vertical glyphs #${a} and #${b} overlap (sepX=${sepX}, sepY=${sepY}, fontSize=${plan1.fontSize})`,
+            { seed, i, a, b, ga, gb, sz: plan1.fontSize }
+          );
+        }
+      }
+    }
+    let badVertErr = null;
+    try { planVerticalCanvasColumns('テスト', 100, 100, 12, { topOffset: 100 }); } catch (e) { badVertErr = e; }
+    check(
+      badVertErr?.isInvariant === true,
+      'state.geometry-vertical-invariant',
+      'planVerticalCanvasColumns did not throw invariant when topOffset >= boxH',
+      { seed }
+    );
+    recordCoverage('state.geometry-vertical-columns');
   });
 }
 

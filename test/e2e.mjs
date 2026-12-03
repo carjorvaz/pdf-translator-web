@@ -15,7 +15,7 @@ import {
 } from '../vendor/pdf-lib.esm.min.js';
 import { contrastRatio } from '../background.js';
 import { encodeActualTextHex } from '../truetype.js';
-import { buildComplexShapedFixture } from '../eval/corpus.mjs';
+import { buildComplexShapedFixture, buildSyntheticTtfWithMeta, makeFixtureFontkit } from '../eval/corpus.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -341,281 +341,6 @@ async function makeBatchSixBlockPdf() {
   return doc.save();
 }
 
-function buildSyntheticTtf(codePoints, { hasComposite = true, psName = 'SyntheticE2ETTF' } = {}) {
-  const uniqueCps = [...new Set(codePoints.filter((cp) => cp > 0 && cp <= 0xFFFF))].sort((a, b) => a - b);
-  const numGlyphs = 1 + uniqueCps.length;
-  const unitsPerEm = 1000;
-  const ascent = 800;
-  const descent = -200;
-
-  const makeSimpleGlyph = (xMin, yMin, xMax, yMax) => {
-    const buf = new Uint8Array(36);
-    const dv = new DataView(buf.buffer);
-    dv.setInt16(0, 1, false);
-    dv.setInt16(2, xMin, false);
-    dv.setInt16(4, yMin, false);
-    dv.setInt16(6, xMax, false);
-    dv.setInt16(8, yMax, false);
-    dv.setUint16(10, 3, false);
-    dv.setUint16(12, 0, false);
-    buf[14] = 1; buf[15] = 1; buf[16] = 1; buf[17] = 1;
-    dv.setInt16(18, xMin, false);
-    dv.setInt16(20, xMax - xMin, false);
-    dv.setInt16(22, 0, false);
-    dv.setInt16(24, -(xMax - xMin), false);
-    dv.setInt16(26, yMin, false);
-    dv.setInt16(28, 0, false);
-    dv.setInt16(30, yMax - yMin, false);
-    dv.setInt16(32, 0, false);
-    return buf;
-  };
-
-  const makeCompositeGlyph = (componentGid) => {
-    const buf = new Uint8Array(20);
-    const dv = new DataView(buf.buffer);
-    dv.setInt16(0, -1, false);
-    dv.setInt16(2, 50, false);
-    dv.setInt16(4, 0, false);
-    dv.setInt16(6, 550, false);
-    dv.setInt16(8, 700, false);
-    dv.setUint16(10, 0x0003, false);
-    dv.setUint16(12, componentGid, false);
-    dv.setInt16(14, 0, false);
-    dv.setInt16(16, 0, false);
-    return buf;
-  };
-
-  const compositeCpIdx = hasComposite ? uniqueCps.indexOf(0x00C9) : -1;
-  const baseEIdx = uniqueCps.indexOf(0x0045);
-  const compTargetGid = baseEIdx >= 0 ? baseEIdx + 1 : 1;
-
-  const glyphs = [makeSimpleGlyph(50, 0, 550, 700)];
-  const widths = [600];
-  for (let i = 0; i < uniqueCps.length; i++) {
-    const cp = uniqueCps[i];
-    const isWide = cp >= 0x2E80;
-    const isSpace = cp === 0x20;
-    const adv = isSpace ? 300 : (isWide ? 1000 : 600);
-    widths.push(adv);
-    if (isSpace) {
-      glyphs.push(new Uint8Array(0));
-    } else if (hasComposite && ((compositeCpIdx >= 0 && i === compositeCpIdx) || (compositeCpIdx < 0 && i === uniqueCps.length - 1 && uniqueCps.length >= 2))) {
-      glyphs.push(makeCompositeGlyph(compTargetGid));
-    } else {
-      glyphs.push(makeSimpleGlyph(50, 0, adv - 50, 700));
-    }
-  }
-
-  let glyfTotal = 0;
-  for (const g of glyphs) glyfTotal += (g.length + 3) & ~3;
-  const glyf = new Uint8Array(Math.max(4, glyfTotal));
-  const loca = new Uint8Array((numGlyphs + 1) * 4);
-  const locaDv = new DataView(loca.buffer);
-  let off = 0;
-  for (let i = 0; i < numGlyphs; i++) {
-    locaDv.setUint32(i * 4, off, false);
-    glyf.set(glyphs[i], off);
-    off += (glyphs[i].length + 3) & ~3;
-  }
-  locaDv.setUint32(numGlyphs * 4, off, false);
-
-  const hmtx = new Uint8Array(numGlyphs * 4);
-  const hmtxDv = new DataView(hmtx.buffer);
-  for (let i = 0; i < numGlyphs; i++) {
-    hmtxDv.setUint16(i * 4, widths[i], false);
-    hmtxDv.setInt16(i * 4 + 2, 50, false);
-  }
-
-  const ranges = [];
-  for (let i = 0; i < uniqueCps.length; i++) {
-    const cp = uniqueCps[i];
-    const gid = i + 1;
-    const last = ranges.at(-1);
-    if (last && cp === last.end + 1 && (gid - cp) === (last.startGid - last.start)) {
-      last.end = cp;
-    } else {
-      ranges.push({ start: cp, end: cp, startGid: gid });
-    }
-  }
-  ranges.push({ start: 0xFFFF, end: 0xFFFF, startGid: 1 });
-  const segCount = ranges.length;
-  const segCountX2 = segCount * 2;
-  const searchRange = 2 * Math.pow(2, Math.floor(Math.log2(segCount)));
-  const entrySelector = Math.floor(Math.log2(segCount));
-  const rangeShift = segCountX2 - searchRange;
-  const fmt4Len = 16 + segCount * 8;
-  const cmap = new Uint8Array(12 + fmt4Len);
-  const cmapDv = new DataView(cmap.buffer);
-  cmapDv.setUint16(0, 0, false);
-  cmapDv.setUint16(2, 1, false);
-  cmapDv.setUint16(4, 3, false);
-  cmapDv.setUint16(6, 1, false);
-  cmapDv.setUint32(8, 12, false);
-  let pos = 12;
-  cmapDv.setUint16(pos, 4, false); pos += 2;
-  cmapDv.setUint16(pos, fmt4Len, false); pos += 2;
-  cmapDv.setUint16(pos, 0, false); pos += 2;
-  cmapDv.setUint16(pos, segCountX2, false); pos += 2;
-  cmapDv.setUint16(pos, searchRange, false); pos += 2;
-  cmapDv.setUint16(pos, entrySelector, false); pos += 2;
-  cmapDv.setUint16(pos, rangeShift, false); pos += 2;
-  for (const r of ranges) { cmapDv.setUint16(pos, r.end, false); pos += 2; }
-  cmapDv.setUint16(pos, 0, false); pos += 2;
-  for (const r of ranges) { cmapDv.setUint16(pos, r.start, false); pos += 2; }
-  for (const r of ranges) {
-    const delta = r.start === 0xFFFF ? 1 : ((r.startGid - r.start) & 0xFFFF);
-    cmapDv.setUint16(pos, delta, false); pos += 2;
-  }
-  for (let i = 0; i < segCount; i++) { cmapDv.setUint16(pos, 0, false); pos += 2; }
-
-  const head = new Uint8Array(54);
-  const headDv = new DataView(head.buffer);
-  headDv.setUint32(0, 0x00010000, false);
-  headDv.setUint32(4, 0x00010000, false);
-  headDv.setUint32(12, 0x5F0F3CF5, false);
-  headDv.setUint16(16, 0x000B, false);
-  headDv.setUint16(18, unitsPerEm, false);
-  headDv.setInt16(36, 0, false);
-  headDv.setInt16(38, descent, false);
-  headDv.setInt16(40, 1000, false);
-  headDv.setInt16(42, ascent, false);
-  headDv.setUint16(46, 8, false);
-  headDv.setInt16(48, 2, false);
-  headDv.setInt16(50, 1, false);
-
-  const hhea = new Uint8Array(36);
-  const hheaDv = new DataView(hhea.buffer);
-  hheaDv.setUint32(0, 0x00010000, false);
-  hheaDv.setInt16(4, ascent, false);
-  hheaDv.setInt16(6, descent, false);
-  hheaDv.setUint16(10, 1000, false);
-  hheaDv.setInt16(32, 0, false);
-  hheaDv.setUint16(34, numGlyphs, false);
-
-  const maxp = new Uint8Array(32);
-  const maxpDv = new DataView(maxp.buffer);
-  maxpDv.setUint32(0, 0x00010000, false);
-  maxpDv.setUint16(4, numGlyphs, false);
-  maxpDv.setUint16(6, 8, false);
-  maxpDv.setUint16(8, 2, false);
-  maxpDv.setUint16(10, 8, false);
-  maxpDv.setUint16(12, 2, false);
-  maxpDv.setUint16(14, 1, false);
-  maxpDv.setUint16(26, 2, false);
-  maxpDv.setUint16(28, 1, false);
-
-  const os2 = new Uint8Array(78);
-  const os2Dv = new DataView(os2.buffer);
-  os2Dv.setUint16(0, 0, false);
-  os2Dv.setInt16(2, 600, false);
-  os2Dv.setUint16(4, 400, false);
-  os2Dv.setUint16(6, 5, false);
-  os2Dv.setInt16(68, ascent, false);
-  os2Dv.setInt16(70, descent, false);
-  os2Dv.setUint16(74, ascent, false);
-  os2Dv.setUint16(76, -descent, false);
-
-  const post = new Uint8Array(32);
-  new DataView(post.buffer).setUint32(0, 0x00030000, false);
-
-  const ascii = Uint8Array.from(psName, (c) => c.charCodeAt(0));
-  const utf16 = new Uint8Array(psName.length * 2);
-  for (let i = 0; i < psName.length; i++) utf16[i * 2 + 1] = psName.charCodeAt(i);
-  const nameStorageOff = 6 + 2 * 12;
-  const nameTbl = new Uint8Array(nameStorageOff + ascii.length + utf16.length);
-  const nameDv = new DataView(nameTbl.buffer);
-  nameDv.setUint16(0, 0, false);
-  nameDv.setUint16(2, 2, false);
-  nameDv.setUint16(4, nameStorageOff, false);
-  nameDv.setUint16(6, 1, false); nameDv.setUint16(8, 0, false); nameDv.setUint16(10, 0, false);
-  nameDv.setUint16(12, 6, false); nameDv.setUint16(14, ascii.length, false); nameDv.setUint16(16, 0, false);
-  nameDv.setUint16(18, 3, false); nameDv.setUint16(20, 1, false); nameDv.setUint16(22, 0x0409, false);
-  nameDv.setUint16(24, 6, false); nameDv.setUint16(26, utf16.length, false); nameDv.setUint16(28, ascii.length, false);
-  nameTbl.set(ascii, nameStorageOff);
-  nameTbl.set(utf16, nameStorageOff + ascii.length);
-
-  const tables = [
-    ['OS/2', os2], ['cmap', cmap], ['glyf', glyf], ['head', head],
-    ['hhea', hhea], ['hmtx', hmtx], ['loca', loca], ['maxp', maxp],
-    ['name', nameTbl], ['post', post],
-  ].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-
-  const checksum = (arr) => {
-    let sum = 0;
-    for (let i = 0; i < arr.length; i += 4) {
-      const v = ((arr[i] || 0) << 24) | ((arr[i + 1] || 0) << 16) | ((arr[i + 2] || 0) << 8) | (arr[i + 3] || 0);
-      sum = (sum + (v >>> 0)) >>> 0;
-    }
-    return sum;
-  };
-
-  const numTables = tables.length;
-  let totalSize = 12 + numTables * 16;
-  const offsets = [];
-  for (const [, data] of tables) {
-    offsets.push(totalSize);
-    totalSize += (data.length + 3) & ~3;
-  }
-  const out = new Uint8Array(totalSize);
-  const dv = new DataView(out.buffer);
-  const sr = 16 * Math.pow(2, Math.floor(Math.log2(numTables)));
-  const es = Math.floor(Math.log2(numTables));
-  dv.setUint32(0, 0x00010000, false);
-  dv.setUint16(4, numTables, false);
-  dv.setUint16(6, sr, false);
-  dv.setUint16(8, es, false);
-  dv.setUint16(10, numTables * 16 - sr, false);
-
-  let headOffset = 0;
-  for (let i = 0; i < numTables; i++) {
-    const [tag, data] = tables[i];
-    if (tag === 'head') headOffset = offsets[i];
-    const rec = 12 + i * 16;
-    for (let c = 0; c < 4; c++) out[rec + c] = tag.charCodeAt(c);
-    dv.setUint32(rec + 4, checksum(data), false);
-    dv.setUint32(rec + 8, offsets[i], false);
-    dv.setUint32(rec + 12, data.length, false);
-    out.set(data, offsets[i]);
-  }
-  dv.setUint32(headOffset + 8, (0xB1B0AFBA - checksum(out)) >>> 0, false);
-  return { bytes: out, cpToGid: new Map(uniqueCps.map((cp, i) => [cp, i + 1])), widths, psName };
-}
-
-function makeFixtureFontkit(ttfInfo) {
-  return {
-    create() {
-      const { cpToGid, widths, psName } = ttfInfo;
-      return {
-        unitsPerEm: 1000,
-        postscriptName: psName || 'SyntheticCjkFixture',
-        ascent: 800,
-        descent: -200,
-        capHeight: 700,
-        xHeight: 500,
-        bbox: { minX: 0, minY: -200, maxX: 1000, maxY: 800 },
-        italicAngle: 0,
-        cff: false,
-        'OS/2': { sFamilyClass: 0 },
-        post: { isFixedPitch: 0 },
-        head: { macStyle: { italic: false } },
-        characterSet: [...cpToGid.keys()],
-        hasGlyphForCodePoint: (cp) => cpToGid.has(cp),
-        glyphForCodePoint: (cp) => {
-          const id = cpToGid.get(cp) || 0;
-          return { id, advanceWidth: widths[id] || 600, codePoints: [cp] };
-        },
-        layout: (str) => ({
-          glyphs: [...str].map((ch) => {
-            const cp = ch.codePointAt(0);
-            const id = cpToGid.get(cp) || 0;
-            return { id, advanceWidth: widths[id] || 600, codePoints: [cp] };
-          }),
-        }),
-      };
-    },
-  };
-}
-
 async function makeRealBookRegressionPdf() {
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
@@ -735,7 +460,7 @@ const VERTICAL_CJK_COLS = [
 
 async function makeVerticalCjkPdf() {
   const cps = [...VERTICAL_CJK_COLS.join('')].map((ch) => ch.codePointAt(0));
-  const ttfInfo = buildSyntheticTtf(cps, { hasComposite: false, psName: 'SyntheticVertCJK' });
+  const ttfInfo = buildSyntheticTtfWithMeta(cps, { hasComposite: false, psName: 'SyntheticVertCJK' });
   const doc = await PDFDocument.create();
   doc.registerFontkit(makeFixtureFontkit(ttfInfo));
   const cjkFont = await doc.embedFont(ttfInfo.bytes);
@@ -819,7 +544,7 @@ const PARITY_EXPECTED = {
 
 async function makeExportParityPdf() {
   const mathCps = [...PARITY_EXPECTED.mathOrig].map((ch) => ch.codePointAt(0));
-  const cmmiInfo = buildSyntheticTtf(mathCps, { hasComposite: false, psName: 'CMMI10' });
+  const cmmiInfo = buildSyntheticTtfWithMeta(mathCps, { hasComposite: false, psName: 'CMMI10' });
   const doc = await PDFDocument.create();
   doc.registerFontkit(makeFixtureFontkit(cmmiInfo));
   const font = await doc.embedFont(StandardFonts.Helvetica);
@@ -2942,7 +2667,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       for (const s of [VECTOR_NONLATIN_EXPECTED.ja, VECTOR_NONLATIN_EXPECTED.ru, VECTOR_NONLATIN_EXPECTED.el]) {
         for (const ch of s) fontCps.push(ch.codePointAt(0));
       }
-      const synthTtf = buildSyntheticTtf(fontCps, { hasComposite: true, psName: 'SyntheticUnicodeVec' });
+      const synthTtf = buildSyntheticTtfWithMeta(fontCps, { hasComposite: true, psName: 'SyntheticUnicodeVec' });
       const ttfPath = path.join(userDataDir, 'synthetic-unicode.ttf');
       fs.writeFileSync(ttfPath, synthTtf.bytes);
 
@@ -3009,7 +2734,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       const fontCps = [];
       for (let cp = 0x20; cp <= 0x7E; cp++) fontCps.push(cp);
       for (const ch of PARITY_EXPECTED.cjkCyr) fontCps.push(ch.codePointAt(0));
-      const parityTtf = buildSyntheticTtf(fontCps, { hasComposite: false, psName: 'SyntheticParityVec' });
+      const parityTtf = buildSyntheticTtfWithMeta(fontCps, { hasComposite: false, psName: 'SyntheticParityVec' });
       const ttfPath = path.join(userDataDir, 'parity-unicode.ttf');
       fs.writeFileSync(ttfPath, parityTtf.bytes);
 
@@ -5711,6 +5436,355 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
 
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
       assert.deepEqual(failures, [], `PP-OCRv6 Web Worker E2E failures:\n- ${failures.join('\n- ')}`);
+    });
+
+    await subtest('31. TranslateGemma Web Worker (workers/translate.worker.js) CSP spawn, ping/pong, malformed input queue resilience, bounded >2048 cancel cap & revision pinning', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      apiGate = null;
+      const failures = [];
+
+      await navigateAndWait(`${base}/`, `document.getElementById('file')?.disabled === false`);
+      pageErrors.length = 0;
+
+      const res = await evalJs(`(async () => {
+        const errs = [];
+        const cspViolations = [];
+        const consoleErrors = [];
+        const origConsoleError = console.error;
+        const onCsp = (ev) => {
+          cspViolations.push(\`\${ev.violatedDirective}:\${ev.blockedURI || ev.effectiveDirective || ''}\`);
+        };
+        document.addEventListener('securitypolicyviolation', onCsp);
+        console.error = (...args) => {
+          consoleErrors.push(args.map((a) => String(a)).join(' '));
+          return origConsoleError.apply(console, args);
+        };
+
+        let w = null;
+        try {
+          w = new Worker('/workers/translate.worker.js', { type: 'module' });
+          const received = [];
+          const waiters = [];
+          const workerErrors = [];
+          w.onmessage = (e) => {
+            const d = e && e.data;
+            received.push(d);
+            for (let i = waiters.length - 1; i >= 0; i--) {
+              if (waiters[i].pred(d)) {
+                const hit = waiters.splice(i, 1)[0];
+                clearTimeout(hit.timer);
+                hit.resolve(d);
+              }
+            }
+          };
+          w.onerror = (ev) => {
+            workerErrors.push(ev?.message || String(ev));
+          };
+
+          const waitForMsg = (pred, label, timeoutMs = 8000) => {
+            const existing = received.find(pred);
+            if (existing) return Promise.resolve(existing);
+            return new Promise((resolve, reject) => {
+              const entry = {
+                pred,
+                resolve,
+                timer: setTimeout(() => {
+                  const idx = waiters.indexOf(entry);
+                  if (idx >= 0) waiters.splice(idx, 1);
+                  reject(new Error(\`timeout waiting for \${label}\`));
+                }, timeoutMs),
+              };
+              waiters.push(entry);
+            });
+          };
+
+          w.postMessage({ type: 'ping', id: 1 });
+          const pong1 = await waitForMsg((m) => m && m.type === 'pong' && m.id === 1, 'pong #1');
+          if (!pong1 || pong1.id !== 1) {
+            errs.push(\`translate.worker ping #1 failed: \${JSON.stringify(pong1)}\`);
+          }
+
+          w.postMessage(null);
+          w.postMessage(undefined);
+          w.postMessage(42);
+          w.postMessage('bogus-string');
+          w.postMessage(true);
+          w.postMessage({});
+          w.postMessage({ type: 'unknown-op' });
+          w.postMessage({ id: null, text: 'ignored-null-id' });
+          w.postMessage({ id: '', text: 'ignored-empty-id' });
+          w.postMessage({ id: 99, text: 12345 });
+          w.postMessage({ id: 100, text: 67890 });
+
+          const err99 = await waitForMsg((m) => m && m.id === 99 && typeof m.error === 'string', 'error #99');
+          const err100 = await waitForMsg((m) => m && m.id === 100 && typeof m.error === 'string', 'error #100');
+          if (!err99?.error || !err100?.error) {
+            errs.push(\`serial queue poisoned after malformed input: err99=\${JSON.stringify(err99)} err100=\${JSON.stringify(err100)}\`);
+          }
+
+          w.postMessage({ type: 'ping', id: 2 });
+          const pong2 = await waitForMsg((m) => m && m.type === 'pong' && m.id === 2, 'pong #2');
+          if (!pong2 || pong2.id !== 2) {
+            errs.push(\`translate.worker ping #2 after malformed inputs failed: \${JSON.stringify(pong2)}\`);
+          }
+
+          const batchCancelIds = Array.from({ length: 2500 }, (_, i) => 10000 + i);
+          w.postMessage({ type: 'cancel', ids: batchCancelIds });
+          w.postMessage({ id: 10000, text: 12345 });
+          w.postMessage({ id: 20001, text: 12345 });
+          const err20001 = await waitForMsg((m) => m && m.id === 20001 && typeof m.error === 'string', 'sentinel #20001');
+          const sawCancelled10000 = received.some((m) => m && m.id === 10000);
+          if (!err20001?.error || sawCancelled10000) {
+            errs.push(\`batch cancel >2048 failed: sawCancelled10000=\${sawCancelled10000} err20001=\${JSON.stringify(err20001)}\`);
+          }
+
+          for (let i = 0; i < 2100; i++) {
+            w.postMessage({ type: 'cancel', id: 30000 + i });
+          }
+          w.postMessage({ id: 30000, text: 12345 });
+          w.postMessage({ id: 32099, text: 12345 });
+          w.postMessage({ id: 39999, text: 12345 });
+          const err39999 = await waitForMsg((m) => m && m.id === 39999 && typeof m.error === 'string', 'sentinel #39999');
+          const evictedRan = received.some((m) => m && m.id === 30000 && typeof m.error === 'string');
+          const newestDropped = !received.some((m) => m && m.id === 32099);
+          if (!err39999?.error || !evictedRan || !newestDropped) {
+            errs.push(\`bounded 2048 cancel eviction check failed: evictedRan=\${evictedRan} newestDropped=\${newestDropped}\`);
+          }
+
+          w.postMessage({ type: 'ping', id: 3 });
+          const pong3 = await waitForMsg((m) => m && m.type === 'pong' && m.id === 3, 'pong #3');
+          if (!pong3 || pong3.id !== 3) {
+            errs.push(\`translate.worker final ping #3 failed: \${JSON.stringify(pong3)}\`);
+          }
+          if (workerErrors.length > 0) {
+            errs.push(\`translate.worker emitted worker.onerror: \${workerErrors.join('; ')}\`);
+          }
+
+          const [twMod, promptMod] = await Promise.all([
+            import('/workers/translate.worker.js'),
+            import('/prompt.js'),
+          ]);
+          const rev = twMod.resolveLocalModelRevision();
+          const sha40 = /^[0-9a-f]{40}$/;
+          if (!sha40.test(rev) || rev !== promptMod.LOCAL_MODEL.revision) {
+            errs.push(\`resolveLocalModelRevision mismatch: got \${rev}, expected \${promptMod.LOCAL_MODEL.revision}\`);
+          }
+          const shard = 'onnx/model_q4.onnx_data';
+          const mainSet = new Set([\`https://huggingface.co/\${promptMod.LOCAL_MODEL.hf}/resolve/main/\${shard}\`]);
+          const pinSet = new Set([\`https://huggingface.co/\${promptMod.LOCAL_MODEL.hf}/resolve/\${rev}/\${shard}\`]);
+          if (twMod.isFileCached(mainSet, shard) !== false || twMod.isFileCached(pinSet, shard) !== true) {
+            errs.push('isFileCached did not reject /resolve/main or accept pinned revision');
+          }
+          const handler = twMod.createTranslateWorkerHandler({ postMessage: () => {} });
+          for (let i = 0; i < 2600; i++) handler.onMessage({ type: 'cancel', id: i + 1 });
+          if (handler.getState().cancelledCount !== 2048) {
+            errs.push(\`expected cancelledCount capped at 2048, got \${handler.getState().cancelledCount}\`);
+          }
+
+          const resNames = performance.getEntriesByType('resource').map((e) => e.name);
+          const unexpectedCdn = resNames.filter((n) => /huggingface\\.co|cdn\\.jsdelivr\\.net|transformers/i.test(n));
+          if (unexpectedCdn.length > 0) {
+            errs.push(\`translate.worker E2E unexpectedly touched external CDN: \${JSON.stringify(unexpectedCdn)}\`);
+          }
+
+          return { errs, cspViolations, consoleErrors };
+        } finally {
+          if (w) {
+            try { w.terminate(); } catch {}
+          }
+          document.removeEventListener('securitypolicyviolation', onCsp);
+          console.error = origConsoleError;
+        }
+      })()`);
+
+      if (res.errs?.length) failures.push(...res.errs);
+      if (res.cspViolations?.length) failures.push(`CSP violations: ${res.cspViolations.join('; ')}`);
+      if (res.consoleErrors?.length) failures.push(`console.error calls: ${res.consoleErrors.join('; ')}`);
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `TranslateGemma Web Worker E2E failures:\n- ${failures.join('\n- ')}`);
+    });
+
+    await subtest('32. cancellable PDF export & unified appLifecycle state transitions (button cancel, Escape cancel -> idle -> clean retry EXPORT_DONE)', async () => {
+      pageErrors.length = 0;
+      apiCalls.length = 0;
+      apiDelayMs = 15;
+      apiGate = null;
+      const failures = [];
+      mockTranslate = makeBatchAwareMock((seg) => `[EN] ${String(seg || '').trim()}`);
+
+      try {
+        await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
+        await clearIdb();
+        await navigateAndWait(
+          `${base}/?pdf=/fixtures/glossary-miner.pdf&source=fr&target=en&api=${encodeURIComponent(base + '/mock/v1')}&model=mock`,
+          `document.getElementById('docTitle')?.textContent === 'glossary-miner.pdf' && document.getElementById('status')?.textContent.includes('Page 1 / 3') && !document.getElementById('btnTranslate').disabled`
+        );
+        await evalJs(installExportSpy);
+
+        await evalJs(`document.getElementById('btnTranslate').click()`);
+        await waitFor(`document.getElementById('status')?.textContent.includes('(PDF)') && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled && !document.getElementById('btnExport').disabled`, 15000);
+
+        await evalJs(`(() => {
+          window.__expStages = [];
+          window.__expAborted = false;
+          window.__expRelease = null;
+          window.__pdfTranslatorDiag.exportHook = ({ stage, signal }) => {
+            window.__expStages.push(stage);
+            if (stage !== 'prepared') return;
+            return new Promise((resolve, reject) => {
+              const onAbort = () => {
+                window.__expAborted = true;
+                const err = new Error('Export cancelled');
+                err.name = 'AbortError';
+                reject(err);
+              };
+              if (signal?.aborted) return onAbort();
+              signal?.addEventListener('abort', onAbort, { once: true });
+              window.__expRelease = () => {
+                signal?.removeEventListener('abort', onAbort);
+                resolve();
+              };
+            });
+          };
+        })()`);
+
+        await evalJs(`document.getElementById('btnExport').click()`);
+        await waitFor(`window.__expStages.includes('prepared') && window.__pdfTranslatorDiag?.getLifecycle?.()?.exportOp?.phase === 'running'`, 10000);
+
+        const midExport = await evalJs(`(() => {
+          const life = window.__pdfTranslatorDiag.getLifecycle();
+          const reader = window.__pdfTranslatorDiag.getReaderState();
+          const btnExp = document.getElementById('btnExport');
+          const btnCancelAct = document.getElementById('btnCancelActive');
+          return {
+            exportPhase: life.exportOp.phase,
+            exportSeq: life.exportOp.exportSeq,
+            pct: life.exportOp.pct,
+            readerExporting: reader.exporting,
+            btnExportDanger: btnExp.classList.contains('danger'),
+            btnExportDisabled: btnExp.disabled,
+            btnCancelVisible: !btnCancelAct.hidden,
+            translateDisabled: document.getElementById('btnTranslate').disabled,
+            srcDisabled: document.getElementById('srcLang').disabled,
+            dstDisabled: document.getElementById('dstLang').disabled,
+            exportModeDisabled: document.getElementById('exportMode').disabled,
+          };
+        })()`);
+        if (
+          midExport.exportPhase !== 'running' ||
+          !midExport.readerExporting ||
+          midExport.exportSeq < 1 ||
+          midExport.pct <= 0 ||
+          !midExport.btnExportDanger ||
+          midExport.btnExportDisabled ||
+          !midExport.btnCancelVisible ||
+          !midExport.translateDisabled ||
+          !midExport.srcDisabled ||
+          !midExport.dstDisabled ||
+          !midExport.exportModeDisabled
+        ) {
+          failures.push(`mid-export unified state/UI lock mismatch: ${JSON.stringify(midExport)}`);
+        }
+
+        await evalJs(`document.getElementById('btnExport').click()`);
+        await waitFor(`window.__pdfTranslatorDiag?.getLifecycle?.()?.exportOp?.phase === 'idle' && document.getElementById('activityBar')?.hidden === true && !document.getElementById('btnExport').disabled`, 10000);
+
+        const afterCancel1 = await evalJs(`(() => {
+          const life = window.__pdfTranslatorDiag.getLifecycle();
+          const reader = window.__pdfTranslatorDiag.getReaderState();
+          const btnExp = document.getElementById('btnExport');
+          return {
+            aborted: Boolean(window.__expAborted),
+            downloaded: window.__lastExportB64 !== null,
+            phase: life.exportOp.phase,
+            seq: life.exportOp.exportSeq,
+            lastOutcome: life.exportOp.lastOutcome,
+            cancelRequested: life.exportOp.cancelRequested,
+            readerExporting: reader.exporting,
+            status: document.getElementById('status')?.textContent || '',
+            btnExportDanger: btnExp.classList.contains('danger'),
+            translateDisabled: document.getElementById('btnTranslate').disabled,
+            srcDisabled: document.getElementById('srcLang').disabled,
+          };
+        })()`);
+        if (
+          !afterCancel1.aborted ||
+          afterCancel1.downloaded ||
+          afterCancel1.phase !== 'idle' ||
+          afterCancel1.lastOutcome !== 'cancelled' ||
+          afterCancel1.cancelRequested !== false ||
+          afterCancel1.readerExporting !== false ||
+          !afterCancel1.status.toLowerCase().includes('cancelled') ||
+          afterCancel1.btnExportDanger ||
+          afterCancel1.translateDisabled ||
+          afterCancel1.srcDisabled
+        ) {
+          failures.push(`post-button-cancel state mismatch: ${JSON.stringify(afterCancel1)}`);
+        }
+
+        await evalJs(`window.__expStages = []; window.__expAborted = false;`);
+        await evalJs(`document.getElementById('btnExport').click()`);
+        await waitFor(`window.__expStages.includes('prepared') && window.__pdfTranslatorDiag?.getLifecycle?.()?.exportOp?.phase === 'running'`, 10000);
+        await evalJs(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+        await waitFor(`window.__pdfTranslatorDiag?.getLifecycle?.()?.exportOp?.phase === 'idle' && document.getElementById('activityBar')?.hidden === true && !document.getElementById('btnExport').disabled`, 10000);
+
+        const afterCancel2 = await evalJs(`(() => {
+          const life = window.__pdfTranslatorDiag.getLifecycle();
+          return {
+            aborted: Boolean(window.__expAborted),
+            downloaded: window.__lastExportB64 !== null,
+            phase: life.exportOp.phase,
+            seq: life.exportOp.exportSeq,
+            lastOutcome: life.exportOp.lastOutcome,
+          };
+        })()`);
+        if (
+          !afterCancel2.aborted ||
+          afterCancel2.downloaded ||
+          afterCancel2.phase !== 'idle' ||
+          afterCancel2.lastOutcome !== 'cancelled' ||
+          afterCancel2.seq <= afterCancel1.seq
+        ) {
+          failures.push(`post-Escape-cancel state mismatch: ${JSON.stringify(afterCancel2)} (prevSeq=${afterCancel1.seq})`);
+        }
+
+        await evalJs(`window.__pdfTranslatorDiag.exportHook = null; window.__lastExportB64 = null;`);
+        await evalJs(`document.getElementById('btnExport').click()`);
+        await waitFor(`window.__lastExportB64 !== null && window.__pdfTranslatorDiag?.getLifecycle?.()?.exportOp?.phase === 'idle' && !document.getElementById('btnExport').disabled`, 15000);
+
+        const afterRetry = await evalJs(`(() => {
+          const life = window.__pdfTranslatorDiag.getLifecycle();
+          return {
+            phase: life.exportOp.phase,
+            seq: life.exportOp.exportSeq,
+            lastOutcome: life.exportOp.lastOutcome,
+            b64Len: window.__lastExportB64 ? window.__lastExportB64.length : 0,
+          };
+        })()`);
+        if (
+          afterRetry.phase !== 'idle' ||
+          afterRetry.lastOutcome !== 'done' ||
+          afterRetry.seq <= afterCancel2.seq ||
+          afterRetry.b64Len < 100
+        ) {
+          failures.push(`retry export after cancel failed: ${JSON.stringify(afterRetry)} (prevSeq=${afterCancel2.seq})`);
+        } else {
+          const retryBytes = Buffer.from(await evalJs(`window.__lastExportB64`), 'base64');
+          const retryDoc = await PDFDocument.load(retryBytes);
+          if (retryDoc.getPageCount() !== 3) {
+            failures.push(`retry exported PDF expected 3 pages, got ${retryDoc.getPageCount()}`);
+          }
+        }
+      } finally {
+        mockTranslate = defaultMockTranslate;
+        await evalJs(`window.__expRelease?.(); if (window.__pdfTranslatorDiag) window.__pdfTranslatorDiag.exportHook = null;`).catch(() => {});
+      }
+
+      assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
+      assert.deepEqual(failures, [], `Cancellable PDF export E2E failures:\n- ${failures.join('\n- ')}`);
     });
   } finally {
     if (ws) ws.close();
