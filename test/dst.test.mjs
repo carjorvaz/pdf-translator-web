@@ -24,11 +24,18 @@ function formatSuiteFailure(res) {
   return lines.join('\n');
 }
 
+const REQUIRED_COVERAGE = Object.freeze({
+  background: ['bg.layout-bilinear-1to1-fastpath', 'bg.layout-bilinear-prime-dims', 'bg.scratch-retention-trim'],
+  ocr: ['ocr.sha256-single-bit-tamper-mismatch', 'ocr.heron-tampered-cache-evict-model', 'ocr.reject-stale-main-heron-cache', 'ocr.reject-stale-main-translate-cache'],
+  state: ['state.unified-app-lifecycle', 'state.unified-export-cancel', 'state.orchestration-async-interleaving', 'state.geometry-vertical-columns'],
+});
+
 test('DST harness: exports all 8 deterministic simulation suites and RETAINED_SEEDS registry', () => {
   assert.deepEqual(SUITES, EXPECTED_SUITES);
   for (const suite of EXPECTED_SUITES) {
     assert.ok(Array.isArray(RETAINED_SEEDS[suite]) && RETAINED_SEEDS[suite].length >= 1, `missing RETAINED_SEEDS for "${suite}"`);
   }
+  assert.ok(RETAINED_SEEDS.background.includes(2), 'RETAINED_SEEDS.background must retain seed 2');
   assert.ok(RETAINED_SEEDS.background.includes(369), 'RETAINED_SEEDS.background must retain seed 369');
 });
 
@@ -37,6 +44,9 @@ for (const suite of EXPECTED_SUITES) {
     const res = await runSuite(suite, SLICE_SEEDS);
     assert.equal(res.failed, 0, formatSuiteFailure(res));
     assert.ok(res.coverage && Object.keys(res.coverage).length >= 1, `suite "${suite}" emitted empty coverage telemetry`);
+    for (const tag of REQUIRED_COVERAGE[suite] || []) {
+      assert.ok((res.coverage[tag] || 0) >= 1, `suite "${suite}" missed required coverage tag "${tag}"`);
+    }
   });
 }
 

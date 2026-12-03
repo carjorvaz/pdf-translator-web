@@ -31,10 +31,24 @@ export const LANGUAGES = [
 ];
 
 export const NON_LATIN_LANGS = new Set(['ru', 'uk', 'el', 'ar', 'he', 'ja', 'zh-CN', 'ko']);
-export const RTL_LANGS = new Set(['ar', 'he', 'fa', 'ur', 'yi', 'ps', 'sd']);
+export const RTL_LANGS = new Set(['ar', 'he', 'iw', 'fa', 'ur', 'yi', 'ps', 'sd', 'ug', 'dv', 'ku']);
 
-const RTL_LETTER_RE = /(?=\p{L})[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Syriac}\p{Script=Thaana}]/gu;
+export const RTL_CHAR_RE = /[\u0590-\u05FF\u0600-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
+export const RTL_LETTER_RE = /(?=\p{L})[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Syriac}\p{Script=Thaana}]/gu;
+export const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+export const CJK_CHAR_TEST_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+export const CJK_START_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+export const CJK_SINGLE_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]$/u;
+export const SPACELESS_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const ANY_LETTER_RE = /\p{L}/gu;
+
+export function hasNonAscii(text) {
+  const s = String(text || '');
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) > 0x7f) return true;
+  }
+  return false;
+}
 
 export function isNonLatinLang(code) {
   return NON_LATIN_LANGS.has(code);
@@ -48,9 +62,19 @@ export function isRtlLang(lang) {
   return RTL_LANGS.has(base);
 }
 
+export function hasRtlChars(text) {
+  const s = String(text || '');
+  return s.length > 0 && hasNonAscii(s) && RTL_CHAR_RE.test(s);
+}
+
+export function hasCjkChars(text) {
+  const s = String(text || '');
+  return s.length > 0 && hasNonAscii(s) && CJK_CHAR_TEST_RE.test(s);
+}
+
 export function isRtlText(text) {
   const s = String(text || '');
-  if (!s) return false;
+  if (!s || !hasNonAscii(s)) return false;
   const rtlChars = (s.match(RTL_LETTER_RE) || []).length;
   if (rtlChars === 0) return false;
   const totalLetters = (s.match(ANY_LETTER_RE) || []).length;
@@ -61,6 +85,7 @@ export function isRtlText(text) {
 export const LOCAL_MODEL = {
   id: 'translategemma-4b-q4',
   hf: 'onnx-community/translategemma-text-4b-it-ONNX',
+  revision: 'f7874a1ac60758872a4f78aac0df95b17b776994',
   dtype: 'q4',
   label: 'Browser WebGPU (TranslateGemma 4B)',
 };
@@ -145,9 +170,6 @@ function lev(a, b) {
   }
   return prev[n];
 }
-
-const SPACELESS_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
-const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
 
 function matchCase(source, target) {
   const cased = source.replace(/[^\p{Lu}\p{Ll}]/gu, '');
@@ -516,7 +538,6 @@ const GLOSSARY_STOPWORDS = new Set([
 ]);
 
 const MINER_URL_RE = /(?:https?:\/\/|www\.|[a-z0-9.-]+\.[a-z]{2,}\/)/i;
-const MINER_CJK_SINGLE_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const MINER_QUIZ_FRAG_RE = /^[a-e]\)\s/i;
 const MINER_MIXED_ALNUM_RE = /(?:\p{Nd}\p{L}|\p{L}\p{Nd})/u;
 const MINER_ORDINAL_RE = /^\p{Nd}+(?:er|re|ere|ère|e|eme|ème|st|nd|rd|th)$/iu;
@@ -538,7 +559,7 @@ function isMinerNoise(text) {
   const letters = (text.match(/\p{L}/gu) || []).length;
   const nonSpace = text.replace(/\s+/g, '').length;
   if (nonSpace === 0) return true;
-  if (letters === 1 && MINER_CJK_SINGLE_RE.test(text)) return false;
+  if (letters === 1 && CJK_CHAR_TEST_RE.test(text)) return false;
   if (letters < 2) return true;
   if (letters / nonSpace >= 0.45) return false;
   if (/\p{L}{2,}/u.test(text)) {

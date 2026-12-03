@@ -1,16 +1,30 @@
 import { LOCAL_MODEL, buildTranslateGemmaMessages, cleanOutput, estimateMaxTokens } from '../prompt.js';
 
 const TRANSFORMERS_CDN = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/+esm';
+export const DEFAULT_LOCAL_MODEL_REVISION = 'f7874a1ac60758872a4f78aac0df95b17b776994';
 const MAX_CANCELLED_IDS = 2048;
 const MAX_CACHE_KEYS = 8192;
 const DEFAULT_TOKEN_EMIT_INTERVAL_MS = 90;
 
 function invariant(cond, msg) {
-  if (!cond) throw new Error(msg);
+  if (!cond) {
+    const err = new Error(msg);
+    err.isInvariant = true;
+    throw err;
+  }
 }
 
 invariant(typeof TRANSFORMERS_CDN === 'string' && TRANSFORMERS_CDN.length > 0, 'Translate worker TRANSFORMERS_CDN missing');
 invariant(typeof LOCAL_MODEL?.hf === 'string' && LOCAL_MODEL.hf.length > 0, 'Translate worker LOCAL_MODEL.hf missing');
+invariant(/^[0-9a-f]{40}$/i.test(DEFAULT_LOCAL_MODEL_REVISION), 'Translate worker DEFAULT_LOCAL_MODEL_REVISION must be a 40-char commit SHA');
+
+export function resolveLocalModelRevision() {
+  const rev = typeof LOCAL_MODEL?.revision === 'string' && LOCAL_MODEL.revision.trim()
+    ? LOCAL_MODEL.revision.trim()
+    : DEFAULT_LOCAL_MODEL_REVISION;
+  invariant(/^[0-9a-f]{40}$/i.test(rev), `Translate worker invalid LOCAL_MODEL revision: ${rev}`);
+  return rev;
+}
 
 function isValidJobId(id) {
   return (typeof id === 'number' && Number.isFinite(id)) || (typeof id === 'string' && id.length > 0);
@@ -45,9 +59,12 @@ async function defaultSnapshotCachedModelUrls() {
   return urls;
 }
 
-function isFileCached(cachedUrls, file) {
+export function isFileCached(cachedUrls, file, revision = resolveLocalModelRevision()) {
   if (!file || !cachedUrls || cachedUrls.size === 0) return false;
   const modelLower = LOCAL_MODEL.hf.toLowerCase();
+  const revLower = String(revision || '').trim().toLowerCase();
+  if (!revLower) return false;
+  const revSegment = `/resolve/${revLower}/`;
   const cleanFile = String(file).replace(/^\/+/, '');
   const encodedFile = encodeURI(cleanFile);
   const suffixRaw = `/${cleanFile}`.toLowerCase();
@@ -59,6 +76,7 @@ function isFileCached(cachedUrls, file) {
     const lower = String(url).toLowerCase();
     if (!lower.includes(modelLower)) continue;
     const pathOnly = lower.split(/[?#]/, 1)[0];
+    if (!pathOnly.includes(revSegment)) continue;
     if (pathOnly.endsWith(suffixRaw) || pathOnly.endsWith(suffixEnc)) {
       return true;
     }
@@ -124,12 +142,13 @@ export function createTranslateWorkerHandler({
 
   async function loadPipeline(pipeline) {
     invariant(typeof pipeline === 'function', 'Translate worker failed to load pipeline factory');
+    const revision = resolveLocalModelRevision();
     const shards = new Map();
     let announcedCompile = false;
     const cachedUrls = await snapshotCachedUrls();
     const hasMainShards =
-      isFileCached(cachedUrls, 'onnx/model_q4.onnx_data') &&
-      isFileCached(cachedUrls, 'onnx/model_q4.onnx_data_1');
+      isFileCached(cachedUrls, 'onnx/model_q4.onnx_data', revision) &&
+      isFileCached(cachedUrls, 'onnx/model_q4.onnx_data_1', revision);
     let anyNetworkDownload = false;
     postPhase(
       'download',
@@ -139,10 +158,11 @@ export function createTranslateWorkerHandler({
       { fromCache: hasMainShards }
     );
     return pipeline('text-generation', LOCAL_MODEL.hf, {
+      revision,
       device: 'webgpu',
       dtype: LOCAL_MODEL.dtype,
       progress_callback: (p) => {
-        const fromCache = p?.file ? isFileCached(cachedUrls, p.file) : false;
+        const fromCache = p?.file ? isFileCached(cachedUrls, p.file, revision) : false;
         if (p?.file && !fromCache && (p.status === 'download' || p.status === 'progress')) {
           anyNetworkDownload = true;
         }
@@ -304,6 +324,7 @@ export function createTranslateWorkerHandler({
     flushQueue: () => queue,
     getState: () => ({
       activeId,
+      revision: resolveLocalModelRevision(),
       cancelledCount: cancelledIds.size,
       hasPipe: Boolean(pipePromise),
     }),

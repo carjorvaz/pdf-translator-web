@@ -7,7 +7,7 @@ import {
 import { sampleBlockColors, rgbCss, preprocessForOcr } from './background.js';
 import { ocrCanvas, detectLayoutRegions, hasCachedLayoutModels } from './ocr.js';
 import {
-  LANGUAGES, API_PRESETS, PROMPT_VERSION, isNonLatinLang, isRtlLang, isRtlText, langInfo,
+  LANGUAGES, API_PRESETS, LOCAL_MODEL, PROMPT_VERSION, isNonLatinLang, isRtlLang, isRtlText, langInfo,
   parseGlossary, lookupGlossaryExact, cleanOutput, aggregateShardProgress,
   normText, extractGlossaryCandidates,
 } from './prompt.js';
@@ -21,14 +21,19 @@ import {
 import { exportPdf, downloadBytes } from './export.js';
 import { isSupportedTrueType, parseTrueType, needsComplexShaping, canUseVectorUnicodeFont } from './truetype.js';
 import {
-  LAYOUT_CACHE_REV, computeDocId, createReaderState, transition,
-  canLoadDoc, canStartBatch, canStartExport, isNavCurrent, createPageCache,
-  createBlockOverrides, overrideKey, applyBlockOverride, applyOverridesToBlocks, countOverrides,
-  sanitizeOverrides, hasVisibleTranslation, modeCacheKey as buildModeCacheKey,
+  LAYOUT_CACHE_REV, computeDocId,
+  canLoadDoc, canStartBatch, canStartExport, canCancelExport, isExportActive, isExportCurrent,
+  isNavCurrent, createPageCache,
+  overrideKey, applyOverridesToBlocks, countOverrides,
+  hasVisibleTranslation, modeCacheKey as buildModeCacheKey,
   resolveInitialPage, resolveInitialView, searchDocumentPages,
-  createAppLifecycleState, appTransition, createTelemetryTracker,
+  createUnifiedAppState, deriveReaderState, appTransition, assertAppLifecycleInvariants,
+  createTelemetryTracker,
   canCommitExtract, canCommitOutline, shouldAbortPageOp,
   shouldKeepWorkerOnCancel, canMutateConfig, activeCancelAction,
+  computeDisplayWidth as computeDisplayWidthPure,
+  wrapLinesToWidth,
+  planVerticalCanvasColumns,
 } from './state.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.js', import.meta.url).href;
@@ -51,6 +56,8 @@ const API_CONCURRENCY = 5;
 const GLOSSARY_MINE_CONCURRENCY = 4;
 const PAGE_CACHE_MAX = 24;
 const HARFBUZZ_FONT_CACHE_MAX = 8;
+const FIT_MEASURE_REF_PX = 100;
+const FIT_MEASURE_CACHE_MAX = 4096;
 const EXPORT_FONT_IDB_KEY = '__export_ttf__';
 const HARFBUZZ_CDN_URL = 'https://cdn.jsdelivr.net/npm/harfbuzzjs@1.6.4/dist/index.mjs';
 
@@ -67,17 +74,16 @@ const cacheStore = createCacheStore({
   },
 });
 
-let reader = createReaderState();
-let appLifecycle = createAppLifecycleState();
+let appLifecycle = createUnifiedAppState();
 let doc = null;
 let docLoadingTask = null;
-let originalBytes = null;
 let docName = 'document';
 let pageW = 595;
 let pageH = 842;
 let zoomMode = 'fit-width';
 let sideBySide = false;
 let activeTranslateCtrl = null;
+let activeExportCtrl = null;
 let prefetchTimer = null;
 let prefetchCtrl = null;
 let activeConfirmAbort = null;
@@ -88,6 +94,9 @@ let cachedGlossaryHash = '0';
 let activePopoverBlock = null;
 let harfBuzzModPromise = null;
 const harfBuzzFontCache = new Map();
+let fitMeasureCtx = null;
+let fitMeasureFontKey = '';
+const fitMeasureCache = new Map();
 let currentBlockLabel = '';
 let currentBlockPct = null;
 const modelShards = new Map();
@@ -95,10 +104,7 @@ let activityTimer = null;
 let activityStart = 0;
 let ocrReleases = 0;
 let pageCleanups = 0;
-const translatedPageNums = new Set();
-let hasTranslatedPages = false;
 let customExportFont = null;
-let blockOverrides = createBlockOverrides();
 let metaSaveChain = Promise.resolve();
 let searchIndexMap = null;
 let searchIndexPromise = null;
@@ -106,6 +112,10 @@ let searchHits = [];
 let activeSearchIdx = 0;
 let searchHitTimer = null;
 let searchHitEl = null;
+
+function getReader() {
+  return deriveReaderState(appLifecycle);
+}
 
 function destroyHarfBuzzEntry(entry) {
   if (!entry) return;
@@ -187,16 +197,18 @@ function cleanupPrefetchHandles() {
   if (prefetchCtrl) { prefetchCtrl.abort(); prefetchCtrl = null; }
 }
 
-function dispatch(event) {
-  invariant(event && typeof event.type === 'string', 'dispatch requires an event with string type');
-  reader = transition(reader, event, { strict: true });
-  return reader;
+function abortActiveExport() {
+  if (activeExportCtrl) {
+    activeExportCtrl.abort();
+    activeExportCtrl = null;
+  }
 }
 
 function dispatchApp(event) {
   invariant(event && typeof event.type === 'string', 'dispatchApp requires an event with string type');
   const prev = appLifecycle;
   const next = appTransition(prev, event, { strict: true });
+  assertAppLifecycleInvariants(prev, next);
   appLifecycle = next;
   if (
     prev.confirmGate.kind !== 'none' &&
@@ -209,6 +221,9 @@ function dispatchApp(event) {
     (next.prefetch.phase === 'idle' || next.prefetch.token !== prev.prefetch.token)
   ) {
     cleanupPrefetchHandles();
+  }
+  if (prev.exportOp.phase === 'running' && next.exportOp.phase === 'cancelling') {
+    abortActiveExport();
   }
   return next;
 }
@@ -256,10 +271,17 @@ function setPageState(pageNo, entry) {
   invariant(Number.isInteger(pageNo) && pageNo >= 1, 'setPageState requires positive integer pageNo');
   invariant(entry && typeof entry === 'object', 'setPageState requires entry object');
   pageState.set(pageNo, entry);
-  if (hasVisibleTranslation(entry?.blocks)) translatedPageNums.add(pageNo);
-  else translatedPageNums.delete(pageNo);
-  hasTranslatedPages = translatedPageNums.size > 0;
-  if (pageNo === reader.currentPage) {
+  const r = getReader();
+  if (r.docId) {
+    dispatchApp({
+      type: 'SET_PAGE_TRANSLATED',
+      page: pageNo,
+      translated: hasVisibleTranslation(entry?.blocks),
+      docId: r.docId,
+      pageVersion: r.pageVersion,
+    });
+  }
+  if (pageNo === r.currentPage) {
     pageState.setPinned(pageNo);
   }
 }
@@ -267,38 +289,47 @@ function setPageState(pageNo, entry) {
 async function probeCachedTranslatedPages(expectedDocId, expectedModeKey, expectedPageVersion) {
   try {
     const storedPages = await readAllPageBlocks(expectedDocId, expectedModeKey).catch(() => null);
+    const r0 = getReader();
     if (
       !(storedPages instanceof Map) ||
-      reader.docId !== expectedDocId ||
-      reader.pageVersion !== expectedPageVersion ||
+      r0.docId !== expectedDocId ||
+      r0.pageVersion !== expectedPageVersion ||
       modeCacheKey() !== expectedModeKey ||
       !doc
     ) return;
+    const knownPages = new Set(r0.translatedPages);
     const pendingPages = [];
     for (const [pageNum, st] of storedPages.entries()) {
-      if (!st?.blocks?.length || translatedPageNums.has(pageNum)) continue;
+      if (!st?.blocks?.length || knownPages.has(pageNum)) continue;
       pendingPages.push([pageNum, st.blocks]);
     }
     if (!pendingPages.length) return;
     const restoredMap = await restoreCachedTranslationsForPages(pendingPages);
+    const r1 = getReader();
     if (
-      reader.docId !== expectedDocId ||
-      reader.pageVersion !== expectedPageVersion ||
+      r1.docId !== expectedDocId ||
+      r1.pageVersion !== expectedPageVersion ||
       modeCacheKey() !== expectedModeKey ||
       !doc
     ) return;
-    let changed = false;
+    const hitPages = [];
     for (const [pageNum, restored] of restoredMap.entries()) {
-      if (restored.hits > 0) {
-        translatedPageNums.add(pageNum);
-        changed = true;
-      }
+      if (restored.hits > 0) hitPages.push(pageNum);
     }
-    if (changed) {
-      hasTranslatedPages = translatedPageNums.size > 0;
-      updateChrome();
+    if (hitPages.length > 0) {
+      const prev = appLifecycle;
+      dispatchApp({
+        type: 'SET_PAGE_TRANSLATED',
+        pages: hitPages,
+        translated: true,
+        docId: expectedDocId,
+        pageVersion: expectedPageVersion,
+      });
+      if (appLifecycle !== prev) updateChrome();
     }
-  } catch {}
+  } catch (err) {
+    if (err?.isInvariant) throw err;
+  }
 }
 
 const cfg = {
@@ -332,8 +363,9 @@ function modeCacheKey() {
 const prevDiag = window.__pdfTranslatorDiag;
 const diagFn = () => {
   const st = pageState.stats();
+  const r = getReader();
   return {
-    docId: reader.docId,
+    docId: r.docId,
     pageCacheSize: pageState.size(),
     pageCacheMax: st.maxEntries,
     pageCacheEvictions: st.evictions,
@@ -341,16 +373,22 @@ const diagFn = () => {
     pageCleanups,
     deepLayout: Boolean($('chkDeepLayout')?.checked),
     modeCacheKey: modeCacheKey(),
+    exportPhase: r.exportPhase,
+    exportSeq: r.exportSeq,
+    exportLastOutcome: appLifecycle.exportOp.lastOutcome,
   };
 };
 diagFn.getDeepLayout = () => Boolean($('chkDeepLayout')?.checked);
 diagFn.getModeCacheKey = () => modeCacheKey();
 diagFn.getLifecycle = () => appLifecycle;
+diagFn.getReaderState = () => getReader();
+diagFn.getState = () => getReader();
 diagFn.getMetrics = () => telemetry.snapshot();
 diagFn.resetMetrics = () => telemetry.reset();
 if (prevDiag && (typeof prevDiag === 'object' || typeof prevDiag === 'function')) {
   if (prevDiag.layoutDetector !== undefined) diagFn.layoutDetector = prevDiag.layoutDetector;
   if (prevDiag.complexShaper !== undefined) diagFn.complexShaper = prevDiag.complexShaper;
+  if (prevDiag.exportHook !== undefined) diagFn.exportHook = prevDiag.exportHook;
 }
 window.__pdfTranslatorDiag = diagFn;
 
@@ -367,7 +405,7 @@ function startActivity(text, pct = null) {
   $('activityText').textContent = text;
   $('activityBar').hidden = false;
   if ($('btnCancelActive')) {
-    $('btnCancelActive').hidden = activeCancelAction(reader, appLifecycle) === 'none';
+    $('btnCancelActive').hidden = activeCancelAction(appLifecycle) === 'none';
   }
   $('progressTrack').hidden = false;
   document.body.classList.add('has-activity');
@@ -403,9 +441,6 @@ function stopActivity() {
 function cancelPrefetch() {
   cleanupPrefetchHandles();
   dispatchApp({ type: 'CANCEL_PREFETCH' });
-  if (reader.prefetchingPage !== null) {
-    dispatch({ type: 'FINISH_PREFETCH' });
-  }
 }
 
 function hideNotice() {
@@ -515,9 +550,12 @@ const CONFIG_CONTROL_IDS = [
 ];
 
 function updateChrome() {
-  const loaded = !!doc && !!reader.docId;
+  const r = getReader();
+  const loaded = !!doc && !!r.docId;
   const loadingDoc = appLifecycle.docLoad.phase === 'loading';
-  const configLocked = !canMutateConfig(reader, appLifecycle);
+  const configLocked = !canMutateConfig(appLifecycle);
+  const canCancelExp = canCancelExport(appLifecycle);
+  const exportCancelling = appLifecycle.exportOp.phase === 'cancelling';
   $('readerControls').hidden = !loaded;
   $('docTitle').hidden = !loaded;
   $('viewerMeta').hidden = !loaded && !$('status').classList.contains('err');
@@ -527,37 +565,42 @@ function updateChrome() {
   $('btnExport').hidden = !loaded;
   $('transTag').hidden = !sideBySide;
 
-  const navLocked = !loaded || !canLoadDoc(reader) || loadingDoc;
+  const navLocked = !loaded || !canLoadDoc(appLifecycle) || loadingDoc;
   $('pageInput').disabled = navLocked;
-  $('pageInput').value = loaded ? String(reader.currentPage) : '1';
-  $('pageInput').max = String(reader.totalPages || 1);
-  $('pageTotal').textContent = loaded ? `/ ${reader.totalPages}` : '/ –';
-  $('prev').disabled = navLocked || reader.currentPage <= 1;
-  $('next').disabled = navLocked || reader.currentPage >= reader.totalPages;
-  $('btnTranslate').disabled = !loaded || reader.translating || !canLoadDoc(reader) || loadingDoc;
+  $('pageInput').value = loaded ? String(r.currentPage) : '1';
+  $('pageInput').max = String(r.totalPages || 1);
+  $('pageTotal').textContent = loaded ? `/ ${r.totalPages}` : '/ –';
+  $('prev').disabled = navLocked || r.currentPage <= 1;
+  $('next').disabled = navLocked || r.currentPage >= r.totalPages;
+  $('btnTranslate').disabled = !loaded || r.translating || !canLoadDoc(appLifecycle) || loadingDoc;
   $('btnView').disabled = navLocked;
   $('btnView').classList.toggle('active', sideBySide);
   $('btnView').textContent = sideBySide ? 'Single page' : 'Side-by-side';
   $('btnPeek').disabled = !loaded;
-  $('file').disabled = !canLoadDoc(reader) || loadingDoc;
-  $('btnBatch').disabled = !loaded || !canStartBatch(reader) || reader.translating || loadingDoc;
-  $('btnCancel').disabled = !reader.batchRunning;
-  const hasAny = hasTranslatedPages;
-  $('btnExport').disabled = !loaded || !canStartExport(reader) || reader.translating || loadingDoc || !hasAny;
+  $('file').disabled = !canLoadDoc(appLifecycle) || loadingDoc;
+  $('btnBatch').disabled = !loaded || !canStartBatch(appLifecycle) || r.translating || loadingDoc;
+  $('btnCancel').disabled = !r.batchRunning;
+  $('btnExport').disabled = canCancelExp
+    ? false
+    : (!loaded || !canStartExport(appLifecycle) || r.translating || loadingDoc || !r.hasTranslatedPages || exportCancelling);
+  $('btnExport').textContent = canCancelExp
+    ? 'Cancel export'
+    : (exportCancelling ? 'Cancelling…' : 'Export');
+  $('btnExport').classList.toggle('danger', canCancelExp || exportCancelling);
   if ($('btnCancelActive')) {
-    $('btnCancelActive').hidden = activeCancelAction(reader, appLifecycle) === 'none';
+    $('btnCancelActive').hidden = activeCancelAction(appLifecycle) === 'none';
   }
   for (const id of CONFIG_CONTROL_IDS) {
     const el = $(id);
     if (el) el.disabled = configLocked;
   }
 
-  const pageOv = loaded ? countOverrides(blockOverrides, reader.currentPage) : { editedCount: 0, hiddenCount: 0 };
+  const pageOv = loaded ? countOverrides(r.overrides, r.currentPage) : { editedCount: 0, hiddenCount: 0 };
   const showHiddenBtn = $('btnShowHidden');
   if (showHiddenBtn) {
     const hasHidden = loaded && pageOv.hiddenCount > 0;
     showHiddenBtn.hidden = !hasHidden;
-    showHiddenBtn.disabled = !hasHidden || reader.translating || !canLoadDoc(reader) || loadingDoc;
+    showHiddenBtn.disabled = !hasHidden || r.translating || !canLoadDoc(appLifecycle) || loadingDoc;
     if (hasHidden) {
       showHiddenBtn.textContent = pageOv.hiddenCount === 1
         ? 'Show 1 hidden'
@@ -566,7 +609,7 @@ function updateChrome() {
   }
   const suggestBtn = $('btnSuggestGlossary');
   if (suggestBtn) {
-    suggestBtn.disabled = !loaded || reader.translating || configLocked || appLifecycle.glossaryMine.running;
+    suggestBtn.disabled = !loaded || r.translating || configLocked || appLifecycle.glossaryMine.running;
   }
   const searchBtn = $('btnSearch');
   if (searchBtn) {
@@ -576,10 +619,11 @@ function updateChrome() {
 }
 
 function saveDocMetaNow(extra = {}) {
-  const docId = reader.docId;
+  const r = getReader();
+  const docId = r.docId;
   if (!docId) return Promise.resolve();
   const snapshot = {
-    lastPage: reader.currentPage,
+    lastPage: r.currentPage,
     zoomMode,
     sideBySide,
     forceOcr: cfg.forceOcr,
@@ -587,7 +631,7 @@ function saveDocMetaNow(extra = {}) {
     preserveTechnical: cfg.preserveTechnical,
     fontPref: cfg.fontPref,
     glossaryText: glossaryRaw,
-    overrides: blockOverrides,
+    overrides: r.overrides,
     ...extra,
   };
   const run = async () => {
@@ -614,24 +658,17 @@ function getGlossaryHashSync() {
 
 function translationKeySync(text) {
   const gHash = getGlossaryHashSync();
-  return hashKeySync(`${reader.docId}|${providerCacheId(cfg)}|${cfg.sourceLang}|${cfg.targetLang}|${gHash}|${PROMPT_VERSION}|${text}`);
+  return hashKeySync(`${appLifecycle.docLoad.docId}|${providerCacheId(cfg)}|${cfg.sourceLang}|${cfg.targetLang}|${gHash}|${PROMPT_VERSION}|${text}`);
 }
 
 function computeDisplayWidth() {
   const viewer = $('viewer');
-  const availW = Math.max(320, (viewer.clientWidth || window.innerWidth) - 48);
-  const availH = Math.max(420, window.innerHeight - 76);
-  if (zoomMode === 'fit-page') {
-    const byH = pageW * (availH / pageH);
-    const maxW = sideBySide ? (availW - 20) / 2 : availW;
-    return Math.round(Math.min(byH, maxW));
-  }
-  if (zoomMode === 'fit-width') {
-    if (sideBySide) return Math.round(Math.min(680, (availW - 20) / 2));
-    return Math.round(Math.min(880, availW));
-  }
-  const factor = Number(zoomMode) || 1;
-  return Math.round(pageW * 1.45 * factor);
+  const containerW = Math.max(0, Number(viewer?.clientWidth || window.innerWidth) || 0);
+  const containerH = Math.max(0, Number(window.innerHeight) || 0);
+  return computeDisplayWidthPure(pageW, pageH, containerW, zoomMode, {
+    containerH,
+    sideBySide,
+  });
 }
 
 const renderTasks = new WeakMap();
@@ -686,7 +723,7 @@ function applyZoomSizing() {
   const w = computeDisplayWidth();
   $('page').style.width = `${w}px`;
   if (sideBySide) $('origPage').style.width = `${w}px`;
-  const st = pageState.peek(reader.currentPage);
+  const st = pageState.peek(appLifecycle.session.currentPage);
   if (st?.blocks?.length) drawOverlay(st.blocks);
 }
 
@@ -702,38 +739,188 @@ function resolveFontStack(b) {
   return FONT_STACKS[b.family] || FONT_STACKS.serif;
 }
 
-function fitText(el, start, min, oneLine, lineHeight, maxH = null, { vertical = false } = {}) {
-  const hiStart = Math.max(min, start);
-  el.style.fontSize = `${hiStart}px`;
-  if (!oneLine) el.style.lineHeight = String(lineHeight || 1.24);
-  if (!oneLine && !vertical && maxH && el.scrollHeight > el.clientHeight + 1) {
-    const needed = Math.min(maxH, el.scrollHeight + 1);
-    el.style.height = `${needed}px`;
+function getFitMeasureCtx() {
+  if (!fitMeasureCtx && typeof document !== 'undefined') {
+    const c = document.createElement('canvas');
+    c.width = 1;
+    c.height = 1;
+    fitMeasureCtx = c.getContext('2d');
   }
-  const overflows = () => (vertical
-    ? (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1)
-    : (oneLine ? el.scrollWidth > el.clientWidth + 1 : el.scrollHeight > el.clientHeight + 1));
-  if (!overflows() || hiStart <= min) return hiStart;
+  return fitMeasureCtx;
+}
 
-  let lo = min;
-  let hi = hiStart;
-  let best = min;
-  for (let i = 0; i < 8 && hi - lo > 0.25; i++) {
+function measureTextAtRef(ctx, fontKey, text) {
+  if (!text) return 0;
+  const cacheKey = `${fontKey}\x00${text}`;
+  const hit = fitMeasureCache.get(cacheKey);
+  if (hit !== undefined) return hit;
+  if (fitMeasureFontKey !== fontKey) {
+    ctx.font = fontKey;
+    fitMeasureFontKey = fontKey;
+  }
+  const rawW = ctx.measureText(text).width;
+  const w = Number.isFinite(rawW) && rawW >= 0 ? rawW : 0;
+  if (fitMeasureCache.size >= FIT_MEASURE_CACHE_MAX) fitMeasureCache.clear();
+  fitMeasureCache.set(cacheKey, w);
+  return w;
+}
+
+function estimateProseHeightPx(ctx, fontKey, text, innerW, indentPx, sizePx, lh) {
+  const scale = sizePx / FIT_MEASURE_REF_PX;
+  const lines = wrapLinesToWidth(text, innerW, (s) => measureTextAtRef(ctx, fontKey, s) * scale, {
+    firstIndent: indentPx,
+    minFirstLineWidth: 16,
+    maxLines: 512,
+  });
+  return lines.length * sizePx * lh;
+}
+
+function binarySearchCanvasProse(ctx, fontKey, text, innerW, indentPx, minPx, maxPx, targetInnerH, lh, calFactor = 1, iters = 8) {
+  let lo = minPx;
+  let hi = maxPx;
+  let best = minPx;
+  for (let i = 0; i < iters && hi - lo > 0.2; i++) {
     const mid = (lo + hi) / 2;
-    el.style.fontSize = `${mid}px`;
-    if (overflows()) hi = mid;
-    else {
+    if (estimateProseHeightPx(ctx, fontKey, text, innerW, indentPx, mid, lh) * calFactor <= targetInnerH) {
       best = mid;
       lo = mid;
+    } else {
+      hi = mid;
     }
   }
-  best = Math.max(min, Math.floor(best * 100) / 100);
-  el.style.fontSize = `${best}px`;
-  for (let s = 0; s < 12 && best > min && overflows(); s++) {
-    best = Math.max(min, Math.floor((best - 0.05) * 100) / 100);
-    el.style.fontSize = `${best}px`;
+  return Math.max(minPx, Math.floor(best * 100) / 100);
+}
+
+function fitText(el, start, min, oneLine, lineHeight, maxH = null, {
+  vertical = false,
+  boxW = 0,
+  boxH = 0,
+  padTop = 0,
+  padBottom = 0,
+  indentPx = 0,
+  fontFamily = '',
+  fontWeight = '400',
+  fontStyle = 'normal',
+  text = '',
+} = {}) {
+  const hiStart = Math.max(min, start);
+  const lh = Number.isFinite(lineHeight) && lineHeight > 0 ? lineHeight : 1.24;
+  el.style.fontSize = `${hiStart}px`;
+  if (!oneLine) el.style.lineHeight = String(lh);
+
+  let domChecks = 0;
+  const finishFit = (finalPx) => {
+    invariant(domChecks >= 1 && domChecks <= 2, `fitText violated <=2 DOM layout check bound (domChecks=${domChecks})`);
+    telemetry.incCounter('fitTextCalls');
+    telemetry.incCounter('fitTextDomChecks', domChecks);
+    return finalPx;
+  };
+  const isOverflow = (sH, cH, sW, cW) => (vertical
+    ? (sH > cH + 1 || sW > cW + 1)
+    : (oneLine ? sW > cW + 1 : (sH > cH + 1 || sW > cW + 2)));
+
+  domChecks++;
+  const sh1 = el.scrollHeight;
+  let ch1 = el.clientHeight;
+  const sw1 = el.scrollWidth;
+  const cw1 = el.clientWidth;
+
+  if (!oneLine && !vertical && maxH && sh1 > ch1 + 1 && ch1 < maxH - 0.5) {
+    const needed = Math.min(maxH, sh1 + 1);
+    el.style.height = `${needed}px`;
+    if (sh1 <= maxH - 0.5 && sw1 <= cw1 + 2) {
+      return finishFit(hiStart);
+    }
+    ch1 = needed;
   }
-  return best;
+
+  if (!isOverflow(sh1, ch1, sw1, cw1) || hiStart <= min) {
+    return finishFit(hiStart);
+  }
+
+  const w = boxW > 0 ? boxW : (cw1 || parseFloat(el.style.width) || 0);
+  const h = ch1 > 0 ? ch1 : (boxH > 0 ? boxH : (parseFloat(el.style.height) || 0));
+  const padX = oneLine ? 0 : 6;
+  const padY = (oneLine ? 0 : 2) + padTop + padBottom;
+  const innerW = Math.max(4, w - padX);
+  const targetInnerH = Math.max(4, h - padY - 0.5);
+  const str = text || el.textContent || '';
+  const fam = fontFamily || el.style.fontFamily || FONT_STACKS.serif;
+  const wt = fontWeight || el.style.fontWeight || '400';
+  const st = fontStyle || el.style.fontStyle || 'normal';
+  const fontKey = `${st} ${wt} ${FIT_MEASURE_REF_PX}px ${fam}`;
+  const ctx = getFitMeasureCtx();
+
+  const centeredLabel = oneLine && el.classList.contains('label');
+  let est = hiStart;
+  if (vertical) {
+    if (str && w > 0 && h > 0) {
+      const plan = planVerticalCanvasColumns(str, Math.max(8, w), Math.max(8, h), hiStart, {
+        lineHeight: lh,
+        pad: oneLine ? 0 : 2,
+        minFontSize: min,
+        maxFontSize: Math.max(hiStart, min),
+      });
+      est = Math.max(min, Math.min(hiStart - 0.05, plan.fontSize));
+    } else {
+      const rH = ch1 > 0 && sh1 > 0 ? ch1 / sh1 : 0.9;
+      const rW = cw1 > 0 && sw1 > 0 ? cw1 / sw1 : 0.9;
+      est = Math.max(min, Math.min(hiStart - 0.05, Math.floor(hiStart * Math.sqrt(Math.max(0.25, Math.min(rH, rW))) * 0.96 * 100) / 100));
+    }
+  } else if (oneLine) {
+    const trueW1 = centeredLabel ? Math.max(sw1, 2 * sw1 - cw1) : sw1;
+    let ratio = cw1 > 0 && trueW1 > 0 ? (cw1 / trueW1) * 0.975 : 0;
+    if (!(ratio > 0 && ratio < 1) && ctx && str) {
+      const w100 = measureTextAtRef(ctx, fontKey, str) + Math.max(0, str.length - 1) * (0.015 * FIT_MEASURE_REF_PX);
+      const wStart = w100 * (hiStart / FIT_MEASURE_REF_PX);
+      ratio = wStart > 0 ? (Math.max(4, innerW - 1) / wStart) * 0.975 : 0.9;
+    }
+    const clampedRatio = Math.max(0.1, Math.min(0.98, ratio || 0.9));
+    est = Math.max(min, Math.min(hiStart - 0.05, Math.floor(hiStart * clampedRatio * 100) / 100));
+  } else if (ctx && str && innerW > 4) {
+    const canvasHStart = estimateProseHeightPx(ctx, fontKey, str, innerW, indentPx, hiStart, lh);
+    const domHStart = Math.max(4, sh1 - padY);
+    const calFactor = canvasHStart > 0 ? Math.max(0.85, Math.min(1.25, domHStart / canvasHStart)) : 1;
+    let cand = binarySearchCanvasProse(ctx, fontKey, str, innerW, indentPx, min, hiStart, targetInnerH, lh, calFactor, 8);
+    if (cw1 > 0 && sw1 > cw1 + 2) {
+      const wCap = Math.max(min, Math.floor(hiStart * (cw1 / sw1) * 0.97 * 100) / 100);
+      cand = Math.min(cand, wCap);
+    }
+    est = Math.max(min, Math.min(hiStart - 0.05, cand));
+  } else {
+    const rH = ch1 > 0 && sh1 > 0 ? Math.sqrt(ch1 / sh1) * 0.96 : 0.9;
+    const rW = cw1 > 0 && sw1 > cw1 + 2 ? (cw1 / sw1) * 0.96 : 1;
+    est = Math.max(min, Math.min(hiStart - 0.05, Math.floor(hiStart * Math.min(rH, rW) * 100) / 100));
+  }
+
+  el.style.fontSize = `${est}px`;
+
+  domChecks++;
+  const sh2 = el.scrollHeight;
+  const ch2 = el.clientHeight;
+  const sw2 = el.scrollWidth;
+  const cw2 = el.clientWidth;
+  if (!isOverflow(sh2, ch2, sw2, cw2) || est <= min) {
+    return finishFit(est);
+  }
+
+  let r2;
+  if (oneLine) {
+    const trueW2 = centeredLabel ? Math.max(sw2, 2 * sw2 - cw2) : sw2;
+    r2 = cw2 > 0 && trueW2 > 0 ? (cw2 / trueW2) * 0.94 : 0.85;
+  } else if (vertical) {
+    const rH2 = ch2 > 0 && sh2 > 0 ? ch2 / sh2 : 0.88;
+    const rW2 = cw2 > 0 && sw2 > 0 ? cw2 / sw2 : 0.88;
+    r2 = Math.sqrt(Math.max(0.25, Math.min(rH2, rW2))) * 0.92;
+  } else {
+    const rH2 = ch2 > 0 && sh2 > 0 ? Math.sqrt(ch2 / sh2) * 0.93 : 0.88;
+    const rW2 = cw2 > 0 && sw2 > cw2 + 2 ? (cw2 / sw2) * 0.93 : 1;
+    r2 = Math.min(rH2, rW2);
+  }
+  const clampedR2 = Math.max(0.15, Math.min(0.95, r2));
+  const finalPx = Math.max(min, Math.min(est - 0.25, Math.floor(est * clampedR2 * 100) / 100));
+  el.style.fontSize = `${finalPx}px`;
+  return finishFit(finalPx);
 }
 
 function isBlockRtl(text) {
@@ -760,6 +947,8 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
   const isVertical = wm === 'vertical-rl';
   const justified = !isVertical && b.kind === 'prose' && b.align === 'justify';
   const rtl = !isVertical && isBlockRtl(b.tr);
+  const boxW = b.box.w * k;
+  const boxH = b.box.h * k;
   el.className = `blk ${b.kind}${isVertical ? ' vertical-rl' : ''}${justified ? ' justified' : ''}${streaming ? ' streaming' : ''}`;
   el.dataset.writingMode = wm;
   el.dir = rtl ? 'rtl' : 'ltr';
@@ -767,19 +956,23 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
   el.style.unicodeBidi = 'isolate';
   el.style.left = `${b.box.x * k}px`;
   el.style.top = `${b.box.y * k}px`;
-  el.style.width = `${b.box.w * k}px`;
-  el.style.height = `${b.box.h * k}px`;
+  el.style.width = `${boxW}px`;
+  el.style.height = `${boxH}px`;
   const split = b.bg?.splitBg;
   const seamRatio = split ? Math.max(0, Math.min(1, Number(split.seamRatio) || 0)) : 0;
   const textRegion = split ? (split.textRegion || 'bottom') : 'bottom';
+  let padTop = 0;
+  let padBottom = 0;
   if (split) {
     const pct = +(seamRatio * 100).toFixed(1);
     el.style.background = `linear-gradient(to bottom, ${rgbCss(split.top || [156, 159, 161])} 0%, ${rgbCss(split.top || [156, 159, 161])} ${pct}%, ${rgbCss(split.bottom || [255, 255, 255])} ${pct}%, ${rgbCss(split.bottom || [255, 255, 255])} 100%)`;
     if (textRegion === 'top') {
+      padBottom = Math.round(boxH * (1 - seamRatio));
       el.style.paddingTop = '';
-      el.style.paddingBottom = `${Math.round(b.box.h * k * (1 - seamRatio))}px`;
+      el.style.paddingBottom = `${padBottom}px`;
     } else {
-      el.style.paddingTop = `${Math.round(b.box.h * k * seamRatio)}px`;
+      padTop = Math.round(boxH * seamRatio);
+      el.style.paddingTop = `${padTop}px`;
       el.style.paddingBottom = '';
     }
   } else {
@@ -787,28 +980,43 @@ function upsertBlockEl(b, k, { streaming = false, slackPt = 0, forcedSizePt = nu
     el.style.paddingTop = '';
     el.style.paddingBottom = '';
   }
+  const fontFamily = resolveFontStack(b);
+  const fontWeight = (b.bold || b.kind === 'label' || b.bg?.inverted) ? '700' : '400';
+  const fontStyle = b.italic ? 'italic' : 'normal';
+  const indentPx = !isVertical && b.kind === 'prose' && b.indent ? b.indent * k : 0;
   el.style.color = rgbCss(b.bg?.fg || [22, 22, 24]);
-  el.style.fontFamily = resolveFontStack(b);
-  el.style.fontWeight = (b.bold || b.kind === 'label' || b.bg?.inverted) ? '700' : '400';
-  el.style.fontStyle = b.italic ? 'italic' : 'normal';
+  el.style.fontFamily = fontFamily;
+  el.style.fontWeight = fontWeight;
+  el.style.fontStyle = fontStyle;
   el.style.textAlign = isVertical
     ? 'start'
     : (rtl
       ? (b.align === 'center' ? 'center' : (b.align === 'justify' ? 'justify' : 'right'))
       : (b.align || 'left'));
-  el.style.textIndent = !isVertical && b.kind === 'prose' && b.indent ? `${b.indent * k}px` : '0';
+  el.style.textIndent = indentPx > 0 ? `${indentPx}px` : '0';
   el.textContent = b.tr;
   el.title = b.text;
 
   const baseSize = forcedSizePt !== null ? forcedSizePt : (b.size || 10.5);
   const availLabelH = split
-    ? b.box.h * k * (textRegion === 'top' ? seamRatio : (1 - seamRatio))
-    : b.box.h * k;
+    ? boxH * (textRegion === 'top' ? seamRatio : (1 - seamRatio))
+    : boxH;
   const startPx = b.kind === 'label'
     ? Math.min((b.size || 10) * k * 1.08, availLabelH * 0.88)
     : baseSize * k;
   const maxHPx = !isVertical && !split && b.kind === 'prose' && slackPt > 0 ? (b.box.h + slackPt) * k : null;
-  const fittedPx = fitText(el, Math.max(6.5, startPx), 5.5, b.kind === 'label' && !isVertical, b.lineHeight || 1.24, maxHPx, { vertical: isVertical });
+  const fittedPx = fitText(el, Math.max(6.5, startPx), 5.5, b.kind === 'label' && !isVertical, b.lineHeight || 1.24, maxHPx, {
+    vertical: isVertical,
+    boxW,
+    boxH,
+    padTop,
+    padBottom,
+    indentPx,
+    fontFamily,
+    fontWeight,
+    fontStyle,
+    text: b.tr,
+  });
   return fittedPx / k;
 }
 
@@ -1025,14 +1233,15 @@ function renderSearchResults() {
 }
 
 function refreshSearchIndex() {
-  if (!doc || !reader.docId || appLifecycle.docLoad.phase === 'loading') {
+  const r0 = getReader();
+  if (!doc || !r0.docId || appLifecycle.docLoad.phase === 'loading') {
     searchIndexMap = new Map();
     searchIndexPromise = Promise.resolve(searchIndexMap);
     renderSearchResults();
     return searchIndexPromise;
   }
-  const activeDocId = reader.docId;
-  const activePageVersion = reader.pageVersion;
+  const activeDocId = r0.docId;
+  const activePageVersion = r0.pageVersion;
   const modeKey = modeCacheKey();
   dispatchApp({ type: 'START_SEARCH_INDEX', docId: activeDocId, pageVersion: activePageVersion });
   if (appLifecycle.search.phase !== 'indexing' || appLifecycle.search.docId !== activeDocId) {
@@ -1042,22 +1251,26 @@ function refreshSearchIndex() {
     return searchIndexPromise;
   }
   const myBuildToken = appLifecycle.search.buildToken;
-  const isBuildCurrent = () => (
-    appLifecycle.search.phase === 'indexing' &&
-    appLifecycle.search.buildToken === myBuildToken &&
-    appLifecycle.search.docId === activeDocId &&
-    appLifecycle.docLoad.docId === activeDocId &&
-    reader.docId === activeDocId &&
-    reader.pageVersion === activePageVersion &&
-    modeCacheKey() === modeKey &&
-    !!doc
-  );
+  const isBuildCurrent = () => {
+    const r = getReader();
+    return (
+      appLifecycle.search.phase === 'indexing' &&
+      appLifecycle.search.buildToken === myBuildToken &&
+      appLifecycle.search.docId === activeDocId &&
+      appLifecycle.docLoad.docId === activeDocId &&
+      r.docId === activeDocId &&
+      r.pageVersion === activePageVersion &&
+      modeCacheKey() === modeKey &&
+      !!doc
+    );
+  };
 
+  const seedOverrides = appLifecycle.session.overrides;
   const seed = new Map();
   for (const p of [...pageState.keys()]) {
     const mem = pageState.peek(p);
     if (!mem?.blocks?.length) continue;
-    seed.set(p, { blocks: applyOverridesToBlocks(mem.blocks, p, blockOverrides) });
+    seed.set(p, { blocks: applyOverridesToBlocks(mem.blocks, p, seedOverrides) });
   }
   searchIndexMap = seed;
   renderSearchResults();
@@ -1086,10 +1299,11 @@ function refreshSearchIndex() {
         }
       }
 
+      const curOverrides = appLifecycle.session.overrides;
       for (const pageNum of [...pageState.keys()]) {
         const mem = pageState.peek(pageNum);
         if (!mem?.blocks?.length) continue;
-        merged.set(pageNum, { blocks: applyOverridesToBlocks(mem.blocks, pageNum, blockOverrides) });
+        merged.set(pageNum, { blocks: applyOverridesToBlocks(mem.blocks, pageNum, curOverrides) });
       }
 
       if (!isBuildCurrent()) return merged;
@@ -1102,7 +1316,8 @@ function refreshSearchIndex() {
       });
       renderSearchResults();
       return merged;
-    } catch {
+    } catch (err) {
+      if (err?.isInvariant) throw err;
       dispatchApp({ type: 'FAIL_SEARCH_INDEX', buildToken: myBuildToken });
       renderSearchResults();
       return searchIndexMap || new Map();
@@ -1131,7 +1346,7 @@ function closeSearchModal() {
 }
 
 function openSearchModal() {
-  if (!doc || !reader.docId || appLifecycle.docLoad.phase === 'loading') return;
+  if (!doc || !appLifecycle.docLoad.docId || appLifecycle.docLoad.phase === 'loading') return;
   closeDrawer();
   const help = $('helpModal');
   if (help) help.hidden = true;
@@ -1153,20 +1368,25 @@ function openSearchModal() {
 }
 
 async function jumpToSearchHit(hit) {
-  if (!hit || !doc || !reader.docId) return;
+  const r0 = getReader();
+  if (!hit || !doc || !r0.docId) return;
   closeSearchModal();
-  const alreadyOnPage = reader.currentPage === hit.page;
+  const alreadyOnPage = r0.currentPage === hit.page;
   const existingEl = alreadyOnPage ? findOverlayBlockEl(hit.blockId) : null;
   if (!alreadyOnPage || !existingEl) {
     await showPage(hit.page, { allowAuto: false });
   }
-  if (reader.currentPage !== hit.page) return;
+  if (appLifecycle.session.currentPage !== hit.page) return;
   highlightBlockElement(hit.blockId);
 }
 
 async function hasCachedLocalWeights() {
   try {
     if (!('caches' in self)) return false;
+    const rev = typeof LOCAL_MODEL?.revision === 'string' ? LOCAL_MODEL.revision.trim().toLowerCase() : '';
+    invariant(/^[0-9a-f]{40}$/.test(rev), 'LOCAL_MODEL.revision must be a 40-char lowercase hex commit SHA');
+    const modelLower = String(LOCAL_MODEL?.hf || '').toLowerCase();
+    const revSegment = `/resolve/${rev}/`;
     const names = await caches.keys();
     if (!names.includes('transformers-cache')) return false;
     const cache = await caches.open('transformers-cache');
@@ -1175,14 +1395,16 @@ async function hasCachedLocalWeights() {
     let hasShard1 = false;
     for (const r of keys) {
       const url = String(r?.url || '').toLowerCase();
-      if (!url.includes('translategemma')) continue;
+      if (!url.includes(modelLower)) continue;
       const pathOnly = url.split(/[?#]/, 1)[0];
+      if (!pathOnly.includes(revSegment)) continue;
       if (pathOnly.endsWith('/model_q4.onnx_data')) hasShard0 = true;
       else if (pathOnly.endsWith('/model_q4.onnx_data_1')) hasShard1 = true;
       if (hasShard0 && hasShard1) return true;
     }
     return false;
-  } catch {
+  } catch (err) {
+    if (err?.isInvariant) throw err;
     return false;
   }
 }
@@ -1227,7 +1449,7 @@ async function openConfirmGate({ kind, navSeq, signal = null, statusText, notice
   return { choice, token: gateToken };
 }
 
-async function ensureLocalModelReady({ signal = null, navSeq = reader.navSeq } = {}) {
+async function ensureLocalModelReady({ signal = null, navSeq = appLifecycle.pageOp.navSeq } = {}) {
   if (
     cfg.provider !== 'local' ||
     appLifecycle.confirmGate.localConfirmed ||
@@ -1257,7 +1479,7 @@ async function ensureLocalModelReady({ signal = null, navSeq = reader.navSeq } =
         label: 'Use API key instead (0 GB)',
         value: 'api',
         beforeResolve: () => {
-          if (canMutateConfig(reader, appLifecycle)) {
+          if (canMutateConfig(appLifecycle)) {
             cfg.provider = 'api';
             syncSettingsUI();
             openDrawer('apiKey');
@@ -1284,7 +1506,7 @@ async function ensureLocalModelReady({ signal = null, navSeq = reader.navSeq } =
   dispatchApp({ type: 'RESOLVE_CONFIRM', token, accepted: true, nextPhase: 'translating' });
 }
 
-async function ensureDeepLayoutReady({ silent = false, signal = null, navSeq = reader.navSeq, opStamp = null } = {}) {
+async function ensureDeepLayoutReady({ silent = false, signal = null, navSeq = appLifecycle.pageOp.navSeq, opStamp = null } = {}) {
   if (!cfg.deepLayout) return { useDeep: false, modeKeyChanged: false };
   if (typeof window.__pdfTranslatorDiag?.layoutDetector === 'function') return { useDeep: true, modeKeyChanged: false };
   if (appLifecycle.confirmGate.heronConfirmed) return { useDeep: true, modeKeyChanged: false };
@@ -1314,7 +1536,7 @@ async function ensureDeepLayoutReady({ silent = false, signal = null, navSeq = r
     throw new Error('Cancelled');
   }
   if (choice !== 'download') {
-    if (opStamp && shouldAbortPageOp(reader, appLifecycle, opStamp)) {
+    if (opStamp && shouldAbortPageOp(appLifecycle, opStamp)) {
       throw new Error('Cancelled');
     }
     cfg.deepLayout = false;
@@ -1349,8 +1571,9 @@ function enrichTextContentStyles(tc, pdfPage) {
 async function extractPage(n, { silent = false, signal = null, opStamp = null, prefetchStamp = null } = {}) {
   invariant(Number.isInteger(n) && n >= 1, 'extractPage requires positive integer page number');
   if (signal?.aborted) throw new Error('Cancelled');
-  const activeDocId = opStamp ? opStamp.docId : (prefetchStamp ? prefetchStamp.docId : reader.docId);
-  const activePageVersion = opStamp ? opStamp.pageVersion : (prefetchStamp ? prefetchStamp.pageVersion : reader.pageVersion);
+  const r0 = getReader();
+  const activeDocId = opStamp ? opStamp.docId : (prefetchStamp ? prefetchStamp.docId : r0.docId);
+  const activePageVersion = opStamp ? opStamp.pageVersion : (prefetchStamp ? prefetchStamp.pageVersion : r0.pageVersion);
   let activeModeKey = opStamp ? opStamp.modeKey : (prefetchStamp ? prefetchStamp.modeKey : modeCacheKey());
   const snapForceOcr = cfg.forceOcr;
   const snapDeepLayout = cfg.deepLayout;
@@ -1364,22 +1587,23 @@ async function extractPage(n, { silent = false, signal = null, opStamp = null, p
     if (opStamp) {
       return canCommitExtract(appLifecycle, opStamp, curModeKey);
     }
+    const r = getReader();
     if (prefetchStamp) {
       return (
         appLifecycle.prefetch.phase === 'running' &&
         appLifecycle.prefetch.token === prefetchStamp.token &&
         appLifecycle.docLoad.phase !== 'loading' &&
         appLifecycle.docLoad.docId === prefetchStamp.docId &&
-        reader.docId === prefetchStamp.docId &&
-        reader.pageVersion === prefetchStamp.pageVersion &&
+        r.docId === prefetchStamp.docId &&
+        r.pageVersion === prefetchStamp.pageVersion &&
         prefetchStamp.modeKey === curModeKey
       );
     }
     return (
       appLifecycle.docLoad.phase !== 'loading' &&
       appLifecycle.docLoad.docId === activeDocId &&
-      reader.docId === activeDocId &&
-      reader.pageVersion === activePageVersion &&
+      r.docId === activeDocId &&
+      r.pageVersion === activePageVersion &&
       activeModeKey === curModeKey
     );
   };
@@ -1442,7 +1666,7 @@ async function extractPage(n, { silent = false, signal = null, opStamp = null, p
           const readyRes = await ensureDeepLayoutReady({
             silent,
             signal,
-            navSeq: opStamp ? opStamp.navSeq : reader.navSeq,
+            navSeq: opStamp ? opStamp.navSeq : appLifecycle.pageOp.navSeq,
             opStamp,
           });
           if (readyRes.modeKeyChanged) {
@@ -1605,6 +1829,7 @@ async function restoreCachedTranslationsForPages(pageEntries) {
     pageKeyLists.push({ pageNum, list, keys });
   }
   const cachedMap = uniqueKeys.length ? await readTranslationsBatch(uniqueKeys) : new Map();
+  const curOverrides = appLifecycle.session.overrides;
   for (let i = 0; i < pageKeyLists.length; i++) {
     const { pageNum, list, keys } = pageKeyLists[i];
     const raw = new Array(list.length);
@@ -1618,7 +1843,7 @@ async function restoreCachedTranslationsForPages(pageEntries) {
         raw[j] = { ...b, tr: val !== null ? cleanOutput(val) : '' };
       }
     }
-    const out = applyOverridesToBlocks(raw, pageNum, blockOverrides);
+    const out = applyOverridesToBlocks(raw, pageNum, curOverrides);
     let hits = 0;
     for (let j = 0; j < out.length; j++) {
       const b = out[j];
@@ -1629,7 +1854,7 @@ async function restoreCachedTranslationsForPages(pageEntries) {
   return outMap;
 }
 
-async function restoreCachedTranslations(blocks, pageNum = reader.currentPage) {
+async function restoreCachedTranslations(blocks, pageNum = appLifecycle.session.currentPage) {
   const res = await restoreCachedTranslationsForPages([[pageNum, blocks]]);
   return res.get(pageNum) || { blocks: [], hits: 0 };
 }
@@ -1661,14 +1886,14 @@ async function translateBlocksForPage(n, {
 } = {}) {
   const stopCheck = () => Boolean(
     signal?.aborted ||
-    (shouldStop ? shouldStop() : (opStamp ? shouldAbortPageOp(reader, appLifecycle, opStamp) : false))
+    (shouldStop ? shouldStop() : (opStamp ? shouldAbortPageOp(appLifecycle, opStamp) : false))
   );
   const extracted = await extractPage(n, { silent, signal, opStamp, prefetchStamp });
   if (stopCheck()) throw new Error('Cancelled');
   if (!silent && opStamp && appLifecycle.pageOp.opToken === opStamp.opToken) {
     dispatchApp({ type: 'SET_PAGE_OP_PHASE', opToken: opStamp.opToken, phase: 'translating' });
   }
-  const blocks = applyOverridesToBlocks(extracted.blocks, n, blockOverrides);
+  const blocks = applyOverridesToBlocks(extracted.blocks, n, appLifecycle.session.overrides);
   if (!blocks.length) {
     if (!silent && (!opStamp || canCommitExtract(appLifecycle, opStamp, modeCacheKey()))) {
       setPageState(n, { mode: extracted.mode, blocks: [] });
@@ -1750,7 +1975,7 @@ async function translateBlocksForPage(n, {
     if (pendingWrites.size > 0) await writeTranslationsBatch([...pendingWrites.entries()]);
     throw new Error('Cancelled');
   }
-  if (!silent && n === reader.currentPage) drawOverlay(blocks);
+  if (!silent && n === appLifecycle.session.currentPage) drawOverlay(blocks);
 
   if (workGroups.length && cfg.provider === 'local') {
     if (silent && !shouldKeepWorkerOnCancel(appLifecycle) && !isLocalWorkerReady()) {
@@ -1758,7 +1983,7 @@ async function translateBlocksForPage(n, {
       return { mode: extracted.mode, blocks, hits, translated };
     }
     if (!silent) {
-      await ensureLocalModelReady({ signal, navSeq: opStamp ? opStamp.navSeq : reader.navSeq });
+      await ensureLocalModelReady({ signal, navSeq: opStamp ? opStamp.navSeq : appLifecycle.pageOp.navSeq });
       if (stopCheck()) {
         if (pendingWrites.size > 0) await writeTranslationsBatch([...pendingWrites.entries()]);
         throw new Error('Cancelled');
@@ -1786,7 +2011,7 @@ async function translateBlocksForPage(n, {
             for (const b of grp.blocks) {
               b.tr = clean;
               translated++;
-              if (!silent && n === reader.currentPage && !stopCheck()) {
+              if (!silent && n === appLifecycle.session.currentPage && !stopCheck()) {
                 upsertBlockEl(b, dispScale(), { streaming: false });
               }
             }
@@ -1836,7 +2061,7 @@ async function translateBlocksForPage(n, {
             const tr = await translateText(grp.text, cfg, glossaryEntries, {
               signal: effSignal,
               onToken: silent ? null : (partial) => {
-                if (n !== reader.currentPage || stopCheck() || effSignal?.aborted) return;
+                if (n !== appLifecycle.session.currentPage || stopCheck() || effSignal?.aborted) return;
                 const k = dispScale();
                 for (const b of grp.blocks) {
                   b.tr = partial;
@@ -1850,7 +2075,7 @@ async function translateBlocksForPage(n, {
             for (const b of grp.blocks) {
               b.tr = tr;
               translated++;
-              if (!silent && n === reader.currentPage && !stopCheck()) {
+              if (!silent && n === appLifecycle.session.currentPage && !stopCheck()) {
                 upsertBlockEl(b, dispScale(), { streaming: false });
               }
             }
@@ -1880,20 +2105,21 @@ async function translateBlocksForPage(n, {
     currentBlockLabel = '';
     currentBlockPct = null;
     setPageState(n, { mode: extracted.mode, blocks });
-    dispatchApp({ type: 'MARK_PAGE_DIRTY', pageVersion: reader.pageVersion });
-    if (n === reader.currentPage) harmonizeOverlayTiers(blocks, dispScale());
+    dispatchApp({ type: 'MARK_PAGE_DIRTY', pageVersion: appLifecycle.pageOp.pageVersion });
+    if (n === appLifecycle.session.currentPage) harmonizeOverlayTiers(blocks, dispScale());
   }
   return { mode: extracted.mode, blocks, hits, translated };
 }
 
 function schedulePrefetch(nextPage, expectedNav) {
   cancelPrefetch();
+  const r0 = getReader();
   if (
     !doc ||
-    !reader.docId ||
+    !r0.docId ||
     nextPage < 1 ||
-    nextPage > reader.totalPages ||
-    !canLoadDoc(reader) ||
+    nextPage > r0.totalPages ||
+    !canLoadDoc(appLifecycle) ||
     appLifecycle.docLoad.phase === 'loading'
   ) return;
   if (cfg.provider === 'local' && !shouldKeepWorkerOnCancel(appLifecycle) && !isLocalWorkerReady()) return;
@@ -1901,28 +2127,26 @@ function schedulePrefetch(nextPage, expectedNav) {
   dispatchApp({ type: 'START_PREFETCH_TIMER', page: nextPage, navSeq: expectedNav });
   if (appLifecycle.prefetch.phase !== 'scheduled') return;
   const myToken = appLifecycle.prefetch.token;
-  const activeDocId = reader.docId;
+  const activeDocId = r0.docId;
   const snapModeKey = modeCacheKey();
-  const snapPageVersion = reader.pageVersion;
+  const snapPageVersion = r0.pageVersion;
 
   prefetchTimer = setTimeout(async () => {
     prefetchTimer = null;
     if (
       appLifecycle.prefetch.phase !== 'scheduled' ||
       appLifecycle.prefetch.token !== myToken ||
-      !isNavCurrent(reader, expectedNav) ||
-      reader.translating ||
-      !canLoadDoc(reader) ||
+      !isNavCurrent(appLifecycle, expectedNav) ||
+      appLifecycle.session.translating ||
+      !canLoadDoc(appLifecycle) ||
       appLifecycle.docLoad.docId !== activeDocId ||
       !doc
     ) return;
     const ctrl = new AbortController();
     prefetchCtrl = ctrl;
-    dispatch({ type: 'START_PREFETCH', page: nextPage, navSeq: expectedNav });
     dispatchApp({ type: 'FIRE_PREFETCH', token: myToken, navSeq: expectedNav });
     if (appLifecycle.prefetch.phase !== 'running' || appLifecycle.prefetch.token !== myToken) {
       if (prefetchCtrl === ctrl) prefetchCtrl = null;
-      dispatch({ type: 'FINISH_PREFETCH', page: nextPage, navSeq: expectedNav });
       return;
     }
     const prefetchStamp = {
@@ -1939,17 +2163,17 @@ function schedulePrefetch(nextPage, expectedNav) {
         shouldStop: () => (
           appLifecycle.prefetch.phase !== 'running' ||
           appLifecycle.prefetch.token !== myToken ||
-          !isNavCurrent(reader, expectedNav) ||
-          reader.translating ||
-          !canLoadDoc(reader) ||
+          !isNavCurrent(appLifecycle, expectedNav) ||
+          appLifecycle.session.translating ||
+          !canLoadDoc(appLifecycle) ||
           appLifecycle.docLoad.docId !== activeDocId
         ),
       });
-    } catch {
+    } catch (err) {
+      if (err?.isInvariant) throw err;
     } finally {
       if (prefetchCtrl === ctrl) prefetchCtrl = null;
       dispatchApp({ type: 'FINISH_PREFETCH', token: myToken });
-      dispatch({ type: 'FINISH_PREFETCH', page: nextPage, navSeq: expectedNav });
     }
   }, 400);
 }
@@ -1971,7 +2195,7 @@ function showActionableError(prefix, err, { retryFn = null, suggestApi = false }
     actions.push({
       label: 'Open API Settings',
       onClick: () => {
-        if (!canMutateConfig(reader, appLifecycle)) return;
+        if (!canMutateConfig(appLifecycle)) return;
         cfg.provider = 'api';
         syncSettingsUI();
         openDrawer('apiKey');
@@ -1983,10 +2207,14 @@ function showActionableError(prefix, err, { retryFn = null, suggestApi = false }
 }
 
 function cancelPageOp() {
+  if (isExportActive(appLifecycle) || appLifecycle.session.batchRunning) return;
   cancelPrefetch();
-  dispatch({ type: 'CANCEL_ACTIVE' });
-  dispatchApp({ type: 'CANCEL_PAGE_OP', navSeq: reader.navSeq });
-  invariant(appLifecycle.pageOp.navSeq === reader.navSeq, 'cancelPageOp navSeq desync');
+  const prevNav = appLifecycle.pageOp.navSeq;
+  dispatchApp({ type: 'CANCEL_PAGE_OP' });
+  invariant(
+    appLifecycle.pageOp.navSeq === prevNav + 1 && !appLifecycle.session.translating,
+    'cancelPageOp failed to advance navSeq and clear translating'
+  );
   abortActiveTranslate();
   cancelTranslatorWork('Cancelled');
   stopActivity();
@@ -1995,6 +2223,7 @@ function cancelPageOp() {
 }
 
 function cancelBatchOp() {
+  if (!appLifecycle.session.batchRunning || isExportActive(appLifecycle)) return;
   cancelPrefetch();
   dispatchApp({ type: 'CANCEL_BATCH_OP' });
   abortActiveTranslate();
@@ -2003,26 +2232,36 @@ function cancelBatchOp() {
   updateChrome();
 }
 
+function cancelExportOp() {
+  if (!canCancelExport(appLifecycle)) return;
+  const { exportSeq, exportId } = appLifecycle.exportOp;
+  dispatchApp({ type: 'EXPORT_CANCEL', exportSeq, exportId });
+  abortActiveExport();
+  startActivity('Cancelling export…');
+  setStatus('Cancelling export…');
+  updateChrome();
+}
+
 async function runTranslateCurrentPage() {
-  if (!doc || !reader.docId || reader.translating || !canLoadDoc(reader) || appLifecycle.docLoad.phase === 'loading') return;
+  const r0 = getReader();
+  if (!doc || !r0.docId || r0.translating || !canLoadDoc(appLifecycle)) return;
   cancelPrefetch();
   hideNotice();
-  const myNav = reader.navSeq;
-  const targetPage = reader.currentPage;
-  const activeDocId = reader.docId;
+  const myNav = r0.navSeq;
+  const targetPage = r0.currentPage;
+  const activeDocId = r0.docId;
   const snapModeKey = modeCacheKey();
-  const snapPageVersion = reader.pageVersion;
-  dispatch({ type: 'START_TRANSLATE', navSeq: myNav });
-  if (!reader.translating) return;
+  const snapPageVersion = r0.pageVersion;
   dispatchApp({
-    type: 'START_PAGE_OP',
-    phase: 'extracting',
+    type: 'START_TRANSLATE',
     navSeq: myNav,
+    phase: 'extracting',
     page: targetPage,
     docId: activeDocId,
     modeKey: snapModeKey,
     pageVersion: snapPageVersion,
   });
+  if (!appLifecycle.session.translating || appLifecycle.pageOp.phase === 'idle') return;
   const opStamp = {
     opToken: appLifecycle.pageOp.opToken,
     docId: activeDocId,
@@ -2039,46 +2278,50 @@ async function runTranslateCurrentPage() {
     const res = await translateBlocksForPage(targetPage, {
       signal: ctrl.signal,
       opStamp,
-      shouldStop: () => shouldAbortPageOp(reader, appLifecycle, opStamp),
+      shouldStop: () => shouldAbortPageOp(appLifecycle, opStamp),
     });
-    if (shouldAbortPageOp(reader, appLifecycle, opStamp)) return;
+    if (shouldAbortPageOp(appLifecycle, opStamp)) return;
     stopActivity();
     if (!res.blocks.length) setStatus(`Page ${targetPage} (${res.mode.toUpperCase()}) · no text detected`);
     else setStatus(`Page ${targetPage} (${res.mode.toUpperCase()}) · ${res.blocks.length} blocks (${res.hits} cached)`, 'ok');
     dispatchApp({ type: 'FINISH_PAGE_OP', opToken: opStamp.opToken });
-    if (targetPage < reader.totalPages) schedulePrefetch(targetPage + 1, myNav);
+    if (targetPage < appLifecycle.session.totalPages) schedulePrefetch(targetPage + 1, myNav);
   } catch (err) {
-    if (!isNavCurrent(reader, myNav)) return;
+    if (!isNavCurrent(appLifecycle, myNav)) return;
     stopActivity();
     showActionableError('Translate failed', err, { retryFn: () => runTranslateCurrentPage(), suggestApi: true });
   } finally {
     if (activeTranslateCtrl === ctrl) activeTranslateCtrl = null;
-    dispatchApp({ type: 'FINISH_PAGE_OP', opToken: opStamp.opToken });
-    if (isNavCurrent(reader, myNav)) {
-      dispatch({ type: 'FINISH_TRANSLATE', navSeq: myNav });
+    if (appLifecycle.pageOp.opToken === opStamp.opToken) {
+      dispatchApp({ type: 'FINISH_PAGE_OP', opToken: opStamp.opToken });
+    }
+    if (isNavCurrent(appLifecycle, myNav)) {
+      if (appLifecycle.session.translating) {
+        dispatchApp({ type: 'FINISH_TRANSLATE', navSeq: myNav });
+      }
       updateChrome();
     }
   }
 }
 
 async function showPage(n, { allowAuto = true } = {}) {
-  if (!doc || !reader.docId || !canLoadDoc(reader) || appLifecycle.docLoad.phase === 'loading') return;
+  if (!doc || !appLifecycle.docLoad.docId || !canLoadDoc(appLifecycle)) return;
   cancelPrefetch();
   hidePopover();
   clearSearchHitHighlight();
-  if (reader.translating || appLifecycle.pageOp.phase !== 'idle' || appLifecycle.confirmGate.kind !== 'none') {
+  if (appLifecycle.session.translating || appLifecycle.pageOp.phase !== 'idle' || appLifecycle.confirmGate.kind !== 'none') {
     abortActiveTranslate();
     cancelTranslatorWork('Cancelled');
     stopActivity();
   }
 
-  dispatch({ type: 'NAVIGATE', page: n });
-  dispatchApp({ type: 'NAVIGATE', page: reader.currentPage, navSeq: reader.navSeq });
-  const myNav = reader.navSeq;
-  const targetPage = reader.currentPage;
-  const activeDocId = reader.docId;
+  dispatchApp({ type: 'NAVIGATE', page: n });
+  const rNav = getReader();
+  const myNav = rNav.navSeq;
+  const targetPage = rNav.currentPage;
+  const activeDocId = rNav.docId;
   const snapModeKey = modeCacheKey();
-  const snapPageVersion = reader.pageVersion;
+  const snapPageVersion = rNav.pageVersion;
   pageState.setPinned(targetPage);
   dispatchApp({
     type: 'START_PAGE_OP',
@@ -2099,17 +2342,17 @@ async function showPage(n, { allowAuto = true } = {}) {
       let pdfPage = null;
       try {
         pdfPage = await doc.getPage(targetPage);
-        if (shouldAbortPageOp(reader, appLifecycle, renderStamp)) return;
+        if (shouldAbortPageOp(appLifecycle, renderStamp)) return;
         const vp1 = pdfPage.getViewport({ scale: 1 });
         pageW = vp1.width;
         pageH = vp1.height;
 
         const vpMain = await renderCanvas(pdfPage, $('page'));
-        if (!vpMain || shouldAbortPageOp(reader, appLifecycle, renderStamp)) return;
+        if (!vpMain || shouldAbortPageOp(appLifecycle, renderStamp)) return;
         if (sideBySide) {
           $('origPane').hidden = false;
           const vpOrig = await renderCanvas(pdfPage, $('origPage'));
-          if (!vpOrig || shouldAbortPageOp(reader, appLifecycle, renderStamp)) return;
+          if (!vpOrig || shouldAbortPageOp(appLifecycle, renderStamp)) return;
         } else {
           $('origPane').hidden = true;
         }
@@ -2119,44 +2362,44 @@ async function showPage(n, { allowAuto = true } = {}) {
 
       $('overlay').innerHTML = '';
       stored = pageState.get(targetPage) || await readPageBlocks(activeDocId, targetPage, snapModeKey);
-      if (shouldAbortPageOp(reader, appLifecycle, renderStamp)) return;
+      if (shouldAbortPageOp(appLifecycle, renderStamp)) return;
       if (stored?.blocks) {
         const res = await restoreCachedTranslations(stored.blocks, targetPage);
-        if (shouldAbortPageOp(reader, appLifecycle, renderStamp)) return;
+        if (shouldAbortPageOp(appLifecycle, renderStamp)) return;
         restoredHits = res.hits;
         setPageState(targetPage, { mode: stored.mode, blocks: res.blocks });
         if (restoredHits > 0) drawOverlay(res.blocks);
       }
 
       await saveDocMetaNow();
-      if (shouldAbortPageOp(reader, appLifecycle, renderStamp)) return;
+      if (shouldAbortPageOp(appLifecycle, renderStamp)) return;
     } finally {
       if (appLifecycle.pageOp.opToken === renderOpToken) {
         dispatchApp({ type: 'FINISH_PAGE_OP', opToken: renderOpToken });
       }
     }
 
+    const totalPages = appLifecycle.session.totalPages;
     if (restoredHits > 0) {
-      setStatus(`Page ${targetPage} / ${reader.totalPages} · ${(stored.mode || '').toUpperCase()} · ${restoredHits} cached`, 'ok');
+      setStatus(`Page ${targetPage} / ${totalPages} · ${(stored.mode || '').toUpperCase()} · ${restoredHits} cached`, 'ok');
     } else {
-      setStatus(`Page ${targetPage} / ${reader.totalPages}`);
+      setStatus(`Page ${targetPage} / ${totalPages}`);
     }
     updateChrome();
 
     if (allowAuto && cfg.autoTranslate && restoredHits === 0) {
-      dispatch({ type: 'START_TRANSLATE', navSeq: myNav });
-      if (!reader.translating) return;
       const autoModeKey = modeCacheKey();
-      const autoPageVersion = reader.pageVersion;
+      const autoPageVersion = appLifecycle.pageOp.pageVersion;
       dispatchApp({
-        type: 'START_PAGE_OP',
-        phase: 'extracting',
+        type: 'START_TRANSLATE',
         navSeq: myNav,
+        phase: 'extracting',
         page: targetPage,
         docId: activeDocId,
         modeKey: autoModeKey,
         pageVersion: autoPageVersion,
       });
+      if (!appLifecycle.session.translating || appLifecycle.pageOp.phase === 'idle') return;
       const opStamp = {
         opToken: appLifecycle.pageOp.opToken,
         docId: activeDocId,
@@ -2173,28 +2416,32 @@ async function showPage(n, { allowAuto = true } = {}) {
         const res = await translateBlocksForPage(targetPage, {
           signal: ctrl.signal,
           opStamp,
-          shouldStop: () => shouldAbortPageOp(reader, appLifecycle, opStamp),
+          shouldStop: () => shouldAbortPageOp(appLifecycle, opStamp),
         });
-        if (shouldAbortPageOp(reader, appLifecycle, opStamp)) return;
+        if (shouldAbortPageOp(appLifecycle, opStamp)) return;
         stopActivity();
         setStatus(`Page ${targetPage} (${res.mode.toUpperCase()}) · ${res.blocks.length} blocks (${res.hits} cached)`, 'ok');
         dispatchApp({ type: 'FINISH_PAGE_OP', opToken: opStamp.opToken });
-        if (targetPage < reader.totalPages) schedulePrefetch(targetPage + 1, myNav);
+        if (targetPage < appLifecycle.session.totalPages) schedulePrefetch(targetPage + 1, myNav);
       } catch (err) {
-        if (!isNavCurrent(reader, myNav)) return;
+        if (!isNavCurrent(appLifecycle, myNav)) return;
         stopActivity();
         showActionableError('Translate failed', err, { retryFn: () => runTranslateCurrentPage(), suggestApi: true });
       } finally {
         if (activeTranslateCtrl === ctrl) activeTranslateCtrl = null;
-        dispatchApp({ type: 'FINISH_PAGE_OP', opToken: opStamp.opToken });
-        if (isNavCurrent(reader, myNav)) {
-          dispatch({ type: 'FINISH_TRANSLATE', navSeq: myNav });
+        if (appLifecycle.pageOp.opToken === opStamp.opToken) {
+          dispatchApp({ type: 'FINISH_PAGE_OP', opToken: opStamp.opToken });
+        }
+        if (isNavCurrent(appLifecycle, myNav)) {
+          if (appLifecycle.session.translating) {
+            dispatchApp({ type: 'FINISH_TRANSLATE', navSeq: myNav });
+          }
           updateChrome();
         }
       }
     }
   } catch (err) {
-    if (!isNavCurrent(reader, myNav)) return;
+    if (!isNavCurrent(appLifecycle, myNav)) return;
     stopActivity();
     showActionableError(`Page ${targetPage} error`, err);
   }
@@ -2234,14 +2481,14 @@ async function buildOutline(expectedLoadToken, expectedDocId) {
       btn.title = title;
       btn.style.paddingLeft = `${8 + depth * 12}px`;
       btn.onclick = async () => {
-        if (!doc || reader.docId !== expectedDocId) return;
+        if (!doc || appLifecycle.docLoad.docId !== expectedDocId) return;
         try {
           let dest = it.dest;
           if (typeof dest === 'string') dest = await doc.getDestination(dest);
-          if (!doc || reader.docId !== expectedDocId) return;
+          if (!doc || appLifecycle.docLoad.docId !== expectedDocId) return;
           if (Array.isArray(dest) && dest[0]) {
             const idx = await doc.getPageIndex(dest[0]);
-            if (!doc || reader.docId !== expectedDocId) return;
+            if (!doc || appLifecycle.docLoad.docId !== expectedDocId) return;
             showPage(idx + 1);
           }
         } catch {}
@@ -2255,33 +2502,45 @@ async function buildOutline(expectedLoadToken, expectedDocId) {
   dispatchApp({ type: 'COMMIT_OUTLINE', loadToken: expectedLoadToken, docId: expectedDocId });
 }
 
+function toOwnedUint8Array(bytes) {
+  if (bytes instanceof Uint8Array) {
+    if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) return bytes;
+    return bytes.slice();
+  }
+  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+  if (ArrayBuffer.isView(bytes)) {
+    return new Uint8Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+  }
+  return new Uint8Array(bytes);
+}
+
 async function loadPdfBytes(bytes, name, startPage = null) {
-  if (!canLoadDoc(reader) || appLifecycle.docLoad.phase === 'loading') return;
+  if (!canLoadDoc(appLifecycle)) return;
   cancelPrefetch();
-  if (reader.translating || appLifecycle.pageOp.phase !== 'idle' || appLifecycle.confirmGate.kind !== 'none') {
+  if (appLifecycle.session.translating || appLifecycle.pageOp.phase !== 'idle' || appLifecycle.confirmGate.kind !== 'none') {
     abortActiveTranslate();
     cancelTranslatorWork('Cancelled');
   }
-  dispatch({ type: 'CANCEL_ACTIVE' });
-  const loadNav = reader.navSeq;
-  dispatchApp({ type: 'BEGIN_DOC_LOAD', navSeq: loadNav });
+  dispatchApp({ type: 'BEGIN_DOC_LOAD' });
   if (appLifecycle.docLoad.phase !== 'loading') return;
+  const loadNav = appLifecycle.pageOp.navSeq;
   const myLoadToken = appLifecycle.docLoad.loadToken;
   hideNotice();
   closeSearchModal();
   updateChrome();
 
-  const nextBytes = new Uint8Array(bytes);
+  const nextBytes = toOwnedUint8Array(bytes);
+  const nextDocId = computeDocId(nextBytes);
   const nextName = name || 'document.pdf';
   const mb = (nextBytes.byteLength / 1048576).toFixed(1);
   startActivity(`Opening ${nextName} (${mb} MB)…`);
 
   let nextTask = null;
   try {
-    nextTask = pdfjsLib.getDocument({ data: nextBytes.slice(), fontExtraProperties: true });
+    nextTask = pdfjsLib.getDocument({ data: nextBytes, fontExtraProperties: true });
     const loadedDoc = await nextTask.promise;
     if (
-      !isNavCurrent(reader, loadNav) ||
+      !isNavCurrent(appLifecycle, loadNav) ||
       appLifecycle.docLoad.phase !== 'loading' ||
       appLifecycle.docLoad.loadToken !== myLoadToken
     ) {
@@ -2289,11 +2548,10 @@ async function loadPdfBytes(bytes, name, startPage = null) {
       return;
     }
     const numPages = loadedDoc.numPages;
-    const nextDocId = computeDocId(nextBytes);
 
     const meta = (await cacheStore.getDocMeta(nextDocId).catch(() => null)) || {};
     if (
-      !isNavCurrent(reader, loadNav) ||
+      !isNavCurrent(appLifecycle, loadNav) ||
       appLifecycle.docLoad.phase !== 'loading' ||
       appLifecycle.docLoad.loadToken !== myLoadToken
     ) {
@@ -2305,7 +2563,6 @@ async function loadPdfBytes(bytes, name, startPage = null) {
     const prevDoc = doc;
     docLoadingTask = nextTask;
     doc = loadedDoc;
-    originalBytes = nextBytes;
     docName = nextName;
     if (prevTask) {
       prevTask.destroy().catch(() => {});
@@ -2314,9 +2571,6 @@ async function loadPdfBytes(bytes, name, startPage = null) {
     }
 
     pageState.clear();
-    translatedPageNums.clear();
-    hasTranslatedPages = false;
-    blockOverrides = sanitizeOverrides(meta.overrides);
     clearSearchHitHighlight();
     searchIndexMap = null;
     searchIndexPromise = null;
@@ -2333,14 +2587,15 @@ async function loadPdfBytes(bytes, name, startPage = null) {
     if ($('zoomSel')) $('zoomSel').value = zoomMode;
     sideBySide = view.sideBySide;
     const initPage = resolveInitialPage(startPage, meta?.lastPage, numPages);
-    dispatch({ type: 'LOAD_DOC', docId: nextDocId, totalPages: numPages, startPage: initPage });
     dispatchApp({
       type: 'COMMIT_DOC_LOAD',
       loadToken: myLoadToken,
       docId: nextDocId,
-      navSeq: reader.navSeq,
-      pageVersion: reader.pageVersion,
+      totalPages: numPages,
+      startPage: initPage,
+      overrides: meta.overrides,
     });
+    const committed = getReader();
 
     glossaryRaw = meta.glossaryText || '';
     glossaryEntries = parseGlossary(glossaryRaw);
@@ -2354,24 +2609,24 @@ async function loadPdfBytes(bytes, name, startPage = null) {
 
     $('empty').hidden = true;
     $('stageWrap').hidden = false;
-    $('batchFrom').max = String(reader.totalPages);
-    $('batchTo').max = String(reader.totalPages);
-    $('batchTo').value = String(reader.totalPages);
+    $('batchFrom').max = String(committed.totalPages);
+    $('batchTo').max = String(committed.totalPages);
+    $('batchTo').value = String(committed.totalPages);
     if (meta.batch && meta.batch.next <= meta.batch.to) {
       $('batchFrom').value = String(meta.batch.next);
       $('batchTo').value = String(meta.batch.to);
       $('batchInfo').textContent = `Resume batch at page ${meta.batch.next} of ${meta.batch.to}`;
     } else {
       $('batchFrom').value = '1';
-      $('batchInfo').textContent = `${reader.totalPages} pages`;
+      $('batchInfo').textContent = `${committed.totalPages} pages`;
     }
 
-    probeCachedTranslatedPages(nextDocId, modeCacheKey(), reader.pageVersion);
+    probeCachedTranslatedPages(nextDocId, modeCacheKey(), committed.pageVersion);
 
     await buildOutline(myLoadToken, nextDocId);
     if (!canCommitOutline(appLifecycle, { loadToken: myLoadToken, docId: nextDocId })) return;
     stopActivity();
-    await showPage(reader.currentPage, { allowAuto: false });
+    await showPage(appLifecycle.session.currentPage, { allowAuto: false });
   } catch (err) {
     if (nextTask && docLoadingTask !== nextTask) {
       try { await nextTask.destroy(); } catch {}
@@ -2384,16 +2639,16 @@ async function loadPdfBytes(bytes, name, startPage = null) {
 }
 
 async function runBatch() {
-  if (!doc || !canStartBatch(reader) || reader.translating || appLifecycle.docLoad.phase === 'loading') return;
+  const r0 = getReader();
+  if (!doc || !canStartBatch(appLifecycle) || r0.translating) return;
   const from = Math.max(1, parseInt($('batchFrom').value || '1', 10));
-  const to = Math.min(reader.totalPages, parseInt($('batchTo').value || String(reader.totalPages), 10));
+  const to = Math.min(r0.totalPages, parseInt($('batchTo').value || String(r0.totalPages), 10));
   if (!(from <= to)) { setStatus('Invalid batch range', 'err'); return; }
 
   cancelPrefetch();
   hideNotice();
-  dispatch({ type: 'START_BATCH' });
-  if (!reader.batchRunning) return;
-  dispatchApp({ type: 'START_BATCH', navSeq: reader.navSeq });
+  dispatchApp({ type: 'START_BATCH', from, to });
+  if (!appLifecycle.session.batchRunning) return;
   abortActiveTranslate();
   const ctrl = new AbortController();
   activeTranslateCtrl = ctrl;
@@ -2405,9 +2660,10 @@ async function runBatch() {
       const pct = Math.round(((n - from) / (to - from + 1)) * 100);
       startActivity(`Batch: page ${n} / ${to}…`, pct);
       const snapModeKey = modeCacheKey();
-      const snapPageVersion = reader.pageVersion;
-      const batchNav = reader.navSeq;
-      const batchDocId = reader.docId;
+      const rLoop = getReader();
+      const snapPageVersion = rLoop.pageVersion;
+      const batchNav = rLoop.navSeq;
+      const batchDocId = rLoop.docId;
       dispatchApp({
         type: 'START_PAGE_OP',
         phase: 'extracting',
@@ -2432,12 +2688,12 @@ async function runBatch() {
           shouldStop: () => (
             appLifecycle.pageOp.cancelScope === 'batch' ||
             ctrl.signal.aborted ||
-            shouldAbortPageOp(reader, appLifecycle, opStamp)
+            shouldAbortPageOp(appLifecycle, opStamp)
           ),
         });
       } finally {
         if (appLifecycle.pageOp.opToken === opStamp.opToken) {
-          dispatchApp({ type: 'FINISH_PAGE_OP', opToken: opStamp.opToken });
+          dispatchApp({ type: 'FINISH_PAGE_OP', opToken: opStamp.opToken, advanceBatch: true });
         }
       }
       await saveDocMetaNow({ batch: { from, to, next: n + 1 } });
@@ -2469,110 +2725,36 @@ async function runBatch() {
   } finally {
     if (activeTranslateCtrl === ctrl) activeTranslateCtrl = null;
     const cancelled = appLifecycle.pageOp.cancelScope === 'batch' || ctrl.signal.aborted;
-    dispatch({ type: cancelled ? 'CANCEL_BATCH' : 'FINISH_BATCH' });
     dispatchApp({ type: cancelled ? 'CANCEL_BATCH' : 'FINISH_BATCH' });
     updateChrome();
   }
 }
 
-function wrapCanvasLines(ctx, text, maxW, firstIndent = 0) {
-  const paragraphs = String(text || '').replace(/\r\n/g, '\n').split('\n');
-  const lines = [];
-  let lineIdx = 0;
-  const availFor = (idx) => (idx === 0 ? Math.max(16, maxW - firstIndent) : maxW);
-  for (const para of paragraphs) {
-    const words = para.trim().split(/\s+/).filter(Boolean);
-    if (!words.length) continue;
-    let cur = '';
-    for (const word of words) {
-      const avail = availFor(lineIdx);
-      const cand = cur ? `${cur} ${word}` : word;
-      if (ctx.measureText(cand).width <= avail) {
-        cur = cand;
-      } else {
-        if (cur) {
-          lines.push(cur);
-          lineIdx++;
-          cur = '';
-        }
-        const nextAvail = availFor(lineIdx);
-        if (ctx.measureText(word).width <= nextAvail) {
-          cur = word;
-        } else {
-          let part = '';
-          for (const ch of Array.from(word)) {
-            const pCand = part + ch;
-            if (part && ctx.measureText(pCand).width > availFor(lineIdx)) {
-              lines.push(part);
-              lineIdx++;
-              part = ch;
-            } else {
-              part = pCand;
-            }
-          }
-          cur = part;
-        }
-      }
-    }
-    if (cur) {
-      lines.push(cur);
-      lineIdx++;
-    }
-  }
-  return lines;
-}
-
 const MAX_CANVAS_FIT_ITERS = 512;
 
 function drawVerticalCanvasText(ctx, text, { widthPt, heightPt, topOffset, size: initSize, lh, pad, makeFont }) {
-  const innerW = Math.max(8, widthPt - pad * 2);
-  const innerH = Math.max(8, heightPt - topOffset - pad * 2);
-  const chars = Array.from(String(text || '').replace(/\r\n/g, '\n'));
-  const layoutCols = (sz) => {
-    const stepY = sz * 1.05;
-    const maxPerCol = Math.max(1, Math.floor(innerH / stepY));
-    const cols = [[]];
-    for (const ch of chars) {
-      if (ch === '\n') {
-        if (cols.at(-1).length) cols.push([]);
-        continue;
-      }
-      if (cols.at(-1).length >= maxPerCol) cols.push([]);
-      cols.at(-1).push(ch);
-    }
-    return { cols, stepY };
-  };
-  let size = Math.max(5.5, Math.min(48, Number.isFinite(initSize) && initSize > 0 ? initSize : 11));
-  let laid = layoutCols(size);
-  let fitIters = 0;
-  while (size > 5.5 && laid.cols.length * size * lh > innerW + 1 && fitIters < MAX_CANVAS_FIT_ITERS) {
-    size = Math.max(5.5, +(size - 0.4).toFixed(2));
-    laid = layoutCols(size);
-    fitIters++;
-  }
-  ctx.font = makeFont(size);
+  if (!(widthPt > 0 && heightPt > topOffset)) return;
+  const plan = planVerticalCanvasColumns(text, widthPt, heightPt, initSize, {
+    topOffset,
+    lineHeight: lh,
+    pad,
+    minFontSize: 5.5,
+    maxFontSize: 48,
+  });
+  ctx.font = makeFont(plan.fontSize);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  const colStep = size * lh;
-  let x = widthPt - pad - size * 0.5;
-  for (const col of laid.cols) {
-    if (x < pad - size * 0.25) break;
-    let y = topOffset + pad + size * 0.5;
-    for (const ch of col) {
-      if (y > heightPt - pad + size * 0.2) break;
-      const isAscii = ch.codePointAt(0) < 0x80 && /\S/.test(ch);
-      if (isAscii) {
-        ctx.save();
-        ctx.translate(x, y);
-        ctx.rotate(Math.PI / 2);
-        ctx.fillText(ch, 0, 0);
-        ctx.restore();
-      } else {
-        ctx.fillText(ch, x, y);
-      }
-      y += laid.stepY;
+  for (let i = 0; i < plan.glyphs.length; i++) {
+    const g = plan.glyphs[i];
+    if (g.rotate90) {
+      ctx.save();
+      ctx.translate(g.x, g.y);
+      ctx.rotate(Math.PI / 2);
+      ctx.fillText(g.ch, 0, 0);
+      ctx.restore();
+    } else {
+      ctx.fillText(g.ch, g.x, g.y);
     }
-    x -= colStep;
   }
 }
 
@@ -2607,6 +2789,7 @@ async function renderUnicodeBlockCanvas(block, spec = {}) {
     canvas.height = Math.max(2, Math.round(heightPt * scale));
     const ctx = canvas.getContext('2d');
     if (!ctx || typeof canvas.toBlob !== 'function') return null;
+    const measureWidth = (s) => ctx.measureText(s).width;
 
     if (!split && !isVertical && block.kind !== 'label' && maxHeightPt > baseHeightPt) {
       const pad = 2;
@@ -2615,7 +2798,7 @@ async function renderUnicodeBlockCanvas(block, spec = {}) {
       const indent = block.indent && block.indent > 0 && block.indent < innerW * 0.3 ? block.indent : 0;
       const initSize = Math.max(5.5, Math.min(48, Number.isFinite(block.size) && block.size > 0 ? block.size : 10.5));
       ctx.font = makeFont(initSize);
-      const initLines = wrapCanvasLines(ctx, block.tr, innerW, indent);
+      const initLines = wrapLinesToWidth(block.tr, innerW, measureWidth, { firstIndent: indent });
       const neededH = initLines.length * initSize * lh + pad * 2;
       if (neededH > baseHeightPt + 1) {
         heightPt = Math.min(maxHeightPt, neededH);
@@ -2682,12 +2865,12 @@ async function renderUnicodeBlockCanvas(block, spec = {}) {
       const indent = block.indent && block.indent > 0 && block.indent < innerW * 0.3 ? block.indent : 0;
       let size = Math.max(5.5, Math.min(48, Number.isFinite(block.size) && block.size > 0 ? block.size : 10.5));
       ctx.font = makeFont(size);
-      let lines = wrapCanvasLines(ctx, block.tr, innerW, indent);
+      let lines = wrapLinesToWidth(block.tr, innerW, measureWidth, { firstIndent: indent });
       let fitIters = 0;
       while (size > 5.5 && lines.length * size * lh > availH + 1 && fitIters < MAX_CANVAS_FIT_ITERS) {
         size = Math.max(5.5, +(size - 0.4).toFixed(2));
         ctx.font = makeFont(size);
-        lines = wrapCanvasLines(ctx, block.tr, innerW, indent);
+        lines = wrapLinesToWidth(block.tr, innerW, measureWidth, { firstIndent: indent });
         fitIters++;
       }
       ctx.textBaseline = 'top';
@@ -2842,41 +3025,121 @@ async function ensureHarfBuzzShaper(fontBytes) {
   }
 }
 
+function makeAbortError(msg = 'Export cancelled') {
+  const err = new Error(msg);
+  err.name = 'AbortError';
+  return err;
+}
+
+function wrapShaperWithAbort(shaper, checkAbort) {
+  if (!shaper) return null;
+  if (typeof shaper === 'function') {
+    return (bytes, text, opts) => {
+      checkAbort();
+      return shaper(bytes, text, opts);
+    };
+  }
+  if (typeof shaper.shapeRun === 'function') {
+    return {
+      ...shaper,
+      shapeRun(bytes, text, opts) {
+        checkAbort();
+        return shaper.shapeRun(bytes, text, opts);
+      },
+    };
+  }
+  return shaper;
+}
+
 async function doExport() {
-  if (!doc || !originalBytes || !canStartExport(reader) || reader.translating || appLifecycle.docLoad.phase === 'loading') return;
+  const r0 = getReader();
+  if (!doc || !r0.docId || !canStartExport(appLifecycle) || r0.translating) return;
   cancelPrefetch();
   hideNotice();
-  dispatch({ type: 'START_EXPORT' });
-  if (!reader.exporting) return;
-  dispatchApp({ type: 'START_EXPORT' });
-  updateChrome();
   const mode = $('exportMode').value || 'overlay';
-  startActivity('Building lossless PDF…');
+  const activeDocId = r0.docId;
+  const totalDocPages = r0.totalPages;
+  const activeOverrides = r0.overrides;
+  dispatchApp({ type: 'EXPORT_START', mode, totalPages: totalDocPages });
+  if (!isExportActive(appLifecycle)) return;
+  const { exportSeq, exportId } = appLifecycle.exportOp;
+  abortActiveExport();
+  const ctrl = new AbortController();
+  activeExportCtrl = ctrl;
+  const { signal } = ctrl;
+  updateChrome();
+  startActivity('Building lossless PDF…', 0);
+
+  const checkAbort = () => {
+    if (signal.aborted || !isExportCurrent(appLifecycle, exportSeq) || appLifecycle.exportOp.phase !== 'running') {
+      throw makeAbortError();
+    }
+  };
+  const reportExportProgress = (completedPages, totalPages, pct, label = null) => {
+    if (signal.aborted || !isExportCurrent(appLifecycle, exportSeq) || appLifecycle.exportOp.phase !== 'running') {
+      return;
+    }
+    dispatchApp({
+      type: 'EXPORT_PROGRESS',
+      exportSeq,
+      exportId,
+      completedPages,
+      totalPages,
+      pct,
+    });
+    if (label) startActivity(label, appLifecycle.exportOp.pct);
+  };
+  const runExportHook = async (stage, extra = null) => {
+    const hook = window.__pdfTranslatorDiag?.exportHook;
+    if (typeof hook === 'function') {
+      await hook({ stage, signal, exportSeq, exportId, ...(extra || {}) });
+      checkAbort();
+    }
+  };
+
+  let exportSettled = false;
   try {
-    const storedPages = await readAllPageBlocks(reader.docId, modeCacheKey());
+    checkAbort();
+    await runExportHook('start', { totalPages: totalDocPages });
+    const storedPages = await readAllPageBlocks(activeDocId, modeCacheKey());
+    checkAbort();
     const pageMap = new Map();
     const toRestore = [];
     for (const [n, st] of storedPages.entries()) {
       const mem = pageState.has(n) ? pageState.peek(n) : null;
       if (mem?.blocks) {
-        const blocks = applyOverridesToBlocks(mem.blocks, n, blockOverrides);
+        const blocks = applyOverridesToBlocks(mem.blocks, n, activeOverrides);
         if (hasVisibleTranslation(blocks)) pageMap.set(n, blocks);
       } else if (st?.blocks?.length) {
         toRestore.push([n, st.blocks]);
       }
     }
     if (toRestore.length) {
-      const restoredMap = await restoreCachedTranslationsForPages(toRestore);
-      for (const [n, restored] of restoredMap.entries()) {
-        if (hasVisibleTranslation(restored.blocks)) pageMap.set(n, restored.blocks);
+      const chunkSize = 16;
+      for (let i = 0; i < toRestore.length; i += chunkSize) {
+        checkAbort();
+        const chunk = toRestore.slice(i, i + chunkSize);
+        const restoredMap = await restoreCachedTranslationsForPages(chunk);
+        checkAbort();
+        for (const [n, restored] of restoredMap.entries()) {
+          if (hasVisibleTranslation(restored.blocks)) pageMap.set(n, restored.blocks);
+        }
+        const prepPct = Math.min(25, Math.round(((i + chunk.length) / toRestore.length) * 25));
+        reportExportProgress(0, Math.max(totalDocPages, pageMap.size), prepPct, `Preparing export (${Math.min(toRestore.length, i + chunk.length)} / ${toRestore.length} pages)…`);
       }
     }
     for (const n of [...pageState.keys()]) {
       const st = pageState.peek(n);
       if (!st?.blocks) continue;
-      const blocks = applyOverridesToBlocks(st.blocks, n, blockOverrides);
+      const blocks = applyOverridesToBlocks(st.blocks, n, activeOverrides);
       if (hasVisibleTranslation(blocks)) pageMap.set(n, blocks);
     }
+    checkAbort();
+
+    const exportTotalPages = Math.max(1, pageMap.size);
+    reportExportProgress(0, Math.max(totalDocPages, exportTotalPages), 30, 'Building lossless PDF…');
+    await runExportHook('prepared', { pageCount: pageMap.size });
+
     const customFontBytes = customExportFont?.bytes || null;
     let parsedCustom = customExportFont?.parsed || null;
     let shaper = null;
@@ -2904,20 +3167,33 @@ async function doExport() {
         }
       }
       if (hasComplexBlock) {
+        checkAbort();
         const injected = window.__pdfTranslatorDiag?.complexShaper;
         if (typeof injected === 'function' || (injected && typeof injected.shapeRun === 'function')) {
           shaper = wrapShaperWithTelemetry(injected);
         } else {
-          startActivity('Loading complex-script shaper…');
+          startActivity('Loading complex-script shaper…', 35);
           shaper = await ensureHarfBuzzShaper(customFontBytes);
-          startActivity('Building lossless PDF…');
+          checkAbort();
+          startActivity('Building lossless PDF…', 40);
         }
+        shaper = wrapShaperWithAbort(shaper, checkAbort);
       }
     }
+
+    checkAbort();
+    const pdfBytes = await doc.getData();
+    checkAbort();
+    invariant(pdfBytes instanceof Uint8Array && pdfBytes.byteLength > 0, 'doc.getData() returned empty PDF bytes');
+    reportExportProgress(0, Math.max(totalDocPages, exportTotalPages), 45, 'Building lossless PDF…');
+    await runExportHook('before-pdf', { pageCount: pageMap.size });
+
     const exportSpan = telemetry.startSpan('export.pdf');
     let bytes;
+    let renderedUnicodePages = 0;
+    const seenUnicodePages = new Set();
     try {
-      bytes = await exportPdf(originalBytes, pageMap, {
+      bytes = await exportPdf(pdfBytes, pageMap, {
         mode,
         title: docName,
         fontPref: cfg.fontPref,
@@ -2925,15 +3201,43 @@ async function doExport() {
         customFontBytes,
         parsedFont: parsedCustom,
         shaper,
-        pageCount: reader.totalPages,
-        renderUnicodeBlock: renderUnicodeBlockCanvas,
+        signal,
+        pageCount: totalDocPages,
+        renderUnicodeBlock: async (block, spec) => {
+          checkAbort();
+          const png = await renderUnicodeBlockCanvas(block, spec);
+          checkAbort();
+          if (Number.isInteger(spec?.pageIndex) && !seenUnicodePages.has(spec.pageIndex)) {
+            seenUnicodePages.add(spec.pageIndex);
+            renderedUnicodePages++;
+            const pct = Math.min(90, 45 + Math.round((renderedUnicodePages / exportTotalPages) * 45));
+            reportExportProgress(
+              Math.min(exportTotalPages, renderedUnicodePages),
+              Math.max(totalDocPages, exportTotalPages),
+              pct,
+              `Exporting page ${renderedUnicodePages} / ${exportTotalPages}…`
+            );
+          }
+          return png;
+        },
         renderFallbackPage: async (n) => {
+          checkAbort();
           const p = await doc.getPage(n);
+          checkAbort();
           const c = document.createElement('canvas');
           try {
             const vp1 = p.getViewport({ scale: 1 });
             await renderCanvas(p, c);
+            checkAbort();
             const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.82));
+            checkAbort();
+            const pct = Math.min(95, 45 + Math.round((n / Math.max(1, totalDocPages)) * 50));
+            reportExportProgress(
+              Math.min(Math.max(totalDocPages, exportTotalPages), n),
+              Math.max(totalDocPages, exportTotalPages),
+              pct,
+              `Exporting page ${n} / ${totalDocPages}…`
+            );
             return { jpegBytes: new Uint8Array(await blob.arrayBuffer()), width: vp1.width, height: vp1.height };
           } finally {
             releaseCanvas(c);
@@ -2944,44 +3248,75 @@ async function doExport() {
     } finally {
       exportSpan.end();
     }
+    checkAbort();
+    reportExportProgress(pageMap.size, Math.max(totalDocPages, exportTotalPages), 100, 'Finalizing PDF…');
+    checkAbort();
+    dispatchApp({ type: 'EXPORT_DONE', exportSeq, exportId });
+    exportSettled = true;
     const stem = docName.replace(/\.pdf$/i, '');
     downloadBytes(bytes, `${stem}-${cfg.targetLang}-${mode}.pdf`);
     stopActivity();
     setStatus(`Exported ${pageMap.size} page(s) (${(bytes.byteLength / 1048576).toFixed(1)} MB)`, 'ok');
   } catch (err) {
+    if (err?.isInvariant) {
+      stopActivity();
+      if (!exportSettled && isExportCurrent(appLifecycle, exportSeq)) {
+        dispatchApp({ type: 'EXPORT_ERROR', exportSeq, exportId, error: err.message });
+        exportSettled = true;
+      }
+      throw err;
+    }
     stopActivity();
-    showActionableError('Export failed', err);
+    const isAborted = signal.aborted ||
+      err?.name === 'AbortError' ||
+      err?.message === 'Cancelled' ||
+      err?.message === 'Export cancelled' ||
+      appLifecycle.exportOp.phase === 'cancelling';
+    if (isAborted) {
+      if (!exportSettled && isExportCurrent(appLifecycle, exportSeq)) {
+        dispatchApp({ type: 'EXPORT_CANCELLED', exportSeq, exportId });
+        exportSettled = true;
+      }
+      setStatus('Export cancelled');
+    } else {
+      if (!exportSettled && isExportCurrent(appLifecycle, exportSeq)) {
+        dispatchApp({ type: 'EXPORT_ERROR', exportSeq, exportId, error: err?.message || String(err) });
+        exportSettled = true;
+      }
+      showActionableError('Export failed', err);
+    }
   } finally {
-    dispatch({ type: 'FINISH_EXPORT' });
-    dispatchApp({ type: 'FINISH_EXPORT' });
+    if (activeExportCtrl === ctrl) activeExportCtrl = null;
+    if (!exportSettled && isExportCurrent(appLifecycle, exportSeq)) {
+      dispatchApp({
+        type: signal.aborted || appLifecycle.exportOp.phase === 'cancelling' ? 'EXPORT_CANCELLED' : 'EXPORT_ERROR',
+        exportSeq,
+        exportId,
+        error: 'Export interrupted',
+      });
+    }
     updateChrome();
   }
 }
 
 function invalidateTranslations(refresh = true, { clearEdits = false, isModeToggle = false } = {}) {
   cancelPrefetch();
-  if (reader.translating || appLifecycle.pageOp.phase !== 'idle' || appLifecycle.confirmGate.kind !== 'none') {
+  if (appLifecycle.session.translating || appLifecycle.pageOp.phase !== 'idle' || appLifecycle.confirmGate.kind !== 'none') {
     abortActiveTranslate();
     cancelTranslatorWork('Cancelled');
     stopActivity();
   }
-  if (clearEdits && Object.keys(blockOverrides?.edited || {}).length > 0) {
-    blockOverrides = { edited: {}, hidden: { ...(blockOverrides?.hidden || {}) } };
-    saveDocMetaNow().catch(() => {});
-  }
-  dispatch({ type: 'INVALIDATE_TRANSLATIONS' });
+  const hadEdits = clearEdits && Object.keys(appLifecycle.session.overrides?.edited || {}).length > 0;
   dispatchApp({
     type: isModeToggle ? 'TOGGLE_MODE' : 'INVALIDATE_TRANSLATIONS',
-    navSeq: reader.navSeq,
-    pageVersion: reader.pageVersion,
+    clearEdits,
   });
+  if (hadEdits) saveDocMetaNow().catch(() => {});
   pageState.clear();
-  translatedPageNums.clear();
-  hasTranslatedPages = false;
   searchIndexMap = null;
   searchIndexPromise = null;
   if (appLifecycle.search.open && !$('searchModal')?.hidden) refreshSearchIndex();
-  if (refresh && doc) return showPage(reader.currentPage, { allowAuto: false });
+  if (refresh && doc) return showPage(appLifecycle.session.currentPage, { allowAuto: false });
   $('overlay').innerHTML = '';
   updateChrome();
   return Promise.resolve();
@@ -3055,8 +3390,9 @@ function renderGlossarySuggestions(candidates) {
 }
 
 async function runSuggestGlossary() {
-  if (!doc || !reader.docId || appLifecycle.glossaryMine.running || !canMutateConfig(reader, appLifecycle)) return;
-  const activeDocId = reader.docId;
+  const r0 = getReader();
+  if (!doc || !r0.docId || appLifecycle.glossaryMine.running || !canMutateConfig(appLifecycle)) return;
+  const activeDocId = r0.docId;
   const activeDoc = doc;
   dispatchApp({ type: 'START_GLOSSARY_MINE', docId: activeDocId });
   if (!appLifecycle.glossaryMine.running || appLifecycle.glossaryMine.docId !== activeDocId) return;
@@ -3066,7 +3402,6 @@ async function runSuggestGlossary() {
     appLifecycle.glossaryMine.token === myToken &&
     appLifecycle.glossaryMine.docId === activeDocId &&
     appLifecycle.docLoad.docId === activeDocId &&
-    reader.docId === activeDocId &&
     doc === activeDoc
   );
   const btn = $('btnSuggestGlossary');
@@ -3074,23 +3409,25 @@ async function runSuggestGlossary() {
   updateChrome();
   try {
     const MAX_MINE_PAGES = 30;
-    const total = Math.min(reader.totalPages || 0, MAX_MINE_PAGES);
+    const total = Math.min(r0.totalPages || 0, MAX_MINE_PAGES);
     const modeKey = modeCacheKey();
     const pagesByNum = new Map();
 
     const storedPages = await readAllPageBlocks(activeDocId, modeKey).catch(() => null);
     if (!isMineCurrent()) return;
     if (storedPages instanceof Map) {
+      const ov = appLifecycle.session.overrides;
       for (const [p, cached] of storedPages.entries()) {
         if (cached?.blocks?.length) {
-          pagesByNum.set(p, { blocks: applyOverridesToBlocks(cached.blocks, p, blockOverrides) });
+          pagesByNum.set(p, { blocks: applyOverridesToBlocks(cached.blocks, p, ov) });
         }
       }
     }
+    const ovMem = appLifecycle.session.overrides;
     for (const p of [...pageState.keys()]) {
       const mem = pageState.peek(p);
       if (mem?.blocks?.length) {
-        pagesByNum.set(p, { blocks: applyOverridesToBlocks(mem.blocks, p, blockOverrides) });
+        pagesByNum.set(p, { blocks: applyOverridesToBlocks(mem.blocks, p, ovMem) });
       }
     }
 
@@ -3118,7 +3455,7 @@ async function runSuggestGlossary() {
           preserveTechnical: cfg.preserveTechnical,
         });
         if (res.isDigital && res.blocks?.length) {
-          pagesByNum.set(p, { blocks: applyOverridesToBlocks(res.blocks, p, blockOverrides) });
+          pagesByNum.set(p, { blocks: applyOverridesToBlocks(res.blocks, p, appLifecycle.session.overrides) });
         }
       } finally {
         cleanupPdfPage(pdfPage);
@@ -3160,7 +3497,7 @@ function stepZoom(dir) {
 
 async function handleFileSelect(f) {
   if (!f) return;
-  if (!canLoadDoc(reader) || appLifecycle.docLoad.phase === 'loading') {
+  if (!canLoadDoc(appLifecycle)) {
     setStatus('Wait for active load/batch/export to finish or cancel first', 'err');
     return;
   }
@@ -3187,12 +3524,12 @@ function bindEvents() {
   $('dropZone').onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('file').click(); } };
 
   $('pickLocal').onclick = () => {
-    if (!canMutateConfig(reader, appLifecycle)) return;
+    if (!canMutateConfig(appLifecycle)) return;
     cfg.provider = 'local';
     syncSettingsUI();
   };
   $('pickApi').onclick = () => {
-    if (!canMutateConfig(reader, appLifecycle)) return;
+    if (!canMutateConfig(appLifecycle)) return;
     cfg.provider = 'api';
     syncSettingsUI();
     openDrawer('apiKey');
@@ -3210,8 +3547,8 @@ function bindEvents() {
     if (f && f.name.toLowerCase().endsWith('.pdf')) await handleFileSelect(f);
   });
 
-  $('prev').onclick = () => showPage(reader.currentPage - 1);
-  $('next').onclick = () => showPage(reader.currentPage + 1);
+  $('prev').onclick = () => showPage(appLifecycle.session.currentPage - 1);
+  $('next').onclick = () => showPage(appLifecycle.session.currentPage + 1);
   $('pageInput').onchange = (e) => showPage(parseInt(e.target.value, 10) || 1);
 
   $('zoomSel').onchange = (e) => {
@@ -3269,15 +3606,15 @@ function bindEvents() {
         setActiveSearchIndex(activeSearchIdx - 1);
       } else if (e.key === 'Enter') {
         e.preventDefault();
-        const expectedDocId = reader.docId;
-        const expectedPageVersion = reader.pageVersion;
+        const expectedDocId = appLifecycle.docLoad.docId;
+        const expectedPageVersion = appLifecycle.pageOp.pageVersion;
         if (!searchIndexMap || appLifecycle.search.dirty || appLifecycle.search.phase === 'idle') {
           await refreshSearchIndex();
         } else if (appLifecycle.search.phase === 'indexing' && searchIndexPromise) {
           await searchIndexPromise;
         }
         if (!appLifecycle.search.open || $('searchModal')?.hidden) return;
-        if (reader.docId !== expectedDocId || reader.pageVersion !== expectedPageVersion) return;
+        if (appLifecycle.docLoad.docId !== expectedDocId || appLifecycle.pageOp.pageVersion !== expectedPageVersion) return;
         const hit = searchHits[activeSearchIdx];
         if (hit) jumpToSearchHit(hit);
       }
@@ -3292,8 +3629,12 @@ function bindEvents() {
 
   $('btnTranslate').onclick = () => runTranslateCurrentPage();
   $('btnCancelActive').onclick = () => {
-    const action = activeCancelAction(reader, appLifecycle);
+    const action = activeCancelAction(appLifecycle);
     if (action === 'none') return;
+    if (action === 'export') {
+      cancelExportOp();
+      return;
+    }
     if (action === 'batch') {
       cancelBatchOp();
       return;
@@ -3302,10 +3643,10 @@ function bindEvents() {
   };
 
   $('btnView').onclick = () => {
-    if (!canLoadDoc(reader) || appLifecycle.docLoad.phase === 'loading') return;
+    if (!canLoadDoc(appLifecycle)) return;
     sideBySide = !sideBySide;
     saveDocMetaNow().catch(() => {});
-    showPage(reader.currentPage, { allowAuto: false });
+    showPage(appLifecycle.session.currentPage, { allowAuto: false });
   };
 
   const setPeek = (on) => {
@@ -3341,6 +3682,9 @@ function bindEvents() {
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if (activeCancelAction(appLifecycle) === 'export') {
+        cancelExportOp();
+      }
       if (appLifecycle.confirmGate.kind !== 'none') {
         dispatchApp({ type: 'CANCEL_CONFIRM' });
       }
@@ -3351,7 +3695,7 @@ function bindEvents() {
       return;
     }
     if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === 'f' || e.key === 'F')) {
-      if (doc && reader.docId && appLifecycle.docLoad.phase !== 'loading') {
+      if (doc && appLifecycle.docLoad.docId && appLifecycle.docLoad.phase !== 'loading') {
         e.preventDefault();
         openSearchModal();
         return;
@@ -3366,14 +3710,14 @@ function bindEvents() {
     }
     if (!doc) return;
     if (e.code === 'Space') { e.preventDefault(); setPeek(true); }
-    else if (e.key === 'ArrowLeft') showPage(reader.currentPage - 1);
-    else if (e.key === 'ArrowRight') showPage(reader.currentPage + 1);
+    else if (e.key === 'ArrowLeft') showPage(appLifecycle.session.currentPage - 1);
+    else if (e.key === 'ArrowRight') showPage(appLifecycle.session.currentPage + 1);
     else if (e.key === 't' || e.key === 'T') runTranslateCurrentPage();
     else if (e.key === 's' || e.key === 'S') {
-      if (!canLoadDoc(reader) || appLifecycle.docLoad.phase === 'loading') return;
+      if (!canLoadDoc(appLifecycle)) return;
       sideBySide = !sideBySide;
       saveDocMetaNow().catch(() => {});
-      showPage(reader.currentPage, { allowAuto: false });
+      showPage(appLifecycle.session.currentPage, { allowAuto: false });
     }
     else if (e.key === 'g' || e.key === 'G' || e.key === '/') { e.preventDefault(); $('pageInput').focus(); $('pageInput').select(); }
     else if (e.key === '+' || e.key === '=') stepZoom(1);
@@ -3386,19 +3730,19 @@ function bindEvents() {
 
   $('apiConfig').addEventListener('submit', (e) => e.preventDefault());
   $('srcLang').onchange = (e) => {
-    if (!canMutateConfig(reader, appLifecycle)) { syncSettingsUI(); return; }
+    if (!canMutateConfig(appLifecycle)) { syncSettingsUI(); return; }
     cfg.sourceLang = e.target.value;
     syncSettingsUI();
     invalidateTranslations(true, { clearEdits: true, isModeToggle: true });
   };
   $('dstLang').onchange = (e) => {
-    if (!canMutateConfig(reader, appLifecycle)) { syncSettingsUI(); return; }
+    if (!canMutateConfig(appLifecycle)) { syncSettingsUI(); return; }
     cfg.targetLang = e.target.value;
     syncSettingsUI();
     invalidateTranslations(true, { clearEdits: true });
   };
   $('providerSel').onchange = (e) => {
-    if (!canMutateConfig(reader, appLifecycle)) { syncSettingsUI(); return; }
+    if (!canMutateConfig(appLifecycle)) { syncSettingsUI(); return; }
     cfg.provider = e.target.value;
     if (cfg.provider !== 'local') {
       resetWorker();
@@ -3408,7 +3752,7 @@ function bindEvents() {
     invalidateTranslations(true, { clearEdits: true });
   };
   $('presetSel').onchange = (e) => {
-    if (!canMutateConfig(reader, appLifecycle)) { syncSettingsUI(); return; }
+    if (!canMutateConfig(appLifecycle)) { syncSettingsUI(); return; }
     cfg.preset = e.target.value;
     const p = API_PRESETS[cfg.preset];
     if (p) {
@@ -3422,22 +3766,22 @@ function bindEvents() {
     invalidateTranslations(true, { clearEdits: true });
   };
   $('apiEndpoint').oninput = (e) => {
-    if (!canMutateConfig(reader, appLifecycle)) { syncSettingsUI(); return; }
+    if (!canMutateConfig(appLifecycle)) { syncSettingsUI(); return; }
     cfg.endpoint = e.target.value.trim();
     invalidateTranslations(false);
   };
   $('apiEndpoint').onchange = () => {
-    if (!canMutateConfig(reader, appLifecycle)) return;
-    if (doc) showPage(reader.currentPage, { allowAuto: false });
+    if (!canMutateConfig(appLifecycle)) return;
+    if (doc) showPage(appLifecycle.session.currentPage, { allowAuto: false });
   };
   $('apiModel').oninput = (e) => {
-    if (!canMutateConfig(reader, appLifecycle)) { syncSettingsUI(); return; }
+    if (!canMutateConfig(appLifecycle)) { syncSettingsUI(); return; }
     cfg.model = e.target.value.trim();
     invalidateTranslations(false);
   };
   $('apiModel').onchange = () => {
-    if (!canMutateConfig(reader, appLifecycle)) return;
-    if (doc) showPage(reader.currentPage, { allowAuto: false });
+    if (!canMutateConfig(appLifecycle)) return;
+    if (doc) showPage(appLifecycle.session.currentPage, { allowAuto: false });
   };
   $('apiKey').oninput = (e) => {
     cfg.apiKey = e.target.value;
@@ -3445,14 +3789,14 @@ function bindEvents() {
   };
   $('chkAuto').onchange = (e) => { cfg.autoTranslate = e.target.checked; };
   $('chkForceOcr').onchange = (e) => {
-    if (!canMutateConfig(reader, appLifecycle)) { syncSettingsUI(); return; }
+    if (!canMutateConfig(appLifecycle)) { syncSettingsUI(); return; }
     cfg.forceOcr = e.target.checked;
     saveDocMetaNow().catch(() => {});
     invalidateTranslations(true, { isModeToggle: true });
   };
   if ($('chkDeepLayout')) {
     $('chkDeepLayout').onchange = (e) => {
-      if (!canMutateConfig(reader, appLifecycle)) { syncSettingsUI(); return; }
+      if (!canMutateConfig(appLifecycle)) { syncSettingsUI(); return; }
       cfg.deepLayout = Boolean(e.target.checked);
       saveDocMetaNow().catch(() => {});
       invalidateTranslations(true, { isModeToggle: true });
@@ -3460,7 +3804,7 @@ function bindEvents() {
   }
   if ($('chkPreserveTech')) {
     $('chkPreserveTech').onchange = (e) => {
-      if (!canMutateConfig(reader, appLifecycle)) { syncSettingsUI(); return; }
+      if (!canMutateConfig(appLifecycle)) { syncSettingsUI(); return; }
       cfg.preserveTechnical = e.target.checked;
       saveDocMetaNow().catch(() => {});
       invalidateTranslations(true, { isModeToggle: true });
@@ -3469,7 +3813,7 @@ function bindEvents() {
   if ($('exportFontFile')) {
     $('exportFontFile').onchange = async (e) => {
       const f = e.target.files?.[0];
-      if (!f || !canMutateConfig(reader, appLifecycle)) { e.target.value = ''; return; }
+      if (!f || !canMutateConfig(appLifecycle)) { e.target.value = ''; return; }
       try {
         const bytes = new Uint8Array(await f.arrayBuffer());
         if (!isSupportedTrueType(bytes)) {
@@ -3496,7 +3840,7 @@ function bindEvents() {
   }
   if ($('btnClearExportFont')) {
     $('btnClearExportFont').onclick = async () => {
-      if (!canMutateConfig(reader, appLifecycle)) return;
+      if (!canMutateConfig(appLifecycle)) return;
       destroyAllHarfBuzzHandles();
       customExportFont = null;
       await cacheStore.setDocMeta(EXPORT_FONT_IDB_KEY, null).catch(() => {});
@@ -3507,12 +3851,12 @@ function bindEvents() {
   $('fontPref').onchange = async (e) => {
     cfg.fontPref = e.target.value;
     await saveDocMetaNow();
-    const st = pageState.peek(reader.currentPage);
+    const st = pageState.peek(appLifecycle.session.currentPage);
     if (st?.blocks?.length) drawOverlay(st.blocks);
   };
 
   $('glossaryText').oninput = (e) => {
-    if (!canMutateConfig(reader, appLifecycle)) { syncSettingsUI(); return; }
+    if (!canMutateConfig(appLifecycle)) { syncSettingsUI(); return; }
     glossaryRaw = e.target.value;
     glossaryEntries = parseGlossary(glossaryRaw);
     $('glossaryCount').textContent = `${glossaryEntries.length} terms`;
@@ -3521,10 +3865,10 @@ function bindEvents() {
   };
   $('glossaryFile').onchange = async (e) => {
     const f = e.target.files?.[0];
-    if (!f || !canMutateConfig(reader, appLifecycle)) { e.target.value = ''; return; }
+    if (!f || !canMutateConfig(appLifecycle)) { e.target.value = ''; return; }
     try {
       glossaryRaw = await f.text();
-      if (!canMutateConfig(reader, appLifecycle)) { syncSettingsUI(); return; }
+      if (!canMutateConfig(appLifecycle)) { syncSettingsUI(); return; }
       glossaryEntries = parseGlossary(glossaryRaw);
       syncSettingsUI();
       saveDocMetaNow().catch(() => {});
@@ -3535,7 +3879,7 @@ function bindEvents() {
     }
   };
   $('btnClearGlossary').onclick = () => {
-    if (!canMutateConfig(reader, appLifecycle)) return;
+    if (!canMutateConfig(appLifecycle)) return;
     glossaryRaw = '';
     glossaryEntries = [];
     if ($('glossarySuggestions')) {
@@ -3551,23 +3895,23 @@ function bindEvents() {
   }
   if ($('btnShowHidden')) {
     $('btnShowHidden').onclick = async () => {
-      if (!doc || !reader.docId || reader.translating || !canLoadDoc(reader) || appLifecycle.docLoad.phase === 'loading') return;
-      const pageNum = reader.currentPage;
+      const r0 = getReader();
+      if (!doc || !r0.docId || r0.translating || !canLoadDoc(appLifecycle)) return;
+      const pageNum = r0.currentPage;
       const prefix = overrideKey(pageNum, '');
-      const hiddenIds = Object.keys(blockOverrides?.hidden || {})
+      const hiddenIds = Object.keys(r0.overrides?.hidden || {})
         .filter((k) => k.startsWith(prefix))
         .map((k) => k.slice(prefix.length));
       if (!hiddenIds.length) return;
       for (const idStr of hiddenIds) {
-        blockOverrides = applyBlockOverride(blockOverrides, pageNum, idStr, { hidden: false });
+        dispatchApp({ type: 'SET_BLOCK_OVERRIDE', page: pageNum, blockId: idStr, patch: { hidden: false } });
       }
       const st = pageState.get(pageNum);
       if (st?.blocks) {
-        const nextBlocks = applyOverridesToBlocks(st.blocks, pageNum, blockOverrides);
+        const nextBlocks = applyOverridesToBlocks(st.blocks, pageNum, appLifecycle.session.overrides);
         setPageState(pageNum, { ...st, blocks: nextBlocks });
         drawOverlay(nextBlocks);
       }
-      dispatchApp({ type: 'MARK_PAGE_DIRTY', pageVersion: reader.pageVersion });
       updateChrome();
       setStatus(`Restored ${hiddenIds.length} hidden block(s)`, 'ok');
       await saveDocMetaNow();
@@ -3576,11 +3920,17 @@ function bindEvents() {
 
   $('btnBatch').onclick = () => runBatch();
   $('btnCancel').onclick = () => {
-    if (activeCancelAction(reader, appLifecycle) === 'batch') {
+    if (activeCancelAction(appLifecycle) === 'batch') {
       cancelBatchOp();
     }
   };
-  $('btnExport').onclick = () => doExport();
+  $('btnExport').onclick = () => {
+    if (activeCancelAction(appLifecycle) === 'export') {
+      cancelExportOp();
+      return;
+    }
+    doExport();
+  };
   $('btnClosePop').onclick = hidePopover;
   $('btnCopyPop').onclick = async () => {
     if (!activePopoverBlock?.tr) return;
@@ -3591,27 +3941,30 @@ function bindEvents() {
   };
   if ($('btnPopSaveEdit')) {
     $('btnPopSaveEdit').onclick = async () => {
-      if (!activePopoverBlock || !doc || !reader.docId || !canLoadDoc(reader) || appLifecycle.docLoad.phase === 'loading') return;
+      const r0 = getReader();
+      if (!activePopoverBlock || !doc || !r0.docId || !canLoadDoc(appLifecycle)) return;
       const blk = activePopoverBlock;
-      const pageNum = reader.currentPage;
-      const activeDocId = reader.docId;
+      const pageNum = r0.currentPage;
+      const activeDocId = r0.docId;
       const raw = $('popEditTr')?.value ?? '';
       const trimmed = raw.trim();
-      blockOverrides = applyBlockOverride(blockOverrides, pageNum, blk.id, {
-        text: trimmed ? trimmed : null,
+      dispatchApp({
+        type: 'SET_BLOCK_OVERRIDE',
+        page: pageNum,
+        blockId: blk.id,
+        patch: { text: trimmed ? trimmed : null },
       });
       const st = pageState.get(pageNum);
       if (st?.blocks) {
-        let nextBlocks = applyOverridesToBlocks(st.blocks, pageNum, blockOverrides);
+        let nextBlocks = applyOverridesToBlocks(st.blocks, pageNum, appLifecycle.session.overrides);
         if (!trimmed) {
           const restored = await restoreCachedTranslations(st.blocks, pageNum);
-          if (reader.docId !== activeDocId) return;
+          if (appLifecycle.docLoad.docId !== activeDocId) return;
           nextBlocks = restored.blocks;
         }
         setPageState(pageNum, { ...st, blocks: nextBlocks });
         drawOverlay(nextBlocks);
       }
-      dispatchApp({ type: 'MARK_PAGE_DIRTY', pageVersion: reader.pageVersion });
       hidePopover();
       updateChrome();
       setStatus(trimmed ? 'Saved block edit' : 'Reset block edit', 'ok');
@@ -3620,17 +3973,22 @@ function bindEvents() {
   }
   if ($('btnPopHide')) {
     $('btnPopHide').onclick = async () => {
-      if (!activePopoverBlock || !doc || !reader.docId || !canLoadDoc(reader) || appLifecycle.docLoad.phase === 'loading') return;
+      const r0 = getReader();
+      if (!activePopoverBlock || !doc || !r0.docId || !canLoadDoc(appLifecycle)) return;
       const blk = activePopoverBlock;
-      const pageNum = reader.currentPage;
-      blockOverrides = applyBlockOverride(blockOverrides, pageNum, blk.id, { hidden: true });
+      const pageNum = r0.currentPage;
+      dispatchApp({
+        type: 'SET_BLOCK_OVERRIDE',
+        page: pageNum,
+        blockId: blk.id,
+        patch: { hidden: true },
+      });
       const st = pageState.get(pageNum);
       if (st?.blocks) {
-        const nextBlocks = applyOverridesToBlocks(st.blocks, pageNum, blockOverrides);
+        const nextBlocks = applyOverridesToBlocks(st.blocks, pageNum, appLifecycle.session.overrides);
         setPageState(pageNum, { ...st, blocks: nextBlocks });
         drawOverlay(nextBlocks);
       }
-      dispatchApp({ type: 'MARK_PAGE_DIRTY', pageVersion: reader.pageVersion });
       hidePopover();
       updateChrome();
       setStatus('Block hidden (original visible)', 'ok');
@@ -3638,26 +3996,26 @@ function bindEvents() {
     };
   }
   $('btnRetranslate').onclick = async () => {
-    if (!activePopoverBlock || !doc || !reader.docId || reader.translating || !canLoadDoc(reader) || appLifecycle.docLoad.phase === 'loading') return;
+    const r0 = getReader();
+    if (!activePopoverBlock || !doc || !r0.docId || r0.translating || !canLoadDoc(appLifecycle)) return;
     cancelPrefetch();
     const blk = activePopoverBlock;
     hidePopover();
-    const myNav = reader.navSeq;
-    const targetPage = reader.currentPage;
-    const activeDocId = reader.docId;
+    const myNav = r0.navSeq;
+    const targetPage = r0.currentPage;
+    const activeDocId = r0.docId;
     const snapModeKey = modeCacheKey();
-    const snapPageVersion = reader.pageVersion;
-    dispatch({ type: 'START_TRANSLATE', navSeq: myNav });
-    if (!reader.translating) return;
+    const snapPageVersion = r0.pageVersion;
     dispatchApp({
-      type: 'START_PAGE_OP',
-      phase: 'extracting',
+      type: 'START_TRANSLATE',
       navSeq: myNav,
+      phase: 'extracting',
       page: targetPage,
       docId: activeDocId,
       modeKey: snapModeKey,
       pageVersion: snapPageVersion,
     });
+    if (!appLifecycle.session.translating || appLifecycle.pageOp.phase === 'idle') return;
     const opStamp = {
       opToken: appLifecycle.pageOp.opToken,
       docId: activeDocId,
@@ -3671,30 +4029,38 @@ function bindEvents() {
     updateChrome();
     startActivity(`Re-translating block on page ${targetPage}…`);
     try {
-      if (blockOverrides?.edited?.[overrideKey(targetPage, blk.id)]) {
-        blockOverrides = applyBlockOverride(blockOverrides, targetPage, blk.id, { text: null });
-        dispatchApp({ type: 'MARK_PAGE_DIRTY', pageVersion: reader.pageVersion });
+      if (appLifecycle.session.overrides?.edited?.[overrideKey(targetPage, blk.id)]) {
+        dispatchApp({
+          type: 'SET_BLOCK_OVERRIDE',
+          page: targetPage,
+          blockId: blk.id,
+          patch: { text: null },
+        });
         await saveDocMetaNow();
-        if (shouldAbortPageOp(reader, appLifecycle, opStamp)) return;
+        if (shouldAbortPageOp(appLifecycle, opStamp)) return;
       }
       await translateBlocksForPage(targetPage, {
         forceSingleBlock: blk,
         signal: ctrl.signal,
         opStamp,
-        shouldStop: () => shouldAbortPageOp(reader, appLifecycle, opStamp),
+        shouldStop: () => shouldAbortPageOp(appLifecycle, opStamp),
       });
-      if (shouldAbortPageOp(reader, appLifecycle, opStamp)) return;
+      if (shouldAbortPageOp(appLifecycle, opStamp)) return;
       stopActivity();
       setStatus(`Re-translated block on page ${targetPage}`, 'ok');
     } catch (err) {
-      if (!isNavCurrent(reader, myNav)) return;
+      if (!isNavCurrent(appLifecycle, myNav)) return;
       stopActivity();
       showActionableError('Re-translate failed', err, { suggestApi: true });
     } finally {
       if (activeTranslateCtrl === ctrl) activeTranslateCtrl = null;
-      dispatchApp({ type: 'FINISH_PAGE_OP', opToken: opStamp.opToken });
-      if (isNavCurrent(reader, myNav)) {
-        dispatch({ type: 'FINISH_TRANSLATE', navSeq: myNav });
+      if (appLifecycle.pageOp.opToken === opStamp.opToken) {
+        dispatchApp({ type: 'FINISH_PAGE_OP', opToken: opStamp.opToken });
+      }
+      if (isNavCurrent(appLifecycle, myNav)) {
+        if (appLifecycle.session.translating) {
+          dispatchApp({ type: 'FINISH_TRANSLATE', navSeq: myNav });
+        }
         updateChrome();
       }
     }
@@ -3717,7 +4083,7 @@ function bindEvents() {
       const wasNetworkLoad = appLifecycle.worker.fromNetwork;
       modelShards.clear();
       dispatchApp({ type: 'WORKER_READY' });
-      if (!reader.translating && !reader.batchRunning) return;
+      if (!appLifecycle.session.translating && !appLifecycle.session.batchRunning) return;
       startActivity(currentBlockLabel || 'Model ready on WebGPU — translating…', currentBlockPct);
       if (wasNetworkLoad) {
         hasCachedLocalWeights().then((cached) => {
@@ -3729,7 +4095,7 @@ function bindEvents() {
                   {
                     label: 'Open API Settings',
                     onClick: () => {
-                      if (!canMutateConfig(reader, appLifecycle)) return;
+                      if (!canMutateConfig(appLifecycle)) return;
                       cfg.provider = 'api';
                       syncSettingsUI();
                       openDrawer('apiKey');
@@ -3744,7 +4110,7 @@ function bindEvents() {
       }
       return;
     }
-    if (!reader.translating && !reader.batchRunning) return;
+    if (!appLifecycle.session.translating && !appLifecycle.session.batchRunning) return;
     if (ev.phase === 'generate') {
       if (currentBlockLabel) startActivity(currentBlockLabel, currentBlockPct);
     } else if (ev.text) {
@@ -3756,12 +4122,12 @@ function bindEvents() {
     if (p?.status === 'ready') {
       modelShards.clear();
       dispatchApp({ type: 'WORKER_READY' });
-      if (reader.translating || reader.batchRunning) {
+      if (appLifecycle.session.translating || appLifecycle.session.batchRunning) {
         startActivity('Model ready on WebGPU — translating…');
       }
       return;
     }
-    if (!reader.translating && !reader.batchRunning) return;
+    if (!appLifecycle.session.translating && !appLifecycle.session.batchRunning) return;
     if (p?.text) { startActivity(p.text); return; }
     const fromNet = Boolean(p && p.fromCache === false && p.total > 1048576);
     const agg = aggregateShardProgress(modelShards, p, appLifecycle.worker.maxPct);

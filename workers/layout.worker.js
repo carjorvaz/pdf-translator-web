@@ -1,5 +1,9 @@
 import {
   HERON_MODEL_CACHE_NAME,
+  HERON_MODEL_REVISION,
+  HERON_MODEL_BASE_URL,
+  HERON_MODEL_SHA256,
+  HERON_MODEL_SIZES,
   ORT_CDN_URL,
   ORT_WASM_PATHS,
   createHeronEngineController,
@@ -11,12 +15,29 @@ const WORKER_ORT_WASM_PATHS = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22
 const MAX_CANCELLED_IDS = 2048;
 
 function invariant(cond, msg) {
-  if (!cond) throw new Error(msg);
+  if (!cond) {
+    const err = new Error(msg);
+    err.isInvariant = true;
+    throw err;
+  }
 }
 
 invariant(WORKER_ORT_CDN_URL === ORT_CDN_URL, 'Layout worker ORT_CDN_URL mismatch');
 invariant(WORKER_ORT_WASM_PATHS === ORT_WASM_PATHS, 'Layout worker ORT_WASM_PATHS mismatch');
 invariant(typeof HERON_MODEL_CACHE_NAME === 'string' && HERON_MODEL_CACHE_NAME.length > 0, 'Layout worker HERON_MODEL_CACHE_NAME missing');
+invariant(/^[0-9a-f]{40}$/.test(HERON_MODEL_REVISION), 'Layout worker HERON_MODEL_REVISION must be a 40-char commit SHA');
+invariant(
+  typeof HERON_MODEL_BASE_URL === 'string' &&
+  HERON_MODEL_BASE_URL.includes(`/resolve/${HERON_MODEL_REVISION}`) &&
+  !HERON_MODEL_BASE_URL.includes('/resolve/main'),
+  'Layout worker HERON_MODEL_BASE_URL must pin HERON_MODEL_REVISION'
+);
+invariant(
+  typeof HERON_MODEL_SHA256?.['model.onnx'] === 'string' &&
+  Number.isInteger(HERON_MODEL_SIZES?.['model.onnx']) &&
+  HERON_MODEL_SIZES['model.onnx'] > 0,
+  'Layout worker HERON_MODEL_SHA256/HERON_MODEL_SIZES missing model.onnx'
+);
 
 function makeAbortError() {
   const err = new Error('Aborted');
@@ -128,7 +149,7 @@ export function createLayoutWorkerHandler({
       );
 
       const byteLen = imgW * imgH * 4;
-      const rgba = rgbaBuffer instanceof ArrayBuffer
+      let rgba = rgbaBuffer instanceof ArrayBuffer
         ? (rgbaBuffer.byteLength >= byteLen ? new Uint8ClampedArray(rgbaBuffer) : null)
         : (ArrayBuffer.isView(rgbaBuffer)
           ? (rgbaBuffer.byteLength >= byteLen
@@ -154,19 +175,24 @@ export function createLayoutWorkerHandler({
         : await engineCtrl.getEngine({ ...options, signal, onStatus, onProgress, onCacheError, isCancelled });
       if (signal.aborted || cancelledIds.has(id)) throw makeAbortError();
 
-      const res = await runSession(activeEngine, rgba, imgW, imgH, pageW, pageH, {
-        signal,
-        scoreThreshold,
-        iouThreshold,
-        crossClassIouThreshold,
-        classAware,
-        maxDetections,
-        onWebgpuFallback: (broken) => (
-          typeof fallbackEngine === 'function'
-            ? fallbackEngine(broken, options, { id, signal, onStatus, onProgress, isCancelled })
-            : engineCtrl.fallbackToWasm(broken, { ...options, signal, onStatus, onProgress, onCacheError, isCancelled })
-        ),
-      });
+      let res;
+      try {
+        res = await runSession(activeEngine, rgba, imgW, imgH, pageW, pageH, {
+          signal,
+          scoreThreshold,
+          iouThreshold,
+          crossClassIouThreshold,
+          classAware,
+          maxDetections,
+          onWebgpuFallback: (broken) => (
+            typeof fallbackEngine === 'function'
+              ? fallbackEngine(broken, options, { id, signal, onStatus, onProgress, isCancelled })
+              : engineCtrl.fallbackToWasm(broken, { ...options, signal, onStatus, onProgress, onCacheError, isCancelled })
+          ),
+        });
+      } finally {
+        rgba = null;
+      }
 
       if (signal.aborted || cancelledIds.has(id)) throw makeAbortError();
 
@@ -186,6 +212,7 @@ export function createLayoutWorkerHandler({
           id,
           message: err?.message || String(err),
           name: typeof err?.name === 'string' && err.name ? err.name : 'Error',
+          ...(typeof err?.code === 'string' && err.code ? { code: err.code } : {}),
         });
       }
     } finally {
@@ -253,6 +280,7 @@ export function createLayoutWorkerHandler({
     getState: () => ({
       activeId,
       backend: engineCtrl.getState()?.backend || null,
+      revision: HERON_MODEL_REVISION,
       cancelledCount: cancelledIds.size,
       activeJobCount: activeJobCtrls.size,
       hasEngine: engineCtrl.hasEngine(),

@@ -885,7 +885,7 @@ export function makeSkewedOcrScanFixture(angleDeg = 3.5) {
   };
 }
 
-function ttfChecksum(bytes) {
+export function ttfChecksum(bytes) {
   let sum = 0;
   const nLongs = Math.ceil(bytes.length / 4);
   for (let i = 0; i < nLongs; i++) {
@@ -896,20 +896,21 @@ function ttfChecksum(bytes) {
   return sum >>> 0;
 }
 
-function makeSimpleBoxGlyph(xMax = 500, yMax = 700) {
+function makeSimpleBoxGlyph(xMax = 500, yMax = 700, xMin = 50, yMin = 0) {
   const buf = new Uint8Array(36);
   const dv = new DataView(buf.buffer);
   dv.setInt16(0, 1);
-  dv.setInt16(2, 50);
-  dv.setInt16(4, 0);
+  dv.setInt16(2, xMin);
+  dv.setInt16(4, yMin);
   dv.setInt16(6, xMax);
   dv.setInt16(8, yMax);
   dv.setUint16(10, 3);
   dv.setUint16(12, 0);
   buf[14] = 1; buf[15] = 1; buf[16] = 1; buf[17] = 1;
-  const dx = xMax - 50;
-  dv.setInt16(18, 50); dv.setInt16(20, dx); dv.setInt16(22, 0); dv.setInt16(24, -dx);
-  dv.setInt16(26, 0); dv.setInt16(28, 0); dv.setInt16(30, yMax); dv.setInt16(32, 0);
+  const dx = xMax - xMin;
+  const dy = yMax - yMin;
+  dv.setInt16(18, xMin); dv.setInt16(20, dx); dv.setInt16(22, 0); dv.setInt16(24, -dx);
+  dv.setInt16(26, yMin); dv.setInt16(28, 0); dv.setInt16(30, dy); dv.setInt16(32, 0);
   return buf;
 }
 
@@ -932,28 +933,50 @@ function makeCompositeGlyph(baseGid, accentGid) {
   return buf;
 }
 
-function buildSyntheticTtfWithMeta(codePoints = [], {
+export function buildSyntheticTtfWithMeta(codePoints = [], {
   hasComposite = true,
+  compositeCp = undefined,
+  locaFormat = 1,
+  includeFormat12 = true,
   unitsPerEm = 1000,
-  postscriptName = 'SynthUnicode',
+  postscriptName = undefined,
+  psName = undefined,
   extraGlyphs = [],
+  glyphSpec = null,
 } = {}) {
+  const resolvedLocaFormat = locaFormat === 0 ? 0 : 1;
+  const resolvedName = postscriptName ?? psName ?? 'SynthUnicode';
+  const maxCp = includeFormat12 ? 0x10FFFF : 0xFFFF;
   const cpSet = new Set([0x0020]);
   for (const cp of codePoints) {
-    if (Number.isInteger(cp) && cp >= 0x20 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+    if (Number.isInteger(cp) && cp >= 0x20 && cp <= maxCp && !(cp >= 0xD800 && cp <= 0xDFFF)) {
       cpSet.add(cp);
     }
   }
-  if (hasComposite) {
-    cpSet.add(0x0045);
-    cpSet.add(0x00C9);
+  const explicitComposite = compositeCp !== undefined;
+  let activeCompositeCp = null;
+  let hasComp = false;
+  let useTwoSyntheticComponents = false;
+  if (hasComposite !== false && compositeCp !== null) {
+    if (!explicitComposite) {
+      cpSet.add(0x0045);
+      cpSet.add(0x00C9);
+      activeCompositeCp = 0x00C9;
+      hasComp = true;
+    } else if (Number.isInteger(compositeCp) && cpSet.has(compositeCp)) {
+      activeCompositeCp = compositeCp;
+      hasComp = true;
+      useTwoSyntheticComponents = true;
+    }
   }
   const sortedCps = [...cpSet].sort((a, b) => a - b);
 
   const cpToGid = new Map();
   for (let i = 0; i < sortedCps.length; i++) cpToGid.set(sortedCps[i], i + 1);
-  const accentGid = hasComposite ? sortedCps.length + 1 : -1;
-  const extraBaseGid = hasComposite ? sortedCps.length + 2 : sortedCps.length + 1;
+  const compExtraCount = hasComp ? (useTwoSyntheticComponents ? 2 : 1) : 0;
+  const baseCompGid = hasComp && useTwoSyntheticComponents ? sortedCps.length + 1 : -1;
+  const accentGid = hasComp ? (useTwoSyntheticComponents ? sortedCps.length + 2 : sortedCps.length + 1) : -1;
+  const extraBaseGid = sortedCps.length + 1 + compExtraCount;
   const extraList = Array.isArray(extraGlyphs) ? extraGlyphs : [];
   const numGlyphs = extraBaseGid + extraList.length;
 
@@ -961,7 +984,7 @@ function buildSyntheticTtfWithMeta(codePoints = [], {
   const advWidths = new Uint16Array(numGlyphs);
   const lsbs = new Int16Array(numGlyphs);
 
-  glyphBlobs.push(makeSimpleBoxGlyph(520, 700));
+  glyphBlobs.push(makeSimpleBoxGlyph(520, 700, 50, 0));
   advWidths[0] = 600;
   lsbs[0] = 50;
 
@@ -972,23 +995,36 @@ function buildSyntheticTtfWithMeta(codePoints = [], {
       glyphBlobs.push(new Uint8Array(0));
       advWidths[gid] = 300;
       lsbs[gid] = 0;
-    } else if (hasComposite && cp === 0x00C9) {
-      glyphBlobs.push(makeCompositeGlyph(cpToGid.get(0x0045), accentGid));
+    } else if (hasComp && cp === activeCompositeCp) {
+      const compBase = useTwoSyntheticComponents ? baseCompGid : cpToGid.get(0x0045);
+      glyphBlobs.push(makeCompositeGlyph(compBase, accentGid));
       advWidths[gid] = 600;
       lsbs[gid] = 50;
-    } else if (cp >= 0x3000) {
-      glyphBlobs.push(makeSimpleBoxGlyph(920, 760));
-      advWidths[gid] = 1000;
-      lsbs[gid] = 40;
     } else {
-      glyphBlobs.push(makeSimpleBoxGlyph(520, 700));
-      advWidths[gid] = 600;
-      lsbs[gid] = 50;
+      const custom = typeof glyphSpec === 'function' ? glyphSpec(cp) : null;
+      if (custom) {
+        glyphBlobs.push(makeSimpleBoxGlyph(custom.xMax ?? 520, custom.yMax ?? 700, custom.xMin ?? 40, custom.yMin ?? 0));
+        advWidths[gid] = Number.isInteger(custom.advanceWidth) ? custom.advanceWidth : 600;
+        lsbs[gid] = Number.isInteger(custom.lsb) ? custom.lsb : 40;
+      } else if (cp >= 0x2E80) {
+        glyphBlobs.push(makeSimpleBoxGlyph(920, 760, 40, 0));
+        advWidths[gid] = 1000;
+        lsbs[gid] = 40;
+      } else {
+        glyphBlobs.push(makeSimpleBoxGlyph(520, 700, 50, 0));
+        advWidths[gid] = 600;
+        lsbs[gid] = 50;
+      }
     }
   }
-  if (hasComposite) {
-    glyphBlobs.push(makeSimpleBoxGlyph(300, 140));
-    advWidths[accentGid] = 0;
+  if (hasComp) {
+    if (useTwoSyntheticComponents) {
+      glyphBlobs.push(makeSimpleBoxGlyph(480, 620, 50, 0));
+      advWidths[baseCompGid] = 540;
+      lsbs[baseCompGid] = 50;
+    }
+    glyphBlobs.push(makeSimpleBoxGlyph(300, 140, 50, 0));
+    advWidths[accentGid] = useTwoSyntheticComponents ? 240 : 0;
     lsbs[accentGid] = 100;
   }
   const extraGids = {};
@@ -997,28 +1033,32 @@ function buildSyntheticTtfWithMeta(codePoints = [], {
     const gid = extraBaseGid + i;
     if (spec.name) extraGids[spec.name] = gid;
     if (Array.isArray(spec.compositeOf) && spec.compositeOf.length === 2) {
-      const gA = cpToGid.get(spec.compositeOf[0]) || 1;
-      const gB = cpToGid.get(spec.compositeOf[1]) || 1;
-      glyphBlobs.push(makeCompositeGlyph(gA, gB));
+      const resolveRef = (ref) => {
+        if (typeof ref === 'string') return extraGids[ref] || 1;
+        return cpToGid.get(ref) || 1;
+      };
+      glyphBlobs.push(makeCompositeGlyph(resolveRef(spec.compositeOf[0]), resolveRef(spec.compositeOf[1])));
     } else {
-      glyphBlobs.push(makeSimpleBoxGlyph(spec.xMax ?? 520, spec.yMax ?? 700));
+      glyphBlobs.push(makeSimpleBoxGlyph(spec.xMax ?? 520, spec.yMax ?? 700, spec.xMin ?? 50, spec.yMin ?? 0));
     }
     advWidths[gid] = Number.isInteger(spec.advanceWidth) ? spec.advanceWidth : 600;
     lsbs[gid] = Number.isInteger(spec.lsb) ? spec.lsb : 50;
   }
 
   let totalGlyf = 0;
-  const loca = new Uint8Array((numGlyphs + 1) * 4);
+  const loca = new Uint8Array((numGlyphs + 1) * (resolvedLocaFormat === 0 ? 2 : 4));
   const locaDv = new DataView(loca.buffer);
   const hmtx = new Uint8Array(numGlyphs * 4);
   const hmtxDv = new DataView(hmtx.buffer);
   for (let g = 0; g < numGlyphs; g++) {
-    locaDv.setUint32(g * 4, totalGlyf);
+    if (resolvedLocaFormat === 0) locaDv.setUint16(g * 2, totalGlyf >>> 1);
+    else locaDv.setUint32(g * 4, totalGlyf);
     hmtxDv.setUint16(g * 4, advWidths[g]);
     hmtxDv.setInt16(g * 4 + 2, lsbs[g]);
     totalGlyf += glyphBlobs[g].length;
   }
-  locaDv.setUint32(numGlyphs * 4, totalGlyf);
+  if (resolvedLocaFormat === 0) locaDv.setUint16(numGlyphs * 2, totalGlyf >>> 1);
+  else locaDv.setUint32(numGlyphs * 4, totalGlyf);
   const glyf = new Uint8Array(Math.max(4, totalGlyf));
   let gp = 0;
   for (const b of glyphBlobs) { glyf.set(b, gp); gp += b.length; }
@@ -1064,30 +1104,39 @@ function buildSyntheticTtfWithMeta(codePoints = [], {
     f4.setUint16(rangeOff + i * 2, 0);
   }
 
-  const allRuns = makeRuns(sortedCps);
-  const fmt12Len = 16 + allRuns.length * 12;
-  const fmt12 = new Uint8Array(fmt12Len);
-  const f12 = new DataView(fmt12.buffer);
-  f12.setUint16(0, 12);
-  f12.setUint16(2, 0);
-  f12.setUint32(4, fmt12Len);
-  f12.setUint32(8, 0);
-  f12.setUint32(12, allRuns.length);
-  for (let i = 0; i < allRuns.length; i++) {
-    const r = allRuns[i];
-    f12.setUint32(16 + i * 12, r.start);
-    f12.setUint32(16 + i * 12 + 4, r.end);
-    f12.setUint32(16 + i * 12 + 8, r.startGid);
+  let cmap;
+  if (includeFormat12) {
+    const allRuns = makeRuns(sortedCps);
+    const fmt12Len = 16 + allRuns.length * 12;
+    const fmt12 = new Uint8Array(fmt12Len);
+    const f12 = new DataView(fmt12.buffer);
+    f12.setUint16(0, 12);
+    f12.setUint16(2, 0);
+    f12.setUint32(4, fmt12Len);
+    f12.setUint32(8, 0);
+    f12.setUint32(12, allRuns.length);
+    for (let i = 0; i < allRuns.length; i++) {
+      const r = allRuns[i];
+      f12.setUint32(16 + i * 12, r.start);
+      f12.setUint32(16 + i * 12 + 4, r.end);
+      f12.setUint32(16 + i * 12 + 8, r.startGid);
+    }
+    cmap = new Uint8Array(20 + fmt4Len + fmt12Len);
+    const cdv = new DataView(cmap.buffer);
+    cdv.setUint16(0, 0);
+    cdv.setUint16(2, 2);
+    cdv.setUint16(4, 3); cdv.setUint16(6, 1); cdv.setUint32(8, 20);
+    cdv.setUint16(12, 3); cdv.setUint16(14, 10); cdv.setUint32(16, 20 + fmt4Len);
+    cmap.set(fmt4, 20);
+    cmap.set(fmt12, 20 + fmt4Len);
+  } else {
+    cmap = new Uint8Array(12 + fmt4Len);
+    const cdv = new DataView(cmap.buffer);
+    cdv.setUint16(0, 0);
+    cdv.setUint16(2, 1);
+    cdv.setUint16(4, 3); cdv.setUint16(6, 1); cdv.setUint32(8, 12);
+    cmap.set(fmt4, 12);
   }
-
-  const cmap = new Uint8Array(4 + 16 + fmt4Len + fmt12Len);
-  const cdv = new DataView(cmap.buffer);
-  cdv.setUint16(0, 0);
-  cdv.setUint16(2, 2);
-  cdv.setUint16(4, 3); cdv.setUint16(6, 1); cdv.setUint32(8, 20);
-  cdv.setUint16(12, 3); cdv.setUint16(14, 10); cdv.setUint32(16, 20 + fmt4Len);
-  cmap.set(fmt4, 20);
-  cmap.set(fmt12, 20 + fmt4Len);
 
   const head = new Uint8Array(54);
   const hdv = new DataView(head.buffer);
@@ -1104,7 +1153,7 @@ function buildSyntheticTtfWithMeta(codePoints = [], {
   hdv.setUint16(44, 0);
   hdv.setUint16(46, 8);
   hdv.setInt16(48, 2);
-  hdv.setInt16(50, 1);
+  hdv.setInt16(50, resolvedLocaFormat);
 
   const hhea = new Uint8Array(36);
   const hh = new DataView(hhea.buffer);
@@ -1147,22 +1196,43 @@ function buildSyntheticTtfWithMeta(codePoints = [], {
   const post = new Uint8Array(32);
   new DataView(post.buffer).setUint32(0, 0x00030000);
 
-  const psClean = String(postscriptName || 'SynthUnicode').replace(/[^A-Za-z0-9_-]/g, '') || 'SynthUnicode';
-  const nameStr = new Uint8Array(psClean.length * 2);
-  const nsdv = new DataView(nameStr.buffer);
-  for (let i = 0; i < psClean.length; i++) nsdv.setUint16(i * 2, psClean.charCodeAt(i));
-  const nameTbl = new Uint8Array(6 + 12 + nameStr.length);
+  const psClean = String(resolvedName || 'SynthUnicode').replace(/[^A-Za-z0-9_-]/g, '') || 'SynthUnicode';
+  const macAscii = Uint8Array.from(psClean, (c) => c.charCodeAt(0));
+  const winEntries = [
+    [1, psClean],
+    [2, 'Regular'],
+    [4, psClean],
+    [6, psClean],
+  ].map(([id, str]) => {
+    const b = new Uint8Array(str.length * 2);
+    const bdv = new DataView(b.buffer);
+    for (let i = 0; i < str.length; i++) bdv.setUint16(i * 2, str.charCodeAt(i));
+    return { id, b };
+  });
+  const nameRecCount = 1 + winEntries.length;
+  const nameStorageOff = 6 + nameRecCount * 12;
+  const winBytesTotal = winEntries.reduce((s, e) => s + e.b.length, 0);
+  const nameTbl = new Uint8Array(nameStorageOff + macAscii.length + winBytesTotal);
   const ndv = new DataView(nameTbl.buffer);
   ndv.setUint16(0, 0);
-  ndv.setUint16(2, 1);
-  ndv.setUint16(4, 18);
-  ndv.setUint16(6, 3);
-  ndv.setUint16(8, 1);
-  ndv.setUint16(10, 0x0409);
-  ndv.setUint16(12, 6);
-  ndv.setUint16(14, nameStr.length);
-  ndv.setUint16(16, 0);
-  nameTbl.set(nameStr, 18);
+  ndv.setUint16(2, nameRecCount);
+  ndv.setUint16(4, nameStorageOff);
+  ndv.setUint16(6, 1); ndv.setUint16(8, 0); ndv.setUint16(10, 0);
+  ndv.setUint16(12, 6); ndv.setUint16(14, macAscii.length); ndv.setUint16(16, 0);
+  nameTbl.set(macAscii, nameStorageOff);
+  let curRec = 18;
+  let curStr = macAscii.length;
+  for (const e of winEntries) {
+    ndv.setUint16(curRec, 3);
+    ndv.setUint16(curRec + 2, 1);
+    ndv.setUint16(curRec + 4, 0x0409);
+    ndv.setUint16(curRec + 6, e.id);
+    ndv.setUint16(curRec + 8, e.b.length);
+    ndv.setUint16(curRec + 10, curStr);
+    nameTbl.set(e.b, nameStorageOff + curStr);
+    curRec += 12;
+    curStr += e.b.length;
+  }
 
   const tables = [
     ['OS/2', os2],
@@ -1205,11 +1275,61 @@ function buildSyntheticTtfWithMeta(codePoints = [], {
     dataOff += (data.length + 3) & ~3;
   }
   outDv.setUint32(headOff + 8, (0xB1B0AFBA - ttfChecksum(out)) >>> 0);
-  return { bytes: out, cpToGid, extraGids, advWidths, numGlyphs, unitsPerEm };
+  return {
+    bytes: out,
+    cpToGid,
+    extraGids,
+    advWidths,
+    widths: Array.from(advWidths),
+    numGlyphs,
+    unitsPerEm,
+    psName: psClean,
+    postscriptName: psClean,
+    hasComp,
+    compositeCp: hasComp ? activeCompositeCp : null,
+  };
 }
 
 export function buildSyntheticTtf(codePoints = [], opts = {}) {
   return buildSyntheticTtfWithMeta(codePoints, opts).bytes;
+}
+
+export function makeFixtureFontkit(ttfInfo) {
+  return {
+    create() {
+      const cpToGid = ttfInfo.cpToGid;
+      const widths = ttfInfo.widths || ttfInfo.advWidths || [];
+      const psName = ttfInfo.psName || ttfInfo.postscriptName || 'SyntheticCjkFixture';
+      const unitsPerEm = ttfInfo.unitsPerEm || 1000;
+      return {
+        unitsPerEm,
+        postscriptName: psName,
+        ascent: 800,
+        descent: -200,
+        capHeight: 700,
+        xHeight: 500,
+        bbox: { minX: 0, minY: -200, maxX: 1000, maxY: 800 },
+        italicAngle: 0,
+        cff: false,
+        'OS/2': { sFamilyClass: 0 },
+        post: { isFixedPitch: 0 },
+        head: { macStyle: { italic: false } },
+        characterSet: [...cpToGid.keys()],
+        hasGlyphForCodePoint: (cp) => cpToGid.has(cp),
+        glyphForCodePoint: (cp) => {
+          const id = cpToGid.get(cp) || 0;
+          return { id, advanceWidth: widths[id] || 600, codePoints: [cp] };
+        },
+        layout: (str) => ({
+          glyphs: [...str].map((ch) => {
+            const cp = ch.codePointAt(0);
+            const id = cpToGid.get(cp) || 0;
+            return { id, advanceWidth: widths[id] || 600, codePoints: [cp] };
+          }),
+        }),
+      };
+    },
+  };
 }
 
 export function makeInvisibleOcrOpLists(OPS = DEFAULT_PDF_OPS) {

@@ -1,22 +1,37 @@
 import { langInfo } from './prompt.js';
 import { preprocessForLayout } from './background.js';
+import { sha256Hex } from './state.js';
 
 export const PADDLEOCR_CDN_URL = 'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm';
 export const OCR_MODEL_CACHE_NAME = 'paddleocr-cache-v1';
 export const HERON_MODEL_CACHE_NAME = 'layout-model-cache-v1';
-export const HERON_MODEL_BASE_URL = 'https://huggingface.co/docling-project/docling-layout-heron-onnx/resolve/main';
+export const HERON_MODEL_REVISION = '40bde044036bb181c130ddf6c51792187268748f';
+export const HERON_MODEL_BASE_URL = 'https://huggingface.co/docling-project/docling-layout-heron-onnx/resolve/40bde044036bb181c130ddf6c51792187268748f';
+export const HERON_MODEL_SHA256 = Object.freeze({
+  'model.onnx': '59c81a3a2923042d85034ffc487f8f47e4854117e879aef89b2b9f728fb4922a',
+  'config.json': 'c6e67b6cdf64fa245779d0409bb994aa96e8c1790e15ec07a65843628e232180',
+  'preprocessor_config.json': '54d086cf0d7d371f7fac36e5d3a0dae31e211298affc816106cc376506799d58',
+});
+export const HERON_MODEL_SIZES = Object.freeze({
+  'model.onnx': 171220471,
+  'config.json': 878,
+  'preprocessor_config.json': 445,
+});
 export const ORT_CDN_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.webgpu.min.mjs';
 export const ORT_WASM_PATHS = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
 const MAX_OCR_QUEUE = 4096;
 const MAX_HERON_QUERIES = 4096;
 const MAX_HERON_CLASSES = 256;
 const MAX_STREAM_CHUNKS = 1048576;
+const MAX_PREALLOC_STREAM_BYTES = 512 * 1024 * 1024;
 const MAX_LAYOUT_WORKER_PENDING = 4096;
 const MAX_OCR_WORKER_PENDING = 4096;
 const MAX_CACHE_KEYS = 8192;
 const MAX_POLY_POINTS = 1024;
 const MAX_OCR_ITEMS = 65536;
 const MAX_HERON_OUTPUTS = 256;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const TEXT_DECODER = new TextDecoder();
 
 export const HERON_LABELS = Object.freeze([
   'Caption',
@@ -50,13 +65,115 @@ export function normalizeHeronLabel(raw) {
 }
 
 function invariant(cond, msg) {
-  if (!cond) throw new Error(msg);
+  if (!cond) {
+    const err = new Error(msg);
+    err.isInvariant = true;
+    throw err;
+  }
 }
+
+invariant(
+  /^[0-9a-f]{40}$/.test(HERON_MODEL_REVISION) &&
+  HERON_MODEL_BASE_URL === `https://huggingface.co/docling-project/docling-layout-heron-onnx/resolve/${HERON_MODEL_REVISION}`,
+  'HERON_MODEL_BASE_URL must pin HERON_MODEL_REVISION'
+);
 
 function compareCodeUnits(a, b) {
   const sa = String(a);
   const sb = String(b);
   return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+function toVerifyByteView(input) {
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  invariant(false, 'verifySha256Bytes requires Uint8Array, ArrayBuffer, or ArrayBufferView');
+  return new Uint8Array(0);
+}
+
+function bytesToLowerHex(bytes) {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+export async function verifySha256Bytes(bytes, expectedHex, opts = {}) {
+  const view = toVerifyByteView(bytes);
+  const expected = typeof expectedHex === 'string' ? expectedHex.trim().toLowerCase() : '';
+  invariant(SHA256_HEX_RE.test(expected), `verifySha256Bytes invalid expected SHA-256 hex: ${expectedHex}`);
+  const signal = opts?.signal || null;
+  if (signal?.aborted) throw makeAbortError();
+
+  const label = typeof opts?.label === 'string' && opts.label
+    ? opts.label
+    : (typeof opts?.url === 'string' && opts.url ? opts.url : 'artifact');
+
+  if (Number.isInteger(opts?.expectedSize) && opts.expectedSize >= 0 && view.byteLength !== opts.expectedSize) {
+    const err = new Error(
+      `Integrity size mismatch for ${label}: expected ${opts.expectedSize} bytes, got ${view.byteLength} bytes`
+    );
+    err.code = 'INTEGRITY_MISMATCH';
+    err.expected = expected;
+    err.actual = null;
+    err.expectedSize = opts.expectedSize;
+    err.actualSize = view.byteLength;
+    err.label = label;
+    throw err;
+  }
+
+  let actual = null;
+  const allowSubtle = opts?.forceFallback !== true && opts?.subtle !== false && opts?.subtle !== null;
+  const subtle = allowSubtle
+    ? (opts?.subtle && typeof opts.subtle.digest === 'function'
+      ? opts.subtle
+      : (typeof globalThis !== 'undefined' && typeof globalThis.crypto?.subtle?.digest === 'function'
+        ? globalThis.crypto.subtle
+        : null))
+    : null;
+
+  if (subtle && view.buffer instanceof ArrayBuffer) {
+    try {
+      const digestBuf = await subtle.digest('SHA-256', view);
+      if (signal?.aborted) throw makeAbortError();
+      const digestView = digestBuf instanceof Uint8Array
+        ? digestBuf
+        : (digestBuf instanceof ArrayBuffer
+          ? new Uint8Array(digestBuf)
+          : (ArrayBuffer.isView(digestBuf)
+            ? new Uint8Array(digestBuf.buffer, digestBuf.byteOffset, digestBuf.byteLength)
+            : null));
+      if (digestView && digestView.length === 32) {
+        actual = bytesToLowerHex(digestView);
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+      actual = null;
+    }
+  }
+
+  if (actual === null) {
+    actual = sha256Hex(view);
+  }
+
+  invariant(SHA256_HEX_RE.test(actual), 'verifySha256Bytes computed invalid SHA-256 digest');
+  if (signal?.aborted) throw makeAbortError();
+
+  if (actual !== expected) {
+    const err = new Error(`SHA-256 integrity mismatch for ${label}: expected ${expected}, got ${actual}`);
+    err.code = 'INTEGRITY_MISMATCH';
+    err.expected = expected;
+    err.actual = actual;
+    err.byteLength = view.byteLength;
+    err.label = label;
+    throw err;
+  }
+
+  return { ok: true, sha256: actual, byteLength: view.byteLength };
 }
 
 let enginePromise = null;
@@ -247,7 +364,7 @@ async function resolveNamedCache(cacheOrOpen = null, cacheName = OCR_MODEL_CACHE
     if (cacheOrOpen && typeof cacheOrOpen.open === 'function') {
       return (await cacheOrOpen.open(cacheName)) || null;
     }
-    if (cacheOrOpen && typeof cacheOrOpen.match === 'function') {
+    if (cacheOrOpen && (typeof cacheOrOpen.match === 'function' || typeof cacheOrOpen.keys === 'function')) {
       return cacheOrOpen;
     }
     if (!cacheOrOpen && typeof globalThis !== 'undefined' && globalThis.caches && typeof globalThis.caches.open === 'function') {
@@ -263,19 +380,66 @@ async function resolveNamedCache(cacheOrOpen = null, cacheName = OCR_MODEL_CACHE
   return null;
 }
 
+function extractUrlFileName(url) {
+  const pathOnly = String(url || '').split(/[?#]/, 1)[0];
+  const slash = pathOnly.lastIndexOf('/');
+  return slash >= 0 ? pathOnly.slice(slash + 1) : pathOnly;
+}
+
+function resolveExpectedSha256(expectedSha256, url) {
+  if (!expectedSha256) return null;
+  const fileName = extractUrlFileName(url);
+  if (typeof expectedSha256 === 'function') {
+    const val = expectedSha256(url, fileName);
+    return typeof val === 'string' && val.trim() ? val.trim().toLowerCase() : null;
+  }
+  if (typeof expectedSha256 === 'object') {
+    if (Object.prototype.hasOwnProperty.call(expectedSha256, url)) {
+      const v = expectedSha256[url];
+      return typeof v === 'string' && v.trim() ? v.trim().toLowerCase() : null;
+    }
+    const cleanUrl = String(url || '').split(/[?#]/, 1)[0];
+    if (Object.prototype.hasOwnProperty.call(expectedSha256, cleanUrl)) {
+      const v = expectedSha256[cleanUrl];
+      return typeof v === 'string' && v.trim() ? v.trim().toLowerCase() : null;
+    }
+    if (fileName && Object.prototype.hasOwnProperty.call(expectedSha256, fileName)) {
+      const v = expectedSha256[fileName];
+      return typeof v === 'string' && v.trim() ? v.trim().toLowerCase() : null;
+    }
+  }
+  return null;
+}
+
+function extractSafeResponseHeaders(res, byteLength) {
+  const headers = new Headers();
+  if (res?.headers && typeof res.headers.get === 'function') {
+    for (const name of ['content-type', 'content-length', 'etag', 'last-modified']) {
+      const val = res.headers.get(name);
+      if (val !== null) headers.set(name, val);
+    }
+  }
+  if (!headers.has('content-length') && Number.isInteger(byteLength) && byteLength >= 0) {
+    headers.set('content-length', String(byteLength));
+  }
+  return headers;
+}
+
 async function readResponseBytesWithProgress(res, url, onProgress, signal) {
   if (typeof onProgress !== 'function' || !res.body || typeof res.body.getReader !== 'function') {
     const buf = await res.arrayBuffer();
     if (signal?.aborted) throw makeAbortError();
+    const bytes = new Uint8Array(buf);
     if (typeof onProgress === 'function') {
-      onProgress({ url, loaded: buf.byteLength, total: buf.byteLength });
+      onProgress({ url, loaded: bytes.byteLength, total: bytes.byteLength });
     }
-    return buf;
+    return bytes;
   }
   const totalHeader = Number(res.headers?.get?.('content-length'));
-  const total = Number.isFinite(totalHeader) && totalHeader > 0 ? totalHeader : 0;
+  const total = Number.isFinite(totalHeader) && totalHeader > 0 ? Math.floor(totalHeader) : 0;
   const reader = res.body.getReader();
-  const chunks = [];
+  let prealloc = total > 0 && total <= MAX_PREALLOC_STREAM_BYTES ? new Uint8Array(total) : null;
+  let chunks = prealloc ? null : [];
   let loaded = 0;
   try {
     for (let iter = 0; iter < MAX_STREAM_CHUNKS; iter++) {
@@ -290,13 +454,30 @@ async function readResponseBytesWithProgress(res, url, onProgress, signal) {
         const bytes = chunk instanceof Uint8Array
           ? chunk
           : new Uint8Array(chunk.buffer, chunk.byteOffset || 0, chunk.byteLength);
-        chunks.push(bytes);
-        loaded += bytes.byteLength;
+        if (prealloc) {
+          if (loaded + bytes.byteLength <= prealloc.byteLength) {
+            prealloc.set(bytes, loaded);
+            loaded += bytes.byteLength;
+          } else {
+            chunks = [];
+            if (loaded > 0) chunks.push(prealloc.slice(0, loaded));
+            prealloc = null;
+            chunks.push(bytes);
+            loaded += bytes.byteLength;
+          }
+        } else {
+          chunks.push(bytes);
+          loaded += bytes.byteLength;
+        }
         onProgress({ url, loaded, total });
       }
     }
   } finally {
     try { reader.releaseLock(); } catch {}
+  }
+  if (signal?.aborted) throw makeAbortError();
+  if (prealloc) {
+    return loaded === prealloc.byteLength ? prealloc : prealloc.slice(0, loaded);
   }
   const merged = new Uint8Array(loaded);
   let offset = 0;
@@ -304,8 +485,10 @@ async function readResponseBytesWithProgress(res, url, onProgress, signal) {
     const c = chunks[i];
     merged.set(c, offset);
     offset += c.byteLength;
+    chunks[i] = null;
   }
-  return merged.buffer;
+  chunks.length = 0;
+  return merged;
 }
 
 function createCachedModelFetch({
@@ -317,6 +500,8 @@ function createCachedModelFetch({
   onCacheMiss = null,
   onProgress = null,
   onCacheError = null,
+  expectedSha256 = null,
+  subtle = undefined,
 } = {}) {
   invariant(typeof cacheName === 'string' && cacheName.length > 0, 'createCachedModelFetch requires non-empty cacheName');
   const cacheHandle = openCache ?? cacheStorage;
@@ -331,6 +516,45 @@ function createCachedModelFetch({
     }
   };
 
+  const evictCacheEntry = async (cache, url) => {
+    if (!cache || typeof cache.delete !== 'function') return false;
+    try {
+      return Boolean(await cache.delete(url));
+    } catch (err) {
+      modelCacheErrorCount++;
+      reportCacheError(err, { op: 'delete', cacheName, url });
+      return false;
+    }
+  };
+
+  const verifyBytesIfExpected = async (bytes, url, signal, cache, evictOnMismatch) => {
+    const expectedHex = resolveExpectedSha256(expectedSha256, url);
+    if (!expectedHex) return null;
+    try {
+      return await verifySha256Bytes(bytes, expectedHex, {
+        label: extractUrlFileName(url) || url,
+        url,
+        signal,
+        subtle,
+      });
+    } catch (err) {
+      if (err?.code === 'INTEGRITY_MISMATCH' && evictOnMismatch) {
+        await evictCacheEntry(cache, url);
+      }
+      throw err;
+    }
+  };
+
+  const makeOpaqueIntegrityError = (url, expectedHex) => {
+    const label = extractUrlFileName(url) || url;
+    const err = new Error(`Cannot verify SHA-256 integrity of opaque response for ${label}`);
+    err.code = 'INTEGRITY_MISMATCH';
+    err.expected = expectedHex;
+    err.actual = null;
+    err.label = label;
+    return err;
+  };
+
   const runFetch = (req, opts) => {
     if (typeof fetchImpl !== 'function') {
       throw new Error('fetch is not available');
@@ -341,20 +565,27 @@ function createCachedModelFetch({
     return opts === undefined ? fetchImpl(req) : fetchImpl(req, opts);
   };
 
-  async function cachedFetch(input, init) {
+  async function fetchArtifact(input, init, asResponse) {
     const rawMethod = init?.method ?? (input && typeof input === 'object' && 'method' in input ? input.method : null);
     const isGet = !rawMethod || String(rawMethod).toUpperCase() === 'GET';
-    if (!isGet) {
-      return runFetch(input, init);
-    }
-
     const url = typeof input === 'string'
       ? input
       : (input instanceof URL ? input.href : String(input?.url || ''));
-    if (!url) {
-      return runFetch(input, init);
+
+    if (!isGet || !url) {
+      let res = await runFetch(input, init);
+      if (asResponse) return res;
+      if (!res || !res.ok) {
+        return { ok: false, status: res?.status || 0, statusText: res?.statusText || '', bytes: null, fromCache: false };
+      }
+      const status = res.status;
+      const statusText = res.statusText || 'OK';
+      const bytes = await readResponseBytesWithProgress(res, url, onProgress, init?.signal);
+      res = null;
+      return { ok: true, status, statusText, bytes, fromCache: false };
     }
 
+    const expectedHex = resolveExpectedSha256(expectedSha256, url);
     const cache = await resolveNamedCache(cacheHandle, cacheName, reportCacheError, url);
     if (cache && typeof cache.match === 'function') {
       let hit = null;
@@ -367,40 +598,85 @@ function createCachedModelFetch({
       }
       if (hit) {
         if (onCacheHit) onCacheHit(url);
-        return hit;
+        if (asResponse && !expectedHex) return hit;
+        const status = hit.status || 200;
+        const statusText = hit.statusText || 'OK';
+        const ok = Boolean(hit.ok);
+        if (expectedHex && hit.type === 'opaque') {
+          hit = null;
+          await evictCacheEntry(cache, url);
+          throw makeOpaqueIntegrityError(url, expectedHex);
+        }
+        let buf = await hit.arrayBuffer();
+        const headers = asResponse ? extractSafeResponseHeaders(hit, buf.byteLength) : null;
+        hit = null;
+        if (init?.signal?.aborted) {
+          buf = null;
+          throw makeAbortError();
+        }
+        let bytes = new Uint8Array(buf);
+        buf = null;
+        if (expectedHex) {
+          try {
+            await verifyBytesIfExpected(bytes, url, init?.signal, cache, true);
+          } catch (err) {
+            bytes = null;
+            throw err;
+          }
+        }
+        if (asResponse) return new Response(bytes, { status, statusText, headers });
+        return { ok, status, statusText, bytes, fromCache: true };
       }
     }
 
     if (onCacheMiss) onCacheMiss(url);
-    const res = await runFetch(input, init);
-    const canCachePut = Boolean(cache && typeof cache.put === 'function');
-    if (res && res.ok && res.status === 200 && res.type !== 'opaque' && (canCachePut || typeof onProgress === 'function')) {
-      const buf = await readResponseBytesWithProgress(res, url, onProgress, init?.signal);
-      const headers = new Headers();
-      if (res.headers && typeof res.headers.get === 'function') {
-        for (const name of ['content-type', 'content-length', 'etag', 'last-modified']) {
-          const val = res.headers.get(name);
-          if (val !== null) headers.set(name, val);
-        }
-      }
-      if (!headers.has('content-length')) {
-        headers.set('content-length', String(buf.byteLength));
-      }
-      const statusText = res.statusText || 'OK';
-      if (canCachePut) {
-        try {
-          await cache.put(url, new Response(buf, { status: 200, statusText, headers }));
-        } catch (err) {
-          modelCacheErrorCount++;
-          modelCachePutErrorCount++;
-          reportCacheError(err, { op: 'put', cacheName, url });
-        }
-      }
-      return new Response(buf, { status: 200, statusText, headers });
+    let res = await runFetch(input, init);
+    if (expectedHex && res && res.ok && res.type === 'opaque') {
+      res = null;
+      throw makeOpaqueIntegrityError(url, expectedHex);
     }
-    return res;
+    if (!res || !res.ok) {
+      return asResponse
+        ? res
+        : { ok: false, status: res?.status || 0, statusText: res?.statusText || '', bytes: null, fromCache: false };
+    }
+
+    const status = res.status;
+    const statusText = res.statusText || 'OK';
+    const resType = res.type;
+    const canCachePut = Boolean(cache && typeof cache.put === 'function' && status === 200 && resType !== 'opaque');
+    const shouldReadBytes = !asResponse || (status === 200 && resType !== 'opaque' && (canCachePut || typeof onProgress === 'function' || Boolean(expectedHex)));
+    if (!shouldReadBytes) return res;
+
+    let bytes = await readResponseBytesWithProgress(res, url, onProgress, init?.signal);
+    const headers = (canCachePut || asResponse) ? extractSafeResponseHeaders(res, bytes.byteLength) : null;
+    res = null;
+    if (expectedHex) {
+      try {
+        await verifyBytesIfExpected(bytes, url, init?.signal, cache, false);
+      } catch (err) {
+        bytes = null;
+        throw err;
+      }
+    }
+    if (canCachePut) {
+      try {
+        await cache.put(url, new Response(bytes, { status: 200, statusText, headers }));
+      } catch (err) {
+        modelCacheErrorCount++;
+        modelCachePutErrorCount++;
+        reportCacheError(err, { op: 'put', cacheName, url });
+      }
+    }
+    if (asResponse) return new Response(bytes, { status: 200, statusText, headers });
+    return { ok: true, status, statusText, bytes, fromCache: false };
   }
 
+  function cachedFetch(input, init) {
+    return fetchArtifact(input, init, true);
+  }
+
+  cachedFetch.fetchBytes = (input, init) => fetchArtifact(input, init, false);
   cachedFetch.getCacheErrorCount = () => cacheErrorCount;
   cachedFetch.getCachePutErrorCount = () => cachePutErrorCount;
   return cachedFetch;
@@ -786,23 +1062,32 @@ async function ocrCanvasInThread(canvasOrPixels, sourceLang = 'fr', options = {}
   }
 }
 
-export function createOcrWorkerClient({
+function createManagedWorkerClient({
+  label,
+  defaultWorkerRelUrl,
+  taskKind,
+  metaField,
+  resultField,
+  handleProgress = false,
   WorkerCtor = null,
   workerUrl = null,
   maxPending = 256,
-  fallbackOcr = null,
-} = {}) {
+  maxPendingCap = MAX_OCR_WORKER_PENDING,
+}) {
+  invariant(typeof label === 'string' && label.length > 0, 'Managed worker client requires label');
+  invariant(typeof defaultWorkerRelUrl === 'string' && defaultWorkerRelUrl.length > 0, 'Managed worker client requires defaultWorkerRelUrl');
+  invariant(typeof taskKind === 'string' && taskKind.length > 0, 'Managed worker client requires taskKind');
   const pendingCap = Number.isInteger(maxPending) && maxPending >= 1
-    ? Math.min(MAX_OCR_WORKER_PENDING, maxPending)
+    ? Math.min(maxPendingCap, maxPending)
     : 256;
   invariant(
-    Number.isInteger(pendingCap) && pendingCap >= 1 && pendingCap <= MAX_OCR_WORKER_PENDING,
-    `Invalid OCR worker maxPending: ${maxPending}`
+    Number.isInteger(pendingCap) && pendingCap >= 1 && pendingCap <= maxPendingCap,
+    `Invalid ${label} maxPending: ${maxPending}`
   );
 
   let worker = null;
   let workerReady = false;
-  let lastLang = null;
+  let lastMeta = null;
   let seq = 0;
   let activeWorkerGen = 0;
   const pending = new Map();
@@ -823,16 +1108,16 @@ export function createOcrWorkerClient({
     try { if (typeof w.terminate === 'function') w.terminate(); } catch {}
   }
 
-  function terminate(reason = 'OCR worker terminated', terminateOpts = null) {
+  function terminate(reason = `${label} terminated`, terminateOpts = null) {
     activeWorkerGen++;
     workerReady = false;
-    lastLang = null;
+    lastMeta = null;
     const oldWorker = worker;
     worker = null;
     detachAndKillWorker(oldWorker);
     const toReject = [...pending.values()];
     pending.clear();
-    invariant(worker === null && !workerReady && pending.size === 0, 'OCR worker terminate failed to clear state');
+    invariant(worker === null && !workerReady && pending.size === 0, `${label} terminate failed to clear state`);
     const errName = typeof terminateOpts?.errorName === 'string' && terminateOpts.errorName ? terminateOpts.errorName : null;
     for (const entry of toReject) {
       if (entry.settled) continue;
@@ -850,18 +1135,18 @@ export function createOcrWorkerClient({
     const inflight = [...pending.values()];
     activeWorkerGen++;
     workerReady = false;
-    lastLang = null;
+    lastMeta = null;
     worker = null;
     pending.clear();
     detachAndKillWorker(w);
-    invariant(worker === null && !workerReady && pending.size === 0, 'OCR worker crash handler failed to clear state');
+    invariant(worker === null && !workerReady && pending.size === 0, `${label} crash handler failed to clear state`);
 
-    const msg = typeof errMsg === 'string' && errMsg ? errMsg : 'OCR worker failed';
+    const msg = typeof errMsg === 'string' && errMsg ? errMsg : `${label} failed`;
     for (const entry of inflight) {
       if (entry.settled) continue;
       entry.settled = true;
       entry.cleanup();
-      if (entry.kind === 'ocr' && !wasReady && typeof entry.fallback === 'function') {
+      if (entry.kind === taskKind && !wasReady && typeof entry.fallback === 'function') {
         if (entry.signal?.aborted) {
           entry.reject(makeAbortError());
         } else {
@@ -881,12 +1166,12 @@ export function createOcrWorkerClient({
 
       if (d.type === 'ready') {
         workerReady = true;
-        if (typeof d.lang === 'string' && d.lang) lastLang = d.lang;
+        if (metaField && typeof d[metaField] === 'string' && d[metaField]) lastMeta = d[metaField];
         return;
       }
 
       if (d.type === 'fatal') {
-        handleWorkerCrash(gen, w, d.message || d.error || 'OCR worker fatal error');
+        handleWorkerCrash(gen, w, d.message || d.error || `${label} fatal error`);
         return;
       }
 
@@ -910,14 +1195,26 @@ export function createOcrWorkerClient({
         return;
       }
 
+      if (handleProgress && d.type === 'progress') {
+        if (entry.onProgress) {
+          const loaded = Number(d.loaded) || 0;
+          const total = Number(d.total) || 0;
+          const pct = d.pct !== undefined && d.pct !== null
+            ? Number(d.pct)
+            : (total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : null);
+          try { entry.onProgress({ loaded, total, pct }); } catch {}
+        }
+        return;
+      }
+
       if (d.type === 'result') {
-        if (entry.kind !== 'ocr') return;
+        if (entry.kind !== taskKind) return;
         workerReady = true;
-        if (typeof d.lang === 'string' && d.lang) lastLang = d.lang;
+        if (metaField && typeof d[metaField] === 'string' && d[metaField]) lastMeta = d[metaField];
         pending.delete(d.id);
         entry.settled = true;
         entry.cleanup();
-        entry.resolve(Array.isArray(d.items) ? d.items : []);
+        entry.resolve(Array.isArray(d[resultField]) ? d[resultField] : []);
         return;
       }
 
@@ -925,18 +1222,19 @@ export function createOcrWorkerClient({
         pending.delete(d.id);
         entry.settled = true;
         entry.cleanup();
-        const err = new Error(typeof d.message === 'string' && d.message ? d.message : 'OCR worker error');
+        const err = new Error(typeof d.message === 'string' && d.message ? d.message : `${label} error`);
         if (typeof d.name === 'string' && d.name) err.name = d.name;
+        if (typeof d.code === 'string' && d.code) err.code = d.code;
         entry.reject(err);
       }
     };
 
     w.onerror = (ev) => {
-      handleWorkerCrash(gen, w, ev?.message || 'OCR worker error');
+      handleWorkerCrash(gen, w, ev?.message || `${label} error`);
     };
 
     w.onmessageerror = () => {
-      handleWorkerCrash(gen, w, 'OCR worker message deserialization error');
+      handleWorkerCrash(gen, w, `${label} message deserialization error`);
     };
   }
 
@@ -946,7 +1244,7 @@ export function createOcrWorkerClient({
     if (typeof Ctor !== 'function') {
       return { worker: null, gen: activeWorkerGen, error: new Error('Worker API is not available') };
     }
-    const url = workerUrl ?? new URL('./workers/ocr.worker.js', import.meta.url);
+    const url = workerUrl ?? new URL(defaultWorkerRelUrl, import.meta.url);
     let created;
     try {
       created = new Ctor(url, { type: 'module' });
@@ -961,23 +1259,23 @@ export function createOcrWorkerClient({
     const gen = activeWorkerGen;
     worker = created;
     workerReady = false;
-    lastLang = null;
+    lastMeta = null;
     attachWorkerHandlers(created, gen);
     return { worker: created, gen, error: null };
   }
 
-  function ping(opts = {}) {
-    const signal = opts?.signal || null;
-    const timeoutMs = Number(opts?.timeoutMs) || 0;
-    if (signal?.aborted) return Promise.reject(makeAbortError());
-    if (pending.size >= pendingCap) {
-      return Promise.reject(new Error(`OCR worker pending capacity exceeded (${pendingCap})`));
-    }
-    const { worker: w, error: spawnErr } = ensureWorker();
-    if (spawnErr || !w) {
-      return Promise.reject(spawnErr || new Error('OCR worker is unavailable'));
-    }
-
+  function registerPending({
+    kind,
+    signal,
+    timeoutMs = 0,
+    onStatus = null,
+    onProgress = null,
+    fallback = null,
+    fallbackArgs = null,
+    onAbortCancel = null,
+    send,
+    onSendError = null,
+  }) {
     return new Promise((resolve, reject) => {
       const id = ++seq;
       let timer = null;
@@ -992,14 +1290,15 @@ export function createOcrWorkerClient({
       };
       const entry = {
         id,
-        kind: 'ping',
+        kind,
         resolve,
         reject,
-        onStatus: null,
+        onStatus,
+        onProgress,
         signal,
         cleanup,
-        fallback: null,
-        fallbackArgs: null,
+        fallback,
+        fallbackArgs,
         settled: false,
       };
       const onAbort = () => {
@@ -1007,6 +1306,7 @@ export function createOcrWorkerClient({
         pending.delete(id);
         entry.settled = true;
         cleanup();
+        if (typeof onAbortCancel === 'function') onAbortCancel(id);
         reject(makeAbortError());
       };
       if (signal && typeof signal.addEventListener === 'function') {
@@ -1023,25 +1323,205 @@ export function createOcrWorkerClient({
           pending.delete(id);
           entry.settled = true;
           cleanup();
-          const err = new Error(`OCR worker ping timed out after ${timeoutMs}ms`);
+          const err = new Error(`${label} ${kind} timed out after ${timeoutMs}ms`);
           err.name = 'TimeoutError';
           reject(err);
         }, timeoutMs);
       }
       pending.set(id, entry);
-      invariant(pending.size <= pendingCap, 'OCR worker pending map exceeded capacity');
+      invariant(pending.size <= pendingCap, `${label} pending map exceeded capacity`);
       try {
-        w.postMessage({ type: 'ping', id });
+        send(id);
       } catch (err) {
         if (!entry.settled) {
           pending.delete(id);
           entry.settled = true;
           cleanup();
-          reject(err);
+          if (typeof onSendError === 'function') onSendError(err, resolve, reject);
+          else reject(err);
         }
       }
     });
   }
+
+  function ping(opts = {}) {
+    const signal = opts?.signal || null;
+    const timeoutMs = Number(opts?.timeoutMs) || 0;
+    if (signal?.aborted) return Promise.reject(makeAbortError());
+    if (pending.size >= pendingCap) {
+      return Promise.reject(new Error(`${label} pending capacity exceeded (${pendingCap})`));
+    }
+    const { worker: w, error: spawnErr } = ensureWorker();
+    if (spawnErr || !w) {
+      return Promise.reject(spawnErr || new Error(`${label} is unavailable`));
+    }
+    return registerPending({
+      kind: 'ping',
+      signal,
+      timeoutMs,
+      send: (id) => w.postMessage({ type: 'ping', id }),
+    });
+  }
+
+  function dispatchTask({
+    pixels,
+    copyBuffer,
+    signal,
+    onStatus,
+    onProgress = null,
+    useWorker = true,
+    disabledFallbackMsg,
+    fallback,
+    fallbackArgs,
+    onPreReadyBackup = null,
+    buildMessage,
+  }) {
+    const runFallback = (errIfUnavailable) => {
+      if (signal?.aborted) return Promise.reject(makeAbortError());
+      if (typeof fallback === 'function') {
+        return Promise.resolve().then(() => fallback(fallbackArgs));
+      }
+      return Promise.reject(errIfUnavailable);
+    };
+
+    if (useWorker === false) {
+      return runFallback(new Error(disabledFallbackMsg));
+    }
+    if (pending.size >= pendingCap) {
+      return Promise.reject(new Error(`${label} pending capacity exceeded (${pendingCap})`));
+    }
+    const { worker: w, gen, error: spawnErr } = ensureWorker();
+    if (spawnErr || !w) {
+      return runFallback(spawnErr || new Error(`${label} is unavailable`));
+    }
+
+    const { buffer: transferBuf, copied: transferCopied } = prepareTransferableRgba(pixels.data, pixels.width, pixels.height, {
+      copyBuffer,
+    });
+    if (!workerReady && !transferCopied && typeof fallback === 'function') {
+      const minBytes = pixels.width * pixels.height * 4;
+      const backup = new Uint8ClampedArray(pixels.data.length);
+      backup.set(pixels.data);
+      invariant(
+        backup.buffer.byteLength >= minBytes && backup.length >= minBytes,
+        `${label} pre-ready fallback RGBA backup allocation failed`
+      );
+      fallbackArgs.rgba = backup;
+      if (typeof onPreReadyBackup === 'function') onPreReadyBackup(backup);
+    }
+
+    return registerPending({
+      kind: taskKind,
+      signal,
+      onStatus,
+      onProgress,
+      fallback,
+      fallbackArgs,
+      onAbortCancel: (id) => {
+        if (worker === w && activeWorkerGen === gen) {
+          try { w.postMessage({ type: 'cancel', id }); } catch {}
+          terminate(`${label} restarted after cancellation`, { errorName: 'AbortError' });
+        }
+      },
+      send: (id) => w.postMessage(buildMessage(id, transferBuf), [transferBuf]),
+      onSendError: (err, resolve, reject) => {
+        if (!workerReady && typeof fallback === 'function') {
+          if (worker === w && activeWorkerGen === gen) {
+            terminate(`${label} postMessage failed before readiness`);
+          }
+          runFallback(err).then(resolve, reject);
+        } else {
+          reject(err);
+        }
+      },
+    });
+  }
+
+  return {
+    ping,
+    terminate,
+    dispatchTask,
+    isReady: () => workerReady && Boolean(worker),
+    pendingCount: () => pending.size,
+    lastMeta: () => lastMeta,
+  };
+}
+
+function createWorkerClientRegistry({ label, createClient }) {
+  let defaultClient = null;
+  let customEntry = null;
+
+  function getDefault() {
+    if (!defaultClient) {
+      defaultClient = createClient({});
+    }
+    return defaultClient;
+  }
+
+  function getCustom(WorkerCtor, workerUrl) {
+    const urlKey = workerUrl ? String(workerUrl) : '';
+    if (
+      customEntry &&
+      customEntry.WorkerCtor === WorkerCtor &&
+      customEntry.urlKey === urlKey
+    ) {
+      return customEntry.client;
+    }
+    if (customEntry) {
+      customEntry.client.terminate(`Replaced custom ${label}`);
+      customEntry = null;
+    }
+    const client = createClient({ WorkerCtor, workerUrl });
+    customEntry = { WorkerCtor, urlKey, client };
+    return client;
+  }
+
+  function isReady() {
+    return Boolean(
+      (defaultClient && defaultClient.isReady()) ||
+      (customEntry && customEntry.client.isReady())
+    );
+  }
+
+  function terminate(reason = `${label} terminated`) {
+    if (defaultClient) {
+      defaultClient.terminate(reason);
+    }
+    if (customEntry) {
+      customEntry.client.terminate(reason);
+      customEntry = null;
+    }
+    invariant(!isReady(), `terminate ${label} left worker ready`);
+  }
+
+  function ping(opts = {}) {
+    if (typeof opts?.WorkerCtor === 'function' || typeof opts?.workerUrl === 'string' || opts?.workerUrl instanceof URL) {
+      return getCustom(opts.WorkerCtor || null, opts.workerUrl || null).ping(opts);
+    }
+    return getDefault().ping(opts);
+  }
+
+  return { getDefault, getCustom, isReady, terminate, ping };
+}
+
+export function createOcrWorkerClient({
+  WorkerCtor = null,
+  workerUrl = null,
+  maxPending = 256,
+  fallbackOcr = null,
+} = {}) {
+  const managed = createManagedWorkerClient({
+    label: 'OCR worker',
+    defaultWorkerRelUrl: './workers/ocr.worker.js',
+    taskKind: 'ocr',
+    metaField: 'lang',
+    resultField: 'items',
+    handleProgress: false,
+    WorkerCtor,
+    workerUrl,
+    maxPending,
+    maxPendingCap: MAX_OCR_WORKER_PENDING,
+  });
 
   function ocr(arg0, arg1, arg2, arg3, arg4) {
     const parsed = parseOcrWorkerCall(arg0, arg1, arg2, arg3, arg4);
@@ -1073,88 +1553,23 @@ export function createOcrWorkerClient({
       signal,
       onStatus,
     };
-
-    const runFallback = (errIfUnavailable) => {
-      if (signal?.aborted) return Promise.reject(makeAbortError());
-      if (typeof effFallback === 'function') {
-        return Promise.resolve().then(() => effFallback(fallbackArgs));
-      }
-      return Promise.reject(errIfUnavailable);
-    };
-
-    if (options.useWorker === false) {
-      return runFallback(new Error('OCR worker disabled and no fallback provided'));
-    }
-
-    if (pending.size >= pendingCap) {
-      return Promise.reject(new Error(`OCR worker pending capacity exceeded (${pendingCap})`));
-    }
-
-    const { worker: w, gen, error: spawnErr } = ensureWorker();
-    if (spawnErr || !w) {
-      return runFallback(spawnErr || new Error('OCR worker is unavailable'));
-    }
-
-    const { buffer: transferBuf, copied: transferCopied } = prepareTransferableRgba(pixels.data, pixels.width, pixels.height, {
-      copyBuffer: !canTransferZeroCopy,
-    });
-    if (!workerReady && !transferCopied && typeof effFallback === 'function') {
-      const backup = new Uint8ClampedArray(pixels.data.length);
-      backup.set(pixels.data);
-      invariant(
-        backup.buffer.byteLength >= minBytes && backup.length >= minBytes,
-        'OCR worker pre-ready fallback RGBA backup allocation failed'
-      );
-      fallbackArgs.rgba = backup;
-      if (!sourceCanvas) {
-        fallbackArgs.input = { data: backup, width: pixels.width, height: pixels.height };
-      }
-    }
     const wireOpts = serializeOcrWorkerOpts(options);
 
-    return new Promise((resolve, reject) => {
-      const id = ++seq;
-      const cleanup = () => {
-        if (signal && onAbort) {
-          signal.removeEventListener('abort', onAbort);
+    return managed.dispatchTask({
+      pixels,
+      copyBuffer: !canTransferZeroCopy,
+      signal,
+      onStatus,
+      useWorker: options.useWorker,
+      disabledFallbackMsg: 'OCR worker disabled and no fallback provided',
+      fallback: effFallback,
+      fallbackArgs,
+      onPreReadyBackup: (backup) => {
+        if (!sourceCanvas) {
+          fallbackArgs.input = { data: backup, width: pixels.width, height: pixels.height };
         }
-      };
-      const entry = {
-        id,
-        kind: 'ocr',
-        resolve,
-        reject,
-        onStatus,
-        signal,
-        cleanup,
-        fallback: effFallback,
-        fallbackArgs,
-        settled: false,
-      };
-      const onAbort = () => {
-        if (entry.settled) return;
-        pending.delete(id);
-        entry.settled = true;
-        cleanup();
-        if (worker === w && activeWorkerGen === gen) {
-          try { w.postMessage({ type: 'cancel', id }); } catch {}
-          terminate('OCR worker restarted after cancellation', { errorName: 'AbortError' });
-        }
-        reject(makeAbortError());
-      };
-      if (signal && typeof signal.addEventListener === 'function') {
-        if (signal.aborted) {
-          entry.settled = true;
-          reject(makeAbortError());
-          return;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-
-      pending.set(id, entry);
-      invariant(pending.size <= pendingCap, 'OCR worker pending map exceeded capacity');
-
-      const msg = {
+      },
+      buildMessage: (id, transferBuf) => ({
         type: 'ocr',
         id,
         rgbaBuffer: transferBuf,
@@ -1162,40 +1577,19 @@ export function createOcrWorkerClient({
         height: pixels.height,
         sourceLang,
         opts: wireOpts,
-      };
-      try {
-        w.postMessage(msg, [transferBuf]);
-      } catch (err) {
-        if (!entry.settled) {
-          pending.delete(id);
-          entry.settled = true;
-          cleanup();
-          const wasReady = workerReady;
-          if (!wasReady && typeof effFallback === 'function') {
-            if (worker === w && activeWorkerGen === gen) {
-              terminate('OCR worker postMessage failed before readiness');
-            }
-            runFallback(err).then(resolve, reject);
-          } else {
-            reject(err);
-          }
-        }
-      }
+      }),
     });
   }
 
   return {
     ocr,
-    ping,
-    terminate,
-    isReady: () => workerReady && Boolean(worker),
-    pendingCount: () => pending.size,
-    lastLang: () => lastLang,
+    ping: managed.ping,
+    terminate: managed.terminate,
+    isReady: managed.isReady,
+    pendingCount: managed.pendingCount,
+    lastLang: managed.lastMeta,
   };
 }
-
-let defaultOcrWorkerClient = null;
-let customOcrWorkerEntry = null;
 
 function runOcrInThreadFallbackFromArgs(args) {
   const hasDomCanvas = Boolean(args.canvas && typeof args.canvas.getContext === 'function');
@@ -1203,60 +1597,25 @@ function runOcrInThreadFallbackFromArgs(args) {
   return ocrCanvasInThread(target, args.sourceLang || 'fr', args.opts || {});
 }
 
-function getDefaultOcrWorkerClient() {
-  if (!defaultOcrWorkerClient) {
-    defaultOcrWorkerClient = createOcrWorkerClient({
-      fallbackOcr: runOcrInThreadFallbackFromArgs,
-    });
-  }
-  return defaultOcrWorkerClient;
-}
-
-function getCustomOcrWorkerClient(WorkerCtor, workerUrl) {
-  const urlKey = workerUrl ? String(workerUrl) : '';
-  if (
-    customOcrWorkerEntry &&
-    customOcrWorkerEntry.WorkerCtor === WorkerCtor &&
-    customOcrWorkerEntry.urlKey === urlKey
-  ) {
-    return customOcrWorkerEntry.client;
-  }
-  if (customOcrWorkerEntry) {
-    customOcrWorkerEntry.client.terminate('Replaced custom OCR worker');
-    customOcrWorkerEntry = null;
-  }
-  const client = createOcrWorkerClient({
+const ocrWorkerRegistry = createWorkerClientRegistry({
+  label: 'OCR worker',
+  createClient: ({ WorkerCtor = null, workerUrl = null }) => createOcrWorkerClient({
     WorkerCtor,
     workerUrl,
     fallbackOcr: runOcrInThreadFallbackFromArgs,
-  });
-  customOcrWorkerEntry = { WorkerCtor, urlKey, client };
-  return client;
-}
+  }),
+});
 
 export function isOcrWorkerReady() {
-  return Boolean(
-    (defaultOcrWorkerClient && defaultOcrWorkerClient.isReady()) ||
-    (customOcrWorkerEntry && customOcrWorkerEntry.client.isReady())
-  );
+  return ocrWorkerRegistry.isReady();
 }
 
 export function terminateOcrWorker(reason = 'OCR worker terminated') {
-  if (defaultOcrWorkerClient) {
-    defaultOcrWorkerClient.terminate(reason);
-  }
-  if (customOcrWorkerEntry) {
-    customOcrWorkerEntry.client.terminate(reason);
-    customOcrWorkerEntry = null;
-  }
-  invariant(!isOcrWorkerReady(), 'terminateOcrWorker left worker ready');
+  ocrWorkerRegistry.terminate(reason);
 }
 
 export function pingOcrWorker(opts = {}) {
-  if (typeof opts?.WorkerCtor === 'function' || typeof opts?.workerUrl === 'string' || opts?.workerUrl instanceof URL) {
-    return getCustomOcrWorkerClient(opts.WorkerCtor || null, opts.workerUrl || null).ping(opts);
-  }
-  return getDefaultOcrWorkerClient().ping(opts);
+  return ocrWorkerRegistry.ping(opts);
 }
 
 export function ocrCanvas(canvasOrPixels, sourceLang = 'fr', opts = {}, extraOpts = null) {
@@ -1287,8 +1646,8 @@ export function ocrCanvas(canvasOrPixels, sourceLang = 'fr', opts = {}, extraOpt
 
     if (shouldUseWorker) {
       const client = (hasExplicitWorkerCtor || hasExplicitWorkerUrl)
-        ? getCustomOcrWorkerClient(normalizedOpts.WorkerCtor || null, normalizedOpts.workerUrl || null)
-        : getDefaultOcrWorkerClient();
+        ? ocrWorkerRegistry.getCustom(normalizedOpts.WorkerCtor || null, normalizedOpts.workerUrl || null)
+        : ocrWorkerRegistry.getDefault();
       return await client.ocr(canvasOrPixels, sourceLang, normalizedOpts);
     }
 
@@ -1653,7 +2012,42 @@ export function shouldReuseLayoutEngine(state, opts = {}) {
   return true;
 }
 
-export async function hasCachedLayoutModels(cacheStorage = null, cacheName = HERON_MODEL_CACHE_NAME) {
+function matchesCachedLayoutModelUrl(rawUrl, opts = null) {
+  const url = typeof rawUrl === 'string' ? rawUrl : '';
+  if (!url) return false;
+  const pathOnly = url.split(/[?#]/, 1)[0];
+  if (!/(?:^|\/)model\.onnx$/i.test(pathOnly)) return false;
+
+  const optBase = typeof opts === 'string'
+    ? opts
+    : (typeof opts?.modelBaseUrl === 'string' ? opts.modelBaseUrl : '');
+  const optRev = typeof opts?.revision === 'string' ? opts.revision.trim() : '';
+  const strict = Boolean(opts && typeof opts === 'object' && opts.strict === true);
+
+  if (optBase) {
+    const cleanBase = optBase.replace(/\/+$/, '');
+    return pathOnly === `${cleanBase}/model.onnx`;
+  }
+  if (optRev) {
+    return pathOnly.toLowerCase().includes(`/resolve/${optRev.toLowerCase()}/`);
+  }
+
+  const pinnedUrl = `${HERON_MODEL_BASE_URL}/model.onnx`;
+  if (pathOnly === pinnedUrl) return true;
+
+  const lower = pathOnly.toLowerCase();
+  const pinnedRevSegment = `/resolve/${HERON_MODEL_REVISION.toLowerCase()}/`;
+  if (lower.includes(pinnedRevSegment)) return true;
+
+  if (strict) return false;
+
+  if (lower.includes('/resolve/') || lower.includes('docling-layout-heron-onnx')) {
+    return false;
+  }
+  return true;
+}
+
+export async function hasCachedLayoutModels(cacheStorage = null, cacheName = HERON_MODEL_CACHE_NAME, opts = null) {
   try {
     const cache = await resolveNamedCache(cacheStorage, cacheName);
     if (!cache || typeof cache.keys !== 'function') return false;
@@ -1664,7 +2058,7 @@ export async function hasCachedLayoutModels(cacheStorage = null, cacheName = HER
       if (scanned >= MAX_CACHE_KEYS) break;
       scanned++;
       const url = typeof entry === 'string' ? entry : String(entry?.url || '');
-      if (url && /model\.onnx(?:$|\?)/i.test(url)) return true;
+      if (matchesCachedLayoutModelUrl(url, opts)) return true;
     }
     return false;
   } catch {
@@ -1681,6 +2075,8 @@ export function createCachedLayoutFetch({
   onCacheMiss = null,
   onProgress = null,
   onCacheError = null,
+  expectedSha256 = null,
+  subtle = undefined,
 } = {}) {
   return createCachedModelFetch({
     fetchImpl,
@@ -1691,6 +2087,8 @@ export function createCachedLayoutFetch({
     onCacheMiss,
     onProgress,
     onCacheError,
+    expectedSha256,
+    subtle,
   });
 }
 
@@ -2019,11 +2417,21 @@ export async function runHeronSession(engine, rgba, imgW, imgH, pageW, pageH, op
   }
 }
 
+function parseJsonBytes(bytes) {
+  if (!bytes || bytes.byteLength === 0) return null;
+  try {
+    return JSON.parse(TEXT_DECODER.decode(bytes));
+  } catch {
+    return null;
+  }
+}
+
 export function createHeronEngineController({
   importOrt = () => import(ORT_CDN_URL),
   wasmPaths = ORT_WASM_PATHS,
   cacheName = HERON_MODEL_CACHE_NAME,
   onReady = null,
+  expectedSha256: defaultExpectedSha256 = undefined,
 } = {}) {
   invariant(typeof importOrt === 'function', 'createHeronEngineController requires importOrt function');
   invariant(typeof cacheName === 'string' && cacheName.length > 0, 'createHeronEngineController requires cacheName');
@@ -2042,6 +2450,11 @@ export function createHeronEngineController({
     const signal = opts.signal || null;
     const isCancelled = typeof opts.isCancelled === 'function' ? opts.isCancelled : null;
     const aborted = () => Boolean(signal?.aborted || (isCancelled && isCancelled()));
+    const expectedSha256 = opts.expectedSha256 !== undefined
+      ? opts.expectedSha256
+      : (defaultExpectedSha256 !== undefined
+        ? defaultExpectedSha256
+        : (modelBaseUrl === HERON_MODEL_BASE_URL ? HERON_MODEL_SHA256 : null));
     if (onStatus) activeStatus = onStatus;
 
     if (canReuseCachedLayoutEngine(engState, { modelBaseUrl, backend, forceReload })) {
@@ -2064,7 +2477,7 @@ export function createHeronEngineController({
         }
         if (aborted()) throw makeAbortError();
         const cacheHandle = opts.openCache ?? opts.cacheStorage ?? null;
-        const cached = await hasCachedLayoutModels(cacheHandle, cacheName);
+        const cached = await hasCachedLayoutModels(cacheHandle, cacheName, { modelBaseUrl });
         notify(cached ? 'Layout: loading cached Docling Heron…' : 'Layout: downloading Docling Heron (~171 MB, cached)…');
 
         const ortMod = await importOrt();
@@ -2087,6 +2500,8 @@ export function createHeronEngineController({
           cacheStorage: opts.cacheStorage || null,
           cacheName,
           onCacheError,
+          expectedSha256,
+          subtle: opts.subtle,
           onCacheMiss: (url) => {
             if (/model\.onnx(?:$|\?)/i.test(url)) {
               notify('Layout: downloading Docling Heron (~171 MB, cached)…');
@@ -2100,24 +2515,38 @@ export function createHeronEngineController({
         });
 
         const fetchInit = signal ? { signal } : undefined;
-        const [cfgRes, preRes] = await Promise.all([
-          cachedFetch(`${modelBaseUrl}/config.json`, fetchInit).catch(() => null),
-          cachedFetch(`${modelBaseUrl}/preprocessor_config.json`, fetchInit).catch(() => null),
+        const fetchSidecar = async (fileName) => {
+          try {
+            let sidecarRes = await cachedFetch.fetchBytes(`${modelBaseUrl}/${fileName}`, fetchInit);
+            const parsed = sidecarRes && sidecarRes.ok && sidecarRes.bytes ? parseJsonBytes(sidecarRes.bytes) : null;
+            sidecarRes = null;
+            return parsed;
+          } catch (err) {
+            if (err?.code === 'INTEGRITY_MISMATCH' || err?.name === 'AbortError' || err?.isInvariant) {
+              throw err;
+            }
+            return null;
+          }
+        };
+        const [config, preproc] = await Promise.all([
+          fetchSidecar('config.json'),
+          fetchSidecar('preprocessor_config.json'),
         ]);
         if (aborted()) throw makeAbortError();
 
-        const config = cfgRes && cfgRes.ok ? await cfgRes.json().catch(() => null) : null;
-        const preproc = preRes && preRes.ok ? await preRes.json().catch(() => null) : null;
-
-        const modelRes = await cachedFetch(`${modelBaseUrl}/model.onnx`, fetchInit);
-        if (aborted()) throw makeAbortError();
-        if (!modelRes || !modelRes.ok) {
-          throw new Error(`Failed to fetch Heron ONNX model (${modelRes?.status || 'network error'})`);
+        let modelResult = await cachedFetch.fetchBytes(`${modelBaseUrl}/model.onnx`, fetchInit);
+        if (aborted()) {
+          modelResult = null;
+          throw makeAbortError();
         }
-        const modelBuf = await modelRes.arrayBuffer();
-        if (aborted()) throw makeAbortError();
+        if (!modelResult || !modelResult.ok || !modelResult.bytes) {
+          const status = modelResult?.status || 'network error';
+          modelResult = null;
+          throw new Error(`Failed to fetch Heron ONNX model (${status})`);
+        }
+        let modelBytes = modelResult.bytes;
+        modelResult = null;
 
-        const modelBytes = new Uint8Array(modelBuf);
         let session = null;
         let resolvedBackend = 'wasm';
         let webgpuFallback = false;
@@ -2129,7 +2558,10 @@ export function createHeronEngineController({
             });
             resolvedBackend = 'webgpu';
           } catch {
-            if (aborted()) throw makeAbortError();
+            if (aborted()) {
+              modelBytes = null;
+              throw makeAbortError();
+            }
             session = await ort.InferenceSession.create(modelBytes, {
               executionProviders: ['wasm'],
               logSeverityLevel: 3,
@@ -2145,6 +2577,9 @@ export function createHeronEngineController({
           resolvedBackend = 'wasm';
         }
 
+        const retainedModelBytes = resolvedBackend === 'webgpu' ? modelBytes : null;
+        modelBytes = null;
+
         if (aborted()) {
           try { await session?.release?.(); } catch {}
           throw makeAbortError();
@@ -2158,7 +2593,7 @@ export function createHeronEngineController({
           modelBaseUrl,
           backend: resolvedBackend,
           webgpuFallback,
-          modelBytes: resolvedBackend === 'webgpu' ? modelBytes : null,
+          modelBytes: retainedModelBytes,
         };
         engState = state;
         if (typeof onReady === 'function') {
@@ -2295,6 +2730,18 @@ function serializeLayoutWorkerOpts(opts) {
   }
   if (opts.classAware !== undefined) out.classAware = Boolean(opts.classAware);
   if (Number.isInteger(opts.maxDetections) && opts.maxDetections > 0) out.maxDetections = opts.maxDetections;
+  if (opts.expectedSha256 && typeof opts.expectedSha256 === 'object' && !Array.isArray(opts.expectedSha256)) {
+    const cleanMap = {};
+    const keys = Object.keys(opts.expectedSha256);
+    const cap = Math.min(keys.length, 32);
+    for (let i = 0; i < cap; i++) {
+      const k = keys[i];
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      const v = opts.expectedSha256[k];
+      if (typeof v === 'string' && v.trim()) cleanMap[k] = v.trim().toLowerCase();
+    }
+    if (Object.keys(cleanMap).length > 0) out.expectedSha256 = cleanMap;
+  }
   return out;
 }
 
@@ -2353,269 +2800,18 @@ export function createLayoutWorkerClient({
   maxPending = 256,
   fallbackDetect = null,
 } = {}) {
-  const pendingCap = Number.isInteger(maxPending) && maxPending >= 1
-    ? Math.min(MAX_LAYOUT_WORKER_PENDING, maxPending)
-    : 256;
-  invariant(
-    Number.isInteger(pendingCap) && pendingCap >= 1 && pendingCap <= MAX_LAYOUT_WORKER_PENDING,
-    `Invalid layout worker maxPending: ${maxPending}`
-  );
-
-  let worker = null;
-  let workerReady = false;
-  let lastBackend = null;
-  let seq = 0;
-  let activeWorkerGen = 0;
-  const pending = new Map();
-
-  function resolveWorkerCtor() {
-    if (typeof WorkerCtor === 'function') return WorkerCtor;
-    if (typeof globalThis !== 'undefined' && typeof globalThis.Worker === 'function') {
-      return globalThis.Worker;
-    }
-    return null;
-  }
-
-  function detachAndKillWorker(w) {
-    if (!w) return;
-    try { w.onmessage = null; } catch {}
-    try { w.onerror = null; } catch {}
-    try { w.onmessageerror = null; } catch {}
-    try { if (typeof w.terminate === 'function') w.terminate(); } catch {}
-  }
-
-  function terminate(reason = 'Layout worker terminated', terminateOpts = null) {
-    activeWorkerGen++;
-    workerReady = false;
-    lastBackend = null;
-    const oldWorker = worker;
-    worker = null;
-    detachAndKillWorker(oldWorker);
-    const toReject = [...pending.values()];
-    pending.clear();
-    invariant(worker === null && !workerReady && pending.size === 0, 'Layout worker terminate failed to clear state');
-    const errName = typeof terminateOpts?.errorName === 'string' && terminateOpts.errorName ? terminateOpts.errorName : null;
-    for (const entry of toReject) {
-      if (entry.settled) continue;
-      entry.settled = true;
-      entry.cleanup();
-      const err = new Error(reason);
-      if (errName) err.name = errName;
-      entry.reject(err);
-    }
-  }
-
-  function handleWorkerCrash(gen, w, errMsg) {
-    if (gen !== activeWorkerGen || w !== worker) return;
-    const wasReady = workerReady;
-    const inflight = [...pending.values()];
-    activeWorkerGen++;
-    workerReady = false;
-    lastBackend = null;
-    worker = null;
-    pending.clear();
-    detachAndKillWorker(w);
-    invariant(worker === null && !workerReady && pending.size === 0, 'Layout worker crash handler failed to clear state');
-
-    const msg = typeof errMsg === 'string' && errMsg ? errMsg : 'Layout worker failed';
-    for (const entry of inflight) {
-      if (entry.settled) continue;
-      entry.settled = true;
-      entry.cleanup();
-      if (entry.kind === 'detect' && !wasReady && typeof entry.fallback === 'function') {
-        if (entry.signal?.aborted) {
-          entry.reject(makeAbortError());
-        } else {
-          Promise.resolve().then(() => entry.fallback(entry.fallbackArgs)).then(entry.resolve, entry.reject);
-        }
-      } else {
-        entry.reject(new Error(msg));
-      }
-    }
-  }
-
-  function attachWorkerHandlers(w, gen) {
-    w.onmessage = (e) => {
-      if (gen !== activeWorkerGen || w !== worker) return;
-      const d = e?.data;
-      if (!d || typeof d !== 'object') return;
-
-      if (d.type === 'ready') {
-        workerReady = true;
-        if (typeof d.backend === 'string' && d.backend) lastBackend = d.backend;
-        return;
-      }
-
-      if (d.type === 'fatal') {
-        handleWorkerCrash(gen, w, d.message || d.error || 'Layout worker fatal error');
-        return;
-      }
-
-      const entry = pending.get(d.id);
-      if (!entry || entry.settled) return;
-
-      if (d.type === 'pong') {
-        if (entry.kind !== 'ping') return;
-        workerReady = true;
-        pending.delete(d.id);
-        entry.settled = true;
-        entry.cleanup();
-        entry.resolve({ ok: true, id: d.id });
-        return;
-      }
-
-      if (d.type === 'status') {
-        if (entry.onStatus && typeof d.text === 'string') {
-          try { entry.onStatus(d.text); } catch {}
-        }
-        return;
-      }
-
-      if (d.type === 'progress') {
-        if (entry.onProgress) {
-          const loaded = Number(d.loaded) || 0;
-          const total = Number(d.total) || 0;
-          const pct = d.pct !== undefined && d.pct !== null
-            ? Number(d.pct)
-            : (total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : null);
-          try { entry.onProgress({ loaded, total, pct }); } catch {}
-        }
-        return;
-      }
-
-      if (d.type === 'result') {
-        if (entry.kind !== 'detect') return;
-        workerReady = true;
-        if (typeof d.backend === 'string' && d.backend) lastBackend = d.backend;
-        pending.delete(d.id);
-        entry.settled = true;
-        entry.cleanup();
-        entry.resolve(Array.isArray(d.regions) ? d.regions : []);
-        return;
-      }
-
-      if (d.type === 'error') {
-        pending.delete(d.id);
-        entry.settled = true;
-        entry.cleanup();
-        const err = new Error(typeof d.message === 'string' && d.message ? d.message : 'Layout worker error');
-        if (typeof d.name === 'string' && d.name) err.name = d.name;
-        entry.reject(err);
-      }
-    };
-
-    w.onerror = (ev) => {
-      handleWorkerCrash(gen, w, ev?.message || 'Layout worker error');
-    };
-
-    w.onmessageerror = () => {
-      handleWorkerCrash(gen, w, 'Layout worker message deserialization error');
-    };
-  }
-
-  function ensureWorker() {
-    if (worker) return { worker, gen: activeWorkerGen, error: null };
-    const Ctor = resolveWorkerCtor();
-    if (typeof Ctor !== 'function') {
-      return { worker: null, gen: activeWorkerGen, error: new Error('Worker API is not available') };
-    }
-    const url = workerUrl ?? new URL('./workers/layout.worker.js', import.meta.url);
-    let created;
-    try {
-      created = new Ctor(url, { type: 'module' });
-    } catch (err) {
-      return {
-        worker: null,
-        gen: activeWorkerGen,
-        error: err instanceof Error ? err : new Error(String(err)),
-      };
-    }
-    activeWorkerGen++;
-    const gen = activeWorkerGen;
-    worker = created;
-    workerReady = false;
-    lastBackend = null;
-    attachWorkerHandlers(created, gen);
-    return { worker: created, gen, error: null };
-  }
-
-  function ping(opts = {}) {
-    const signal = opts?.signal || null;
-    const timeoutMs = Number(opts?.timeoutMs) || 0;
-    if (signal?.aborted) return Promise.reject(makeAbortError());
-    if (pending.size >= pendingCap) {
-      return Promise.reject(new Error(`Layout worker pending capacity exceeded (${pendingCap})`));
-    }
-    const { worker: w, error: spawnErr } = ensureWorker();
-    if (spawnErr || !w) {
-      return Promise.reject(spawnErr || new Error('Layout worker is unavailable'));
-    }
-
-    return new Promise((resolve, reject) => {
-      const id = ++seq;
-      let timer = null;
-      const cleanup = () => {
-        if (timer !== null) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        if (signal && onAbort) {
-          signal.removeEventListener('abort', onAbort);
-        }
-      };
-      const entry = {
-        id,
-        kind: 'ping',
-        resolve,
-        reject,
-        onStatus: null,
-        onProgress: null,
-        signal,
-        cleanup,
-        fallback: null,
-        fallbackArgs: null,
-        settled: false,
-      };
-      const onAbort = () => {
-        if (entry.settled) return;
-        pending.delete(id);
-        entry.settled = true;
-        cleanup();
-        reject(makeAbortError());
-      };
-      if (signal && typeof signal.addEventListener === 'function') {
-        if (signal.aborted) {
-          entry.settled = true;
-          reject(makeAbortError());
-          return;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-        timer = setTimeout(() => {
-          if (entry.settled) return;
-          pending.delete(id);
-          entry.settled = true;
-          cleanup();
-          const err = new Error(`Layout worker ping timed out after ${timeoutMs}ms`);
-          err.name = 'TimeoutError';
-          reject(err);
-        }, timeoutMs);
-      }
-      pending.set(id, entry);
-      invariant(pending.size <= pendingCap, 'Layout worker pending map exceeded capacity');
-      try {
-        w.postMessage({ type: 'ping', id });
-      } catch (err) {
-        if (!entry.settled) {
-          pending.delete(id);
-          entry.settled = true;
-          cleanup();
-          reject(err);
-        }
-      }
-    });
-  }
+  const managed = createManagedWorkerClient({
+    label: 'Layout worker',
+    defaultWorkerRelUrl: './workers/layout.worker.js',
+    taskKind: 'detect',
+    metaField: 'backend',
+    resultField: 'regions',
+    handleProgress: true,
+    WorkerCtor,
+    workerUrl,
+    maxPending,
+    maxPendingCap: MAX_LAYOUT_WORKER_PENDING,
+  });
 
   function detect(arg0, arg1, arg2, arg3, arg4, arg5) {
     const parsed = parseLayoutDetectArgs(arg0, arg1, arg2, arg3, arg4, arg5);
@@ -2646,87 +2842,19 @@ export function createLayoutWorkerClient({
       onStatus,
       onProgress,
     };
-
-    const runFallback = (errIfUnavailable) => {
-      if (signal?.aborted) return Promise.reject(makeAbortError());
-      if (typeof effFallback === 'function') {
-        return Promise.resolve().then(() => effFallback(fallbackArgs));
-      }
-      return Promise.reject(errIfUnavailable);
-    };
-
-    if (options.useWorker === false) {
-      return runFallback(new Error('Layout worker disabled and no fallback detector provided'));
-    }
-
-    if (pending.size >= pendingCap) {
-      return Promise.reject(new Error(`Layout worker pending capacity exceeded (${pendingCap})`));
-    }
-
-    const { worker: w, gen, error: spawnErr } = ensureWorker();
-    if (spawnErr || !w) {
-      return runFallback(spawnErr || new Error('Layout worker is unavailable'));
-    }
-
-    const { buffer: transferBuf, copied: transferCopied } = prepareTransferableRgba(pixels.data, pixels.width, pixels.height, {
-      copyBuffer: Boolean(options.copyBuffer),
-    });
-    if (!workerReady && !transferCopied && typeof effFallback === 'function') {
-      const minBytes = pixels.width * pixels.height * 4;
-      const backup = new Uint8ClampedArray(pixels.data.length);
-      backup.set(pixels.data);
-      invariant(
-        backup.buffer.byteLength >= minBytes && backup.length >= minBytes,
-        'Layout worker pre-ready fallback RGBA backup allocation failed'
-      );
-      fallbackArgs.rgba = backup;
-    }
     const wireOpts = serializeLayoutWorkerOpts(options);
 
-    return new Promise((resolve, reject) => {
-      const id = ++seq;
-      const cleanup = () => {
-        if (signal && onAbort) {
-          signal.removeEventListener('abort', onAbort);
-        }
-      };
-      const entry = {
-        id,
-        kind: 'detect',
-        resolve,
-        reject,
-        onStatus,
-        onProgress,
-        signal,
-        cleanup,
-        fallback: effFallback,
-        fallbackArgs,
-        settled: false,
-      };
-      const onAbort = () => {
-        if (entry.settled) return;
-        pending.delete(id);
-        entry.settled = true;
-        cleanup();
-        if (worker === w && activeWorkerGen === gen) {
-          try { w.postMessage({ type: 'cancel', id }); } catch {}
-          terminate('Layout worker restarted after cancellation', { errorName: 'AbortError' });
-        }
-        reject(makeAbortError());
-      };
-      if (signal && typeof signal.addEventListener === 'function') {
-        if (signal.aborted) {
-          entry.settled = true;
-          reject(makeAbortError());
-          return;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-
-      pending.set(id, entry);
-      invariant(pending.size <= pendingCap, 'Layout worker pending map exceeded capacity');
-
-      const msg = {
+    return managed.dispatchTask({
+      pixels,
+      copyBuffer: Boolean(options.copyBuffer),
+      signal,
+      onStatus,
+      onProgress,
+      useWorker: options.useWorker,
+      disabledFallbackMsg: 'Layout worker disabled and no fallback detector provided',
+      fallback: effFallback,
+      fallbackArgs,
+      buildMessage: (id, transferBuf) => ({
         type: 'detect',
         id,
         rgbaBuffer: transferBuf,
@@ -2735,35 +2863,17 @@ export function createLayoutWorkerClient({
         pageW,
         pageH,
         opts: wireOpts,
-      };
-      try {
-        w.postMessage(msg, [transferBuf]);
-      } catch (err) {
-        if (!entry.settled) {
-          pending.delete(id);
-          entry.settled = true;
-          cleanup();
-          const wasReady = workerReady;
-          if (!wasReady && typeof effFallback === 'function') {
-            if (worker === w && activeWorkerGen === gen) {
-              terminate('Layout worker postMessage failed before readiness');
-            }
-            runFallback(err).then(resolve, reject);
-          } else {
-            reject(err);
-          }
-        }
-      }
+      }),
     });
   }
 
   return {
     detect,
-    ping,
-    terminate,
-    isReady: () => workerReady && Boolean(worker),
-    pendingCount: () => pending.size,
-    lastBackend: () => lastBackend,
+    ping: managed.ping,
+    terminate: managed.terminate,
+    isReady: managed.isReady,
+    pendingCount: managed.pendingCount,
+    lastBackend: managed.lastMeta,
   };
 }
 
@@ -2786,69 +2896,31 @@ async function detectLayoutRegionsInThread(canvas, pageW, pageH, options) {
   return res.regions;
 }
 
-let defaultLayoutWorkerClient = null;
-let customLayoutWorkerEntry = null;
-
 function runInThreadFallbackFromArgs(args) {
   const hasDomCanvas = Boolean(args.canvas && typeof args.canvas.getContext === 'function');
   const target = hasDomCanvas ? args.canvas : { data: args.rgba, width: args.imgW, height: args.imgH };
   return detectLayoutRegionsInThread(target, args.pageW, args.pageH, args.opts || {});
 }
 
-function getDefaultLayoutWorkerClient() {
-  if (!defaultLayoutWorkerClient) {
-    defaultLayoutWorkerClient = createLayoutWorkerClient({
-      fallbackDetect: runInThreadFallbackFromArgs,
-    });
-  }
-  return defaultLayoutWorkerClient;
-}
-
-function getCustomLayoutWorkerClient(WorkerCtor, workerUrl) {
-  const urlKey = workerUrl ? String(workerUrl) : '';
-  if (
-    customLayoutWorkerEntry &&
-    customLayoutWorkerEntry.WorkerCtor === WorkerCtor &&
-    customLayoutWorkerEntry.urlKey === urlKey
-  ) {
-    return customLayoutWorkerEntry.client;
-  }
-  if (customLayoutWorkerEntry) {
-    customLayoutWorkerEntry.client.terminate('Replaced custom layout worker');
-    customLayoutWorkerEntry = null;
-  }
-  const client = createLayoutWorkerClient({
+const layoutWorkerRegistry = createWorkerClientRegistry({
+  label: 'Layout worker',
+  createClient: ({ WorkerCtor = null, workerUrl = null }) => createLayoutWorkerClient({
     WorkerCtor,
     workerUrl,
     fallbackDetect: runInThreadFallbackFromArgs,
-  });
-  customLayoutWorkerEntry = { WorkerCtor, urlKey, client };
-  return client;
-}
+  }),
+});
 
 export function isLayoutWorkerReady() {
-  return Boolean(
-    (defaultLayoutWorkerClient && defaultLayoutWorkerClient.isReady()) ||
-    (customLayoutWorkerEntry && customLayoutWorkerEntry.client.isReady())
-  );
+  return layoutWorkerRegistry.isReady();
 }
 
 export function terminateLayoutWorker(reason = 'Layout worker terminated') {
-  if (defaultLayoutWorkerClient) {
-    defaultLayoutWorkerClient.terminate(reason);
-  }
-  if (customLayoutWorkerEntry) {
-    customLayoutWorkerEntry.client.terminate(reason);
-    customLayoutWorkerEntry = null;
-  }
-  invariant(!isLayoutWorkerReady(), 'terminateLayoutWorker left worker ready');
+  layoutWorkerRegistry.terminate(reason);
 }
 
 export function pingLayoutWorker(opts = {}) {
-  if (typeof opts?.WorkerCtor === 'function' || typeof opts?.workerUrl === 'string' || opts?.workerUrl instanceof URL) {
-    return getCustomLayoutWorkerClient(opts.WorkerCtor || null, opts.workerUrl || null).ping(opts);
-  }
-  return getDefaultLayoutWorkerClient().ping(opts);
+  return layoutWorkerRegistry.ping(opts);
 }
 
 export function detectLayoutRegions(canvas, pageW, pageH, opts = {}) {
@@ -2939,8 +3011,8 @@ export function detectLayoutRegions(canvas, pageW, pageH, opts = {}) {
 
     if (shouldUseWorker) {
       const client = (hasExplicitWorkerCtor || hasExplicitWorkerUrl)
-        ? getCustomLayoutWorkerClient(options.WorkerCtor || null, options.workerUrl || null)
-        : getDefaultLayoutWorkerClient();
+        ? layoutWorkerRegistry.getCustom(options.WorkerCtor || null, options.workerUrl || null)
+        : layoutWorkerRegistry.getDefault();
       return await client.detect(canvas, pageW, pageH, options);
     }
 

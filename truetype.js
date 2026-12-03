@@ -1,4 +1,8 @@
+import { hasNonAscii } from './prompt.js';
+
 const COMPLEX_OR_RTL_SCRIPT_RE = /[\u0590-\u05FF\u0600-\u06FF\u0700-\u074F\u0750-\u077F\u0780-\u07BF\u08A0-\u08FF\u0900-\u0DFF\u0E00-\u0E7F\u0E80-\u0EFF\u0F00-\u0FFF\u1000-\u109F\u1780-\u17FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
+export const NO_SPACE_COMPLEX_RE = /[\u0E00-\u0EFF\u1000-\u109F\u1780-\u17FF]/;
+const UNICODE_WS_RE = /\s/;
 
 const REQUIRED_TABLES = ['head', 'hhea', 'maxp', 'hmtx', 'cmap', 'loca', 'glyf'];
 const OPTIONAL_COPY_TABLES = ['OS/2', 'cvt ', 'fpgm', 'name', 'prep'];
@@ -48,7 +52,7 @@ const BIDI_CS_CPS = new Set([
   0x002C, 0x002E, 0x002F, 0x003A, 0x00A0, 0x060C, 0x202F,
 ]);
 
-function isBidiNsm(cp) {
+export function isBidiNsm(cp) {
   if (cp >= 0x0300 && cp <= 0x036F) return true;
   if (cp >= 0x0591 && cp <= 0x05BD) return true;
   if (cp === 0x05BF || cp === 0x05C1 || cp === 0x05C2 || cp === 0x05C4 || cp === 0x05C5 || cp === 0x05C7) return true;
@@ -68,6 +72,60 @@ function isBidiNsm(cp) {
   if (cp === 0x0962 || cp === 0x0963) return true;
   if (cp === 0x0E31 || (cp >= 0x0E34 && cp <= 0x0E3A) || (cp >= 0x0E47 && cp <= 0x0E4E)) return true;
   if (cp >= 0xFE20 && cp <= 0xFE2F) return true;
+  return false;
+}
+
+export function isIgnorableFormatCp(cp) {
+  return (
+    cp === 0x00AD ||
+    cp === 0x200B ||
+    cp === 0x200C ||
+    cp === 0x200D ||
+    cp === 0x200E ||
+    cp === 0x200F ||
+    cp === 0x061C ||
+    cp === 0xFEFF
+  );
+}
+
+export function isWhitespaceOrIgnorable(text) {
+  const s = String(text || '');
+  for (let i = 0; i < s.length;) {
+    const cp = s.codePointAt(i);
+    const step = cp > 0xFFFF ? 2 : 1;
+    if (
+      cp === 0x0020 ||
+      (cp >= 0x0009 && cp <= 0x000D) ||
+      isIgnorableFormatCp(cp)
+    ) {
+      i += step;
+      continue;
+    }
+    if (cp > 0x7F && UNICODE_WS_RE.test(s.slice(i, i + step))) {
+      i += step;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+export function isViramaOrJoiner(cp) {
+  return (
+    cp === 0x200D ||
+    cp === 0x094D || cp === 0x09CD || cp === 0x0A4D || cp === 0x0ACD ||
+    cp === 0x0B4D || cp === 0x0BCD || cp === 0x0C4D || cp === 0x0CCD ||
+    cp === 0x0D4D || cp === 0x0DCA || cp === 0x1039 || cp === 0x17D2
+  );
+}
+
+export function isClusterExtendCp(cp) {
+  if (isBidiNsm(cp)) return true;
+  if (cp === 0x200C || cp === 0x200D) return true;
+  if (cp === 0x06DD || cp === 0x06DE || cp === 0x06E5 || cp === 0x06E6 || cp === 0x06E9) return true;
+  if (cp === 0x0903 || cp === 0x093B || (cp >= 0x093D && cp <= 0x0940) || (cp >= 0x0949 && cp <= 0x094C) || cp === 0x094E || cp === 0x094F) return true;
+  if ((cp >= 0x0981 && cp <= 0x0983) || (cp >= 0x09BC && cp <= 0x09CD) || cp === 0x09D7) return true;
+  if ((cp >= 0x0B82 && cp <= 0x0B83) || (cp >= 0x0BBE && cp <= 0x0BCD) || cp === 0x0BD7) return true;
   return false;
 }
 
@@ -512,13 +570,6 @@ function toUint8View(input) {
   return null;
 }
 
-function copySlice(bytes, start, end) {
-  const len = Math.max(0, end - start);
-  const out = new Uint8Array(len);
-  if (len > 0) out.set(bytes.subarray(start, end));
-  return out;
-}
-
 function readTag(dv, off) {
   return String.fromCharCode(
     dv.getUint8(off),
@@ -528,15 +579,20 @@ function readTag(dv, off) {
   );
 }
 
-function calcTableChecksum(bytes) {
+function calcTableChecksumRange(bytes, start, len) {
   let sum = 0;
-  const len = bytes.length;
-  for (let i = 0; i < len; i += 4) {
-    const b0 = bytes[i] || 0;
-    const b1 = i + 1 < len ? bytes[i + 1] : 0;
-    const b2 = i + 2 < len ? bytes[i + 2] : 0;
-    const b3 = i + 3 < len ? bytes[i + 3] : 0;
-    const word = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0;
+  const fullEnd = start + (len & ~3);
+  let i = start;
+  for (; i < fullEnd; i += 4) {
+    const word = ((bytes[i] << 24) | (bytes[i + 1] << 16) | (bytes[i + 2] << 8) | bytes[i + 3]) >>> 0;
+    sum = (sum + word) >>> 0;
+  }
+  const end = start + len;
+  if (i < end) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < end ? bytes[i + 1] : 0;
+    const b2 = i + 2 < end ? bytes[i + 2] : 0;
+    const word = ((b0 << 24) | (b1 << 16) | (b2 << 8)) >>> 0;
     sum = (sum + word) >>> 0;
   }
   return sum >>> 0;
@@ -660,7 +716,7 @@ export function isSupportedTrueType(bytes, { faceIndex = 0 } = {}) {
 
 export function needsComplexShaping(text) {
   const s = String(text || '');
-  if (!s) return false;
+  if (!s || !hasNonAscii(s)) return false;
   return COMPLEX_OR_RTL_SCRIPT_RE.test(s);
 }
 
@@ -770,15 +826,20 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
   const advWidths = new Uint16Array(numGlyphs);
   const lsbs = new Int16Array(numGlyphs);
   let lastAdv = 0;
-  for (let g = 0; g < numGlyphs; g++) {
-    if (g < numberOfHMetrics && g * 4 + 4 <= hmtx.length) {
-      lastAdv = dv.getUint16(hmtx.offset + g * 4, false);
+  const hmtxBase = hmtx.offset;
+  for (let g = 0; g < numberOfHMetrics; g++) {
+    const off = hmtxBase + (g << 2);
+    lastAdv = dv.getUint16(off, false);
+    advWidths[g] = lastAdv;
+    lsbs[g] = dv.getInt16(off + 2, false);
+  }
+  if (numberOfHMetrics < numGlyphs) {
+    const extraLsbBase = hmtxBase + (numberOfHMetrics << 2);
+    const hmtxEnd = hmtxBase + hmtx.length;
+    for (let g = numberOfHMetrics; g < numGlyphs; g++) {
       advWidths[g] = lastAdv;
-      lsbs[g] = dv.getInt16(hmtx.offset + g * 4 + 2, false);
-    } else {
-      advWidths[g] = lastAdv;
-      const lsbOff = numberOfHMetrics * 4 + (g - numberOfHMetrics) * 2;
-      lsbs[g] = lsbOff + 2 <= hmtx.length ? dv.getInt16(hmtx.offset + lsbOff, false) : 0;
+      const lsbOff = extraLsbBase + ((g - numberOfHMetrics) << 1);
+      lsbs[g] = lsbOff + 2 <= hmtxEnd ? dv.getInt16(lsbOff, false) : 0;
     }
   }
 
@@ -787,19 +848,27 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
   const minLocaLen = (numGlyphs + 1) * (indexToLocFormat === 0 ? 2 : 4);
   invariant(loca.length >= minLocaLen, 'Truncated loca table');
   const glyphOffsets = new Uint32Array(numGlyphs + 1);
-  for (let g = 0; g <= numGlyphs; g++) {
-    const o = indexToLocFormat === 0
-      ? dv.getUint16(loca.offset + g * 2, false) * 2
-      : dv.getUint32(loca.offset + g * 4, false);
-    glyphOffsets[g] = Math.min(glyf.length, o);
+  const locaBase = loca.offset;
+  const glyfLen = glyf.length;
+  if (indexToLocFormat === 0) {
+    for (let g = 0; g <= numGlyphs; g++) {
+      const o = dv.getUint16(locaBase + (g << 1), false) << 1;
+      glyphOffsets[g] = o < glyfLen ? o : glyfLen;
+    }
+  } else {
+    for (let g = 0; g <= numGlyphs; g++) {
+      const o = dv.getUint32(locaBase + (g << 2), false);
+      glyphOffsets[g] = o < glyfLen ? o : glyfLen;
+    }
   }
 
   const cmap = tables.get('cmap');
   const { fmt12Off, fmt4Off } = findUnicodeCmapSubtables(dv, cmap, bytes.byteLength);
   invariant(fmt12Off >= 0 || fmt4Off >= 0, 'No Unicode cmap subtable (format 4 or 12) found');
 
-  const fmt12NGroups = (fmt12Off >= 0 && fmt12Off + 16 <= bytes.byteLength)
-    ? dv.getUint32(fmt12Off + 12, false)
+  const fmt12GroupBase = fmt12Off + 16;
+  const fmt12NGroups = (fmt12Off >= 0 && fmt12GroupBase <= bytes.byteLength)
+    ? Math.min(dv.getUint32(fmt12Off + 12, false), Math.floor((bytes.byteLength - fmt12GroupBase) / 12))
     : 0;
 
   let fmt4SegCount = 0;
@@ -830,8 +899,7 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     while (lo <= hi && iters < 33) {
       iters++;
       const mid = (lo + hi) >>> 1;
-      const gOff = fmt12Off + 16 + mid * 12;
-      if (gOff < fmt12Off + 16 || gOff + 12 > bytes.byteLength) return 0;
+      const gOff = fmt12GroupBase + mid * 12;
       const start = dv.getUint32(gOff, false);
       const end = dv.getUint32(gOff + 4, false);
       if (cp < start) hi = mid - 1;
@@ -849,33 +917,21 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     while (lo <= hi && iters < 32) {
       iters++;
       const mid = (lo + hi) >>> 1;
-      const endOff = fmt4EndBase + mid * 2;
-      const startOff = fmt4StartBase + mid * 2;
-      const deltaOff = fmt4DeltaBase + mid * 2;
-      const rangeOffPos = fmt4RangeBase + mid * 2;
-      if (
-        endOff + 2 > bytes.byteLength ||
-        startOff + 2 > bytes.byteLength ||
-        deltaOff + 2 > bytes.byteLength ||
-        rangeOffPos + 2 > bytes.byteLength
-      ) {
-        return 0;
-      }
-      const endCode = dv.getUint16(endOff, false);
+      const mid2 = mid << 1;
+      const endCode = dv.getUint16(fmt4EndBase + mid2, false);
       if (cp > endCode) { lo = mid + 1; continue; }
-      const startCode = dv.getUint16(startOff, false);
+      const startCode = dv.getUint16(fmt4StartBase + mid2, false);
       if (cp < startCode) { hi = mid - 1; continue; }
+      const rangeOffPos = fmt4RangeBase + mid2;
       const rangeOff = dv.getUint16(rangeOffPos, false);
       if (rangeOff === 0) {
-        const delta = dv.getInt16(deltaOff, false);
-        return (cp + delta) & 0xFFFF;
+        return (cp + dv.getInt16(fmt4DeltaBase + mid2, false)) & 0xFFFF;
       }
-      const gIdxOff = rangeOffPos + rangeOff + (cp - startCode) * 2;
+      const gIdxOff = rangeOffPos + rangeOff + ((cp - startCode) << 1);
       if (gIdxOff < fmt4RangeBase || gIdxOff + 2 > bytes.byteLength) return 0;
       const gid = dv.getUint16(gIdxOff, false);
       if (gid === 0) return 0;
-      const delta = dv.getInt16(deltaOff, false);
-      return (gid + delta) & 0xFFFF;
+      return (gid + dv.getInt16(fmt4DeltaBase + mid2, false)) & 0xFFFF;
     }
     return 0;
   }
@@ -914,14 +970,14 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
   }
 
   function getCompositeComponents(origGid) {
-    if (!Number.isInteger(origGid) || origGid < 0 || origGid >= numGlyphs) return [];
+    if (!Number.isInteger(origGid) || origGid < 0 || origGid >= numGlyphs) return null;
     const start = glyphOffsets[origGid];
     const end = glyphOffsets[origGid + 1];
-    if (end <= start + 10) return [];
+    if (end <= start + 10) return null;
     const abs = glyf.offset + start;
     const limit = Math.min(bytes.byteLength, glyf.offset + end);
-    if (abs + 10 > limit) return [];
-    if (dv.getInt16(abs, false) >= 0) return [];
+    if (abs + 10 > limit) return null;
+    if (dv.getInt16(abs, false) >= 0) return null;
     const comps = [];
     let pos = abs + 10;
     let iters = 0;
@@ -937,7 +993,7 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
       else if (flags & 0x0080) pos += 8;
       if (!(flags & 0x0020)) break;
     }
-    return comps;
+    return comps.length ? comps : null;
   }
 
   function buildSubsetTtf(subToOrigSeed) {
@@ -958,12 +1014,18 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
       list[i] = origGid;
     }
 
+    const compCache = new Map();
     for (let i = 0; i < list.length && list.length <= numGlyphs; i++) {
       const origGid = list[i];
-      for (const comp of getCompositeComponents(origGid)) {
-        if (!oldToNew.has(comp.origGid) && comp.origGid < numGlyphs) {
-          oldToNew.set(comp.origGid, list.length);
-          list.push(comp.origGid);
+      const comps = getCompositeComponents(origGid);
+      if (comps) {
+        compCache.set(origGid, comps);
+        for (let ci = 0; ci < comps.length; ci++) {
+          const cg = comps[ci].origGid;
+          if (!oldToNew.has(cg) && cg < numGlyphs) {
+            oldToNew.set(cg, list.length);
+            list.push(cg);
+          }
         }
       }
     }
@@ -973,84 +1035,34 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
       newNumGlyphs > 0 && newNumGlyphs <= 65535 && newNumGlyphs <= numGlyphs,
       'Subset glyph count out of TrueType bounds'
     );
-    const glyphSlices = [];
-    let totalGlyf = 0;
-    const newLoca = new Uint8Array((newNumGlyphs + 1) * 4);
-    const locaDv = new DataView(newLoca.buffer);
-    const newHmtx = new Uint8Array(newNumGlyphs * 4);
-    const hmtxDv = new DataView(newHmtx.buffer);
 
+    let totalGlyf = 0;
     for (let newGid = 0; newGid < newNumGlyphs; newGid++) {
       const origGid = list[newGid];
-      locaDv.setUint32(newGid * 4, totalGlyf, false);
-      hmtxDv.setUint16(newGid * 4, advWidths[origGid] || 0, false);
-      hmtxDv.setInt16(newGid * 4 + 2, lsbs[origGid] || 0, false);
-
-      const gStart = glyphOffsets[origGid];
-      const gEnd = glyphOffsets[origGid + 1];
-      const rawLen = Math.max(0, gEnd - gStart);
-      if (rawLen > 0) {
-        const paddedLen = (rawLen + 3) & ~3;
-        const copy = new Uint8Array(paddedLen);
-        copy.set(bytes.subarray(glyf.offset + gStart, glyf.offset + gEnd));
-        const copyDv = new DataView(copy.buffer);
-        if (rawLen >= 10 && copyDv.getInt16(0, false) < 0) {
-          for (const comp of getCompositeComponents(origGid)) {
-            const mapped = oldToNew.get(comp.origGid) ?? 0;
-            copyDv.setUint16(comp.offsetInGlyph, mapped, false);
-          }
-        }
-        glyphSlices.push(copy);
-        totalGlyf += paddedLen;
-      }
+      const rawLen = glyphOffsets[origGid + 1] - glyphOffsets[origGid];
+      if (rawLen > 0) totalGlyf += (rawLen + 3) & ~3;
     }
-    locaDv.setUint32(newNumGlyphs * 4, totalGlyf, false);
-    if (totalGlyf === 0) {
-      glyphSlices.push(new Uint8Array(4));
-      totalGlyf = 4;
-    }
-    const newGlyf = new Uint8Array(totalGlyf);
-    let gPos = 0;
-    for (const s of glyphSlices) {
-      newGlyf.set(s, gPos);
-      gPos += s.length;
-    }
+    const glyfTableLen = totalGlyf > 0 ? totalGlyf : 4;
+    const locaTableLen = (newNumGlyphs + 1) * 4;
+    const hmtxTableLen = newNumGlyphs * 4;
 
-    const newHead = copySlice(bytes, head.offset, head.offset + head.length);
-    const headDv = new DataView(newHead.buffer);
-    headDv.setUint32(8, 0, false);
-    headDv.setInt16(50, 1, false);
-
-    const newHhea = copySlice(bytes, hhea.offset, hhea.offset + hhea.length);
-    new DataView(newHhea.buffer).setUint16(34, newNumGlyphs, false);
-
-    const newMaxp = copySlice(bytes, maxp.offset, maxp.offset + maxp.length);
-    new DataView(newMaxp.buffer).setUint16(4, newNumGlyphs, false);
-
-    const newPost = new Uint8Array(32);
-    const postDv = new DataView(newPost.buffer);
-    postDv.setUint32(0, 0x00030000, false);
-    postDv.setInt32(4, Math.round(italicAngle * 65536), false);
-    postDv.setUint32(12, isFixedPitch ? 1 : 0, false);
-
-    const outTables = [
-      ['glyf', newGlyf],
-      ['head', newHead],
-      ['hhea', newHhea],
-      ['hmtx', newHmtx],
-      ['loca', newLoca],
-      ['maxp', newMaxp],
-      ['post', newPost],
+    const specs = [
+      { tag: 'glyf', len: glyfTableLen, kind: 1 },
+      { tag: 'head', len: head.length, kind: 2 },
+      { tag: 'hhea', len: hhea.length, kind: 3 },
+      { tag: 'hmtx', len: hmtxTableLen, kind: 4 },
+      { tag: 'loca', len: locaTableLen, kind: 5 },
+      { tag: 'maxp', len: maxp.length, kind: 6 },
+      { tag: 'post', len: 32, kind: 7 },
     ];
-    for (const optTag of OPTIONAL_COPY_TABLES) {
-      if (tables.has(optTag)) {
-        const t = tables.get(optTag);
-        outTables.push([optTag, copySlice(bytes, t.offset, t.offset + t.length)]);
-      }
+    for (let oi = 0; oi < OPTIONAL_COPY_TABLES.length; oi++) {
+      const optTag = OPTIONAL_COPY_TABLES[oi];
+      const t = tables.get(optTag);
+      if (t) specs.push({ tag: optTag, len: t.length, kind: 8, srcOff: t.offset });
     }
-    outTables.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    specs.sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0));
 
-    const nT = outTables.length;
+    const nT = specs.length;
     let searchRange = 16;
     let entrySelector = 0;
     for (let s = 0; s < 16 && searchRange * 2 <= nT * 16; s++) {
@@ -1059,8 +1071,12 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     }
     const rangeShift = nT * 16 - searchRange;
 
-    let totalLen = 12 + nT * 16;
-    for (const [, data] of outTables) totalLen += (data.length + 3) & ~3;
+    const headerLen = 12 + nT * 16;
+    let totalLen = headerLen;
+    for (let i = 0; i < nT; i++) {
+      specs[i].outOff = totalLen;
+      totalLen += (specs[i].len + 3) & ~3;
+    }
 
     const out = new Uint8Array(totalLen);
     const outDv = new DataView(out.buffer);
@@ -1070,27 +1086,86 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     outDv.setUint16(8, entrySelector, false);
     outDv.setUint16(10, rangeShift, false);
 
-    let dataOff = 12 + nT * 16;
+    let glyfOutOff = 0;
+    let locaOutOff = 0;
+    let hmtxOutOff = 0;
     let headOffInOut = 0;
     for (let i = 0; i < nT; i++) {
-      const [tag, data] = outTables[i];
-      const rec = 12 + i * 16;
-      for (let k = 0; k < 4; k++) out[rec + k] = tag.charCodeAt(k);
-      outDv.setUint32(rec + 4, calcTableChecksum(data), false);
-      outDv.setUint32(rec + 8, dataOff, false);
-      outDv.setUint32(rec + 12, data.length, false);
-      out.set(data, dataOff);
-      if (tag === 'head') headOffInOut = dataOff;
-      dataOff += (data.length + 3) & ~3;
+      const sp = specs[i];
+      if (sp.kind === 1) glyfOutOff = sp.outOff;
+      else if (sp.kind === 2) headOffInOut = sp.outOff;
+      else if (sp.kind === 4) hmtxOutOff = sp.outOff;
+      else if (sp.kind === 5) locaOutOff = sp.outOff;
     }
 
-    const wholeChecksum = calcTableChecksum(out);
+    let gCursor = 0;
+    for (let newGid = 0; newGid < newNumGlyphs; newGid++) {
+      const origGid = list[newGid];
+      outDv.setUint32(locaOutOff + (newGid << 2), gCursor, false);
+      outDv.setUint16(hmtxOutOff + (newGid << 2), advWidths[origGid] || 0, false);
+      outDv.setInt16(hmtxOutOff + (newGid << 2) + 2, lsbs[origGid] || 0, false);
+
+      const gStart = glyphOffsets[origGid];
+      const gEnd = glyphOffsets[origGid + 1];
+      const rawLen = gEnd - gStart;
+      if (rawLen > 0) {
+        const dstPos = glyfOutOff + gCursor;
+        out.set(bytes.subarray(glyf.offset + gStart, glyf.offset + gEnd), dstPos);
+        const comps = compCache.get(origGid);
+        if (comps) {
+          for (let ci = 0; ci < comps.length; ci++) {
+            const comp = comps[ci];
+            outDv.setUint16(dstPos + comp.offsetInGlyph, oldToNew.get(comp.origGid) ?? 0, false);
+          }
+        }
+        gCursor += (rawLen + 3) & ~3;
+      }
+    }
+    outDv.setUint32(locaOutOff + (newNumGlyphs << 2), gCursor, false);
+
+    let tableChecksumSum = 0;
+    let dataOff = headerLen;
+    for (let i = 0; i < nT; i++) {
+      const sp = specs[i];
+      const off = sp.outOff;
+      if (sp.kind === 2) {
+        out.set(bytes.subarray(head.offset, head.offset + head.length), off);
+        outDv.setUint32(off + 8, 0, false);
+        outDv.setInt16(off + 50, 1, false);
+      } else if (sp.kind === 3) {
+        out.set(bytes.subarray(hhea.offset, hhea.offset + hhea.length), off);
+        outDv.setUint16(off + 34, newNumGlyphs, false);
+      } else if (sp.kind === 6) {
+        out.set(bytes.subarray(maxp.offset, maxp.offset + maxp.length), off);
+        outDv.setUint16(off + 4, newNumGlyphs, false);
+      } else if (sp.kind === 7) {
+        outDv.setUint32(off, 0x00030000, false);
+        outDv.setInt32(off + 4, Math.round(italicAngle * 65536), false);
+        outDv.setUint32(off + 12, isFixedPitch ? 1 : 0, false);
+      } else if (sp.kind === 8) {
+        out.set(bytes.subarray(sp.srcOff, sp.srcOff + sp.len), off);
+      }
+      const csum = calcTableChecksumRange(out, off, sp.len);
+      tableChecksumSum = (tableChecksumSum + csum) >>> 0;
+      const rec = 12 + i * 16;
+      const tag = sp.tag;
+      out[rec] = tag.charCodeAt(0);
+      out[rec + 1] = tag.charCodeAt(1);
+      out[rec + 2] = tag.charCodeAt(2);
+      out[rec + 3] = tag.charCodeAt(3);
+      outDv.setUint32(rec + 4, csum, false);
+      outDv.setUint32(rec + 8, off, false);
+      outDv.setUint32(rec + 12, sp.len, false);
+      dataOff += (sp.len + 3) & ~3;
+    }
+
+    const wholeChecksum = (calcTableChecksumRange(out, 0, headerLen) + tableChecksumSum) >>> 0;
     outDv.setUint32(headOffInOut + 8, (0xB1B0AFBA - wholeChecksum) >>> 0, false);
-    invariant(out instanceof Uint8Array && out.byteLength >= 12 + nT * 16, 'Invalid subset TrueType output buffer');
+    invariant(out instanceof Uint8Array && out.byteLength >= headerLen, 'Invalid subset TrueType output buffer');
     invariant(outDv.getUint32(0, false) === 0x00010000, 'Invalid subset TrueType SFNT magic');
     invariant(outDv.getUint16(4, false) === nT && nT >= 7, 'Invalid subset TrueType table count');
     invariant(dataOff === totalLen, 'Subset TrueType output length mismatch');
-    invariant(headOffInOut >= 12 + nT * 16 && headOffInOut + 12 <= out.byteLength, 'Invalid subset TrueType head table offset');
+    invariant(headOffInOut >= headerLen && headOffInOut + 12 <= out.byteLength, 'Invalid subset TrueType head table offset');
     return out;
   }
 
@@ -1115,20 +1190,21 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     canEncodeText(text) {
       const s = String(text || '');
       let hasPrintable = false;
-      for (const ch of s) {
+      for (let i = 0; i < s.length;) {
+        const cp = s.codePointAt(i);
+        const step = cp > 0xFFFF ? 2 : 1;
         if (
-          /\s/.test(ch) ||
-          ch === '\u00AD' ||
-          ch === '\u200B' ||
-          ch === '\u200C' ||
-          ch === '\u200D' ||
-          ch === '\u200E' ||
-          ch === '\u200F' ||
-          ch === '\u061C' ||
-          ch === '\uFEFF'
-        ) continue;
+          cp === 0x0020 ||
+          (cp >= 0x0009 && cp <= 0x000D) ||
+          isIgnorableFormatCp(cp) ||
+          (cp > 0x7F && UNICODE_WS_RE.test(s.slice(i, i + step)))
+        ) {
+          i += step;
+          continue;
+        }
         hasPrintable = true;
-        if (gidForCodePoint(ch.codePointAt(0)) === 0) return false;
+        if (gidForCodePoint(cp) === 0) return false;
+        i += step;
       }
       return hasPrintable;
     },
@@ -1145,11 +1221,13 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
       return { id, advanceWidth: advWidths[id] || 0, codePoints: [cp] };
     },
     layout(text) {
+      const s = String(text || '');
       const glyphs = [];
-      for (const ch of String(text || '')) {
-        const cp = ch.codePointAt(0);
+      for (let i = 0; i < s.length;) {
+        const cp = s.codePointAt(i);
         const id = gidForCodePoint(cp);
         glyphs.push({ id, advanceWidth: advWidths[id] || 0, codePoints: [cp] });
+        i += cp > 0xFFFF ? 2 : 1;
       }
       return { glyphs };
     },

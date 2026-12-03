@@ -1,3 +1,11 @@
+import {
+  isRtlText,
+  hasNonAscii,
+  CJK_CHAR_RE,
+  CJK_START_RE,
+  CJK_SINGLE_RE,
+} from './prompt.js';
+
 const MAX_MONO_PROMOTE_ITERS = 128;
 const MAX_READING_ORDER_DEPTH = 8;
 const MAX_LAYOUT_REGIONS = 2048;
@@ -101,13 +109,9 @@ const ZERO_GAP_SEMI_END_RE = /;$/;
 const HARD_ABBREV_END_RE = /(?:\b(?:M|Mme|Mlle|Dr|Pr|Mr|Mrs|Ms|St)\.$|\b(?:cf|vs|e\.g|i\.e)\.$)/;
 const SOFT_ABBREV_END_RE = /\b(?:M|Mme|Mlle|Dr|Pr|Mr|Mrs|Ms|St|Jr|Sr|Fig|Tab|Eq|Ref|Ch|Vol|No|Nr|cf|vs|etc|al|e\.g|i\.e|p|pp)\.$/i;
 const NEW_PARA_START_RE = /^(?:[\p{Lu}\p{Nd}«"“‘'(•▪▸\-–—]|[a-z]{1,2}[.)]\s)/u;
-const CJK_START_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 
-const CJK_SINGLE_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]$/u;
-const CJK_LETTER_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
 const CJK_PUNCT_RE = /[\u3000-\u303F\uFE10-\uFE1F\uFE30-\uFE4F\uFF01-\uFF65「」『』（）【】《》〈〉、。・ー〜…‥]/gu;
 const CJK_PUNCT_ONLY_RE = /^[\u3000-\u303F\uFE10-\uFE1F\uFE30-\uFE4F\uFF01-\uFF65「」『』（）【】《》〈〉、。・ー〜…‥]+$/u;
-const RTL_LETTER_RE = /(?=\p{L})[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Syriac}\p{Script=Thaana}]/gu;
 const DEHYPHEN_WORD_RE = /^[("'«“‘\[{¿¡]*(?:\p{L}+['’\-\u2010])*\p{L}{2,}[-\u00AD\u2010]$/u;
 const GUTTER_PUNCT_RE = /^[|\\/_·•\-–—.,:;~`'"]+$/;
 const OCR_INLINE_TOKEN_RE = /^[\p{L}\p{Nd}]+(?:['’][\p{L}\p{Nd}]*)?[.,;:!?»"')\]…]?$/u;
@@ -239,13 +243,6 @@ ASCII_CODE_FLAGS[32] = CF_SPACE;
 for (let c = 9; c <= 13; c++) ASCII_CODE_FLAGS[c] = CF_SPACE;
 for (let c = 65; c <= 90; c++) ASCII_CODE_FLAGS[c] = CF_UPPER | CF_PAIR;
 
-function hasNonAscii(s) {
-  for (let i = 0; i < s.length; i++) {
-    if (s.charCodeAt(i) > 0x7f) return true;
-  }
-  return false;
-}
-
 function startsWithLower(s) {
   if (!s) return false;
   const c = s.charCodeAt(0);
@@ -292,15 +289,6 @@ function collapseSpaces(str) {
   return t;
 }
 
-function isRtlTextLocal(text) {
-  const s = String(text || '');
-  if (!s || !hasNonAscii(s)) return false;
-  const rtl = (s.match(RTL_LETTER_RE) || []).length;
-  if (rtl === 0) return false;
-  const total = (s.match(LETTER_G_RE) || []).length;
-  return rtl >= Math.max(0, total - rtl) * 0.5;
-}
-
 export function isCjkVerticalText(text) {
   const raw = String(text || '');
   if (!raw || !hasNonAscii(raw)) return false;
@@ -308,7 +296,7 @@ export function isCjkVerticalText(text) {
   if (!s) return false;
   const total = [...s].length;
   if (total === 0) return false;
-  const cjkLetters = (s.match(CJK_LETTER_RE) || []).length;
+  const cjkLetters = (s.match(CJK_CHAR_RE) || []).length;
   if (cjkLetters < 1) return false;
   const cjkPunct = (s.match(CJK_PUNCT_RE) || []).length;
   return (cjkLetters + cjkPunct) / total >= 0.45;
@@ -431,19 +419,51 @@ export function mulTransform(m1, m2) {
   ];
 }
 
+const MEDIAN_SCRATCH = new Float64Array(64);
+
 function median(nums, fallback = 10) {
   const n = nums.length;
   if (!n) return fallback;
   if (n === 1) return nums[0];
-  if (n === 2) return (nums[0] + nums[1]) / 2;
+  if (n === 2) return (nums[0] + nums[1]) * 0.5;
   if (n === 3) {
     const a = nums[0], b = nums[1], c = nums[2];
     if (a <= b) return b <= c ? b : (a <= c ? c : a);
     return a <= c ? a : (b <= c ? c : b);
   }
-  const a = [...nums].sort((x, y) => x - y);
+  if (n <= 16) {
+    for (let i = 0; i < n; i++) {
+      const key = nums[i];
+      let j = i - 1;
+      for (; j >= 0 && MEDIAN_SCRATCH[j] > key; j--) MEDIAN_SCRATCH[j + 1] = MEDIAN_SCRATCH[j];
+      MEDIAN_SCRATCH[j + 1] = key;
+    }
+    const mid = n >> 1;
+    return (n & 1) ? MEDIAN_SCRATCH[mid] : (MEDIAN_SCRATCH[mid - 1] + MEDIAN_SCRATCH[mid]) * 0.5;
+  }
+  const buf = n <= MEDIAN_SCRATCH.length ? MEDIAN_SCRATCH.subarray(0, n) : new Float64Array(n);
+  for (let i = 0; i < n; i++) buf[i] = nums[i];
+  buf.sort();
   const mid = n >> 1;
-  return n % 2 ? a[mid] : (a[mid - 1] + a[mid]) / 2;
+  return (n & 1) ? buf[mid] : (buf[mid - 1] + buf[mid]) * 0.5;
+}
+
+function insertSortedNum(sorted, val) {
+  let lo = 0;
+  let hi = sorted.length;
+  for (let it = 0; it < 32 && lo < hi; it++) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid] < val) lo = mid + 1;
+    else hi = mid;
+  }
+  sorted.splice(lo, 0, val);
+}
+
+function medianOfSorted(sorted, fallback = 10) {
+  const n = sorted.length;
+  if (!n) return fallback;
+  const mid = n >> 1;
+  return (n & 1) ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) * 0.5;
 }
 
 function weightedMedian(pairs, fallback = 10) {
@@ -487,17 +507,30 @@ function isEdgeScannerUrlLine(line, pageH, scale = 1, maxPt = 11) {
 }
 
 function inferAlign(lines, pageW) {
-  if (lines.length < 2) return 'left';
-  const lefts = lines.map((l) => (l.dropCapLeft ?? l.x0));
-  const rights = lines.map((l) => l.x1);
-  const centers = lines.map((l, i) => (lefts[i] + rights[i]) / 2);
-  const h = median(lines.map((l) => l.h));
-  const bx0 = Math.min(...lefts);
-  const bx1 = Math.max(...rights);
-  const blockW = bx1 - bx0;
-  const cSpread = Math.max(...centers) - Math.min(...centers);
-  const lSpread = Math.max(...lefts) - Math.min(...lefts);
-  const rSpread = Math.max(...rights) - Math.min(...rights);
+  const n = lines.length;
+  if (n < 2) return 'left';
+  let minL = Infinity, maxL = -Infinity;
+  let minR = Infinity, maxR = -Infinity;
+  let minC = Infinity, maxC = -Infinity;
+  const hs = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const l = lines[i];
+    const lx = l.dropCapLeft ?? l.x0;
+    const rx = l.x1;
+    const cx = (lx + rx) * 0.5;
+    if (lx < minL) minL = lx;
+    if (lx > maxL) maxL = lx;
+    if (rx < minR) minR = rx;
+    if (rx > maxR) maxR = rx;
+    if (cx < minC) minC = cx;
+    if (cx > maxC) maxC = cx;
+    hs[i] = l.h;
+  }
+  const h = median(hs);
+  const blockW = maxR - minL;
+  const cSpread = maxC - minC;
+  const lSpread = maxL - minL;
+  const rSpread = maxR - minR;
   const minCenterSpread = Math.max(4, h * 0.4);
 
   if (
@@ -512,15 +545,24 @@ function inferAlign(lines, pageW) {
   if (rSpread <= Math.max(8, h * 0.8) && lSpread > rSpread * 2.2 && lSpread > h * 1.2) {
     return 'right';
   }
-  if (lines.length >= 3 && blockW >= pageW * 0.3) {
-    const firstIndented = lefts[0] - lefts[1] > h * 0.7;
+  if (n >= 3 && blockW >= pageW * 0.3) {
+    const l0 = lines[0].dropCapLeft ?? lines[0].x0;
+    const l1 = lines[1].dropCapLeft ?? lines[1].x0;
+    const firstIndented = l0 - l1 > h * 0.7;
     const bodyStart = firstIndented ? 1 : 0;
-    if (lines.length - 1 - bodyStart >= 2) {
-      const bLefts = lefts.slice(bodyStart, -1);
-      const bRights = rights.slice(bodyStart, -1);
-      const bLSpread = Math.max(...bLefts) - Math.min(...bLefts);
-      const bRSpread = Math.max(...bRights) - Math.min(...bRights);
-      if (bLSpread <= Math.max(8, blockW * 0.05) && bRSpread <= Math.max(10, blockW * 0.06)) {
+    if (n - 1 - bodyStart >= 2) {
+      let bMinL = Infinity, bMaxL = -Infinity;
+      let bMinR = Infinity, bMaxR = -Infinity;
+      for (let i = bodyStart; i < n - 1; i++) {
+        const l = lines[i];
+        const lx = l.dropCapLeft ?? l.x0;
+        const rx = l.x1;
+        if (lx < bMinL) bMinL = lx;
+        if (lx > bMaxL) bMaxL = lx;
+        if (rx < bMinR) bMinR = rx;
+        if (rx > bMaxR) bMaxR = rx;
+      }
+      if ((bMaxL - bMinL) <= Math.max(8, blockW * 0.05) && (bMaxR - bMinR) <= Math.max(10, blockW * 0.06)) {
         return 'justify';
       }
     }
@@ -531,18 +573,24 @@ function inferAlign(lines, pageW) {
 function inferIndent(lines, align, fontSize) {
   if (lines.length < 2 || (align !== 'left' && align !== 'justify')) return 0;
   if (lines[0].dropCapGroup != null) return 0;
-  const bodyLeft = median(lines.slice(1).map((l) => l.x0), lines[0].x0);
+  const n = lines.length - 1;
+  const xs = new Array(n);
+  for (let i = 0; i < n; i++) xs[i] = lines[i + 1].x0;
+  const bodyLeft = median(xs, lines[0].x0);
   const diff = lines[0].x0 - bodyLeft;
-  if (diff >= fontSize * 0.7 && diff <= fontSize * 3.5) return +diff.toFixed(1);
+  if (diff >= fontSize * 0.7 && diff <= fontSize * 3.5) return Math.round(diff * 10) / 10;
   return 0;
 }
 
 export function measureTypography(lines, source) {
-  const rawH = median(lines.map((l) => l.h), 11);
+  const n = lines.length;
+  const hs = new Array(n);
+  for (let i = 0; i < n; i++) hs[i] = lines[i].h;
+  const rawH = median(hs, 11);
   const pitches = [];
-  for (let i = 1; i < lines.length; i++) {
-    const cy0 = (lines[i - 1].y0 + lines[i - 1].y1) / 2;
-    const cy1 = (lines[i].y0 + lines[i].y1) / 2;
+  for (let i = 1; i < n; i++) {
+    const cy0 = (lines[i - 1].y0 + lines[i - 1].y1) * 0.5;
+    const cy1 = (lines[i].y0 + lines[i].y1) * 0.5;
     const dy = cy1 - cy0;
     if (dy >= rawH * 0.75 && dy <= rawH * 1.75) pitches.push(dy);
   }
@@ -559,12 +607,12 @@ export function measureTypography(lines, source) {
   } else {
     fontSize = rawH * 0.84;
   }
-  fontSize = +clamp(fontSize, 6, 48).toFixed(2);
-  const lineHeight = hasPitch ? +clamp(pitch / fontSize, 1.12, 1.38).toFixed(2) : 1.24;
+  fontSize = Math.round(clamp(fontSize, 6, 48) * 100) / 100;
+  const lineHeight = hasPitch ? Math.round(clamp(pitch / fontSize, 1.12, 1.38) * 100) / 100 : 1.24;
   return {
     fontSize,
     lineHeight,
-    pitch: hasPitch ? +pitch.toFixed(2) : +(fontSize * lineHeight).toFixed(2),
+    pitch: hasPitch ? Math.round(pitch * 100) / 100 : Math.round(fontSize * lineHeight * 100) / 100,
     hasPitch,
   };
 }
@@ -680,7 +728,7 @@ export function computeSafeSlack(blocks, pageH) {
     }
     const gapBelow = nextTop - bottom;
     const maxBreath = (b.size || 10.5) * (b.lineHeight || 1.3) * 0.95;
-    slack.set(b.id, gapBelow > 5 ? +Math.max(0, Math.min(gapBelow - 4, maxBreath)).toFixed(2) : 0);
+    slack.set(b.id, gapBelow > 5 ? Math.round(Math.max(0, Math.min(gapBelow - 4, maxBreath)) * 100) / 100 : 0);
   }
   return slack;
 }
@@ -868,7 +916,7 @@ function isCliStartChar(c) {
   return lc === 112 || lc === 110 || lc === 121 || lc === 99 || lc === 103 || lc === 100 || lc === 107 || lc === 109;
 }
 
-function countCodeSignals(text) {
+function countCodeSignals(text, requireStrongDelimiter = false) {
   const len = text.length;
   let flags = 0;
   let isLatin1 = true;
@@ -919,12 +967,36 @@ function countCodeSignals(text) {
     }
   }
 
+  const hasBrace = (flags & CF_BRACE) !== 0;
+  const hasEq = (flags & CF_EQ) !== 0;
+  const hasColon = (flags & CF_COLON) !== 0;
+  const hasParens = (flags & (CF_LPAREN | CF_RPAREN)) === (CF_LPAREN | CF_RPAREN);
+  const hasSemiEnd = isLatin1 ? (lastNonSpace === 59) : CODE_SEMI_END_RE.test(text);
+
+  if (
+    requireStrongDelimiter &&
+    !hasBrace &&
+    !hasSemiEnd &&
+    (flags & (CF_EQ | CF_GT | CF_HASH)) === 0 &&
+    !(hasParens && hasColon)
+  ) {
+    return {
+      signals: 0,
+      strongDelimiter: false,
+      hasStartKw: false,
+      hasUnambigKw: false,
+      isLatin1,
+      hasLatin1UniMath,
+      hasEq,
+      hasAsciiMathChar: (flags & CF_MATH_ANY) !== 0,
+      hasParens,
+    };
+  }
+
   let syntaxCount = 0;
   if ((flags & CF_OP_ANY) !== 0 && CODE_SYNTAX_OP_RE.test(text)) syntaxCount++;
-  const hasBrace = (flags & CF_BRACE) !== 0;
   if (hasBrace) syntaxCount++;
   if ((flags & (CF_LBRACK | CF_RBRACK)) === (CF_LBRACK | CF_RBRACK) && CODE_SYNTAX_BRACKET_RE.test(text)) syntaxCount++;
-  const hasParens = (flags & (CF_LPAREN | CF_RPAREN)) === (CF_LPAREN | CF_RPAREN);
   if (hasParens && CODE_SYNTAX_CALL_RE.test(text)) syntaxCount++;
   if (hasDotIdent && CODE_SYNTAX_DOT_RE.test(text)) syntaxCount++;
   if ((flags & CF_UNDER) !== 0 && CODE_SYNTAX_SNAKE_RE.test(text)) syntaxCount++;
@@ -932,11 +1004,8 @@ function countCodeSignals(text) {
   if (hasZeroX && CODE_SYNTAX_HEX_RE.test(text)) syntaxCount++;
 
   const hasSyntax = syntaxCount > 0;
-  const hasEq = (flags & CF_EQ) !== 0;
   const hasAssign = hasEq && CODE_ASSIGN_RE.test(text);
-  const hasColon = (flags & CF_COLON) !== 0;
   const hasColonEnd = isLatin1 ? (lastNonSpace === 58) : (hasColon && CODE_COLON_END_RE.test(text));
-  const hasSemiEnd = isLatin1 ? (lastNonSpace === 59) : CODE_SEMI_END_RE.test(text);
   const hasUnambigKw = CODE_UNAMBIG_KW_RE.test(text);
   const hasStartKw = ((firstNonSpace >= 97 && firstNonSpace <= 122) || !isLatin1) && CODE_START_KW_RE.test(text);
 
@@ -990,7 +1059,7 @@ export function classifyTechnicalLine(line) {
     hasEq,
     hasAsciiMathChar,
     hasParens,
-  } = countCodeSignals(text);
+  } = countCodeSignals(text, monoCharRatio < 0.70);
 
   let proseWordCount = -1;
   const getProseWords = () => {
@@ -1153,93 +1222,149 @@ function majority(vals, fallback) {
 const byY = (a, b) => a.y0 - b.y0 || a.x0 - b.x0;
 
 function findBestGutter(lines, regionX0 = 0, regionW = 0) {
-  if (lines.length < 4) return null;
-  const medH = median(lines.map((l) => l.h), 10);
-  const minGutter = Math.max(medH * 1.1, 8);
-  const minSingletonGutter = Math.max(medH * 1.8, regionW > 0 ? regionW * 0.025 : 16);
-  const coords = [...new Set(lines.flatMap((l) => [l.x0, l.x1]))].sort((a, b) => a - b);
-  const tableBounds = new Map();
-  for (const l of lines) {
-    if (l.tableId == null) continue;
-    const tb = tableBounds.get(l.tableId);
-    if (tb) {
-      if (l.x0 < tb.x0) tb.x0 = l.x0;
-      if (l.x1 > tb.x1) tb.x1 = l.x1;
-    } else {
-      tableBounds.set(l.tableId, { x0: l.x0, x1: l.x1 });
-    }
-  }
-  let best = null;
-
-  for (let i = 0; i < coords.length - 1; i++) {
-    if (coords[i + 1] - coords[i] < 1e-6) continue;
-    const cutX = (coords[i] + coords[i + 1]) / 2;
-    let slicesTable = false;
-    for (const tb of tableBounds.values()) {
-      if (tb.x0 < cutX && tb.x1 > cutX) { slicesTable = true; break; }
-    }
-    if (slicesTable) continue;
-
-    let leftCount = 0, rightCount = 0, spanCount = 0;
-    let minLeftX0 = Infinity, maxLeftX1 = -Infinity;
-    let minRightX0 = Infinity, maxRightX1 = -Infinity;
-    let leftMinY = Infinity, leftMaxY = -Infinity;
-    let rightMinY = Infinity, rightMaxY = -Infinity;
-
-    for (const l of lines) {
-      if (l.x1 <= cutX) {
-        leftCount++;
-        if (l.x0 < minLeftX0) minLeftX0 = l.x0;
-        if (l.x1 > maxLeftX1) maxLeftX1 = l.x1;
-        if (l.y0 < leftMinY) leftMinY = l.y0;
-        if (l.y1 > leftMaxY) leftMaxY = l.y1;
-      } else if (l.x0 >= cutX) {
-        rightCount++;
-        if (l.x0 < minRightX0) minRightX0 = l.x0;
-        if (l.x1 > maxRightX1) maxRightX1 = l.x1;
-        if (l.y0 < rightMinY) rightMinY = l.y0;
-        if (l.y1 > rightMaxY) rightMaxY = l.y1;
+  const n = lines.length;
+  if (n < 4) return null;
+  const hs = new Float64Array(n);
+  const rawCoords = new Float64Array(n * 2);
+  let tableBoundsArr = null;
+  let tableBoundsMap = null;
+  for (let i = 0; i < n; i++) {
+    const l = lines[i];
+    hs[i] = l.h;
+    rawCoords[i * 2] = l.x0;
+    rawCoords[i * 2 + 1] = l.x1;
+    if (l.tableId != null) {
+      if (!tableBoundsMap) tableBoundsMap = new Map();
+      const tb = tableBoundsMap.get(l.tableId);
+      if (tb) {
+        if (l.x0 < tb.x0) tb.x0 = l.x0;
+        if (l.x1 > tb.x1) tb.x1 = l.x1;
       } else {
-        spanCount++;
+        tableBoundsMap.set(l.tableId, { x0: l.x0, x1: l.x1 });
       }
     }
+  }
+  if (tableBoundsMap) tableBoundsArr = [...tableBoundsMap.values()];
 
+  const medH = median(hs, 10);
+  const minGutter = Math.max(medH * 1.1, 8);
+  const minSingletonGutter = Math.max(medH * 1.8, regionW > 0 ? regionW * 0.025 : 16);
+
+  rawCoords.sort();
+  let m = 0;
+  for (let i = 0; i < rawCoords.length; i++) {
+    const v = rawCoords[i];
+    if (m === 0 || v !== rawCoords[m - 1]) rawCoords[m++] = v;
+  }
+  if (m < 2) return null;
+
+  const byX1 = lines.slice().sort((a, b) => a.x1 - b.x1);
+  const byX0 = lines.slice().sort((a, b) => a.x0 - b.x0);
+  const intervals = m - 1;
+  const rCountArr = new Int32Array(intervals);
+  const rMinX0Arr = new Float64Array(intervals);
+  const rMaxX1Arr = new Float64Array(intervals);
+  const rMinYArr = new Float64Array(intervals);
+  const rMaxYArr = new Float64Array(intervals);
+
+  let rc = 0;
+  let minRX0 = Infinity, maxRX1 = -Infinity;
+  let rMinY = Infinity, rMaxY = -Infinity;
+  for (let i = intervals - 1, rp = n - 1; i >= 0; i--) {
+    const cutX = (rawCoords[i] + rawCoords[i + 1]) * 0.5;
+    for (; rp >= 0 && byX0[rp].x0 >= cutX; rp--) {
+      const l = byX0[rp];
+      rc++;
+      if (l.x0 < minRX0) minRX0 = l.x0;
+      if (l.x1 > maxRX1) maxRX1 = l.x1;
+      if (l.y0 < rMinY) rMinY = l.y0;
+      if (l.y1 > rMaxY) rMaxY = l.y1;
+    }
+    rCountArr[i] = rc;
+    rMinX0Arr[i] = minRX0;
+    rMaxX1Arr[i] = maxRX1;
+    rMinYArr[i] = rMinY;
+    rMaxYArr[i] = rMaxY;
+  }
+
+  let best = null;
+  let leftCount = 0;
+  let minLeftX0 = Infinity, maxLeftX1 = -Infinity;
+  let leftMinY = Infinity, leftMaxY = -Infinity;
+  const maxSpan = n * 0.35;
+  const hasRegionW = regionW > 0;
+  const rW28 = 0.28 * regionW;
+  const rW42 = 0.42 * regionW;
+  const rW72 = 0.72 * regionW;
+  const rW30 = 0.30 * regionW;
+  const rW27 = 0.27 * regionW;
+  const rW70 = 0.70 * regionW;
+
+  for (let i = 0, lp = 0; i < intervals; i++) {
+    const c0 = rawCoords[i];
+    const c1 = rawCoords[i + 1];
+    const cutX = (c0 + c1) * 0.5;
+    for (; lp < n && byX1[lp].x1 <= cutX; lp++) {
+      const l = byX1[lp];
+      leftCount++;
+      if (l.x0 < minLeftX0) minLeftX0 = l.x0;
+      if (l.x1 > maxLeftX1) maxLeftX1 = l.x1;
+      if (l.y0 < leftMinY) leftMinY = l.y0;
+      if (l.y1 > leftMaxY) leftMaxY = l.y1;
+    }
+    if (c1 - c0 < 1e-6) continue;
+    const rightCount = rCountArr[i];
     if (leftCount === 0 || rightCount === 0) continue;
+
+    if (tableBoundsArr) {
+      let slicesTable = false;
+      for (let ti = 0; ti < tableBoundsArr.length; ti++) {
+        const tb = tableBoundsArr[ti];
+        if (tb.x0 < cutX && tb.x1 > cutX) { slicesTable = true; break; }
+      }
+      if (slicesTable) continue;
+    }
+
+    const minRightX0 = rMinX0Arr[i];
+    const maxRightX1 = rMaxX1Arr[i];
+    const rightMinY = rMinYArr[i];
+    const rightMaxY = rMaxYArr[i];
+    const spanCount = n - leftCount - rightCount;
     const gutterW = minRightX0 - maxLeftX1;
-    const yOverlap = Math.min(leftMaxY, rightMaxY) - Math.max(leftMinY, rightMinY);
+    const yOverlap = (leftMaxY < rightMaxY ? leftMaxY : rightMaxY) - (leftMinY > rightMinY ? leftMinY : rightMinY);
     if (yOverlap <= 0) continue;
 
     const leftW = maxLeftX1 - minLeftX0;
     const rightW = maxRightX1 - minRightX0;
     const isStandard = leftCount >= 2 && rightCount >= 2 &&
-      spanCount <= lines.length * 0.35 &&
+      spanCount <= maxSpan &&
       gutterW >= minGutter;
 
-    const isLeftSingleton = regionW > 0 &&
+    const isLeftSingleton = hasRegionW &&
       leftCount === 1 && rightCount >= 4 && spanCount === 0 &&
       gutterW >= minSingletonGutter &&
-      (maxLeftX1 - regionX0) <= 0.28 * regionW &&
-      rightW >= 0.42 * regionW;
-    const isRightSingleton = regionW > 0 &&
+      (maxLeftX1 - regionX0) <= rW28 &&
+      rightW >= rW42;
+    const isRightSingleton = hasRegionW &&
       rightCount === 1 && leftCount >= 4 && spanCount === 0 &&
       gutterW >= minSingletonGutter &&
-      (minRightX0 - regionX0) >= 0.72 * regionW &&
-      leftW >= 0.42 * regionW;
+      (minRightX0 - regionX0) >= rW72 &&
+      leftW >= rW42;
 
     if (!isStandard && !isLeftSingleton && !isRightSingleton) continue;
 
-    const leftIsOuterMargin = regionW > 0 &&
+    const leftIsOuterMargin = hasRegionW &&
       rightCount >= 3 &&
-      (maxLeftX1 - regionX0) <= 0.30 * regionW &&
-      leftW <= 0.27 * regionW &&
-      rightW >= 0.42 * regionW;
-    const rightIsOuterMargin = regionW > 0 &&
+      (maxLeftX1 - regionX0) <= rW30 &&
+      leftW <= rW27 &&
+      rightW >= rW42;
+    const rightIsOuterMargin = hasRegionW &&
       leftCount >= 3 &&
-      (minRightX0 - regionX0) >= 0.70 * regionW &&
-      rightW <= 0.27 * regionW &&
-      leftW >= 0.42 * regionW;
+      (minRightX0 - regionX0) >= rW70 &&
+      rightW <= rW27 &&
+      leftW >= rW42;
 
-    const balance = Math.min(leftCount, rightCount) / Math.max(leftCount, rightCount);
+    const balance = leftCount < rightCount ? (leftCount / rightCount) : (rightCount / leftCount);
     if (
       !best ||
       spanCount < best.spanCount ||
@@ -1255,7 +1380,7 @@ function findBestGutter(lines, regionX0 = 0, regionW = 0) {
 const byTableRowMajor = (a, b) =>
   (a.tableRow - b.tableRow) || (a.tableCol - b.tableCol) || (a.y0 - b.y0) || (a.x0 - b.x0);
 
-function sortReadingOrder(lines, regionW, depth = 0, regionX0 = 0) {
+function sortReadingOrder(lines, regionW, depth = 0, regionX0 = 0, precomputedGutter = undefined) {
   if (lines.length <= 1 || depth >= MAX_READING_ORDER_DEPTH) return [...lines].sort(byY);
 
   const tablesById = new Map();
@@ -1311,7 +1436,7 @@ function sortReadingOrder(lines, regionW, depth = 0, regionX0 = 0) {
     }
   }
 
-  const gutter = findBestGutter(lines, regionX0, regionW);
+  const gutter = precomputedGutter !== undefined ? precomputedGutter : findBestGutter(lines, regionX0, regionW);
   if (gutter) {
     const { cutX, leftIsOuterMargin } = gutter;
     const left = [];
@@ -1361,8 +1486,11 @@ function sortReadingOrder(lines, regionW, depth = 0, regionX0 = 0) {
 
   if (lines.length >= 6) {
     const sorted = [...lines].sort(byY);
-    const minX = Math.min(...sorted.map((l) => l.x0));
-    const maxX = Math.max(...sorted.map((l) => l.x1));
+    let minX = Infinity, maxX = -Infinity;
+    for (let i = 0; i < sorted.length; i++) {
+      if (sorted[i].x0 < minX) minX = sorted[i].x0;
+      if (sorted[i].x1 > maxX) maxX = sorted[i].x1;
+    }
     const spanW = maxX - minX;
     if (spanW > 0) {
       const dividers = [];
@@ -1383,22 +1511,24 @@ function sortReadingOrder(lines, regionW, depth = 0, regionX0 = 0) {
         for (const d of dividers) {
           if (d > prev) {
             const band = sorted.slice(prev, d);
-            if (findBestGutter(band, regionX0, regionW)) anyMultiCol = true;
-            segments.push({ band });
+            const bandGutter = findBestGutter(band, regionX0, regionW);
+            if (bandGutter) anyMultiCol = true;
+            segments.push({ band, gutter: bandGutter });
           }
           segments.push({ divider: sorted[d] });
           prev = d + 1;
         }
         if (prev < sorted.length) {
           const band = sorted.slice(prev);
-          if (findBestGutter(band, regionX0, regionW)) anyMultiCol = true;
-          segments.push({ band });
+          const bandGutter = findBestGutter(band, regionX0, regionW);
+          if (bandGutter) anyMultiCol = true;
+          segments.push({ band, gutter: bandGutter });
         }
         if (anyMultiCol) {
           const out = [];
           for (const seg of segments) {
             if (seg.divider) out.push(seg.divider);
-            else out.push(...sortReadingOrder(seg.band, regionW, depth + 1, regionX0));
+            else out.push(...sortReadingOrder(seg.band, regionW, depth + 1, regionX0, seg.gutter));
           }
           return out;
         }
@@ -1548,18 +1678,46 @@ function estimateLocalBodyGapRatio(ordered, line) {
   return clamp(median(ratios, 0.25), 0.15, 0.98);
 }
 
-function hasSameRowHorizontalSibling(line, allLines) {
-  const cy = (line.y0 + line.y1) / 2;
-  for (const o of allLines) {
-    if (o === line) continue;
-    const ocy = (o.y0 + o.y1) / 2;
-    const minH = Math.min(line.h, o.h);
-    const maxH = Math.max(line.h, o.h);
-    if (maxH / Math.max(1, minH) > 1.45) continue;
-    if (Math.abs(cy - ocy) > minH * 0.48) continue;
-    if (o.x0 >= line.x1 - 1 || line.x0 >= o.x1 - 1) return true;
+function buildLineHasRowSiblingMap(ordered) {
+  const map = new Map();
+  const n = ordered.length;
+  if (n < 2) {
+    for (let i = 0; i < n; i++) map.set(ordered[i], false);
+    return map;
   }
-  return false;
+  const entries = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const l = ordered[i];
+    entries[i] = { l, cy: (l.y0 + l.y1) * 0.5, idx: i };
+    map.set(l, false);
+  }
+  entries.sort((a, b) => (a.cy - b.cy) || (a.idx - b.idx));
+  const hasSib = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const ea = entries[i];
+    const a = ea.l;
+    const acy = ea.cy;
+    const maxDy = a.h * 0.48;
+    for (let j = i + 1; j < n; j++) {
+      const eb = entries[j];
+      const dy = eb.cy - acy;
+      if (dy > maxDy) break;
+      if (hasSib[i] && hasSib[j]) continue;
+      const b = eb.l;
+      const minH = a.h < b.h ? a.h : b.h;
+      const maxH = a.h > b.h ? a.h : b.h;
+      if (maxH / (minH > 1 ? minH : 1) > 1.45) continue;
+      if (dy > minH * 0.48) continue;
+      if (b.x0 >= a.x1 - 1 || a.x0 >= b.x1 - 1) {
+        hasSib[i] = 1;
+        hasSib[j] = 1;
+      }
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    if (hasSib[i]) map.set(entries[i].l, true);
+  }
+  return map;
 }
 
 function estimatePeerColumnRight(ordered, first, cur, refH, lineHasRowSibling, isSemicolon) {
@@ -1700,14 +1858,14 @@ function createLineCluster(l, standalone, tableMeta = null) {
 
 function appendLineToCluster(b, l) {
   const prev = b.lines.at(-1);
-  b.gaps.push(Math.max(0, l.y0 - prev.y1));
+  insertSortedNum(b.gaps, Math.max(0, l.y0 - prev.y1));
   b.lines.push(l);
   b.lineSet.add(l);
-  b.heights.push(l.h);
-  b.bodyX0s.push(l.x0);
+  insertSortedNum(b.heights, l.h);
+  insertSortedNum(b.bodyX0s, l.x0);
   b.chars += l.text.length + 1;
-  b.medH = median(b.heights, l.h);
-  b.medGap = median(b.gaps, 0);
+  b.medH = medianOfSorted(b.heights, l.h);
+  b.medGap = medianOfSorted(b.gaps, 0);
   const lx0 = l.dropCapLeft ?? l.x0;
   if (lx0 < b.bx0) b.bx0 = lx0;
   if (l.x1 > b.bx1) b.bx1 = l.x1;
@@ -1799,7 +1957,7 @@ function canAttachLineToBlock(b, l, ctx) {
   } else {
     if (gap > Math.max(refH * 0.55, normalGap + refH * 0.42)) return false;
     if (shouldBreakZeroGapParagraph({ b, last, cur: l, bx0, bx1, refH, source, regionW, centered, ordered, lineHasRowSibling })) return false;
-    const bodyLeft = first.dropCapLeft != null ? first.dropCapLeft : median(b.bodyX0s, bx0);
+    const bodyLeft = first.dropCapLeft != null ? first.dropCapLeft : medianOfSorted(b.bodyX0s, bx0);
     const isNewIndent = !centered && (l.x0 - bodyLeft) >= refH * 0.75 && (l.x0 - bodyLeft) <= refH * 3.8;
     if (isNewIndent && SENTENCE_END_RE.test(last.text.trim())) return false;
     if (b.chars >= 1750 && SENTENCE_END_RE.test(last.text.trim())) return false;
@@ -1881,14 +2039,21 @@ function materializeClusteredBlocks(blocks, pageW, pageH, { source, regionW, unr
   for (let idx = 0; idx < blocks.length; idx++) {
     const b = blocks[idx];
     const ls = b.lines;
+    const lsLen = ls.length;
     const isPreserved = b.techKind === 'math' || b.techKind === 'code';
-    const text = isPreserved ? ls.map((l) => l.text).join('\n') : dehyphenate(ls.map((l) => l.text));
+    const lineTexts = new Array(lsLen);
+    for (let i = 0; i < lsLen; i++) lineTexts[i] = ls[i].text;
+    const text = isPreserved ? lineTexts.join('\n') : dehyphenate(lineTexts);
     if (isNoiseText(text)) {
       if (text && text.trim().length > 0) {
-        let ox0 = Math.min(...ls.map((l) => l.x0));
-        let oy0 = Math.min(...ls.map((l) => l.y0));
-        let ox1 = Math.max(...ls.map((l) => l.x1));
-        let oy1 = Math.max(...ls.map((l) => l.y1));
+        let ox0 = Infinity, oy0 = Infinity, ox1 = -Infinity, oy1 = -Infinity;
+        for (let i = 0; i < lsLen; i++) {
+          const l = ls[i];
+          if (l.x0 < ox0) ox0 = l.x0;
+          if (l.y0 < oy0) oy0 = l.y0;
+          if (l.x1 > ox1) ox1 = l.x1;
+          if (l.y1 > oy1) oy1 = l.y1;
+        }
         if (unrotateCenter) {
           const obw = ox1 - ox0;
           const obh = oy1 - oy0;
@@ -1905,12 +2070,21 @@ function materializeClusteredBlocks(blocks, pageW, pageH, { source, regionW, unr
       continue;
     }
     const { fontSize, lineHeight, pitch, hasPitch } = measureTypography(ls, source);
-    let x0 = Math.min(...ls.map((l) => (l.dropCapBox ? Math.min(l.x0, l.dropCapBox.x0) : l.x0)));
-    let y0 = Math.min(...ls.map((l) => (l.dropCapBox ? Math.min(l.y0, l.dropCapBox.y0) : l.y0)));
-    let x1 = Math.max(...ls.map((l) => (l.dropCapBox ? Math.max(l.x1, l.dropCapBox.x1) : l.x1)));
-    let y1 = Math.max(...ls.map((l) => (l.dropCapBox ? Math.max(l.y1, l.dropCapBox.y1) : l.y1)));
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let i = 0; i < lsLen; i++) {
+      const l = ls[i];
+      const dc = l.dropCapBox;
+      const lx0 = dc ? (l.x0 < dc.x0 ? l.x0 : dc.x0) : l.x0;
+      const ly0 = dc ? (l.y0 < dc.y0 ? l.y0 : dc.y0) : l.y0;
+      const lx1 = dc ? (l.x1 > dc.x1 ? l.x1 : dc.x1) : l.x1;
+      const ly1 = dc ? (l.y1 > dc.y1 ? l.y1 : dc.y1) : l.y1;
+      if (lx0 < x0) x0 = lx0;
+      if (ly0 < y0) y0 = ly0;
+      if (lx1 > x1) x1 = lx1;
+      if (ly1 > y1) y1 = ly1;
+    }
 
-    let mappedLines;
+    const mappedLines = new Array(lsLen);
     if (unrotateCenter) {
       const bw = x1 - x0;
       const bh = y1 - y0;
@@ -1919,27 +2093,86 @@ function materializeClusteredBlocks(blocks, pageW, pageH, { source, regionW, unr
       y0 = ocy - bh / 2;
       x1 = ocx + bw / 2;
       y1 = ocy + bh / 2;
-      mappedLines = ls.map((l) => {
+      for (let i = 0; i < lsLen; i++) {
+        const l = ls[i];
         const lw = l.x1 - l.x0;
         const lh = l.h;
         const [lcx, lcy] = unrotateCenter((l.x0 + l.x1) / 2, (l.y0 + l.y1) / 2);
-        return { x: +(lcx - lw / 2).toFixed(1), y: +(lcy - lh / 2).toFixed(1), w: +lw.toFixed(1), h: +lh.toFixed(1) };
-      });
+        mappedLines[i] = {
+          x: Math.round((lcx - lw * 0.5) * 10) / 10 || 0,
+          y: Math.round((lcy - lh * 0.5) * 10) / 10 || 0,
+          w: Math.round(lw * 10) / 10 || 0,
+          h: Math.round(lh * 10) / 10 || 0,
+        };
+      }
     } else {
-      mappedLines = ls.map((l) => ({ x: +l.x0.toFixed(1), y: +l.y0.toFixed(1), w: +(l.x1 - l.x0).toFixed(1), h: +l.h.toFixed(1) }));
+      for (let i = 0; i < lsLen; i++) {
+        const l = ls[i];
+        mappedLines[i] = {
+          x: Math.round(l.x0 * 10) / 10 || 0,
+          y: Math.round(l.y0 * 10) / 10 || 0,
+          w: Math.round((l.x1 - l.x0) * 10) / 10 || 0,
+          h: Math.round(l.h * 10) / 10 || 0,
+        };
+      }
     }
 
     const padX = b.standalone ? 3 : 2;
     const padY = b.standalone ? 1 : 2;
     const align = b.standalone ? 'center' : (isPreserved ? 'left' : inferAlign(ls, regionW));
     const indent = (b.standalone || isPreserved) ? 0 : inferIndent(ls, align, fontSize);
-    const family = b.standalone
-      ? 'sans'
-      : majority(ls.map((l) => l.family).filter(Boolean), 'serif');
+    let serifN = 0, sansN = 0, monoN = 0, famOther = false;
+    let firstFam = '';
+    let famOrder1 = '', famOrder2 = '';
+    let boldT = 0, boldF = 0, firstBold = false;
+    let italT = 0, italF = 0, firstItal = false;
+    for (let i = 0; i < lsLen; i++) {
+      const l = ls[i];
+      const fm = l.family;
+      if (fm) {
+        if (fm === 'serif') serifN++;
+        else if (fm === 'sans') sansN++;
+        else if (fm === 'mono') monoN++;
+        else famOther = true;
+        if (!firstFam) firstFam = fm;
+        else if (!famOrder1 && fm !== firstFam) famOrder1 = fm;
+        else if (!famOrder2 && fm !== firstFam && fm !== famOrder1) famOrder2 = fm;
+      }
+      if (typeof l.bold === 'boolean') {
+        if (boldT + boldF === 0) firstBold = l.bold;
+        if (l.bold) boldT++;
+        else boldF++;
+      }
+      if (typeof l.italic === 'boolean') {
+        if (italT + italF === 0) firstItal = l.italic;
+        if (l.italic) italT++;
+        else italF++;
+      }
+    }
+    let family;
+    if (b.standalone) {
+      family = 'sans';
+    } else if (famOther) {
+      family = majority(ls.map((l) => l.family).filter(Boolean), 'serif');
+    } else if (!firstFam) {
+      family = 'serif';
+    } else {
+      const cntOf = (f) => (f === 'serif' ? serifN : (f === 'sans' ? sansN : monoN));
+      family = firstFam;
+      let bestN = cntOf(firstFam);
+      if (famOrder1) {
+        const c1 = cntOf(famOrder1);
+        if (c1 > bestN) { family = famOrder1; bestN = c1; }
+      }
+      if (famOrder2) {
+        const c2 = cntOf(famOrder2);
+        if (c2 > bestN) { family = famOrder2; }
+      }
+    }
     const bold = b.standalone || (!isPreserved && isShortHeading(text))
       ? true
-      : majority(ls.map((l) => l.bold).filter((v) => typeof v === 'boolean'), false);
-    const italic = majority(ls.map((l) => l.italic).filter((v) => typeof v === 'boolean'), false);
+      : (boldT + boldF === 0 ? false : (boldT > boldF ? true : (boldF > boldT ? false : firstBold)));
+    const italic = italT + italF === 0 ? false : (italT > italF ? true : (italF > italT ? false : firstItal));
 
     const blk = {
       id: idx,
@@ -1973,10 +2206,7 @@ function materializeClusteredBlocks(blocks, pageW, pageH, { source, regionW, unr
 function clusterHorizontalLines(lines, pageW, pageH, { source, maxGapFactor, skew = null, regionX0 = 0, regionW = pageW }) {
   if (!lines.length) return { blocks: [], rawBoxes: [], droppedObstacles: [] };
   const ordered = sortReadingOrder(lines, regionW, 0, regionX0);
-  const lineHasRowSibling = new Map();
-  for (const l of ordered) {
-    lineHasRowSibling.set(l, hasSameRowHorizontalSibling(l, ordered));
-  }
+  const lineHasRowSibling = buildLineHasRowSiblingMap(ordered);
   const lineBodyGapCache = new Map();
   const getBodyGapRatio = (l) => {
     const key = `${Math.round(l.h * 2)}:${Math.round(l.x0 / Math.max(8, l.h * 3))}:${l.techKind || ''}`;
@@ -2442,7 +2672,7 @@ function finalizePageLayout(horizLines, vertCols, pageW, pageH, opts) {
       ...horizLines.map((l) => l.text),
       ...vertCols.map((c) => c.text),
     ].join(' ');
-    const isRtlSpread = vertCols.length > horizLines.length || isRtlTextLocal(combinedText);
+    const isRtlSpread = vertCols.length > horizLines.length || isRtlText(combinedText);
 
     const leftHalf = runRegion(leftH, leftV, 0, cutX, 'left');
     const rightHalf = runRegion(rightH, rightV, cutX, pageW - cutX, 'right');
@@ -3614,10 +3844,10 @@ function bucketOcrChunksIntoRows(proseChunks) {
     }
     if (hit) {
       hit.chunks.push(c);
-      hit.hs.push(c.h);
-      hit.cys.push(c.cy);
-      hit.medH = median(hit.hs, c.h);
-      hit.cy = median(hit.cys, c.cy);
+      insertSortedNum(hit.hs, c.h);
+      insertSortedNum(hit.cys, c.cy);
+      hit.medH = medianOfSorted(hit.hs, c.h);
+      hit.cy = medianOfSorted(hit.cys, c.cy);
     } else {
       rows.push({ cy: c.cy, medH: c.h, chunks: [c], hs: [c.h], cys: [c.cy] });
     }

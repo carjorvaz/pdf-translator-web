@@ -7977,6 +7977,50 @@ async function evalHygiene() {
             bad.push(`missing verified semver-pinned CDN import for ${pkg}`);
           }
         }
+        const sha40Re = /^[0-9a-f]{40}$/;
+        const sha64Re = /^[0-9a-f]{64}$/;
+        const heronRev = ocrMod?.HERON_MODEL_REVISION;
+        const heronBaseUrl = ocrMod?.HERON_MODEL_BASE_URL;
+        const heronShaMap = ocrMod?.HERON_MODEL_SHA256;
+        const localRev = LOCAL_MODEL?.revision;
+        if (typeof heronRev !== 'string' || !sha40Re.test(heronRev)) {
+          bad.push(`HERON_MODEL_REVISION must be a 40-char lowercase hex SHA (got ${JSON.stringify(heronRev)})`);
+        }
+        if (typeof heronBaseUrl !== 'string' || !heronBaseUrl) {
+          bad.push('HERON_MODEL_BASE_URL missing');
+        } else {
+          if (/\/resolve\/main(?:\/|$)/i.test(heronBaseUrl)) {
+            bad.push(`HERON_MODEL_BASE_URL must not reference /resolve/main (${heronBaseUrl})`);
+          }
+          if (typeof heronRev === 'string' && sha40Re.test(heronRev) && !heronBaseUrl.includes(`/resolve/${heronRev}`)) {
+            bad.push(`HERON_MODEL_BASE_URL does not pin HERON_MODEL_REVISION (${heronBaseUrl})`);
+          }
+        }
+        if (typeof localRev !== 'string' || !sha40Re.test(localRev)) {
+          bad.push(`LOCAL_MODEL.revision must be a 40-char lowercase hex SHA (got ${JSON.stringify(localRev)})`);
+        }
+        if (!heronShaMap || typeof heronShaMap !== 'object' || Object.keys(heronShaMap).length === 0) {
+          bad.push('HERON_MODEL_SHA256 missing or empty');
+        } else {
+          for (const reqFile of ['model.onnx', 'config.json', 'preprocessor_config.json']) {
+            if (!(reqFile in heronShaMap)) {
+              bad.push(`HERON_MODEL_SHA256 missing required entry "${reqFile}"`);
+            }
+          }
+          for (const [artifact, digest] of Object.entries(heronShaMap)) {
+            if (typeof digest !== 'string' || !sha64Re.test(digest)) {
+              bad.push(`HERON_MODEL_SHA256[${artifact}] must be a 64-char lowercase hex SHA-256 digest`);
+            }
+          }
+        }
+        for (const rel of prodFiles) {
+          const full = resolve(REPO_ROOT, rel);
+          if (!existsSync(full)) continue;
+          const src = readFileSync(full, 'utf8');
+          if (/https:\/\/huggingface\.co\/[^\s'"`]+\/resolve\/main(?:\/|['"`\s]|$)/i.test(src)) {
+            bad.push(`${rel}: contains unpinned HuggingFace /resolve/main URL`);
+          }
+        }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
       ['pure core modules (layout, background, prompt) have zero DOM/browser/CDN coupling & index.html is local-only', 3, () => {
@@ -8619,7 +8663,7 @@ export async function runScoreboard({ bench = false } = {}) {
   };
 }
 
-function compareReports(current, baseline) {
+function compareReports(current, baseline, { maxPerfRegressionPct = null } = {}) {
   const baseCats = new Map((baseline.categories || []).map((c) => [c.id, c]));
   const catDeltas = current.categories.map((c) => {
     const prev = baseCats.get(c.id)?.score ?? 0;
@@ -8660,38 +8704,84 @@ function compareReports(current, baseline) {
   }
 
   let perfDiff = null;
+  let perfSummary = null;
+  const perfRegressions = [];
   const curWorkloads = current.diagnostics?.perf?.workloads;
   const baseWorkloads = baseline.diagnostics?.perf?.workloads;
   if (curWorkloads && baseWorkloads) {
     perfDiff = {};
+    let baseSum = 0;
+    let curSum = 0;
     for (const [name, cw] of Object.entries(curWorkloads)) {
       const bw = baseWorkloads[name];
       if (!bw) continue;
+      const baseMs = Number(bw.durationMs) || 0;
+      const curMs = Number(cw.durationMs) || 0;
+      const denomBase = Math.max(0.01, baseMs);
+      const denomCur = Math.max(0.01, curMs);
+      const deltaMs = +(curMs - baseMs).toFixed(2);
+      const deltaPct = +(((curMs - baseMs) / denomBase) * 100).toFixed(1);
+      const ratio = +(curMs / denomBase).toFixed(2);
+      const speedupX = +(baseMs / denomCur).toFixed(2);
+      const opsPerSec = cw.opsPerSec ?? +(cw.iterations / Math.max(0.0001, curMs / 1000)).toFixed(1);
+      const baselineOpsPerSec = bw.opsPerSec ?? +(bw.iterations / Math.max(0.0001, baseMs / 1000)).toFixed(1);
+      const isPerfReg = maxPerfRegressionPct !== null && deltaPct > maxPerfRegressionPct;
+      baseSum += baseMs;
+      curSum += curMs;
       perfDiff[name] = {
-        baselineMs: bw.durationMs,
-        currentMs: cw.durationMs,
-        deltaMs: +(cw.durationMs - bw.durationMs).toFixed(2),
-        ratio: +(cw.durationMs / Math.max(0.01, bw.durationMs)).toFixed(2),
+        baselineMs: baseMs,
+        currentMs: curMs,
+        deltaMs,
+        deltaPct,
+        ratio,
+        speedupX,
+        baselineOpsPerSec,
+        opsPerSec,
         baselineHeapBytes: bw.heapDeltaBytes,
         currentHeapBytes: cw.heapDeltaBytes,
         baselineOutputBytes: bw.outputBytes,
         currentOutputBytes: cw.outputBytes,
+        regressed: isPerfReg,
+      };
+      if (isPerfReg) {
+        perfRegressions.push({
+          workload: name,
+          baselineMs: baseMs,
+          currentMs: curMs,
+          deltaPct,
+          speedupX,
+          maxPerfRegressionPct,
+        });
+      }
+    }
+    if (Object.keys(perfDiff).length > 0) {
+      perfSummary = {
+        baselineTotalMs: +baseSum.toFixed(2),
+        currentTotalMs: +curSum.toFixed(2),
+        deltaMs: +(curSum - baseSum).toFixed(2),
+        deltaPct: +(((curSum - baseSum) / Math.max(0.01, baseSum)) * 100).toFixed(1),
+        speedupX: +(baseSum / Math.max(0.01, curSum)).toFixed(2),
       };
     }
   }
 
   const totalDelta = current.total - (baseline.total ?? 0);
+  const perfRegressed = perfRegressions.length > 0;
   return {
     baselineTotal: baseline.total ?? 0,
     currentTotal: current.total,
     totalDelta,
-    regressed: totalDelta < 0 || regressions.length > 0 || missing.length > 0,
+    regressed: totalDelta < 0 || regressions.length > 0 || missing.length > 0 || perfRegressed,
+    perfRegressed,
+    maxPerfRegressionPct,
     categories: catDeltas,
     gains,
     regressions,
     missing,
     added,
     perfDiff,
+    perfSummary,
+    perfRegressions,
   };
 }
 
@@ -8764,9 +8854,30 @@ function formatHumanReport(report, comparison = null) {
       }
     }
     if (comparison.perfDiff && Object.keys(comparison.perfDiff).length > 0) {
-      lines.push('  Perf Telemetry Diff (non-scoring):');
+      lines.push('  Perf Loss-Curve Comparison (non-scoring):');
+      lines.push(`    ${padRight('Workload', 24)} ${padLeft('BaseMs -> CurrMs', 21)} ${padLeft('Delta%', 9)} ${padLeft('Speedup', 9)} ${padLeft('Ops/sec', 11)}`);
+      lines.push('    ------------------------------------------------------------------------------');
       for (const [k, d] of Object.entries(comparison.perfDiff)) {
-        lines.push(`    ${padRight(k, 24)} ${d.baselineMs}ms -> ${d.currentMs}ms (${fmtDelta(d.deltaMs)}ms, ${d.ratio}x, out=${d.currentOutputBytes}B)`);
+        const msCol = `${d.baselineMs.toFixed(2)} -> ${d.currentMs.toFixed(2)}`;
+        const pctStr = `${d.deltaPct > 0 ? '+' : ''}${d.deltaPct.toFixed(1)}%`;
+        const spdStr = `${d.speedupX.toFixed(2)}x`;
+        const opsStr = `${Number(d.opsPerSec).toFixed(1)}/s`;
+        const flag = d.regressed ? ' [REGRESSED]' : '';
+        lines.push(`    ${padRight(k, 24)} ${padLeft(msCol, 21)} ${padLeft(pctStr, 9)} ${padLeft(spdStr, 9)} ${padLeft(opsStr, 11)}${flag}`);
+      }
+      if (comparison.perfSummary) {
+        const s = comparison.perfSummary;
+        const msCol = `${s.baselineTotalMs.toFixed(2)} -> ${s.currentTotalMs.toFixed(2)}`;
+        const pctStr = `${s.deltaPct > 0 ? '+' : ''}${s.deltaPct.toFixed(1)}%`;
+        const spdStr = `${s.speedupX.toFixed(2)}x`;
+        lines.push('    ------------------------------------------------------------------------------');
+        lines.push(`    ${padRight('TOTAL', 24)} ${padLeft(msCol, 21)} ${padLeft(pctStr, 9)} ${padLeft(spdStr, 9)}`);
+      }
+      if (comparison.perfRegressions?.length) {
+        lines.push(`  Perf Regressions (threshold > ${comparison.maxPerfRegressionPct}%):`);
+        for (const r of comparison.perfRegressions) {
+          lines.push(`    [PERF +${r.deltaPct.toFixed(1)}%] ${r.workload} (${r.baselineMs.toFixed(2)}ms -> ${r.currentMs.toFixed(2)}ms, ${r.speedupX.toFixed(2)}x)`);
+        }
       }
     }
     lines.push('');
@@ -8783,7 +8894,7 @@ function formatHumanReport(report, comparison = null) {
 }
 
 function parseCliArgs(argv) {
-  const opts = { json: false, bench: false, compare: null, writeBaseline: null, history: null, help: false };
+  const opts = { json: false, bench: false, compare: null, writeBaseline: null, history: null, maxPerfRegression: null, help: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--json') opts.json = true;
@@ -8792,6 +8903,13 @@ function parseCliArgs(argv) {
     else if (a === '--compare') {
       if (!argv[i + 1]) throw new Error('--compare requires a <baseline.json> path');
       opts.compare = argv[++i];
+    } else if (a === '--max-perf-regression') {
+      if (argv[i + 1] === undefined) throw new Error('--max-perf-regression requires a non-negative <pct> number');
+      const pct = Number(argv[++i]);
+      if (!Number.isFinite(pct) || pct < 0) {
+        throw new Error(`--max-perf-regression must be a finite number >= 0 (got "${argv[i]}")`);
+      }
+      opts.maxPerfRegression = pct;
     } else if (a === '--write-baseline') {
       if (!argv[i + 1]) throw new Error('--write-baseline requires an output <path>');
       opts.writeBaseline = argv[++i];
@@ -8802,6 +8920,9 @@ function parseCliArgs(argv) {
       throw new Error(`Unknown option: ${a}`);
     }
   }
+  if (opts.maxPerfRegression !== null && !opts.compare) {
+    throw new Error('--max-perf-regression requires --compare <baseline.json>');
+  }
   return opts;
 }
 
@@ -8810,12 +8931,13 @@ function printUsage() {
     'Usage: node eval/scoreboard.mjs [options]',
     '',
     'Options:',
-    '  --json                    Emit structured JSON report',
-    '  --bench                   Run extended deterministic perf benchmarks (non-scoring telemetry)',
-    '  --history <path.jsonl>    Append compact JSONL loss-curve telemetry record to <path>',
-    '  --write-baseline <path>   Write JSON baseline snapshot to <path>',
-    '  --compare <baseline.json> Compare against baseline (exits 1 on any regression or missing check)',
-    '  --help, -h                Show this help',
+    '  --json                         Emit structured JSON report',
+    '  --bench                        Run extended deterministic perf benchmarks (non-scoring telemetry)',
+    '  --history <path.jsonl>         Append compact JSONL loss-curve telemetry record to <path>',
+    '  --write-baseline <path>        Write JSON baseline snapshot to <path>',
+    '  --compare <baseline.json>      Compare against baseline (exits 1 on any regression or missing check)',
+    '  --max-perf-regression <pct>    With --compare, exit 1 if any perf workload regresses beyond <pct>%',
+    '  --help, -h                     Show this help',
   ].join('\n'));
 }
 
@@ -8863,7 +8985,7 @@ async function main() {
       process.exit(2);
     }
     const baseline = JSON.parse(readFileSync(cmpPath, 'utf8'));
-    comparison = compareReports(report, baseline);
+    comparison = compareReports(report, baseline, { maxPerfRegressionPct: opts.maxPerfRegression });
   }
 
   if (opts.json) {
