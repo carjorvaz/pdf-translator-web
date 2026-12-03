@@ -53,3 +53,7 @@ node eval/dst.mjs --seeds 200
 ```
 
 Open `eval/dashboard.html` to inspect combined `scoreboard.mjs --bench --history` and `quality.mjs --history` JSONL loss-curve trajectories interactively.
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0).
