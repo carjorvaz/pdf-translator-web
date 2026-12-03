@@ -1,3 +1,5 @@
+import { langInfo } from './prompt.js';
+
 const DOC_SAMPLE_BYTES = 16384;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const READER_MODES = new Set(['idle', 'ready', 'translating', 'batch', 'exporting']);
@@ -9,9 +11,88 @@ const PREFETCH_PHASES = new Set(['idle', 'scheduled', 'running']);
 const CONFIRM_KINDS = new Set(['none', 'local', 'heron']);
 const SEARCH_PHASES = new Set(['idle', 'indexing', 'ready']);
 const WORKER_PHASES = new Set(['idle', 'loading', 'ready']);
+const TEXT_ENCODER = new TextEncoder();
+const MAX_OVERRIDE_ENTRIES_DEFAULT = 10000;
+const MAX_OVERRIDE_ENTRIES_CAP = 100000;
+const MAX_OVERRIDE_TEXT_DEFAULT = 32768;
+const MAX_OVERRIDE_TEXT_CAP = 262144;
+const FORBIDDEN_OVERRIDE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_TELEMETRY_SAMPLES_CAP = 4096;
+const MAX_TELEMETRY_STAGES_CAP = 256;
+const MAX_TELEMETRY_COUNTERS_CAP = 512;
+const MAX_TELEMETRY_GAUGES_CAP = 512;
+const MAX_TELEMETRY_META_KEYS = 16;
+
+export const LAYOUT_CACHE_REV = 'v8';
+
+export const VALID_READER_EVENTS = new Set([
+  'LOAD_DOC',
+  'NAVIGATE',
+  'START_TRANSLATE',
+  'FINISH_TRANSLATE',
+  'CANCEL_ACTIVE',
+  'INVALIDATE_TRANSLATIONS',
+  'START_BATCH',
+  'FINISH_BATCH',
+  'CANCEL_BATCH',
+  'START_EXPORT',
+  'FINISH_EXPORT',
+  'START_PREFETCH',
+  'FINISH_PREFETCH',
+]);
+
+export const VALID_APP_EVENTS = new Set([
+  'BEGIN_DOC_LOAD',
+  'COMMIT_DOC_LOAD',
+  'LOAD_DOC',
+  'FAIL_DOC_LOAD',
+  'COMMIT_OUTLINE',
+  'NAVIGATE',
+  'START_PAGE_OP',
+  'SET_PAGE_OP_PHASE',
+  'FINISH_PAGE_OP',
+  'CANCEL_PAGE_OP',
+  'CANCEL_BATCH_OP',
+  'CANCEL_ACTIVE',
+  'TOGGLE_MODE',
+  'INVALIDATE_TRANSLATIONS',
+  'INVALIDATE',
+  'START_BATCH',
+  'FINISH_BATCH',
+  'CANCEL_BATCH',
+  'START_EXPORT',
+  'FINISH_EXPORT',
+  'START_PREFETCH_TIMER',
+  'FIRE_PREFETCH',
+  'FINISH_PREFETCH',
+  'CANCEL_PREFETCH',
+  'OPEN_CONFIRM',
+  'RESOLVE_CONFIRM',
+  'CANCEL_CONFIRM',
+  'MARK_CONFIRMED',
+  'OPEN_SEARCH',
+  'CLOSE_SEARCH',
+  'START_SEARCH_INDEX',
+  'COMMIT_SEARCH_INDEX',
+  'FAIL_SEARCH_INDEX',
+  'MARK_PAGE_DIRTY',
+  'START_GLOSSARY_MINE',
+  'FINISH_GLOSSARY_MINE',
+  'WORKER_INIT',
+  'WORKER_PROGRESS',
+  'WORKER_READY',
+  'WORKER_RESET',
+]);
 
 function invariant(cond, msg) {
-  if (!cond) throw new Error(`state invariant failed: ${msg}`);
+  if (!cond) {
+    try {
+      throw new Error(`[invariant] state invariant failed: ${msg}`);
+    } catch (err) {
+      err.isInvariant = true;
+      throw err;
+    }
+  }
 }
 
 const SHA256_K = new Uint32Array([
@@ -25,7 +106,19 @@ const SHA256_K = new Uint32Array([
   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]);
 
-function sha256Hex(bytes) {
+function toSha256Bytes(input) {
+  if (typeof input === 'string') return TEXT_ENCODER.encode(input);
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  invariant(false, 'sha256Hex input must be string, Uint8Array, ArrayBuffer, or ArrayBufferView');
+  return new Uint8Array(0);
+}
+
+export function sha256Hex(input) {
+  const bytes = toSha256Bytes(input);
   const len = bytes.length;
   const bitLenHi = Math.floor((len * 8) / 0x100000000);
   const bitLenLo = (len * 8) >>> 0;
@@ -90,9 +183,11 @@ function sha256Hex(bytes) {
     h7 = (h7 + h) >>> 0;
   }
 
-  return [h0, h1, h2, h3, h4, h5, h6, h7]
+  const hex = [h0, h1, h2, h3, h4, h5, h6, h7]
     .map((v) => v.toString(16).padStart(8, '0'))
     .join('');
+  invariant(SHA256_HEX_RE.test(hex), 'sha256Hex must emit 64-char lowercase hex');
+  return hex;
 }
 
 function toByteView(input) {
@@ -206,8 +301,20 @@ function assertTransitionResult(prev, next) {
   return next;
 }
 
-export function transition(state, event) {
-  if (!state || !event || typeof event.type !== 'string') return state;
+export function transition(state, event, opts = null) {
+  const strict = Boolean(opts && opts.strict === true);
+  if (!state) {
+    if (strict) invariant(false, 'transition requires a state object');
+    return state;
+  }
+  if (!event || typeof event.type !== 'string') {
+    if (strict) invariant(false, 'transition requires an event object with string type');
+    return state;
+  }
+  if (!VALID_READER_EVENTS.has(event.type)) {
+    if (strict) invariant(false, `unknown reader event type: ${event.type}`);
+    return state;
+  }
 
   switch (event.type) {
     case 'LOAD_DOC': {
@@ -343,6 +450,7 @@ export function transition(state, event) {
     }
 
     default:
+      invariant(false, `unhandled reader event type: ${event.type}`);
       return state;
   }
 }
@@ -379,6 +487,11 @@ export function createPageCache(maxEntries = 24, opts = {}) {
       map.set(key, value);
       hits++;
       return value;
+    },
+
+    peek(key) {
+      invariant(map.size <= cap, 'pageCache size exceeded maxEntries');
+      return map.get(key);
     },
 
     set(key, value) {
@@ -453,6 +566,12 @@ export function createPageCache(maxEntries = 24, opts = {}) {
 
     keys() {
       return Array.from(map.keys());
+    },
+
+    entries() {
+      const out = Array.from(map.entries());
+      invariant(out.length === map.size && out.length <= cap, 'pageCache entries length invariant violated');
+      return out;
     },
 
     stats() {
@@ -1067,8 +1186,20 @@ export function activeCancelAction(readerState, appState) {
   return 'none';
 }
 
-export function appTransition(state, event) {
-  if (!state || !event || typeof event.type !== 'string') return state;
+export function appTransition(state, event, opts = null) {
+  const strict = Boolean(opts && opts.strict === true);
+  if (!state) {
+    if (strict) invariant(false, 'appTransition requires a state object');
+    return state;
+  }
+  if (!event || typeof event.type !== 'string') {
+    if (strict) invariant(false, 'appTransition requires an event object with string type');
+    return state;
+  }
+  if (!VALID_APP_EVENTS.has(event.type)) {
+    if (strict) invariant(false, `unknown app event type: ${event.type}`);
+    return state;
+  }
 
   switch (event.type) {
     case 'BEGIN_DOC_LOAD': {
@@ -1625,6 +1756,382 @@ export function appTransition(state, event) {
     }
 
     default:
+      invariant(false, `unhandled app event type: ${event.type}`);
       return state;
   }
+}
+
+export function modeCacheKey(opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const rawOcr = typeof o.ocrLang === 'string' && o.ocrLang.trim()
+    ? o.ocrLang.trim()
+    : (langInfo(!o.sourceLang || o.sourceLang === 'auto' ? 'fr' : o.sourceLang).ocr || 'fr');
+  const ocrLang = String(rawOcr).replace(/[^a-zA-Z0-9_-]/g, '') || 'fr';
+  const prefix = o.forceOcr ? 'ocr' : 'auto';
+  const tech = o.preserveTechnical ? 'tech1' : 'tech0';
+  const dl = o.deepLayout ? 'dl1' : 'dl0';
+  const rawRev = typeof o.rev === 'string' && o.rev.trim() ? o.rev.trim() : LAYOUT_CACHE_REV;
+  const rev = rawRev.replace(/[^a-zA-Z0-9._-]/g, '') || LAYOUT_CACHE_REV;
+  const key = `${prefix}-${ocrLang}-${tech}-${dl}-${rev}`;
+  invariant(key.length > 0 && !key.includes(':'), 'modeCacheKey must be a non-empty colon-free string');
+  return key;
+}
+
+export function sanitizeOverrides(raw, opts = {}) {
+  const rawMaxEntries = opts?.maxEntries === undefined ? MAX_OVERRIDE_ENTRIES_DEFAULT : Number(opts.maxEntries);
+  invariant(
+    Number.isFinite(rawMaxEntries) && rawMaxEntries >= 1 && rawMaxEntries <= MAX_OVERRIDE_ENTRIES_CAP,
+    'sanitizeOverrides maxEntries must be in [1, 100000]'
+  );
+  const maxEntries = Math.trunc(rawMaxEntries);
+  const rawMaxText = opts?.maxTextLength === undefined ? MAX_OVERRIDE_TEXT_DEFAULT : Number(opts.maxTextLength);
+  invariant(
+    Number.isFinite(rawMaxText) && rawMaxText >= 1 && rawMaxText <= MAX_OVERRIDE_TEXT_CAP,
+    'sanitizeOverrides maxTextLength must be in [1, 262144]'
+  );
+  const maxTextLen = Math.trunc(rawMaxText);
+  const maxScan = Math.min(MAX_OVERRIDE_ENTRIES_CAP * 2, Math.max(maxEntries * 4, 4096));
+
+  const base = createBlockOverrides();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+
+  let editedCount = 0;
+  if (raw.edited && typeof raw.edited === 'object' && !Array.isArray(raw.edited)) {
+    const editedKeys = Object.keys(raw.edited);
+    const limit = Math.min(editedKeys.length, maxScan);
+    for (let i = 0; i < limit && editedCount < maxEntries; i++) {
+      const k = editedKeys[i];
+      if (!k || FORBIDDEN_OVERRIDE_KEYS.has(k)) continue;
+      const v = raw.edited[k];
+      if (typeof v !== 'string') continue;
+      const trimmed = v.trim();
+      if (!trimmed) continue;
+      base.edited[k] = trimmed.length > maxTextLen ? trimmed.slice(0, maxTextLen) : trimmed;
+      editedCount++;
+    }
+  }
+
+  let hiddenCount = 0;
+  if (raw.hidden && typeof raw.hidden === 'object' && !Array.isArray(raw.hidden)) {
+    const hiddenKeys = Object.keys(raw.hidden);
+    const limit = Math.min(hiddenKeys.length, maxScan);
+    for (let i = 0; i < limit && hiddenCount < maxEntries; i++) {
+      const k = hiddenKeys[i];
+      if (!k || FORBIDDEN_OVERRIDE_KEYS.has(k)) continue;
+      if (raw.hidden[k] === true) {
+        base.hidden[k] = true;
+        hiddenCount++;
+      }
+    }
+  }
+
+  invariant(editedCount <= maxEntries && hiddenCount <= maxEntries, 'sanitizeOverrides exceeded maxEntries bound');
+  return base;
+}
+
+export function hasVisibleTranslation(blocks) {
+  if (!Array.isArray(blocks) || blocks.length === 0) return false;
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (!b || typeof b !== 'object') continue;
+    if (!b.preserve && !b.hidden && typeof b.tr === 'string' && b.tr.trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function cmpCodeUnit(a, b) {
+  return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+function sanitizeTelemetryMeta(meta) {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null;
+  const keys = Object.keys(meta);
+  const out = {};
+  const limit = Math.min(keys.length, MAX_TELEMETRY_META_KEYS);
+  let count = 0;
+  for (let i = 0; i < limit; i++) {
+    const k = keys[i];
+    if (!k || FORBIDDEN_OVERRIDE_KEYS.has(k)) continue;
+    const v = meta[k];
+    if (v === null || typeof v === 'boolean' || typeof v === 'string') {
+      out[k] = v;
+      count++;
+    } else if (typeof v === 'number' && Number.isFinite(v)) {
+      out[k] = v;
+      count++;
+    }
+  }
+  return count > 0 ? out : null;
+}
+
+export function createTelemetryTracker(opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const rawSamples = o.maxSamples === undefined ? 256 : Number(o.maxSamples);
+  invariant(
+    Number.isFinite(rawSamples) && rawSamples >= 1 && rawSamples <= MAX_TELEMETRY_SAMPLES_CAP,
+    'telemetry maxSamples must be in [1, 4096]'
+  );
+  const sampleCap = Math.trunc(rawSamples);
+
+  const rawStages = o.maxStages === undefined ? 64 : Number(o.maxStages);
+  invariant(
+    Number.isFinite(rawStages) && rawStages >= 1 && rawStages <= MAX_TELEMETRY_STAGES_CAP,
+    'telemetry maxStages must be in [1, 256]'
+  );
+  const stageCap = Math.trunc(rawStages);
+
+  const rawCounters = o.maxCounters === undefined ? 128 : Number(o.maxCounters);
+  invariant(
+    Number.isFinite(rawCounters) && rawCounters >= 1 && rawCounters <= MAX_TELEMETRY_COUNTERS_CAP,
+    'telemetry maxCounters must be in [1, 512]'
+  );
+  const counterCap = Math.trunc(rawCounters);
+
+  const rawGauges = o.maxGauges === undefined ? 128 : Number(o.maxGauges);
+  invariant(
+    Number.isFinite(rawGauges) && rawGauges >= 1 && rawGauges <= MAX_TELEMETRY_GAUGES_CAP,
+    'telemetry maxGauges must be in [1, 512]'
+  );
+  const gaugeCap = Math.trunc(rawGauges);
+
+  let clockNow;
+  if (o.now !== undefined) {
+    invariant(typeof o.now === 'function', 'telemetry now must be a function');
+    clockNow = o.now;
+  } else if (o.clock && typeof o.clock === 'object') {
+    if (typeof o.clock.now === 'function') {
+      clockNow = () => o.clock.now();
+    } else if (typeof o.clock.now === 'number') {
+      clockNow = () => o.clock.now;
+    } else {
+      invariant(false, 'telemetry clock must provide numeric or function now');
+    }
+  } else {
+    clockNow = () => (typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now());
+  }
+
+  const readNow = () => {
+    const t = Number(clockNow());
+    invariant(Number.isFinite(t), 'telemetry clock returned non-finite timestamp');
+    return t;
+  };
+
+  const stages = new Map();
+  const counters = new Map();
+  const gauges = new Map();
+  const recentBuf = new Array(sampleCap);
+  let recentCount = 0;
+  let recentCursor = 0;
+  let spanSeq = 0;
+
+  function recordStage(stage, durationMs, meta = null) {
+    invariant(typeof stage === 'string' && stage.trim().length > 0, 'telemetry stage must be a non-empty string');
+    const name = stage.trim();
+    invariant(!FORBIDDEN_OVERRIDE_KEYS.has(name), `telemetry stage name forbidden: ${name}`);
+    const dur = Number(durationMs);
+    invariant(Number.isFinite(dur) && dur >= 0, 'telemetry durationMs must be a finite non-negative number');
+
+    let bucket = stages.get(name);
+    if (!bucket) {
+      if (stages.size >= stageCap) {
+        const oldest = stages.keys().next().value;
+        if (oldest !== undefined) stages.delete(oldest);
+      }
+      bucket = {
+        count: 0,
+        totalMs: 0,
+        minMs: Infinity,
+        maxMs: 0,
+        lastMs: 0,
+        samples: new Float64Array(sampleCap),
+        sampleCount: 0,
+        sampleCursor: 0,
+      };
+      stages.set(name, bucket);
+    }
+
+    bucket.count += 1;
+    bucket.totalMs += dur;
+    if (dur < bucket.minMs) bucket.minMs = dur;
+    if (dur > bucket.maxMs) bucket.maxMs = dur;
+    bucket.lastMs = dur;
+    bucket.samples[bucket.sampleCursor] = dur;
+    bucket.sampleCursor = (bucket.sampleCursor + 1) % sampleCap;
+    if (bucket.sampleCount < sampleCap) bucket.sampleCount += 1;
+
+    const cleanMeta = sanitizeTelemetryMeta(meta);
+    const span = {
+      seq: ++spanSeq,
+      stage: name,
+      durationMs: dur,
+      atMs: readNow(),
+      meta: cleanMeta,
+    };
+    recentBuf[recentCursor] = span;
+    recentCursor = (recentCursor + 1) % sampleCap;
+    if (recentCount < sampleCap) recentCount += 1;
+
+    invariant(stages.size <= stageCap, 'telemetry stages exceeded maxStages');
+    invariant(
+      bucket.sampleCount <= sampleCap && bucket.minMs <= bucket.maxMs && Number.isFinite(bucket.totalMs),
+      'telemetry stage stats invariant violated'
+    );
+    invariant(recentCount <= sampleCap, 'telemetry recentSpans exceeded maxSamples');
+
+    return {
+      seq: span.seq,
+      stage: span.stage,
+      durationMs: span.durationMs,
+      atMs: span.atMs,
+      meta: span.meta ? { ...span.meta } : null,
+    };
+  }
+
+  function startSpan(stage, meta = null) {
+    invariant(typeof stage === 'string' && stage.trim().length > 0, 'telemetry stage must be a non-empty string');
+    const name = stage.trim();
+    invariant(!FORBIDDEN_OVERRIDE_KEYS.has(name), `telemetry stage name forbidden: ${name}`);
+    const baseMeta = sanitizeTelemetryMeta(meta);
+    const startedAt = readNow();
+    let ended = false;
+    let settledSpan = null;
+
+    return {
+      stage: name,
+      startedAt,
+      end(extra = null) {
+        if (ended) return settledSpan;
+        ended = true;
+        const endedAt = readNow();
+        const dur = Math.max(0, endedAt - startedAt);
+        const extraMeta = sanitizeTelemetryMeta(extra);
+        let merged = baseMeta;
+        if (baseMeta && extraMeta) merged = { ...baseMeta, ...extraMeta };
+        else if (extraMeta) merged = extraMeta;
+        settledSpan = recordStage(name, dur, merged);
+        return settledSpan;
+      },
+    };
+  }
+
+  function incCounter(name, delta = 1) {
+    invariant(typeof name === 'string' && name.trim().length > 0, 'telemetry counter name must be a non-empty string');
+    const key = name.trim();
+    invariant(!FORBIDDEN_OVERRIDE_KEYS.has(key), `telemetry counter name forbidden: ${key}`);
+    const d = Number(delta);
+    invariant(Number.isFinite(d), 'telemetry counter delta must be finite');
+    if (!counters.has(key) && counters.size >= counterCap) {
+      const oldest = counters.keys().next().value;
+      if (oldest !== undefined) counters.delete(oldest);
+    }
+    const nextVal = (counters.get(key) || 0) + d;
+    invariant(Number.isFinite(nextVal), 'telemetry counter value must remain finite');
+    counters.set(key, nextVal);
+    invariant(counters.size <= counterCap, 'telemetry counters exceeded maxCounters');
+    return nextVal;
+  }
+
+  function setGauge(name, value) {
+    invariant(typeof name === 'string' && name.trim().length > 0, 'telemetry gauge name must be a non-empty string');
+    const key = name.trim();
+    invariant(!FORBIDDEN_OVERRIDE_KEYS.has(key), `telemetry gauge name forbidden: ${key}`);
+    const v = Number(value);
+    invariant(Number.isFinite(v), 'telemetry gauge value must be finite');
+    if (!gauges.has(key) && gauges.size >= gaugeCap) {
+      const oldest = gauges.keys().next().value;
+      if (oldest !== undefined) gauges.delete(oldest);
+    }
+    gauges.set(key, v);
+    invariant(gauges.size <= gaugeCap, 'telemetry gauges exceeded maxGauges');
+    return v;
+  }
+
+  function reset() {
+    stages.clear();
+    counters.clear();
+    gauges.clear();
+    recentBuf.fill(undefined);
+    recentCount = 0;
+    recentCursor = 0;
+    spanSeq = 0;
+  }
+
+  function snapshot() {
+    const stagesOut = {};
+    const stageNames = Array.from(stages.keys()).sort(cmpCodeUnit);
+    for (let i = 0; i < stageNames.length; i++) {
+      const name = stageNames[i];
+      const b = stages.get(name);
+      const n = b.sampleCount;
+      invariant(n >= 1 && n <= sampleCap && b.count >= n, 'telemetry bucket sampleCount invariant violated');
+      const sorted = new Float64Array(n);
+      for (let j = 0; j < n; j++) sorted[j] = b.samples[j];
+      sorted.sort();
+      const p95Idx = Math.min(n - 1, Math.max(0, Math.ceil(n * 0.95) - 1));
+      const p95Ms = sorted[p95Idx];
+      const avgMs = b.totalMs / b.count;
+      invariant(
+        Number.isFinite(avgMs) && Number.isFinite(p95Ms) && b.minMs <= p95Ms && p95Ms <= b.maxMs,
+        'telemetry snapshot metrics invariant violated'
+      );
+      stagesOut[name] = {
+        count: b.count,
+        totalMs: b.totalMs,
+        minMs: b.minMs,
+        maxMs: b.maxMs,
+        avgMs,
+        p95Ms,
+        lastMs: b.lastMs,
+      };
+    }
+
+    const countersOut = {};
+    const counterNames = Array.from(counters.keys()).sort(cmpCodeUnit);
+    for (let i = 0; i < counterNames.length; i++) {
+      const k = counterNames[i];
+      countersOut[k] = counters.get(k);
+    }
+
+    const gaugesOut = {};
+    const gaugeNames = Array.from(gauges.keys()).sort(cmpCodeUnit);
+    for (let i = 0; i < gaugeNames.length; i++) {
+      const k = gaugeNames[i];
+      gaugesOut[k] = gauges.get(k);
+    }
+
+    const recentSpans = [];
+    const startIdx = recentCount < sampleCap ? 0 : recentCursor;
+    for (let i = 0; i < recentCount; i++) {
+      const sp = recentBuf[(startIdx + i) % sampleCap];
+      if (!sp) continue;
+      recentSpans.push({
+        seq: sp.seq,
+        stage: sp.stage,
+        durationMs: sp.durationMs,
+        atMs: sp.atMs,
+        meta: sp.meta ? { ...sp.meta } : null,
+      });
+    }
+    invariant(recentSpans.length <= sampleCap, 'telemetry snapshot recentSpans exceeded maxSamples');
+
+    return {
+      stages: stagesOut,
+      counters: countersOut,
+      gauges: gaugesOut,
+      recentSpans,
+    };
+  }
+
+  return {
+    recordStage,
+    startSpan,
+    incCounter,
+    setGauge,
+    reset,
+    snapshot,
+  };
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
@@ -31,6 +31,7 @@ import * as exportMod from '../export.js';
 const { exportPdf, winAnsi } = exportMod;
 const truetypeMod = await import('../truetype.js').catch(() => null);
 const ocrMod = await import('../ocr.js').catch(() => null);
+const cacheMod = await import('../cache.js').catch(() => null);
 
 import {
   VirtualClock, topLeftViewport, rotated90Viewport,
@@ -59,8 +60,9 @@ async function runCheck(label, max, fn) {
       return { label, max, score: res ? max : 0, pass: res, detail: res ? '' : 'assertion failed' };
     }
     if (res && typeof res === 'object') {
-      const score = Math.max(0, Math.min(max, Math.round(res.score ?? (res.pass ? max : 0))));
+      let score = Math.max(0, Math.min(max, Math.round(res.score ?? (res.pass ? max : 0))));
       const pass = res.pass !== undefined ? Boolean(res.pass) : score === max;
+      if (!pass && max > 0 && score >= max) score = max - 1;
       return { label, max, score, pass, detail: String(res.detail || '') };
     }
     return { label, max, score: 0, pass: false, detail: 'invalid check return value' };
@@ -93,6 +95,65 @@ async function runCategory(id, name, max, runner, diagnostics) {
   const score = cases.reduce((s, c) => s + c.score, 0);
   diagnostics.timingsMs[id] = durationMs;
   return { id, name, max, score, cases };
+}
+
+async function withDeterministicTimers(fn) {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let now = 0;
+  let seq = 0;
+  let nextId = 1;
+  const queue = [];
+  const handles = new Map();
+
+  globalThis.setTimeout = (cb, delay = 0, ...args) => {
+    const id = nextId++;
+    const ev = { at: now + Math.max(0, Number(delay) || 0), seq: ++seq, cb, args, cancelled: false };
+    queue.push(ev);
+    handles.set(id, ev);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    const ev = handles.get(id);
+    if (ev) {
+      handles.delete(id);
+      ev.cancelled = true;
+    }
+  };
+
+  const vclock = {
+    get now() { return now; },
+    pendingCount() {
+      let count = 0;
+      for (let i = 0; i < queue.length; i++) if (!queue[i].cancelled) count++;
+      return count;
+    },
+    stepNext() {
+      let bestIdx = -1;
+      for (let i = 0; i < queue.length; i++) {
+        const e = queue[i];
+        if (e.cancelled) continue;
+        if (bestIdx === -1 || e.at < queue[bestIdx].at || (e.at === queue[bestIdx].at && e.seq < queue[bestIdx].seq)) {
+          bestIdx = i;
+        }
+      }
+      if (bestIdx === -1) return false;
+      const [ev] = queue.splice(bestIdx, 1);
+      now = ev.at;
+      if (typeof ev.cb === 'function') ev.cb(...ev.args);
+      return true;
+    },
+    async flushMicrotasks(turns = 4) {
+      for (let i = 0; i < turns; i++) await Promise.resolve();
+    },
+  };
+
+  try {
+    return await fn(vclock);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  }
 }
 
 function boxOverlapArea(a, b) {
@@ -2227,7 +2288,7 @@ async function evalColor() {
           const cr = contrastRatio(r.bg, r.fg);
           if (cr < 4.5) failed.push(`${s.name}:${cr.toFixed(2)}`);
         }
-        const score = Math.round(11 * ((swatches.length - failed.length) / swatches.length));
+        const score = Math.round(10 * ((swatches.length - failed.length) / swatches.length));
         return {
           pass: failed.length === 0,
           score,
@@ -2249,7 +2310,7 @@ async function evalColor() {
           const cr = contrastRatio(r.bg, r.fg);
           if (cr < 4.5) failed.push(`[${bg}]:${cr.toFixed(2)}`);
         }
-        const score = Math.round(7 * ((midBgs.length - failed.length) / midBgs.length));
+        const score = Math.round(6 * ((midBgs.length - failed.length) / midBgs.length));
         return {
           pass: failed.length === 0,
           score,
@@ -3603,65 +3664,80 @@ async function evalConcurrency() {
           apiKey: 'sk-test', sourceLang: 'fr', targetLang: 'en',
         };
         try {
-          let fetchAborted = false;
-          globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
-            opts.signal.addEventListener('abort', () => {
-              fetchAborted = true;
-              const e = new Error('aborted');
-              e.name = 'AbortError';
-              rej(e);
-            }, { once: true });
-          });
+          return await withDeterministicTimers(async (vclock) => {
+            let fetchAborted = false;
+            globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
+              opts.signal.addEventListener('abort', () => {
+                fetchAborted = true;
+                const e = new Error('aborted');
+                e.name = 'AbortError';
+                rej(e);
+              }, { once: true });
+            });
 
-          const WATCHDOG = Symbol('watchdog');
-          let wdTimer = null;
-          const reqA = translateText('Bonjour tout le monde', { ...baseCfg, timeoutMs: 25 }, [], { timeoutMs: 25 })
-            .then((val) => ({ ok: true, val }), (err) => ({ ok: false, err }));
-          const resA = await Promise.race([
-            reqA,
-            new Promise((resolve) => { wdTimer = setTimeout(() => resolve(WATCHDOG), 150); }),
-          ]);
-          clearTimeout(wdTimer);
-          if (resA === WATCHDOG) {
-            cancelActive('watchdog-cleanup', { keepWorker: true });
-            await reqA;
-            return { pass: false, detail: 'stalled fetch did not time out within 150ms (timeoutMs=25)' };
-          }
-          if (resA.ok || resA.err?.name !== 'TimeoutError' || !fetchAborted) {
-            return { pass: false, detail: `expected TimeoutError + aborted fetch, got ok=${resA.ok} err=${resA.err?.name}:${resA.err?.message} fetchAborted=${fetchAborted}` };
-          }
+            const reqA = translateText('Bonjour tout le monde', { ...baseCfg, timeoutMs: 25 }, [], { timeoutMs: 25 })
+              .then((val) => ({ ok: true, val }), (err) => ({ ok: false, err }));
+            await vclock.flushMicrotasks();
+            let settledA = false;
+            reqA.then(() => { settledA = true; });
+            for (let step = 0; step < 8 && !settledA && vclock.pendingCount() > 0; step++) {
+              vclock.stepNext();
+              await vclock.flushMicrotasks();
+            }
+            if (!settledA) {
+              cancelActive('watchdog-cleanup', { keepWorker: true });
+              await reqA;
+              return { pass: false, detail: 'stalled fetch did not arm/fire virtual timeout timer (timeoutMs=25)' };
+            }
+            const resA = await reqA;
+            if (resA.ok || resA.err?.name !== 'TimeoutError' || !fetchAborted) {
+              return { pass: false, detail: `expected TimeoutError + aborted fetch, got ok=${resA.ok} err=${resA.err?.name}:${resA.err?.message} fetchAborted=${fetchAborted}` };
+            }
 
-          globalThis.fetch = (_url, opts) => new Promise((resolve, reject) => {
-            const t = setTimeout(() => {
-              resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'Hello world' } }] }), { status: 200 }));
-            }, 15);
-            opts.signal.addEventListener('abort', () => {
-              clearTimeout(t);
-              const e = new Error('aborted');
-              e.name = 'AbortError';
-              reject(e);
-            }, { once: true });
-          });
-          const outZero = await translateText('Bonjour le monde', { ...baseCfg, timeoutMs: 0 }, [], { timeoutMs: 0 });
-          const outInf = await translateText('Bonjour le monde', { ...baseCfg, timeoutMs: Infinity }, [], { timeoutMs: Infinity });
-          if (outZero !== 'Hello world' || outInf !== 'Hello world') {
-            return { pass: false, detail: `disabled timeout failed: zero=${JSON.stringify(outZero)} inf=${JSON.stringify(outInf)}` };
-          }
+            globalThis.fetch = (_url, opts) => new Promise((resolve, reject) => {
+              const t = setTimeout(() => {
+                resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'Hello world' } }] }), { status: 200 }));
+              }, 15);
+              opts.signal.addEventListener('abort', () => {
+                clearTimeout(t);
+                const e = new Error('aborted');
+                e.name = 'AbortError';
+                reject(e);
+              }, { once: true });
+            });
+            const pZero = translateText('Bonjour le monde', { ...baseCfg, timeoutMs: 0 }, [], { timeoutMs: 0 });
+            await vclock.flushMicrotasks();
+            for (let step = 0; step < 8 && vclock.pendingCount() > 0; step++) {
+              vclock.stepNext();
+              await vclock.flushMicrotasks();
+            }
+            const outZero = await pZero;
+            const pInf = translateText('Bonjour le monde', { ...baseCfg, timeoutMs: Infinity }, [], { timeoutMs: Infinity });
+            await vclock.flushMicrotasks();
+            for (let step = 0; step < 8 && vclock.pendingCount() > 0; step++) {
+              vclock.stepNext();
+              await vclock.flushMicrotasks();
+            }
+            const outInf = await pInf;
+            if (outZero !== 'Hello world' || outInf !== 'Hello world') {
+              return { pass: false, detail: `disabled timeout failed: zero=${JSON.stringify(outZero)} inf=${JSON.stringify(outInf)}` };
+            }
 
-          globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
-            opts.signal.addEventListener('abort', () => {
-              const e = new Error('aborted');
-              e.name = 'AbortError';
-              rej(e);
-            }, { once: true });
+            globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
+              opts.signal.addEventListener('abort', () => {
+                const e = new Error('aborted');
+                e.name = 'AbortError';
+                rej(e);
+              }, { once: true });
+            });
+            const extAc = new AbortController();
+            const pC = translateText('Phrase longue', { ...baseCfg, timeoutMs: 500 }, [], { signal: extAc.signal, timeoutMs: 500 });
+            queueMicrotask(() => extAc.abort());
+            let errC = null;
+            try { await pC; } catch (e) { errC = e; }
+            const okC = Boolean(errC && errC.name !== 'TimeoutError');
+            return { pass: okC, detail: okC ? '' : `external abort misclassified as ${errC?.name}` };
           });
-          const extAc = new AbortController();
-          const pC = translateText('Phrase longue', { ...baseCfg, timeoutMs: 500 }, [], { signal: extAc.signal, timeoutMs: 500 });
-          queueMicrotask(() => extAc.abort());
-          let errC = null;
-          try { await pC; } catch (e) { errC = e; }
-          const okC = Boolean(errC && errC.name !== 'TimeoutError');
-          return { pass: okC, detail: okC ? '' : `external abort misclassified as ${errC?.name}` };
         } finally {
           cancelActive('cleanup', { keepWorker: true });
           globalThis.fetch = origFetch;
@@ -4400,35 +4476,38 @@ async function evalConcurrency() {
             return { pass: false, detail: `mid-abort: err=${midErr?.message} aborted=${midAborted} calls=${midCalls}` };
           }
 
-          let toAborted = false;
-          globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
-            opts.signal.addEventListener('abort', () => {
-              toAborted = true;
-              const e = new Error('aborted');
-              e.name = 'AbortError';
-              rej(e);
-            }, { once: true });
+          return await withDeterministicTimers(async (vclock) => {
+            let toAborted = false;
+            globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
+              opts.signal.addEventListener('abort', () => {
+                toAborted = true;
+                const e = new Error('aborted');
+                e.name = 'AbortError';
+                rej(e);
+              }, { once: true });
+            });
+            const reqTo = translateBatch(['Bloc un', 'Bloc deux'], { ...apiBatchCfg, timeoutMs: 25 }, [], { timeoutMs: 25 })
+              .then((val) => ({ ok: true, val }), (err) => ({ ok: false, err }));
+            let settledTo = false;
+            reqTo.then(() => { settledTo = true; });
+            await vclock.flushMicrotasks(12);
+            for (let step = 0; step < 32 && !settledTo; step++) {
+              vclock.stepNext();
+              await vclock.flushMicrotasks(12);
+            }
+            if (!settledTo) {
+              cancelActive('watchdog-cleanup', { keepWorker: true });
+              await reqTo;
+              return { pass: false, detail: 'stalled batch fetch did not time out on virtual clock (timeoutMs=25)' };
+            }
+            const resTo = await reqTo;
+            await Promise.resolve();
+            const okTo = !resTo.ok && resTo.err?.name === 'TimeoutError' && toAborted && unhandled.length === beforeUnhandled;
+            return {
+              pass: okTo,
+              detail: okTo ? '' : `timeout: ok=${resTo.ok} err=${resTo.err?.name}:${resTo.err?.message} aborted=${toAborted} unhandled=${unhandled.length - beforeUnhandled}`,
+            };
           });
-          const WATCHDOG = Symbol('watchdog');
-          let wdTimer = null;
-          const reqTo = translateBatch(['Bloc un', 'Bloc deux'], { ...apiBatchCfg, timeoutMs: 25 }, [], { timeoutMs: 25 })
-            .then((val) => ({ ok: true, val }), (err) => ({ ok: false, err }));
-          const resTo = await Promise.race([
-            reqTo,
-            new Promise((resolve) => { wdTimer = setTimeout(() => resolve(WATCHDOG), 250); }),
-          ]);
-          clearTimeout(wdTimer);
-          if (resTo === WATCHDOG) {
-            cancelActive('watchdog-cleanup', { keepWorker: true });
-            await reqTo;
-            return { pass: false, detail: 'stalled batch fetch did not time out within 250ms (timeoutMs=25)' };
-          }
-          await Promise.resolve();
-          const okTo = !resTo.ok && resTo.err?.name === 'TimeoutError' && toAborted && unhandled.length === beforeUnhandled;
-          return {
-            pass: okTo,
-            detail: okTo ? '' : `timeout: ok=${resTo.ok} err=${resTo.err?.name}:${resTo.err?.message} aborted=${toAborted} unhandled=${unhandled.length - beforeUnhandled}`,
-          };
         } finally {
           cancelActive('cleanup', { keepWorker: true });
           globalThis.fetch = origFetch;
@@ -6883,20 +6962,17 @@ function parseCspDirectives(cspValue) {
   return map;
 }
 
-function stripJsComments(src) {
-  return src
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/(^|[^:\\])\/\/.*$/gm, '$1');
-}
-
 const JS_REGEX_BEFORE_KW = new Set([
   'return', 'case', 'throw', 'typeof', 'void', 'delete',
   'in', 'instanceof', 'of', 'new', 'yield', 'await', 'else', 'do', 'default',
 ]);
 const JS_STMT_PAREN_KW = new Set(['if', 'while', 'for', 'with']);
+const JS_THREE_CHAR_OPS = new Set(['===', '!==', '>>>', '...', '<<=', '>>=', '**=', '&&=', '||=', '??=']);
+const JS_TWO_CHAR_OPS = new Set(['==', '!=', '<=', '>=', '+=', '-=', '*=', '/=', '%=', '&&', '||', '??', '<<', '>>', '++', '--', '=>', '**']);
 
-function findJsComments(src) {
-  const hits = [];
+function lexJs(src) {
+  const comments = [];
+  const tokens = [];
   let line = 1;
   let i = 0;
   const n = src.length;
@@ -6911,6 +6987,8 @@ function findJsComments(src) {
   const templateStack = [];
 
   const scanTemplateBody = () => {
+    const tStart = i;
+    const tLine = line;
     while (i < n) {
       const tc = src[i];
       if (tc === '\\') {
@@ -6924,6 +7002,7 @@ function findJsComments(src) {
         continue;
       }
       if (tc === '`') {
+        tokens.push({ type: 'tpl', value: src.slice(tStart, i), line: tLine, start: tStart, end: i + 1, braceDepth });
         i++;
         canStartRegex = false;
         prevWasDot = false;
@@ -6931,9 +7010,11 @@ function findJsComments(src) {
         return;
       }
       if (tc === '$' && src[i + 1] === '{') {
+        tokens.push({ type: 'tpl', value: src.slice(tStart, i), line: tLine, start: tStart, end: i, braceDepth });
         i += 2;
         braceDepth++;
         templateStack.push(braceDepth);
+        tokens.push({ type: 'punct', value: '${', line, start: i - 2, end: i, braceDepth });
         canStartRegex = true;
         prevWasDot = false;
         lastKeyword = null;
@@ -6956,6 +7037,8 @@ function findJsComments(src) {
     }
     if (ch === "'" || ch === '"') {
       const q = ch;
+      const start = i;
+      const startLine = line;
       i++;
       while (i < n) {
         const sc = src[i];
@@ -6975,6 +7058,7 @@ function findJsComments(src) {
         }
         i++;
       }
+      tokens.push({ type: 'str', value: src.slice(start + 1, i - 1), raw: src.slice(start, i), line: startLine, start, end: i, braceDepth });
       canStartRegex = false;
       prevWasDot = false;
       lastKeyword = null;
@@ -6987,13 +7071,15 @@ function findJsComments(src) {
     }
     if (ch === '/') {
       if (src[i + 1] === '/') {
-        hits.push({ line, kind: '//' });
+        const start = i;
         i += 2;
         while (i < n && src[i] !== '\n') i++;
+        comments.push({ line, kind: '//', start, end: i });
         continue;
       }
       if (src[i + 1] === '*') {
-        hits.push({ line, kind: '/*' });
+        const start = i;
+        const startLine = line;
         i += 2;
         while (i < n) {
           if (src[i] === '*' && src[i + 1] === '/') {
@@ -7003,11 +7089,15 @@ function findJsComments(src) {
           if (src[i] === '\n') line++;
           i++;
         }
+        comments.push({ line: startLine, kind: '/*', start, end: i });
         continue;
       }
       if (canStartRegex) {
+        const start = i;
+        const startLine = line;
         i++;
         let inClass = false;
+        let flagsStart = i;
         while (i < n) {
           const rc = src[i];
           if (rc === '\\') {
@@ -7027,23 +7117,36 @@ function findJsComments(src) {
           }
           if (rc === '/' && !inClass) {
             i++;
+            flagsStart = i;
             while (i < n && /[a-z]/i.test(src[i])) i++;
             break;
           }
           i++;
         }
+        tokens.push({
+          type: 'regex',
+          value: src.slice(start, i),
+          flags: src.slice(flagsStart, i),
+          line: startLine,
+          start,
+          end: i,
+          braceDepth,
+        });
         canStartRegex = false;
         prevWasDot = false;
         lastKeyword = null;
         continue;
       }
-      i += src[i + 1] === '=' ? 2 : 1;
+      const opLen = src[i + 1] === '=' ? 2 : 1;
+      tokens.push({ type: 'punct', value: src.slice(i, i + opLen), line, start: i, end: i + opLen, braceDepth });
+      i += opLen;
       canStartRegex = true;
       prevWasDot = false;
       lastKeyword = null;
       continue;
     }
     if (ch === '{') {
+      tokens.push({ type: 'punct', value: '{', line, start: i, end: i + 1, braceDepth });
       braceDepth++;
       i++;
       canStartRegex = true;
@@ -7055,10 +7158,12 @@ function findJsComments(src) {
       if (templateStack.length && templateStack[templateStack.length - 1] === braceDepth) {
         templateStack.pop();
         braceDepth--;
+        tokens.push({ type: 'punct', value: '}', line, start: i, end: i + 1, braceDepth, templateClose: true });
         i++;
         scanTemplateBody();
       } else {
         if (braceDepth > 0) braceDepth--;
+        tokens.push({ type: 'punct', value: '}', line, start: i, end: i + 1, braceDepth });
         i++;
         canStartRegex = true;
         prevWasDot = false;
@@ -7068,6 +7173,7 @@ function findJsComments(src) {
     }
     if (ch === '(') {
       parenStack.push(lastKeyword ? 'stmt' : 'expr');
+      tokens.push({ type: 'punct', value: '(', line, start: i, end: i + 1, braceDepth });
       i++;
       canStartRegex = true;
       prevWasDot = false;
@@ -7076,6 +7182,7 @@ function findJsComments(src) {
     }
     if (ch === ')') {
       const pk = parenStack.pop();
+      tokens.push({ type: 'punct', value: ')', line, start: i, end: i + 1, braceDepth });
       i++;
       canStartRegex = pk === 'stmt';
       prevWasDot = false;
@@ -7083,6 +7190,7 @@ function findJsComments(src) {
       continue;
     }
     if (ch === '[') {
+      tokens.push({ type: 'punct', value: '[', line, start: i, end: i + 1, braceDepth });
       i++;
       canStartRegex = true;
       prevWasDot = false;
@@ -7090,6 +7198,7 @@ function findJsComments(src) {
       continue;
     }
     if (ch === ']') {
+      tokens.push({ type: 'punct', value: ']', line, start: i, end: i + 1, braceDepth });
       i++;
       canStartRegex = false;
       prevWasDot = false;
@@ -7097,6 +7206,7 @@ function findJsComments(src) {
       continue;
     }
     if (ch === '?' && src[i + 1] === '.' && !/[0-9]/.test(src[i + 2] || '')) {
+      tokens.push({ type: 'punct', value: '?.', line, start: i, end: i + 2, braceDepth });
       i += 2;
       prevWasDot = true;
       canStartRegex = false;
@@ -7104,6 +7214,7 @@ function findJsComments(src) {
       continue;
     }
     if (ch === '.' && src[i + 1] === '.' && src[i + 2] === '.') {
+      tokens.push({ type: 'punct', value: '...', line, start: i, end: i + 3, braceDepth });
       i += 3;
       canStartRegex = true;
       prevWasDot = false;
@@ -7111,17 +7222,20 @@ function findJsComments(src) {
       continue;
     }
     if (ch === '.' && /[0-9]/.test(src[i + 1] || '')) {
+      const start = i;
       i++;
       while (i < n && /[0-9_eE+-]/.test(src[i])) {
         if ((src[i] === '+' || src[i] === '-') && src[i - 1] !== 'e' && src[i - 1] !== 'E') break;
         i++;
       }
+      tokens.push({ type: 'num', value: src.slice(start, i), line, start, end: i, braceDepth });
       canStartRegex = false;
       prevWasDot = false;
       lastKeyword = null;
       continue;
     }
     if (ch === '.') {
+      tokens.push({ type: 'punct', value: '.', line, start: i, end: i + 1, braceDepth });
       i++;
       prevWasDot = true;
       canStartRegex = false;
@@ -7129,6 +7243,7 @@ function findJsComments(src) {
       continue;
     }
     if (ch >= '0' && ch <= '9') {
+      const start = i;
       const isHex = ch === '0' && (src[i + 1] === 'x' || src[i + 1] === 'X');
       i++;
       while (i < n && /[0-9a-fA-FxXoObBn_.]/.test(src[i])) {
@@ -7139,6 +7254,7 @@ function findJsComments(src) {
         i++;
         while (i < n && /[0-9_]/.test(src[i])) i++;
       }
+      tokens.push({ type: 'num', value: src.slice(start, i), line, start, end: i, braceDepth });
       canStartRegex = false;
       prevWasDot = false;
       lastKeyword = null;
@@ -7151,6 +7267,7 @@ function findJsComments(src) {
         i++;
       }
       const word = src.slice(start, i);
+      tokens.push({ type: 'ident', value: word, line, start, end: i, braceDepth });
       const wasDot = prevWasDot;
       prevWasDot = false;
       if (wasDot) {
@@ -7168,24 +7285,306 @@ function findJsComments(src) {
       }
       continue;
     }
-    if ((ch === '+' && src[i + 1] === '+') || (ch === '-' && src[i + 1] === '-')) {
-      i += 2;
-      canStartRegex = false;
-      prevWasDot = false;
-      lastKeyword = null;
-      continue;
-    }
-    if (ch === '=' && src[i + 1] === '>') {
-      i += 2;
+    const tri = src.slice(i, i + 3);
+    if (JS_THREE_CHAR_OPS.has(tri)) {
+      tokens.push({ type: 'punct', value: tri, line, start: i, end: i + 3, braceDepth });
+      i += 3;
       canStartRegex = true;
       prevWasDot = false;
       lastKeyword = null;
       continue;
     }
+    const bi = src.slice(i, i + 2);
+    if (JS_TWO_CHAR_OPS.has(bi)) {
+      tokens.push({ type: 'punct', value: bi, line, start: i, end: i + 2, braceDepth });
+      i += 2;
+      canStartRegex = bi !== '++' && bi !== '--';
+      prevWasDot = false;
+      lastKeyword = null;
+      continue;
+    }
+    tokens.push({ type: 'punct', value: ch, line, start: i, end: i + 1, braceDepth });
     i++;
     canStartRegex = true;
     prevWasDot = false;
     lastKeyword = null;
+  }
+  return { comments, tokens };
+}
+
+function stripJsComments(src) {
+  const { comments } = lexJs(src);
+  if (!comments.length) return src;
+  let out = '';
+  let pos = 0;
+  for (const c of comments) {
+    out += src.slice(pos, c.start);
+    out += src.slice(c.start, c.end).replace(/[^\n]/g, ' ');
+    pos = c.end;
+  }
+  out += src.slice(pos);
+  return out;
+}
+
+function findJsComments(src) {
+  return lexJs(src).comments.map(({ line, kind }) => ({ line, kind }));
+}
+
+function findMatchingDelim(tokens, openIdx, openCh, closeCh) {
+  let depth = 0;
+  for (let i = openIdx; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type === 'punct' && t.value === openCh) depth++;
+    else if (t.type === 'punct' && t.value === closeCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function analyzeJsTigerStyle(rel, src) {
+  const { tokens } = lexJs(src);
+  let hasInvariantDef = false;
+  let invariantCalls = 0;
+  const unboundedWhiles = [];
+  const localeCompareHits = [];
+  const globalRegexTestHits = [];
+  const moduleGlobalRegexes = new Set();
+
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    const prev = i > 0 ? tokens[i - 1] : null;
+    const next = i + 1 < tokens.length ? tokens[i + 1] : null;
+    const next2 = i + 2 < tokens.length ? tokens[i + 2] : null;
+    const next3 = i + 3 < tokens.length ? tokens[i + 3] : null;
+
+    if (
+      t.type === 'ident' && t.value === 'function' &&
+      next?.type === 'ident' && next.value === 'invariant' &&
+      next2?.type === 'punct' && next2.value === '('
+    ) {
+      const closeParen = findMatchingDelim(tokens, i + 2, '(', ')');
+      if (closeParen >= 0 && tokens[closeParen + 1]?.value === '{') {
+        const closeBrace = findMatchingDelim(tokens, closeParen + 1, '{', '}');
+        if (closeBrace >= 0) {
+          let hasThrow = false;
+          let hasNewError = false;
+          for (let j = closeParen + 2; j < closeBrace; j++) {
+            if (tokens[j].type === 'ident' && tokens[j].value === 'throw') hasThrow = true;
+            if (
+              tokens[j].type === 'ident' && tokens[j].value === 'new' &&
+              tokens[j + 1]?.type === 'ident' &&
+              (tokens[j + 1].value === 'Error' || tokens[j + 1].value === 'RangeError' || tokens[j + 1].value === 'TypeError')
+            ) {
+              hasNewError = true;
+            }
+          }
+          if (hasThrow && hasNewError) hasInvariantDef = true;
+        }
+      }
+    }
+
+    if (
+      t.type === 'ident' && t.value === 'invariant' &&
+      next?.type === 'punct' && next.value === '(' &&
+      !(prev?.type === 'ident' && prev.value === 'function') &&
+      !(prev?.type === 'punct' && (prev.value === '.' || prev.value === '?.'))
+    ) {
+      invariantCalls++;
+    }
+
+    if (
+      t.braceDepth === 0 &&
+      t.type === 'ident' && (t.value === 'const' || t.value === 'let' || t.value === 'var') &&
+      next?.type === 'ident' &&
+      next2?.type === 'punct' && next2.value === '='
+    ) {
+      if (next3?.type === 'regex' && next3.flags.includes('g')) {
+        moduleGlobalRegexes.add(next.value);
+      } else if (
+        next3?.type === 'ident' && next3.value === 'new' &&
+        tokens[i + 4]?.type === 'ident' && tokens[i + 4].value === 'RegExp' &&
+        tokens[i + 5]?.type === 'punct' && tokens[i + 5].value === '('
+      ) {
+        const closeRe = findMatchingDelim(tokens, i + 5, '(', ')');
+        if (closeRe >= 0) {
+          for (let j = i + 6; j < closeRe; j++) {
+            if (tokens[j].type === 'punct' && tokens[j].value === ',' && tokens[j + 1]?.type === 'str' && tokens[j + 1].value.includes('g')) {
+              moduleGlobalRegexes.add(next.value);
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      t.type === 'punct' && (t.value === '.' || t.value === '?.') &&
+      next?.type === 'ident' && next.value === 'localeCompare' &&
+      next2?.type === 'punct' && next2.value === '('
+    ) {
+      localeCompareHits.push(`${rel}:${next.line}`);
+    }
+
+    if (
+      t.type === 'regex' && t.flags.includes('g') &&
+      next?.type === 'punct' && (next.value === '.' || next.value === '?.') &&
+      next2?.type === 'ident' && next2.value === 'test' &&
+      next3?.type === 'punct' && next3.value === '('
+    ) {
+      globalRegexTestHits.push(`${rel}:${t.line}(literal)`);
+    }
+
+    if (
+      t.type === 'ident' && t.value === 'while' &&
+      next?.type === 'punct' && next.value === '(' &&
+      !(prev?.type === 'punct' && (prev.value === '.' || prev.value === '?.'))
+    ) {
+      const closeParen = findMatchingDelim(tokens, i + 1, '(', ')');
+      if (closeParen < 0) continue;
+      const header = tokens.slice(i + 2, closeParen);
+      const isBareTrue = header.length === 1 && (header[0].value === 'true' || header[0].value === '1');
+      const isBareFlag = (header.length === 1 && header[0].type === 'ident') ||
+        (header.length === 2 && header[0].value === '!' && header[1].type === 'ident');
+      if (isBareTrue || isBareFlag) {
+        let bodyTokens = [];
+        const bodyStart = closeParen + 1;
+        if (tokens[bodyStart]?.value === '{') {
+          const closeBody = findMatchingDelim(tokens, bodyStart, '{', '}');
+          if (closeBody >= 0) bodyTokens = tokens.slice(bodyStart + 1, closeBody);
+        } else {
+          let pDepth = 0;
+          for (let j = bodyStart; j < tokens.length; j++) {
+            const bt = tokens[j];
+            if (bt.value === '(') pDepth++;
+            else if (bt.value === ')') pDepth = Math.max(0, pDepth - 1);
+            bodyTokens.push(bt);
+            if (pDepth === 0 && bt.value === ';') break;
+          }
+        }
+        let hasCounterMut = false;
+        let hasCmp = false;
+        let hasExit = false;
+        for (let j = 0; j < bodyTokens.length; j++) {
+          const bt = bodyTokens[j];
+          if (bt.type === 'punct' && (bt.value === '++' || bt.value === '--' || bt.value === '+=' || bt.value === '-=')) hasCounterMut = true;
+          if (bt.type === 'punct' && (bt.value === '<' || bt.value === '<=' || bt.value === '>' || bt.value === '>=')) hasCmp = true;
+          if (bt.type === 'ident' && (bt.value === 'break' || bt.value === 'return' || bt.value === 'throw')) hasExit = true;
+        }
+        if (!(hasCounterMut && hasCmp && hasExit)) {
+          unboundedWhiles.push(`${rel}:${t.line}(while(${header.map((x) => x.value).join('')}))`);
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    const prev = i > 0 ? tokens[i - 1] : null;
+    const next = i + 1 < tokens.length ? tokens[i + 1] : null;
+    const next2 = i + 2 < tokens.length ? tokens[i + 2] : null;
+    const next3 = i + 3 < tokens.length ? tokens[i + 3] : null;
+    if (
+      t.type === 'ident' && moduleGlobalRegexes.has(t.value) &&
+      !(prev?.type === 'punct' && (prev.value === '.' || prev.value === '?.')) &&
+      next?.type === 'punct' && (next.value === '.' || next.value === '?.') &&
+      next2?.type === 'ident' && next2.value === 'test' &&
+      next3?.type === 'punct' && next3.value === '('
+    ) {
+      globalRegexTestHits.push(`${rel}:${t.line}(${t.value})`);
+    }
+  }
+
+  return { hasInvariantDef, invariantCalls, unboundedWhiles, localeCompareHits, globalRegexTestHits, tokens };
+}
+
+const TOP_LEVEL_BROWSER_GLOBALS = new Set([
+  'window', 'document', 'indexedDB', 'navigator', 'localStorage', 'sessionStorage', 'OffscreenCanvas',
+]);
+const NON_METHOD_KEYWORDS = new Set(['if', 'while', 'for', 'switch', 'catch', 'with', 'return', 'throw', 'typeof', 'new', 'await', 'case']);
+
+function findUnguardedTopLevelBrowserGlobals(rel, src) {
+  const { tokens } = lexJs(src);
+  const hits = [];
+  const braceStack = [];
+  let pendingFnBrace = -1;
+  let exprArrowDepth = -1;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    const prev = i > 0 ? tokens[i - 1] : null;
+    const next = i + 1 < tokens.length ? tokens[i + 1] : null;
+
+    if (exprArrowDepth >= 0 && t.type === 'punct') {
+      if (parenDepth === 0 && bracketDepth === 0 && braceStack.length === exprArrowDepth && (t.value === ';' || t.value === ',')) {
+        exprArrowDepth = -1;
+      } else if ((t.value === ')' && parenDepth === 0) || (t.value === ']' && bracketDepth === 0) || (t.value === '}' && braceStack.length === exprArrowDepth)) {
+        exprArrowDepth = -1;
+      }
+    }
+
+    if (t.type === 'ident' && t.value === 'function') {
+      let j = i + 1;
+      if (tokens[j]?.value === '*') j++;
+      if (tokens[j]?.type === 'ident') j++;
+      if (tokens[j]?.value === '(') {
+        const closeP = findMatchingDelim(tokens, j, '(', ')');
+        if (closeP >= 0 && tokens[closeP + 1]?.value === '{') {
+          pendingFnBrace = closeP + 1;
+        }
+      }
+    } else if (t.type === 'punct' && t.value === '=>') {
+      if (next?.value === '{') {
+        pendingFnBrace = i + 1;
+      } else if (exprArrowDepth < 0) {
+        exprArrowDepth = braceStack.length;
+      }
+    } else if (
+      t.type === 'ident' && !NON_METHOD_KEYWORDS.has(t.value) &&
+      next?.value === '(' &&
+      (prev?.value === '{' || prev?.value === ',' || prev?.value === ';' || prev?.value === '}' || prev?.value === 'async' || prev?.value === 'static' || prev?.value === 'get' || prev?.value === 'set')
+    ) {
+      const closeP = findMatchingDelim(tokens, i + 1, '(', ')');
+      if (closeP >= 0 && tokens[closeP + 1]?.value === '{') {
+        pendingFnBrace = closeP + 1;
+      }
+    }
+
+    if (t.type === 'punct' && t.value === '(') parenDepth++;
+    else if (t.type === 'punct' && t.value === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (t.type === 'punct' && t.value === '[') bracketDepth++;
+    else if (t.type === 'punct' && t.value === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (t.type === 'punct' && t.value === '${') {
+      braceStack.push('tpl');
+    } else if (t.type === 'punct' && t.value === '{') {
+      braceStack.push(pendingFnBrace === i ? 'fn' : 'block');
+      if (pendingFnBrace === i) pendingFnBrace = -1;
+    } else if (t.type === 'punct' && t.value === '}') {
+      braceStack.pop();
+    }
+
+    const inFnScope = braceStack.includes('fn') || exprArrowDepth >= 0;
+    if (inFnScope) continue;
+
+    if (t.type === 'ident' && TOP_LEVEL_BROWSER_GLOBALS.has(t.value)) {
+      const isProp = prev?.type === 'punct' && (prev.value === '.' || prev.value === '?.');
+      const isTypeof = prev?.type === 'ident' && prev.value === 'typeof';
+      const isDecl = prev?.type === 'ident' && (prev.value === 'const' || prev.value === 'let' || prev.value === 'var' || prev.value === 'function' || prev.value === 'class');
+      const isObjKey = next?.type === 'punct' && next.value === ':';
+      if (!isProp && !isTypeof && !isDecl && !isObjKey) {
+        hits.push(`${rel}:${t.line}(${t.value})`);
+      }
+    }
+    if (
+      t.type === 'ident' && t.value === 'globalThis' &&
+      next?.type === 'punct' && (next.value === '.' || next.value === '?.') &&
+      tokens[i + 2]?.type === 'ident' && TOP_LEVEL_BROWSER_GLOBALS.has(tokens[i + 2].value) &&
+      !(prev?.type === 'ident' && prev.value === 'typeof')
+    ) {
+      hits.push(`${rel}:${t.line}(globalThis.${tokens[i + 2].value})`);
+    }
   }
   return hits;
 }
@@ -7246,7 +7645,6 @@ function findHtmlComments(src) {
   const hits = [];
   let line = 1;
   let i = 0;
-  let inTag = false;
   const n = src.length;
   while (i < n) {
     const ch = src[i];
@@ -7255,7 +7653,7 @@ function findHtmlComments(src) {
       i++;
       continue;
     }
-    if (!inTag && ch === '<' && src.startsWith('<!--', i)) {
+    if (ch === '<' && src.startsWith('<!--', i)) {
       hits.push({ line, kind: '<!--' });
       i += 4;
       while (i < n) {
@@ -7268,24 +7666,61 @@ function findHtmlComments(src) {
       }
       continue;
     }
-    if (!inTag && ch === '<' && /[A-Za-z/!]/.test(src[i + 1] || '')) {
-      inTag = true;
+    if (ch === '<' && /[A-Za-z/!]/.test(src[i + 1] || '')) {
+      const tagStart = i;
       i++;
-      continue;
-    }
-    if (inTag) {
-      if (ch === '"' || ch === "'") {
-        const q = ch;
-        i++;
-        while (i < n && src[i] !== q) {
-          if (src[i] === '\n') line++;
+      let tagEnd = -1;
+      while (i < n) {
+        const tc = src[i];
+        if (tc === '\n') {
+          line++;
           i++;
+          continue;
         }
-        if (i < n) i++;
-        continue;
+        if (tc === '"' || tc === "'") {
+          const q = tc;
+          i++;
+          while (i < n && src[i] !== q) {
+            if (src[i] === '\n') line++;
+            i++;
+          }
+          if (i < n) i++;
+          continue;
+        }
+        if (tc === '>') {
+          tagEnd = i;
+          i++;
+          break;
+        }
+        i++;
       }
-      if (ch === '>') inTag = false;
-      i++;
+      if (tagEnd < 0) break;
+      const rawTag = src.slice(tagStart + 1, tagEnd);
+      const m = rawTag.match(/^\s*(style|script)(?=[\s/>]|$)/i);
+      if (m && !rawTag.trim().endsWith('/')) {
+        const tagName = m[1].toLowerCase();
+        const closeRe = new RegExp(`<\\/${tagName}\\s*>`, 'i');
+        const rest = src.slice(i);
+        const closeMatch = closeRe.exec(rest);
+        const bodyEnd = closeMatch ? i + closeMatch.index : n;
+        const body = src.slice(i, bodyEnd);
+        const bodyStartLine = line;
+        const hasSrcAttr = tagName === 'script' && /\bsrc\s*=/i.test(rawTag);
+        if (tagName === 'style') {
+          for (const h of findCssComments(body)) {
+            hits.push({ line: bodyStartLine + h.line - 1, kind: `style:${h.kind}` });
+          }
+        } else if (tagName === 'script' && !hasSrcAttr) {
+          for (const h of findJsComments(body)) {
+            hits.push({ line: bodyStartLine + h.line - 1, kind: `script:${h.kind}` });
+          }
+        }
+        const advanceEnd = closeMatch ? bodyEnd + closeMatch[0].length : n;
+        for (let k = i; k < advanceEnd; k++) {
+          if (src[k] === '\n') line++;
+        }
+        i = advanceEnd;
+      }
       continue;
     }
     i++;
@@ -7447,6 +7882,16 @@ async function evalHygiene() {
     if (existsSync(resolve(REPO_ROOT, 'state.js'))) prodFiles.push('state.js');
     if (existsSync(resolve(REPO_ROOT, 'truetype.js'))) prodFiles.push('truetype.js');
     const pureCoreFiles = ['layout.js', 'background.js', 'prompt.js'];
+    const nodeImportableFiles = [
+      'layout.js', 'background.js', 'prompt.js', 'state.js', 'truetype.js',
+      'export.js', 'translator.js', 'ocr.js', 'cache.js',
+    ];
+    const requiredPinnedPackages = [
+      '@paddleocr/paddleocr-js',
+      'onnxruntime-web',
+      '@huggingface/transformers',
+      'harfbuzzjs',
+    ];
 
     return [
       ['every static import/export in production JS resolves to a local vendored/repo file', 3, () => {
@@ -7469,28 +7914,57 @@ async function evalHygiene() {
       }],
       ['dynamic CDN imports are pinned to exact semver on allowed jsdelivr origin', 3, () => {
         const bad = [];
+        const pinnedPackagesSeen = new Set();
         let ocrWorkerPinnedPaddle = false;
         for (const rel of prodFiles) {
           const full = resolve(REPO_ROOT, rel);
           if (!existsSync(full)) continue;
-          const code = stripJsComments(readFileSync(full, 'utf8'));
-          const constUrls = new Map();
-          for (const m of code.matchAll(/\bconst\s+([A-Za-z0-9_$]+)\s*=\s*['"](https?:\/\/[^'"]+)['"]/g)) {
-            constUrls.set(m[1], m[2]);
+          const src = readFileSync(full, 'utf8');
+          const { tokens } = lexJs(src);
+          const urlBindings = new Map();
+          for (let i = 0; i < tokens.length; i++) {
+            const t = tokens[i];
+            if (
+              t.type === 'ident' && (t.value === 'const' || t.value === 'let' || t.value === 'var') &&
+              tokens[i + 1]?.type === 'ident' &&
+              tokens[i + 2]?.type === 'punct' && tokens[i + 2].value === '='
+            ) {
+              const rhs = tokens[i + 3];
+              if (rhs?.type === 'str' || rhs?.type === 'tpl') {
+                urlBindings.set(tokens[i + 1].value, rhs.value);
+              }
+            }
           }
-          for (const m of code.matchAll(/\bimport\s*\(\s*([^)]+)\s*\)/g)) {
-            const expr = m[1].trim();
-            const lit = expr.match(/^['"]([^'"]+)['"]$/);
-            const url = lit ? lit[1] : constUrls.get(expr);
-            if (!url) {
-              bad.push(`${rel}: uninspectable dynamic import(${expr})`);
-            } else if (url.startsWith('./') || url.startsWith('../')) {
-              if (!existsSync(resolve(dirname(full), url))) bad.push(`${rel}: missing dynamic target ${url}`);
-            } else {
-              const pinned = /^https:\/\/cdn\.jsdelivr\.net\/npm\/.+@\d+\.\d+\.\d+(?:\/|$)/.test(url);
-              if (!pinned) bad.push(`${rel}: unpinned/untrusted CDN "${url}"`);
-              if (rel === 'workers/ocr.worker.js' && url === 'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm') {
-                ocrWorkerPinnedPaddle = true;
+          for (let i = 0; i < tokens.length; i++) {
+            const t = tokens[i];
+            const prev = i > 0 ? tokens[i - 1] : null;
+            if (
+              t.type === 'ident' && t.value === 'import' &&
+              tokens[i + 1]?.type === 'punct' && tokens[i + 1].value === '(' &&
+              !(prev?.type === 'punct' && (prev.value === '.' || prev.value === '?.'))
+            ) {
+              const closeP = findMatchingDelim(tokens, i + 1, '(', ')');
+              if (closeP < 0) continue;
+              const argTokens = tokens.slice(i + 2, closeP);
+              let url = null;
+              if (argTokens.length === 1) {
+                if (argTokens[0].type === 'str' || argTokens[0].type === 'tpl') url = argTokens[0].value;
+                else if (argTokens[0].type === 'ident') url = urlBindings.get(argTokens[0].value) || null;
+              }
+              if (!url) {
+                bad.push(`${rel}:${t.line}: uninspectable dynamic import(${argTokens.map((x) => x.value).join('')})`);
+              } else if (url.startsWith('./') || url.startsWith('../')) {
+                if (!existsSync(resolve(dirname(full), url))) bad.push(`${rel}: missing dynamic target ${url}`);
+              } else {
+                const pm = url.match(/^https:\/\/cdn\.jsdelivr\.net\/npm\/((?:@[^/]+\/)?[^@/]+)@(\d+\.\d+\.\d+)(?:\/|$)/);
+                if (!pm) {
+                  bad.push(`${rel}: unpinned/untrusted CDN "${url}"`);
+                } else {
+                  pinnedPackagesSeen.add(pm[1]);
+                  if (rel === 'workers/ocr.worker.js' && url === 'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm') {
+                    ocrWorkerPinnedPaddle = true;
+                  }
+                }
               }
             }
           }
@@ -7498,14 +7972,27 @@ async function evalHygiene() {
         if (!ocrWorkerPinnedPaddle) {
           bad.push('workers/ocr.worker.js missing pinned @paddleocr/paddleocr-js@0.4.2 dynamic CDN import');
         }
+        for (const pkg of requiredPinnedPackages) {
+          if (!pinnedPackagesSeen.has(pkg)) {
+            bad.push(`missing verified semver-pinned CDN import for ${pkg}`);
+          }
+        }
         return { pass: bad.length === 0, detail: bad.join('; ') };
       }],
       ['pure core modules (layout, background, prompt) have zero DOM/browser/CDN coupling & index.html is local-only', 3, () => {
         const bad = [];
         for (const rel of pureCoreFiles) {
           const code = stripJsComments(readFileSync(resolve(REPO_ROOT, rel), 'utf8'));
-          if (/\b(?:document|window|indexedDB|navigator)\s*\./.test(code)) bad.push(`${rel}: browser global`);
+          if (/\b(?:document|window|indexedDB|navigator|localStorage|sessionStorage|OffscreenCanvas)\s*\./.test(code)) {
+            bad.push(`${rel}: browser global`);
+          }
           if (/https?:\/\/cdn\./i.test(code)) bad.push(`${rel}: CDN reference`);
+        }
+        for (const rel of nodeImportableFiles) {
+          const full = resolve(REPO_ROOT, rel);
+          if (!existsSync(full)) { bad.push(`missing ${rel}`); continue; }
+          const topHits = findUnguardedTopLevelBrowserGlobals(rel, readFileSync(full, 'utf8'));
+          for (const h of topHits) bad.push(`top-level browser global ${h}`);
         }
         const html = readFileSync(resolve(REPO_ROOT, 'index.html'), 'utf8');
         for (const m of html.matchAll(/<(?:script|link)\b[^>]+(?:src|href)=["']([^"']+)["']/gi)) {
@@ -7523,9 +8010,10 @@ async function evalHygiene() {
       ['state.js exists as Pure Core module (zero DOM/browser/network globals) and is deployable via .assetsignore', 3, () => {
         const statePath = resolve(REPO_ROOT, 'state.js');
         if (!existsSync(statePath)) return { pass: false, detail: 'state.js not present yet' };
-        const code = stripJsComments(readFileSync(statePath, 'utf8'));
+        const src = readFileSync(statePath, 'utf8');
+        const code = stripJsComments(src);
         const bad = [];
-        if (/\b(?:document|window|indexedDB|navigator|localStorage|sessionStorage)\s*\./.test(code)) {
+        if (/\b(?:document|window|indexedDB|navigator|localStorage|sessionStorage|OffscreenCanvas)\s*\./.test(code)) {
           bad.push('state.js references browser global');
         }
         if (/\bnew\s+Worker\b/.test(code) || /\bfetch\s*\(/.test(code)) {
@@ -7542,9 +8030,10 @@ async function evalHygiene() {
       ['truetype.js exists as Pure Core module (zero DOM/browser/Node-builtin/network globals) and is deployable via .assetsignore', 3, () => {
         const ttfPath = resolve(REPO_ROOT, 'truetype.js');
         if (!existsSync(ttfPath)) return { pass: false, detail: 'truetype.js not present yet' };
-        const code = stripJsComments(readFileSync(ttfPath, 'utf8'));
+        const src = readFileSync(ttfPath, 'utf8');
+        const code = stripJsComments(src);
         const bad = [];
-        if (/\b(?:document|window|indexedDB|navigator|localStorage|sessionStorage)\s*\./.test(code)) {
+        if (/\b(?:document|window|indexedDB|navigator|localStorage|sessionStorage|OffscreenCanvas)\s*\./.test(code)) {
           bad.push('truetype.js references browser global');
         }
         if (/\bnew\s+Worker\b/.test(code) || /\bfetch\s*\(/.test(code)) {
@@ -7634,7 +8123,7 @@ async function evalHygiene() {
     const { allFiles, deployedFiles } = walkRepoFiles(REPO_ROOT, ignorePatterns);
     const diskSet = new Set(allFiles);
     const deployedSet = new Set(deployedFiles);
-    const forbiddenRe = /^(?:AGENTS\.md|README\.md|wrangler\.toml|\.assetsignore|\.gitignore|\.DS_Store|\.env(?:\..+)?|(?:eval|test|docs|\.git|\.jj|\.wrangler|node_modules)\/.*|.*\.(?:pdf|png))$/;
+    const forbiddenRe = /^(?:AGENTS\.md|README\.md|wrangler\.toml|\.assetsignore|\.gitignore|\.DS_Store|\.env(?:\..+)?|(?:eval|test|docs|\.skills|\.github|\.cursor|\.claude|\.git|\.jj|\.wrangler|node_modules)\/.*|.*\.(?:pdf|png))$/;
     const nonRuntimeProbes = [
       'AGENTS.md', 'README.md', 'wrangler.toml',
       'eval/scoreboard.mjs', 'test/e2e.mjs',
@@ -7671,15 +8160,37 @@ async function evalHygiene() {
   })()));
 
   cases.push(await runCase('hygiene.zero-comments', 'Zero code comments across all non-vendored source, eval & test files', 10, (() => {
-    const runtimeFiles = [
+    const requiredRuntimeFiles = [
       'layout.js', 'background.js', 'prompt.js', 'state.js', 'truetype.js',
       'export.js', 'translator.js', 'ocr.js', 'app.js', 'cache.js',
       'workers/translate.worker.js', 'workers/layout.worker.js', 'workers/ocr.worker.js', 'index.html', 'style.css',
     ];
-    const evalTestFiles = [
+    const requiredEvalTestFiles = [
       'eval/dst.mjs', 'eval/scoreboard.mjs', 'eval/corpus.mjs',
       'test/dst.test.mjs', 'test/e2e.mjs',
     ];
+    const collectByExt = (dirRel, extRe) => {
+      const abs = dirRel ? resolve(REPO_ROOT, dirRel) : REPO_ROOT;
+      if (!existsSync(abs)) return [];
+      const found = [];
+      for (const ent of readdirSync(abs, { withFileTypes: true })) {
+        if (ent.isFile() && extRe.test(ent.name)) {
+          found.push(dirRel ? `${dirRel}/${ent.name}` : ent.name);
+        }
+      }
+      found.sort();
+      return found;
+    };
+    const runtimeFiles = [...new Set([
+      ...requiredRuntimeFiles,
+      ...collectByExt('', /\.(?:js|mjs|html|css)$/i),
+      ...collectByExt('workers', /\.(?:js|mjs)$/i),
+    ])].sort();
+    const evalTestFiles = [...new Set([
+      ...requiredEvalTestFiles,
+      ...collectByExt('eval', /\.(?:js|mjs)$/i),
+      ...collectByExt('test', /\.(?:js|mjs)$/i),
+    ])].sort();
     const scanFiles = (files) => {
       const violations = [];
       for (const rel of files) {
@@ -7731,13 +8242,28 @@ async function evalHygiene() {
           bad.push(`test/ entries=${JSON.stringify(entries)} (expected ${JSON.stringify(expected)})`);
         }
       }
+      const skipWalk = new Set(['vendor', '.git', '.jj', 'node_modules', '.wrangler']);
+      const unitTestRe = /\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+      const walkUnitTests = (absDir, relPrefix) => {
+        let ents;
+        try { ents = readdirSync(absDir, { withFileTypes: true }); } catch { return; }
+        for (const ent of ents) {
+          const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+          if (ent.isDirectory()) {
+            if (!skipWalk.has(ent.name)) walkUnitTests(resolve(absDir, ent.name), rel);
+          } else if (unitTestRe.test(ent.name) && rel !== 'test/dst.test.mjs') {
+            bad.push(`stray unit test file: ${rel}`);
+          }
+        }
+      };
+      walkUnitTests(REPO_ROOT, '');
       return { pass: bad.length === 0, detail: bad.join('; ') };
     }],
   ]));
 
   cases.push(await runCase('hygiene.no-distraction-dirs', 'Zero distraction directories (.skills/, docs/, .github/) on disk', 5, [
     ['.skills/, docs/, and .github/ directories do not exist on disk', 5, () => {
-      const forbiddenDirs = ['.skills', 'docs', '.github'];
+      const forbiddenDirs = ['.skills', 'docs', '.github', '.cursor', '.claude', '.circleci', 'plans'];
       const present = forbiddenDirs.filter((d) => existsSync(resolve(REPO_ROOT, d)));
       return {
         pass: present.length === 0,
@@ -7746,95 +8272,301 @@ async function evalHygiene() {
     }],
   ]));
 
-  cases.push(await runCase('hygiene.tigerstyle-guards', 'TigerStyle runtime invariant throws & explicit loop/recursion/eviction bounds', 8, [
-    ['prompt.js collectMinerBlocks enforces depth and cycle bounds without stack overflow', 2, () => {
-      const src = readFileSync(resolve(REPO_ROOT, 'prompt.js'), 'utf8');
-      const fnIdx = src.indexOf('function collectMinerBlocks');
-      if (fnIdx < 0) return { pass: false, detail: 'collectMinerBlocks not found in prompt.js' };
-      const rest = src.slice(fnIdx);
-      const nextFn = rest.slice(1).search(/\n(?:export\s+)?function\s+/);
-      const body = nextFn >= 0 ? rest.slice(0, nextFn + 1) : rest;
-      const hasCycleGuard = /\bWeakSet\b|\bSet\b/.test(body);
-      const hasDepthBound = /MAX_MINER_DEPTH|\bdepth\s*[><=]/.test(body);
-      const cyc = [];
-      cyc.push(cyc);
-      let deep = [{ text: 'POSITION BASSE', kind: 'label' }];
-      for (let d = 0; d < 100; d++) deep = [deep];
-      const rCyc = promptMod.extractGlossaryCandidates(cyc);
-      const rDeep = promptMod.extractGlossaryCandidates(deep);
-      const ok = hasCycleGuard && hasDepthBound && Array.isArray(rCyc) && Array.isArray(rDeep);
-      return {
-        pass: ok,
-        detail: ok ? '' : `cycleGuard=${hasCycleGuard} depthBound=${hasDepthBound}`,
-      };
-    }],
-    ['layout.js promoteAdjacentMonoCodeLines enforces an explicit fixpoint iteration cap', 2, () => {
-      const src = readFileSync(resolve(REPO_ROOT, 'layout.js'), 'utf8');
-      const fnIdx = src.indexOf('function promoteAdjacentMonoCodeLines');
-      if (fnIdx < 0) return { pass: false, detail: 'promoteAdjacentMonoCodeLines not found in layout.js' };
-      const rest = src.slice(fnIdx);
-      const nextFn = rest.slice(1).search(/\n(?:export\s+)?function\s+/);
-      const body = nextFn >= 0 ? rest.slice(0, nextFn + 1) : rest;
-      const hasUncappedWhile = /\bwhile\s*\(\s*changed\s*\)/.test(body);
-      const hasBoundedLoop = /\bfor\s*\([^;]*;[^;]*<[^;]*;|\bwhile\s*\([^)]*<[^)]*\)/.test(body);
-      const ok = !hasUncappedWhile && hasBoundedLoop;
-      return {
-        pass: ok,
-        detail: ok ? '' : `uncappedWhile=${hasUncappedWhile} boundedLoop=${hasBoundedLoop}`,
-      };
-    }],
-    ['state.js createPageCache enforces bounded eviction and re-entrancy guards', 2, async () => {
-      const src = readFileSync(resolve(REPO_ROOT, 'state.js'), 'utf8');
-      const fnIdx = src.indexOf('export function createPageCache');
-      if (fnIdx < 0) return { pass: false, detail: 'createPageCache not found in state.js' };
-      const rest = src.slice(fnIdx);
-      const nextFn = rest.slice(1).search(/\n(?:export\s+)?function\s+/);
-      const body = nextFn >= 0 ? rest.slice(0, nextFn + 1) : rest;
-      const hasUncappedWhile = /\bwhile\s*\(\s*map\.size\s*>\s*cap\s*\)/.test(body);
-      const stateMod = await import('../state.js');
-      let reCalls = 0;
-      const cache = stateMod.createPageCache(2, {
-        onEvict: () => {
-          if (reCalls < 2000) {
-            reCalls++;
-            cache.set(`re-${reCalls}`, reCalls);
-          }
-        },
-      });
-      cache.set('a', 1);
-      cache.set('b', 2);
-      cache.set('c', 3);
-      const ok = !hasUncappedWhile && reCalls < 200 && cache.size() <= 2;
-      return {
-        pass: ok,
-        detail: ok ? '' : `uncappedWhile=${hasUncappedWhile} reCalls=${reCalls} size=${cache.size()}`,
-      };
-    }],
-    ['all 8 pure-core modules contain explicit fail-fast invariant throws', 2, () => {
-      const coreFiles = [
-        'layout.js', 'background.js', 'prompt.js', 'state.js',
-        'truetype.js', 'export.js', 'translator.js', 'ocr.js',
-      ];
-      const missing = [];
-      for (const rel of coreFiles) {
-        const full = resolve(REPO_ROOT, rel);
-        if (!existsSync(full)) { missing.push(`${rel}(missing)`); continue; }
-        const src = readFileSync(full, 'utf8');
-        if (!/\bthrow\s+new\s+(?:Error|RangeError|TypeError)\b/.test(src)) {
-          missing.push(rel);
-        }
+  cases.push(await runCase('hygiene.tigerstyle-guards', 'TigerStyle runtime invariant throws & explicit loop/recursion/eviction bounds', 8, (() => {
+    const allRuntimeJs = [
+      'layout.js', 'background.js', 'prompt.js', 'state.js',
+      'truetype.js', 'export.js', 'translator.js', 'ocr.js',
+      'cache.js', 'app.js',
+      'workers/ocr.worker.js', 'workers/layout.worker.js', 'workers/translate.worker.js',
+    ];
+    const deterministicRuntimeJs = [
+      'layout.js', 'background.js', 'prompt.js', 'state.js',
+      'truetype.js', 'export.js', 'translator.js', 'ocr.js', 'cache.js',
+    ];
+    const analyzed = new Map();
+    for (const rel of allRuntimeJs) {
+      const full = resolve(REPO_ROOT, rel);
+      if (existsSync(full)) {
+        analyzed.set(rel, analyzeJsTigerStyle(rel, readFileSync(full, 'utf8')));
       }
-      return {
-        pass: missing.length === 0,
-        detail: missing.length ? `missing fail-fast throws: ${missing.join(', ')}` : '',
-      };
-    }],
-  ]));
+    }
+
+    return [
+      ['prompt.js collectMinerBlocks enforces depth and cycle bounds without stack overflow', 2, () => {
+        const src = readFileSync(resolve(REPO_ROOT, 'prompt.js'), 'utf8');
+        const fnIdx = src.indexOf('function collectMinerBlocks');
+        if (fnIdx < 0) return { pass: false, detail: 'collectMinerBlocks not found in prompt.js' };
+        const rest = src.slice(fnIdx);
+        const nextFn = rest.slice(1).search(/\n(?:export\s+)?function\s+/);
+        const body = nextFn >= 0 ? rest.slice(0, nextFn + 1) : rest;
+        const hasCycleGuard = /\bWeakSet\b|\bSet\b/.test(body);
+        const hasDepthBound = /MAX_MINER_DEPTH|\bdepth\s*[><=]/.test(body);
+        const cyc = [];
+        cyc.push(cyc);
+        let deep = [{ text: 'POSITION BASSE', kind: 'label' }];
+        for (let d = 0; d < 100; d++) deep = [deep];
+        const rCyc = promptMod.extractGlossaryCandidates(cyc);
+        const rDeep = promptMod.extractGlossaryCandidates(deep);
+        const ok = hasCycleGuard && hasDepthBound && Array.isArray(rCyc) && Array.isArray(rDeep);
+        return {
+          pass: ok,
+          detail: ok ? '' : `cycleGuard=${hasCycleGuard} depthBound=${hasDepthBound}`,
+        };
+      }],
+      ['layout.js promoteAdjacentMonoCodeLines enforces an explicit fixpoint iteration cap', 2, () => {
+        const issues = [];
+        const src = readFileSync(resolve(REPO_ROOT, 'layout.js'), 'utf8');
+        const fnIdx = src.indexOf('function promoteAdjacentMonoCodeLines');
+        if (fnIdx < 0) {
+          issues.push('promoteAdjacentMonoCodeLines not found in layout.js');
+        } else {
+          const rest = src.slice(fnIdx);
+          const nextFn = rest.slice(1).search(/\n(?:export\s+)?function\s+/);
+          const body = nextFn >= 0 ? rest.slice(0, nextFn + 1) : rest;
+          const hasUncappedWhile = /\bwhile\s*\(\s*changed\s*\)/.test(body);
+          const hasBoundedLoop = /\bfor\s*\([^;]*;[^;]*<[^;]*;|\bwhile\s*\([^)]*<[^)]*\)/.test(body);
+          if (hasUncappedWhile || !hasBoundedLoop) {
+            issues.push(`promoteAdjacentMonoCodeLines uncappedWhile=${hasUncappedWhile} boundedLoop=${hasBoundedLoop}`);
+          }
+        }
+        for (const rel of allRuntimeJs) {
+          const info = analyzed.get(rel);
+          if (!info) { issues.push(`${rel}(missing)`); continue; }
+          for (const hit of info.unboundedWhiles) issues.push(`unbounded ${hit}`);
+        }
+        return {
+          pass: issues.length === 0,
+          detail: issues.join('; '),
+        };
+      }],
+      ['state.js createPageCache enforces bounded eviction and re-entrancy guards', 2, async () => {
+        const issues = [];
+        const src = readFileSync(resolve(REPO_ROOT, 'state.js'), 'utf8');
+        const fnIdx = src.indexOf('export function createPageCache');
+        if (fnIdx < 0) {
+          issues.push('createPageCache not found in state.js');
+        } else {
+          const rest = src.slice(fnIdx);
+          const nextFn = rest.slice(1).search(/\n(?:export\s+)?function\s+/);
+          const body = nextFn >= 0 ? rest.slice(0, nextFn + 1) : rest;
+          if (/\bwhile\s*\(\s*map\.size\s*>\s*cap\s*\)/.test(body)) {
+            issues.push('createPageCache has uncapped while(map.size > cap)');
+          }
+          const stateMod = await import('../state.js');
+          let reCalls = 0;
+          const cache = stateMod.createPageCache(2, {
+            onEvict: () => {
+              if (reCalls < 2000) {
+                reCalls++;
+                cache.set(`re-${reCalls}`, reCalls);
+              }
+            },
+          });
+          cache.set('a', 1);
+          cache.set('b', 2);
+          cache.set('c', 3);
+          if (!(reCalls < 200 && cache.size() <= 2)) {
+            issues.push(`createPageCache re-entrancy reCalls=${reCalls} size=${cache.size()}`);
+          }
+        }
+        for (const rel of deterministicRuntimeJs) {
+          const info = analyzed.get(rel);
+          if (!info) continue;
+          for (const hit of info.localeCompareHits) issues.push(`localeCompare ${hit}`);
+        }
+        for (const rel of allRuntimeJs) {
+          const info = analyzed.get(rel);
+          if (!info) continue;
+          for (const hit of info.globalRegexTestHits) issues.push(`global-regex .test() ${hit}`);
+        }
+        return {
+          pass: issues.length === 0,
+          detail: issues.join('; '),
+        };
+      }],
+      ['all 8 pure-core modules contain explicit fail-fast invariant throws', 2, () => {
+        const missing = [];
+        for (const rel of allRuntimeJs) {
+          const info = analyzed.get(rel);
+          if (!info) { missing.push(`${rel}(missing)`); continue; }
+          if (!info.hasInvariantDef) missing.push(`${rel}(no invariant def)`);
+          else if (info.invariantCalls < 1) missing.push(`${rel}(0 invariant calls)`);
+        }
+        return {
+          pass: missing.length === 0,
+          detail: missing.length ? `TigerStyle invariant gaps: ${missing.join(', ')}` : '',
+        };
+      }],
+    ];
+  })()));
 
   return cases;
 }
 
-export async function runScoreboard() {
+function makeBenchInMemoryIdb() {
+  const stores = new Map();
+  const makeDb = () => ({
+    objectStoreNames: { contains: (n) => stores.has(n) },
+    createObjectStore: (n) => { if (!stores.has(n)) stores.set(n, new Map()); },
+    close: () => {},
+    transaction: (storeName) => {
+      const map = stores.get(storeName) || new Map();
+      const tx = { oncomplete: null, onerror: null, onabort: null, error: null };
+      let pending = 0;
+      let scheduledComplete = false;
+      const maybeComplete = () => {
+        if (pending === 0 && !scheduledComplete) {
+          scheduledComplete = true;
+          queueMicrotask(() => { if (typeof tx.oncomplete === 'function') tx.oncomplete(); });
+        }
+      };
+      tx.objectStore = () => ({
+        get: (k) => {
+          pending++;
+          const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+          queueMicrotask(() => {
+            req.result = map.has(k) ? map.get(k) : undefined;
+            if (typeof req.onsuccess === 'function') req.onsuccess();
+            pending--;
+            maybeComplete();
+          });
+          return req;
+        },
+        put: (v, k) => {
+          pending++;
+          const req = { result: k, error: null, onsuccess: null, onerror: null };
+          map.set(k, v);
+          queueMicrotask(() => {
+            if (typeof req.onsuccess === 'function') req.onsuccess();
+            pending--;
+            maybeComplete();
+          });
+          return req;
+        },
+      });
+      return tx;
+    },
+  });
+  return {
+    open: () => {
+      const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+      queueMicrotask(() => {
+        const db = makeDb();
+        req.result = db;
+        if (stores.size === 0 && typeof req.onupgradeneeded === 'function') req.onupgradeneeded();
+        if (typeof req.onsuccess === 'function') req.onsuccess();
+      });
+      return req;
+    },
+    deleteDatabase: () => {
+      const req = { onsuccess: null, onerror: null, onblocked: null };
+      stores.clear();
+      queueMicrotask(() => { if (typeof req.onsuccess === 'function') req.onsuccess(); });
+      return req;
+    },
+  };
+}
+
+async function runPerfBenchmarks({ extended = false } = {}) {
+  const tAll0 = performance.now();
+  const workloads = {};
+
+  const measureWorkload = async (name, iterations, fn) => {
+    const heap0 = process.memoryUsage().heapUsed;
+    const t0 = performance.now();
+    let outputBytes = 0;
+    for (let i = 0; i < iterations; i++) {
+      const out = await fn(i);
+      if (typeof out === 'number' && Number.isFinite(out)) outputBytes = out;
+    }
+    const durationMs = +(performance.now() - t0).toFixed(2);
+    const heap1 = process.memoryUsage().heapUsed;
+    const opsPerSec = +(iterations / Math.max(0.0001, durationMs / 1000)).toFixed(1);
+    workloads[name] = {
+      iterations,
+      durationMs,
+      opsPerSec,
+      heapDeltaBytes: heap1 - heap0,
+      outputBytes,
+    };
+  };
+
+  const heronFix = makeHeronDeepScanFixture();
+  const realBookFix = makeRealBookLayoutFixtures();
+  const layoutIters = extended ? 40 : 8;
+  await measureWorkload('layoutCluster', layoutIters, () => {
+    const blocksA = groupOcrItems(heronFix.ocrItems, heronFix.canvasW, heronFix.canvasH, heronFix.pageW, heronFix.pageH, heronFix.isDarkFn);
+    const resB = extractDigitalBlocks(realBookFix.generousLeading.textContent, realBookFix.generousLeading.viewport);
+    return (blocksA.length + resB.blocks.length) * 64;
+  });
+
+  const bgIters = extended ? 30 : 6;
+  const benchRgbaW = 320;
+  const benchRgbaH = 240;
+  const benchRgba = makeSolidRgba(benchRgbaW, benchRgbaH, [212, 206, 198]);
+  paintHorizontalGradient(benchRgba, benchRgbaW, benchRgbaH, [160, 155, 148], [242, 238, 230]);
+  paintStripes(benchRgba, benchRgbaW, benchRgbaH, { x: 24, y: 24, w: 272, h: 192 }, [48, 46, 44], 6, 1);
+  await measureWorkload('rgbaPreprocessAndHeron', bgIters, () => {
+    const prep = backgroundMod.preprocessForOcr(benchRgba, benchRgbaW, benchRgbaH);
+    const heron = backgroundMod.preprocessForLayout(benchRgba, benchRgbaW, benchRgbaH, 320, 320, 'uint8');
+    const col = sampleBlockColors(benchRgba, benchRgbaW, benchRgbaH, { x: 20, y: 20, w: 280, h: 196 }, {
+      lineBoxesPx: [{ x: 24, y: 24, w: 272, h: 188 }],
+    });
+    return (prep.data?.byteLength || 0) + (heron.data?.byteLength || 0) + (col.bg?.length || 0);
+  });
+
+  if (truetypeMod?.parseTrueType && truetypeMod?.embedSubsetTrueType) {
+    const ttfCps = [];
+    for (let cp = 0x20; cp <= 0x7E; cp++) ttfCps.push(cp);
+    for (let cp = 0x4E00; cp < 0x4E80; cp++) ttfCps.push(cp);
+    const ttfBytes = buildSyntheticTtf(ttfCps, { hasComposite: true });
+    const ttfIters = extended ? 16 : 4;
+    await measureWorkload('ttfSubsetting', ttfIters, async () => {
+      const parsed = truetypeMod.parseTrueType(ttfBytes);
+      const pdfDoc = await PDFDocument.create();
+      const page = pdfDoc.addPage([400, 200]);
+      const font = await truetypeMod.embedSubsetTrueType(pdfDoc, ttfBytes, { parsedFont: parsed });
+      page.drawText('Benchmark subset 漢字テスト', { x: 20, y: 100, size: 12, font });
+      const saved = await pdfDoc.save({ useObjectStreams: false });
+      return saved.byteLength;
+    });
+  }
+
+  const densePdf = await buildDenseMultiPagePdf(extended ? 12 : 4);
+  const expIters = extended ? 6 : 2;
+  await measureWorkload('multiPagePdfExport', expIters, async () => {
+    const out = await exportPdf(densePdf.bytes, densePdf.pageMap, { mode: 'overlay' });
+    return out.byteLength;
+  });
+
+  if (cacheMod?.createCacheStore) {
+    const idbIters = extended ? 30 : 8;
+    const entries = Array.from({ length: 64 }, (_, i) => [
+      cacheMod.hashKeySync(`bench-key-${i}`),
+      `Translated benchmark segment ${i} with deterministic content payload.`,
+    ]);
+    const keys = entries.map(([k]) => k);
+    const payloadBytes = entries.reduce((s, [k, v]) => s + k.length + v.length, 0);
+    await measureWorkload('batchedIdbCache', idbIters, async () => {
+      const store = cacheMod.createCacheStore({ indexedDB: makeBenchInMemoryIdb() });
+      await store.putTranslationsBatch(entries);
+      const got = await store.getTranslationsBatch(keys);
+      store.close();
+      return got.size === keys.length ? payloadBytes : 0;
+    });
+  }
+
+  const mem = process.memoryUsage();
+  return {
+    extended: Boolean(extended),
+    totalDurationMs: +(performance.now() - tAll0).toFixed(2),
+    heapUsedBytes: mem.heapUsed,
+    rssBytes: mem.rss,
+    workloads,
+  };
+}
+
+export async function runScoreboard({ bench = false } = {}) {
   const diagnostics = { timingsMs: {} };
   const tStart = performance.now();
 
@@ -7849,6 +8581,7 @@ export async function runScoreboard() {
   ];
 
   diagnostics.timingsMs.total = +(performance.now() - tStart).toFixed(2);
+  diagnostics.perf = await runPerfBenchmarks({ extended: bench });
 
   const maxTotal = categories.reduce((s, c) => s + c.max, 0);
   if (maxTotal !== 1000) {
@@ -7860,7 +8593,7 @@ export async function runScoreboard() {
   for (const cat of categories) {
     for (const c of cat.cases) {
       for (const chk of c.checks) {
-        if (chk.score < chk.max) {
+        if (chk.score < chk.max || !chk.pass) {
           headroom.push({
             category: cat.id,
             caseId: c.id,
@@ -7909,11 +8642,42 @@ function compareReports(current, baseline) {
 
   const gains = [];
   const regressions = [];
+  const missing = [];
+  const added = [];
   for (const [k, cur] of curMap) {
     const prev = baseMap.get(k);
-    if (!prev) continue;
+    if (!prev) {
+      added.push({ check: k, score: cur.score, max: cur.max });
+      continue;
+    }
     if (cur.score > prev.score) gains.push({ check: k, delta: cur.score - prev.score, from: prev.score, to: cur.score, max: cur.max });
     if (cur.score < prev.score) regressions.push({ check: k, delta: cur.score - prev.score, from: prev.score, to: cur.score, max: cur.max, detail: cur.detail });
+  }
+  for (const [k, prev] of baseMap) {
+    if (!curMap.has(k)) {
+      missing.push({ check: k, from: prev.score, max: prev.max });
+    }
+  }
+
+  let perfDiff = null;
+  const curWorkloads = current.diagnostics?.perf?.workloads;
+  const baseWorkloads = baseline.diagnostics?.perf?.workloads;
+  if (curWorkloads && baseWorkloads) {
+    perfDiff = {};
+    for (const [name, cw] of Object.entries(curWorkloads)) {
+      const bw = baseWorkloads[name];
+      if (!bw) continue;
+      perfDiff[name] = {
+        baselineMs: bw.durationMs,
+        currentMs: cw.durationMs,
+        deltaMs: +(cw.durationMs - bw.durationMs).toFixed(2),
+        ratio: +(cw.durationMs / Math.max(0.01, bw.durationMs)).toFixed(2),
+        baselineHeapBytes: bw.heapDeltaBytes,
+        currentHeapBytes: cw.heapDeltaBytes,
+        baselineOutputBytes: bw.outputBytes,
+        currentOutputBytes: cw.outputBytes,
+      };
+    }
   }
 
   const totalDelta = current.total - (baseline.total ?? 0);
@@ -7921,10 +8685,13 @@ function compareReports(current, baseline) {
     baselineTotal: baseline.total ?? 0,
     currentTotal: current.total,
     totalDelta,
-    regressed: totalDelta < 0,
+    regressed: totalDelta < 0 || regressions.length > 0 || missing.length > 0,
     categories: catDeltas,
     gains,
     regressions,
+    missing,
+    added,
+    perfDiff,
   };
 }
 
@@ -7990,19 +8757,37 @@ function formatHumanReport(report, comparison = null) {
         lines.push(`    [${r.delta}] ${r.check} (${r.from} -> ${r.to}/${r.max})${r.detail ? ` — ${r.detail}` : ''}`);
       }
     }
+    if (comparison.missing?.length) {
+      lines.push('  Missing Baseline Checks:');
+      for (const m of comparison.missing) {
+        lines.push(`    [MISSING] ${m.check} (baseline ${m.from}/${m.max})`);
+      }
+    }
+    if (comparison.perfDiff && Object.keys(comparison.perfDiff).length > 0) {
+      lines.push('  Perf Telemetry Diff (non-scoring):');
+      for (const [k, d] of Object.entries(comparison.perfDiff)) {
+        lines.push(`    ${padRight(k, 24)} ${d.baselineMs}ms -> ${d.currentMs}ms (${fmtDelta(d.deltaMs)}ms, ${d.ratio}x, out=${d.currentOutputBytes}B)`);
+      }
+    }
     lines.push('');
   }
 
-  lines.push(`Telemetry (non-scoring): total=${report.diagnostics.timingsMs.total}ms`);
+  const perfSummary = report.diagnostics?.perf?.workloads
+    ? Object.entries(report.diagnostics.perf.workloads)
+      .map(([k, v]) => `${k}=${v.durationMs}ms(${v.opsPerSec}/s)`)
+      .join(', ')
+    : '';
+  lines.push(`Telemetry (non-scoring): total=${report.diagnostics.timingsMs.total}ms${perfSummary ? ` | perf: ${perfSummary}` : ''}`);
   lines.push(`SCORE: ${report.total} / ${report.maxTotal}`);
   return lines.join('\n');
 }
 
 function parseCliArgs(argv) {
-  const opts = { json: false, compare: null, writeBaseline: null, help: false };
+  const opts = { json: false, bench: false, compare: null, writeBaseline: null, history: null, help: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--json') opts.json = true;
+    else if (a === '--bench') opts.bench = true;
     else if (a === '--help' || a === '-h') opts.help = true;
     else if (a === '--compare') {
       if (!argv[i + 1]) throw new Error('--compare requires a <baseline.json> path');
@@ -8010,6 +8795,9 @@ function parseCliArgs(argv) {
     } else if (a === '--write-baseline') {
       if (!argv[i + 1]) throw new Error('--write-baseline requires an output <path>');
       opts.writeBaseline = argv[++i];
+    } else if (a === '--history') {
+      if (!argv[i + 1]) throw new Error('--history requires a <path.jsonl> path');
+      opts.history = argv[++i];
     } else {
       throw new Error(`Unknown option: ${a}`);
     }
@@ -8023,8 +8811,10 @@ function printUsage() {
     '',
     'Options:',
     '  --json                    Emit structured JSON report',
+    '  --bench                   Run extended deterministic perf benchmarks (non-scoring telemetry)',
+    '  --history <path.jsonl>    Append compact JSONL loss-curve telemetry record to <path>',
     '  --write-baseline <path>   Write JSON baseline snapshot to <path>',
-    '  --compare <baseline.json> Compare against baseline (exits 1 if total regresses)',
+    '  --compare <baseline.json> Compare against baseline (exits 1 on any regression or missing check)',
     '  --help, -h                Show this help',
   ].join('\n'));
 }
@@ -8043,12 +8833,26 @@ async function main() {
     return;
   }
 
-  const report = await runScoreboard();
+  const report = await runScoreboard({ bench: opts.bench });
 
   if (opts.writeBaseline) {
     const outPath = resolve(process.cwd(), opts.writeBaseline);
     mkdirSync(dirname(outPath), { recursive: true });
     writeFileSync(outPath, JSON.stringify(report, null, 2) + '\n', 'utf8');
+  }
+
+  if (opts.history) {
+    const histPath = resolve(process.cwd(), opts.history);
+    mkdirSync(dirname(histPath), { recursive: true });
+    const record = {
+      timestamp: new Date().toISOString(),
+      total: report.total,
+      maxTotal: report.maxTotal,
+      headroomCount: report.headroom.length,
+      timingsMs: report.diagnostics.timingsMs,
+      perf: report.diagnostics.perf,
+    };
+    appendFileSync(histPath, `${JSON.stringify(record)}\n`, 'utf8');
   }
 
   let comparison = null;

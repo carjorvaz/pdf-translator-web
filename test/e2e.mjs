@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -19,8 +20,10 @@ import { buildComplexShapedFixture } from '../eval/corpus.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function findBrowser() {
+  if (process.env.BROWSER) {
+    return fs.existsSync(process.env.BROWSER) ? process.env.BROWSER : null;
+  }
   const candidates = [
-    process.env.BROWSER,
     '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/Applications/Chromium.app/Contents/MacOS/Chromium',
@@ -28,11 +31,24 @@ function findBrowser() {
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
     '/usr/bin/google-chrome',
-  ].filter(Boolean);
+  ];
   for (const p of candidates) {
     if (fs.existsSync(p)) return p;
   }
-  throw new Error('No Chromium/Brave browser found; set BROWSER=/path/to/browser');
+  return null;
+}
+
+function reserveEphemeralPort() {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.unref();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const addr = probe.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      probe.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
 }
 
 function readProductionCsp() {
@@ -1284,6 +1300,22 @@ const MIME = {
 
 test('headless browser E2E invariants under production _headers CSP', { timeout: 360000 }, async (t) => {
   const browserBin = findBrowser();
+  if (!browserBin) {
+    const underNodeTestRunner = Boolean(process.env.NODE_TEST_CONTEXT) ||
+      process.execArgv.some((a) => a === '--test' || a.startsWith('--test-'));
+    if (underNodeTestRunner) {
+      t.skip('No Chromium/Brave browser found; skipping browser E2E under node --test');
+      return;
+    }
+    throw new Error('No Chromium/Brave browser found; set BROWSER=/path/to/browser');
+  }
+  const e2eFilter = (process.env.E2E_FILTER || '').trim().toLowerCase();
+  const subtest = (name, fn) => {
+    if (e2eFilter && !name.toLowerCase().includes(e2eFilter)) {
+      return t.test(name, { skip: `filtered by E2E_FILTER=${process.env.E2E_FILTER}` }, () => {});
+    }
+    return t.test(name, fn);
+  };
   const csp = readProductionCsp();
   const letterBytes = await makeLetterDigitalPdf();
   const fixtures = {
@@ -1315,7 +1347,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     '/fixtures/heron-postproc-scan.pdf': null,
   };
   const apiCalls = [];
-  let failNextApi = false;
+  let failApiRemaining = 0;
   let apiDelayMs = 70;
   let apiGate = null;
   let inFlightApi = 0;
@@ -1325,14 +1357,18 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
 
   const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/favicon.ico') {
+      res.writeHead(204);
+      return res.end();
+    }
     if (u.pathname === '/mock/v1/chat/completions') {
       if (req.method === 'OPTIONS') {
         res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'POST,OPTIONS' });
         return res.end();
       }
-      if (failNextApi) {
-        failNextApi = false;
-        res.writeHead(500, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*' });
+      if (failApiRemaining > 0) {
+        failApiRemaining--;
+        res.writeHead(500, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*', 'Retry-After': '0' });
         return res.end('Simulated upstream 500');
       }
       inFlightApi++;
@@ -1374,7 +1410,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-tr-e2e-'));
   const modelCacheDir = path.join(os.tmpdir(), 'pdf-translator-e2e-models');
   fs.mkdirSync(modelCacheDir, { recursive: true });
-  const dbgPort = 19500 + Math.floor(Math.random() * 400);
+  const dbgPort = await reserveEphemeralPort();
   const child = spawn(browserBin, [
     '--headless=new',
     `--remote-debugging-port=${dbgPort}`,
@@ -1426,6 +1462,8 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     const inflight = new Map();
     let recordModelRequests = false;
     const recordedModelUrls = [];
+    let expectedHttpErrorStatus = null;
+    let harfBuzzMockModuleSrc = null;
     const MODEL_URL_RE = /bcebos\.com|PP-OCRv6.*\.tar/i;
     const cdp = (method, params = {}) => new Promise((res, rej) => {
       const id = ++seq;
@@ -1444,6 +1482,22 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         if (recordModelRequests && MODEL_URL_RE.test(reqUrl)) recordedModelUrls.push(reqUrl);
       } else if (d.method === 'Fetch.requestPaused') {
         const { requestId, request } = d.params;
+        if (harfBuzzMockModuleSrc && /cdn\.jsdelivr\.net\/npm\/harfbuzzjs@1\.6\.4/i.test(request?.url || '')) {
+          cdp('Fetch.fulfillRequest', {
+            requestId,
+            responseCode: 200,
+            responseHeaders: [
+              { name: 'Content-Type', value: 'application/javascript; charset=utf-8' },
+              { name: 'Access-Control-Allow-Origin', value: '*' },
+            ],
+            body: Buffer.from(harfBuzzMockModuleSrc, 'utf8').toString('base64'),
+          }).catch(() => {});
+          return;
+        }
+        if (/cdn\.jsdelivr\.net\/npm\/harfbuzzjs@1\.6\.4/i.test(request?.url || '')) {
+          cdp('Fetch.continueRequest', { requestId }).catch(() => {});
+          return;
+        }
         if (recordModelRequests && MODEL_URL_RE.test(request?.url || '')) recordedModelUrls.push(request.url);
         fetchCachedModel(request.url)
           .then((buf) => cdp('Fetch.fulfillRequest', {
@@ -1460,7 +1514,8 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         pageErrors.push(`EXCEPTION: ${d.params.exceptionDetails.text} ${d.params.exceptionDetails.exception?.description || ''}`);
       } else if (d.method === 'Log.entryAdded' && d.params.entry.level === 'error') {
         const txt = d.params.entry.text || '';
-        if (!txt.includes('onnxruntime') && !txt.includes('status of 500') && !txt.includes('status of 404')) {
+        const allowedHttp = expectedHttpErrorStatus !== null && txt.includes(`status of ${expectedHttpErrorStatus}`);
+        if (!txt.includes('onnxruntime') && !allowedHttp) {
           pageErrors.push(`LOG: ${txt}`);
         }
       }
@@ -1484,7 +1539,12 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     await cdp('Runtime.enable');
     await cdp('Log.enable');
     await cdp('DOM.enable');
-    await cdp('Fetch.enable', { patterns: [{ urlPattern: 'https://paddle-model-ecology.bj.bcebos.com/*' }] });
+    await cdp('Fetch.enable', {
+      patterns: [
+        { urlPattern: 'https://paddle-model-ecology.bj.bcebos.com/*' },
+        { urlPattern: 'https://cdn.jsdelivr.net/npm/harfbuzzjs@1.6.4/*' },
+      ],
+    });
 
     const scanJpegB64 = await evalJs(`(() => {
       const c = document.createElement('canvas');
@@ -1612,7 +1672,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       }).filter((b) => b.visible);
     })()`);
 
-    await t.test('0-6. core reader, OCR scan, settings, errors, and WebGPU CTA invariants', async () => {
+    await subtest('0-6. core reader, OCR scan, settings, errors, and WebGPU CTA invariants', async () => {
     pageErrors.length = 0;
     mockTranslate = defaultMockTranslate;
     apiDelayMs = 70;
@@ -1903,19 +1963,40 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     await waitFor(`document.getElementById('status')?.textContent.includes('Page 2 / 2')`);
     assert.equal(await evalJs(`document.getElementById('pageInput').value`), '2', 'reopening PDF without ?page= must resume meta.lastPage');
 
-    failNextApi = true;
-    await evalJs(`document.getElementById('btnTranslate').click()`);
-    await waitFor(`document.getElementById('noticeBar')?.hidden === false && document.getElementById('noticeBar').classList.contains('error') && !document.getElementById('btnTranslate').disabled`);
-    assert.match(await evalJs(`document.getElementById('noticeText').textContent`), /HTTP 500/);
-    const apiErrBtns = await evalJs(`[...document.querySelectorAll('#noticeActions button')].map((b) => b.textContent)`);
-    assert.ok(apiErrBtns.includes('Open API Settings'), `translation errors should suggest API settings, got ${JSON.stringify(apiErrBtns)}`);
-    await evalJs(`document.querySelector('#noticeActions button.primary').click()`);
-    await waitFor(`document.getElementById('noticeBar')?.hidden === true && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
+    const coreMetrics = await evalJs(`window.__pdfTranslatorDiag?.getMetrics?.() || null`);
+    assert.ok(
+      coreMetrics && typeof coreMetrics.stages === 'object' &&
+      typeof coreMetrics.counters === 'object' && typeof coreMetrics.gauges === 'object' &&
+      Array.isArray(coreMetrics.recentSpans) && coreMetrics.recentSpans.length >= 1 &&
+      coreMetrics.stages['pdf.render']?.count >= 1,
+      `window.__pdfTranslatorDiag.getMetrics() must return populated telemetry, got ${JSON.stringify(coreMetrics)}`
+    );
 
-    await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/missing.pdf` });
-    await waitFor(`document.getElementById('noticeBar')?.hidden === false && document.getElementById('noticeBar').classList.contains('error')`);
-    const loadErrBtns = await evalJs(`[...document.querySelectorAll('#noticeActions button')].map((b) => b.textContent)`);
-    assert.ok(!loadErrBtns.includes('Open API Settings'), `PDF load error must not show Open API Settings, got ${JSON.stringify(loadErrBtns)}`);
+    failApiRemaining = 4;
+    expectedHttpErrorStatus = '500';
+    try {
+      await evalJs(`document.getElementById('btnTranslate').click()`);
+      await waitFor(`document.getElementById('noticeBar')?.hidden === false && document.getElementById('noticeBar').classList.contains('error') && !document.getElementById('btnTranslate').disabled`);
+      assert.match(await evalJs(`document.getElementById('noticeText').textContent`), /HTTP 500/);
+      const apiErrBtns = await evalJs(`[...document.querySelectorAll('#noticeActions button')].map((b) => b.textContent)`);
+      assert.ok(apiErrBtns.includes('Open API Settings'), `translation errors should suggest API settings, got ${JSON.stringify(apiErrBtns)}`);
+      failApiRemaining = 0;
+      await evalJs(`document.querySelector('#noticeActions button.primary').click()`);
+      await waitFor(`document.getElementById('noticeBar')?.hidden === true && document.getElementById('status')?.textContent.includes('blocks') && !document.getElementById('btnTranslate').disabled`);
+    } finally {
+      failApiRemaining = 0;
+      expectedHttpErrorStatus = null;
+    }
+
+    expectedHttpErrorStatus = '404';
+    try {
+      await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/missing.pdf` });
+      await waitFor(`document.getElementById('noticeBar')?.hidden === false && document.getElementById('noticeBar').classList.contains('error')`);
+      const loadErrBtns = await evalJs(`[...document.querySelectorAll('#noticeActions button')].map((b) => b.textContent)`);
+      assert.ok(!loadErrBtns.includes('Open API Settings'), `PDF load error must not show Open API Settings, got ${JSON.stringify(loadErrBtns)}`);
+    } finally {
+      expectedHttpErrorStatus = null;
+    }
 
     await cdp('Page.navigate', { url: `${base}/?pdf=/fixtures/letter.pdf` });
     await waitFor(`document.getElementById('status')?.textContent.includes('Page 1 / 1') && !document.getElementById('btnTranslate').disabled`);
@@ -1929,7 +2010,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
     assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    await t.test('7. DOM visual layout invariants (#overlay .blk zero-overlap, bounded overflow, WCAG >= 4.5:1)', async () => {
+    await subtest('7. DOM visual layout invariants (#overlay .blk zero-overlap, bounded overflow, WCAG >= 4.5:1)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       maxConcurrentApi = 0;
@@ -2044,7 +2125,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    await t.test('8. non-Latin PNG plate PDF export (Japanese, Arabic, Cyrillic -> Image XObjects + Do ops)', async () => {
+    await subtest('8. non-Latin PNG plate PDF export (Japanese, Arabic, Cyrillic -> Image XObjects + Do ops)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -2086,7 +2167,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    await t.test('9. rename-invariant computeDocId IndexedDB cache reuse (0 new API calls on renamed copy)', async () => {
+    await subtest('9. rename-invariant computeDocId IndexedDB cache reuse (0 new API calls on renamed copy)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -2120,7 +2201,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    await t.test('10a. sparse born-digital chapter page renders via digital PDF with 0 OCR execution', async () => {
+    await subtest('10a. sparse born-digital chapter page renders via digital PDF with 0 OCR execution', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -2146,7 +2227,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    await t.test('10b. full-page scan with stray 8pt text stamp routes to OCR via detectFullPageImage', async () => {
+    await subtest('10b. full-page scan with stray 8pt text stamp routes to OCR via detectFullPageImage', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -2206,7 +2287,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    await t.test('11. bounded memory 30-page batch translates, exports all 30 pages, and satisfies window.__pdfTranslatorDiag() bounds', async () => {
+    await subtest('11. bounded memory 30-page batch translates, exports all 30 pages, and satisfies window.__pdfTranslatorDiag() bounds', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 0;
@@ -2261,7 +2342,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    await t.test('12. real-world ugly PDF archetypes (drop-cap merge, 3x3 table distinct cells, tight 8pt footnote, DOM invariants)', async () => {
+    await subtest('12. real-world ugly PDF archetypes (drop-cap merge, 3x3 table distinct cells, tight 8pt footnote, DOM invariants)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -2368,7 +2449,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `archetypes.pdf E2E invariant failures:\n- ${failures.join('\n- ')}`);
     });
 
-    await t.test('13. Arabic RTL DOM layout (dir="rtl", computed direction="rtl", visual invariants) & RTL PNG plate PDF export', async () => {
+    await subtest('13. Arabic RTL DOM layout (dir="rtl", computed direction="rtl", visual invariants) & RTL PNG plate PDF export', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -2438,7 +2519,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       );
     });
 
-    await t.test('14. context-aware batched API translation (<= 2 HTTP calls) & malformed-batch per-block fallback (zero shift)', async () => {
+    await subtest('14. context-aware batched API translation (<= 2 HTTP calls) & malformed-batch per-block fallback (zero shift)', async () => {
       pageErrors.length = 0;
       apiDelayMs = 15;
       const translateBatch6 = (seg) => {
@@ -2524,7 +2605,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(batchFailures, [], `batched API translation E2E failures:\n- ${batchFailures.join('\n- ')}`);
     });
 
-    await t.test('15. anonymized real-book regressions (0 overlap, narrow col, generous leading, brushstroke bg, scanner URL, 3 Tr -> OCR)', async () => {
+    await subtest('15. anonymized real-book regressions (0 overlap, narrow col, generous leading, brushstroke bg, scanner URL, 3 Tr -> OCR)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -2667,7 +2748,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `real-book regression E2E failures:\n- ${failures.join('\n- ')}`);
     });
 
-    await t.test('16. arXiv technical paper mode preserves math equations & code blocks (0 DOM overlay, 0 API tokens, 0 export covers)', async () => {
+    await subtest('16. arXiv technical paper mode preserves math equations & code blocks (0 DOM overlay, 0 API tokens, 0 export covers)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -2759,7 +2840,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `arXiv technical mode E2E failures:\n- ${failures.join('\n- ')}`);
     });
 
-    await t.test('17. vertical CJK (writing-mode: vertical-rl), outer marginalia & landscape two-up spread reading order', async () => {
+    await subtest('17. vertical CJK (writing-mode: vertical-rl), outer marginalia & landscape two-up spread reading order', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -2842,7 +2923,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `vertical CJK / spread E2E failures:\n- ${failures.join('\n- ')}`);
     });
 
-    await t.test('18. client-side selectable vector non-Latin PDF export via #exportFontFile (.ttf subset + pdf.js Unicode recovery + Arabic PNG plate)', async () => {
+    await subtest('18. client-side selectable vector non-Latin PDF export via #exportFontFile (.ttf subset + pdf.js Unicode recovery + Arabic PNG plate)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -2911,7 +2992,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    await t.test('19. exported-PDF visual roundtrip parity (vendor/pdf.js re-render, selectable text + untouched math + dark header/light paper pixel audit)', async () => {
+    await subtest('19. exported-PDF visual roundtrip parity (vendor/pdf.js re-render, selectable text + untouched math + dark header/light paper pixel audit)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -3066,7 +3147,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/pdf.js/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    await t.test('20. inline block edit (#popEditTr/#btnPopSaveEdit) & hide/restore (#btnPopHide/#btnShowHidden) persistence + export respect', async () => {
+    await subtest('20. inline block edit (#popEditTr/#btnPopSaveEdit) & hide/restore (#btnPopHide/#btnShowHidden) persistence + export respect', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -3234,7 +3315,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    await t.test('21. one-click auto-glossary miner (#btnSuggestGlossary -> #glossarySuggestions chips -> clean non-duplicating #glossaryText append)', async () => {
+    await subtest('21. one-click auto-glossary miner (#btnSuggestGlossary -> #glossarySuggestions chips -> clean non-duplicating #glossaryText append)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -3351,7 +3432,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(pageErrors, [], `unexpected browser/CSP errors: ${pageErrors.join('; ')}`);
     });
 
-    await t.test('22. real-document arXiv & exported-book regressions (fitText wrap-cliff, 1.15x table + O(1) obstacle, MultiHead preserve, 12/10/9pt tiers, label substitution safety, >30p glossary & OCR noise filter)', async () => {
+    await subtest('22. real-document arXiv & exported-book regressions (fitText wrap-cliff, 1.15x table + O(1) obstacle, MultiHead preserve, 12/10/9pt tiers, label substitution safety, >30p glossary & OCR noise filter)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -3616,7 +3697,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `Phase 8B real-document E2E regressions:\n- ${failures.join('\n- ')}`);
     });
 
-    await t.test('23. UI/UX polish & visual ergonomics invariants (custom selects, dark color-scheme, uniform topbar, floating viewerMeta/activityBar, compact popover, drawer overflow & wrapped outline)', async () => {
+    await subtest('23. UI/UX polish & visual ergonomics invariants (custom selects, dark color-scheme, uniform topbar, floating viewerMeta/activityBar, compact popover, drawer overflow & wrapped outline)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 20;
@@ -4047,7 +4128,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `Phase 9B UI/UX ergonomics regressions:\n- ${failures.join('\n- ')}`);
     });
 
-    await t.test('24. per-doc session resume & local translated-page search (Cmd/Ctrl+F)', async () => {
+    await subtest('24. per-doc session resume & local translated-page search (Cmd/Ctrl+F)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -4274,7 +4355,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `Phase 10 session resume & search E2E regressions:\n- ${failures.join('\n- ')}`);
     });
 
-    await t.test('25. opt-in Docling Heron Deep Scan Layout (#chkDeepLayout persistence, dl0<->dl1 cache key, offline layoutDetector Picture drop & prose barrier)', async () => {
+    await subtest('25. opt-in Docling Heron Deep Scan Layout (#chkDeepLayout persistence, dl0<->dl1 cache key, offline layoutDetector Picture drop & prose barrier)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -4447,7 +4528,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `Heron Deep Scan Layout E2E failures:\n- ${failures.join('\n- ')}`);
     });
 
-    await t.test('26. HarfBuzz complex-script vector PDF export (#exportFontFile + offline complexShaper -> Type0 subset, /ActualText, TJ/Ts & vendor/pdf.js round-trip)', async () => {
+    await subtest('26. HarfBuzz complex-script vector PDF export (#exportFontFile + offline complexShaper -> Type0 subset, /ActualText, TJ/Ts & vendor/pdf.js round-trip)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -4612,7 +4693,87 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
         if (!normText.includes(complexFx.arabicMixed)) {
           failures.push(`vendor/pdf.js getTextContent() missed selectable "${complexFx.arabicMixed}", got "${normText}"`);
         }
+
+        const preMockMetrics = await evalJs(`window.__pdfTranslatorDiag?.getMetrics?.() || null`);
+        if (
+          !preMockMetrics ||
+          !preMockMetrics.stages?.['pdf.render']?.count ||
+          !preMockMetrics.stages?.['translate.batch']?.count ||
+          !preMockMetrics.stages?.['export.pdf']?.count ||
+          !preMockMetrics.stages?.['export.harfbuzz']?.count ||
+          !Array.isArray(preMockMetrics.recentSpans) || preMockMetrics.recentSpans.length < 1
+        ) {
+          failures.push(`__pdfTranslatorDiag.getMetrics() missing expected render/translate/export/harfbuzz spans: ${JSON.stringify(preMockMetrics)}`);
+        }
+
+        harfBuzzMockModuleSrc = [
+          `const cfg = ${shaperDataJson};`,
+          'const cpToGid = new Map(cfg.cpEntries);',
+          'const advWidths = cfg.advWidths;',
+          'const stats = { blobsCreated: 0, blobsDestroyed: 0, facesCreated: 0, facesDestroyed: 0, fontsCreated: 0, fontsDestroyed: 0, buffersCreated: 0, buffersDestroyed: 0 };',
+          'globalThis.__hbMockStats = stats;',
+          'export const Direction = { LTR: 4, RTL: 5 };',
+          'export class Blob { constructor(bytes) { this.bytes = bytes; stats.blobsCreated++; } destroy() { stats.blobsDestroyed++; } }',
+          'export class Face { constructor(blob) { this.blob = blob; stats.facesCreated++; } destroy() { stats.facesDestroyed++; } }',
+          'export class Font { constructor(face) { this.face = face; stats.fontsCreated++; } destroy() { stats.fontsDestroyed++; } }',
+          'export class Buffer {',
+          '  constructor() { this.text = ""; this.dir = 4; this.glyphs = []; stats.buffersCreated++; }',
+          '  addText(t) { this.text += String(t || ""); }',
+          '  setDirection(d) { this.dir = d; }',
+          '  setScript() {}',
+          '  guessSegmentProperties() {}',
+          '  getGlyphInfos() { return this.glyphs.map((g) => ({ codepoint: g.gid, cluster: g.cluster })); }',
+          '  getGlyphPositions() { return this.glyphs.map((g) => ({ xAdvance: g.xAdvance, yAdvance: 0, xOffset: 0, yOffset: 0 })); }',
+          '  destroy() { stats.buffersDestroyed++; }',
+          '}',
+          'export function shape(_font, buf) {',
+          '  const s = buf.text;',
+          '  const out = [];',
+          '  for (let pos = 0; pos < s.length;) {',
+          '    const cp = s.codePointAt(pos);',
+          '    const step = cp > 0xFFFF ? 2 : 1;',
+          '    const gid = (cp === 0x200C || cp === 0x200D) ? 0 : (cpToGid.get(cp) || 1);',
+          '    out.push({ gid, cluster: pos, xAdvance: (cp === 0x200C || cp === 0x200D) ? 0 : (advWidths[gid] || 600) });',
+          '    pos += step;',
+          '  }',
+          '  buf.glyphs = buf.dir === 5 ? out.reverse() : out;',
+          '}',
+        ].join('\n');
+
+        await evalJs(`(() => { window.__pdfTranslatorDiag.complexShaper = null; window.__lastExportB64 = null; })()`);
+        await evalJs(`document.getElementById('btnExport').click()`);
+        await waitFor(`window.__lastExportB64 !== null && !document.getElementById('btnExport').disabled`, 30000);
+        const hbAfterExport = await evalJs(`({
+          metrics: window.__pdfTranslatorDiag?.getMetrics?.() || null,
+          stats: window.__hbMockStats || null,
+        })`);
+        if (
+          !(hbAfterExport.metrics?.counters?.harfbuzzDestroyedBuffers > 0) ||
+          !(hbAfterExport.stats?.buffersCreated > 0) ||
+          hbAfterExport.stats.buffersDestroyed !== hbAfterExport.stats.buffersCreated ||
+          hbAfterExport.metrics?.gauges?.harfbuzzActiveFonts !== 1
+        ) {
+          failures.push(`HarfBuzz buffer destruction/font handle gauge failed after export: ${JSON.stringify(hbAfterExport)}`);
+        }
+
+        await evalJs(`document.getElementById('btnSettings').click()`);
+        await waitFor(`document.getElementById('drawer')?.hidden === false`, 5000);
+        await evalJs(`document.getElementById('btnClearExportFont').click()`);
+        await waitFor(`(window.__pdfTranslatorDiag?.getMetrics?.()?.gauges?.harfbuzzActiveFonts ?? -1) === 0`, 5000);
+        const hbAfterClear = await evalJs(`({
+          metrics: window.__pdfTranslatorDiag?.getMetrics?.() || null,
+          stats: window.__hbMockStats || null,
+        })`);
+        if (
+          hbAfterClear.metrics?.gauges?.harfbuzzActiveFonts !== 0 ||
+          !(hbAfterClear.stats?.fontsDestroyed >= 1 && hbAfterClear.stats?.facesDestroyed >= 1 && hbAfterClear.stats?.blobsDestroyed >= 1)
+        ) {
+          failures.push(`Clearing custom export font did not destroy cached HarfBuzz WASM handles: ${JSON.stringify(hbAfterClear)}`);
+        }
+        await evalJs(`document.getElementById('btnCloseDrawer').click()`);
+        await waitFor(`document.getElementById('drawer')?.hidden === true`, 5000);
       } finally {
+        harfBuzzMockModuleSrc = null;
         mockTranslate = defaultMockTranslate;
         await evalJs(`if (window.__pdfTranslatorDiag) window.__pdfTranslatorDiag.complexShaper = null`).catch(() => {});
       }
@@ -4621,7 +4782,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `HarfBuzz complex-script vector PDF export E2E failures:\n- ${failures.join('\n- ')}`);
     });
 
-    await t.test('27. lifecycle state machine: Cancel->Translate recovery, mid-flight mode-toggle cache isolation & busy-state config lock', async () => {
+    await subtest('27. lifecycle state machine: Cancel->Translate recovery, mid-flight mode-toggle cache isolation & busy-state config lock', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 0;
@@ -4810,7 +4971,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `Lifecycle state machine E2E failures:\n- ${failures.join('\n- ')}`);
     });
 
-    await t.test('28. post-processed Docling Heron output contract ({ labels, boxes, scores } + origTargetSizes + cross-class NMS)', async () => {
+    await subtest('28. post-processed Docling Heron output contract ({ labels, boxes, scores } + origTargetSizes + cross-class NMS)', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -4932,7 +5093,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `Post-processed Docling Heron E2E failures:\n- ${failures.join('\n- ')}`);
     });
 
-    await t.test('29. Heron ONNX Web Worker (workers/layout.worker.js) CSP spawn, ping, zero-copy transfer, instant abort & pre-ready fallback', async () => {
+    await subtest('29. Heron ONNX Web Worker (workers/layout.worker.js) CSP spawn, ping, zero-copy transfer, instant abort & pre-ready fallback', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -5220,7 +5381,7 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
       assert.deepEqual(failures, [], `Heron ONNX Web Worker E2E failures:\n- ${failures.join('\n- ')}`);
     });
 
-    await t.test('30. PP-OCRv6 Web Worker (workers/ocr.worker.js) CSP spawn, ping, zero-copy vs safe-copy transferBuffer, instant abort & pre-ready fallback', async () => {
+    await subtest('30. PP-OCRv6 Web Worker (workers/ocr.worker.js) CSP spawn, ping, zero-copy vs safe-copy transferBuffer, instant abort & pre-ready fallback', async () => {
       pageErrors.length = 0;
       apiCalls.length = 0;
       apiDelayMs = 15;
@@ -5471,6 +5632,45 @@ test('headless browser E2E invariants under production _headers CSP', { timeout:
             fallbackClient.pendingCount() !== 0
           ) {
             errs.push(\`pre-ready fatal fallback failed: calls=\${fallbackCalls} items=\${JSON.stringify(fbItems)} ready=\${fallbackClient.isReady()}\`);
+          }
+
+          let detachedFbCalls = 0;
+          const detachedPx = new Uint8ClampedArray(8 * 8 * 4);
+          detachedPx[0] = 77;
+          detachedPx[detachedPx.length - 1] = 188;
+          const detachedFbClient = ocr.createOcrWorkerClient({
+            workerUrl: crashBlobUrl,
+            fallbackOcr: async (args) => {
+              detachedFbCalls++;
+              const px = args?.rgba || args?.input?.data;
+              return [{
+                text: 'DETACHED_FALLBACK_OK',
+                score: 0.95,
+                x0: 0,
+                y0: 0,
+                x1: 8,
+                y1: 8,
+                sourceCanvasNull: args?.canvas === null || args?.canvas === undefined || typeof args?.canvas?.getContext !== 'function',
+                intactLen: px?.length || 0,
+                firstByte: px?.[0] ?? -1,
+                lastByte: px?.[px.length - 1] ?? -1,
+              }];
+            },
+          });
+          try {
+            const detachedItems = await detachedFbClient.ocr({ data: detachedPx, width: 8, height: 8, transferBuffer: true }, 'fr');
+            if (
+              detachedPx.buffer.byteLength !== 0 ||
+              detachedFbCalls !== 1 ||
+              !detachedItems?.[0]?.sourceCanvasNull ||
+              detachedItems[0].intactLen !== 256 ||
+              detachedItems[0].firstByte !== 77 ||
+              detachedItems[0].lastByte !== 188
+            ) {
+              errs.push(\`pre-ready transferBuffer:true sourceCanvas:null fallback failed: callerBufLen=\${detachedPx.buffer.byteLength} calls=\${detachedFbCalls} item=\${JSON.stringify(detachedItems?.[0])}\`);
+            }
+          } finally {
+            detachedFbClient.terminate('e2e-30-detached-done');
           }
 
           let throwFallbackCalls = 0;

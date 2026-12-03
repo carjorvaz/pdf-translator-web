@@ -16,29 +16,41 @@ import {
   resetWorker, cancelActive, isLocalWorkerReady, runConcurrentPool,
 } from './translator.js';
 import {
-  hashKey, getTranslation, setTranslation,
-  getPageBlocks, setPageBlocks, getAllPageBlocks, getDocMeta, setDocMeta,
+  createCacheStore, hashKeySync,
 } from './cache.js';
 import { exportPdf, downloadBytes } from './export.js';
 import { isSupportedTrueType, parseTrueType, needsComplexShaping, canUseVectorUnicodeFont } from './truetype.js';
 import {
-  computeDocId, createReaderState, transition,
+  LAYOUT_CACHE_REV, computeDocId, createReaderState, transition,
   canLoadDoc, canStartBatch, canStartExport, isNavCurrent, createPageCache,
   createBlockOverrides, overrideKey, applyBlockOverride, applyOverridesToBlocks, countOverrides,
+  sanitizeOverrides, hasVisibleTranslation, modeCacheKey as buildModeCacheKey,
   resolveInitialPage, resolveInitialView, searchDocumentPages,
-  createAppLifecycleState, appTransition,
+  createAppLifecycleState, appTransition, createTelemetryTracker,
   canCommitExtract, canCommitOutline, shouldAbortPageOp,
   shouldKeepWorkerOnCancel, canMutateConfig, activeCancelAction,
 } from './state.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.js', import.meta.url).href;
 
+function invariant(cond, msg) {
+  if (!cond) {
+    try {
+      throw new Error(`[invariant] app: ${msg}`);
+    } catch (err) {
+      err.isInvariant = true;
+      throw err;
+    }
+  }
+}
+
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const ZOOM_STEPS = [0.75, 1, 1.25, 1.5, 2];
 const API_CONCURRENCY = 5;
-const LAYOUT_CACHE_REV = 'v8';
+const GLOSSARY_MINE_CONCURRENCY = 4;
 const PAGE_CACHE_MAX = 24;
+const HARFBUZZ_FONT_CACHE_MAX = 8;
 const EXPORT_FONT_IDB_KEY = '__export_ttf__';
 const HARFBUZZ_CDN_URL = 'https://cdn.jsdelivr.net/npm/harfbuzzjs@1.6.4/dist/index.mjs';
 
@@ -47,6 +59,13 @@ const FONT_STACKS = {
   sans: '-apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif',
   mono: 'ui-monospace, Menlo, Consolas, monospace',
 };
+
+const telemetry = createTelemetryTracker({ maxSamples: 256 });
+const cacheStore = createCacheStore({
+  onError: (info) => {
+    if (info?.quotaExceeded) telemetry.incCounter('idbQuotaErrors');
+  },
+});
 
 let reader = createReaderState();
 let appLifecycle = createAppLifecycleState();
@@ -64,9 +83,11 @@ let prefetchCtrl = null;
 let activeConfirmAbort = null;
 let glossaryRaw = '';
 let glossaryEntries = [];
+let cachedGlossaryRaw = '';
+let cachedGlossaryHash = '0';
 let activePopoverBlock = null;
 let harfBuzzModPromise = null;
-const harfBuzzFontCache = new WeakMap();
+const harfBuzzFontCache = new Map();
 let currentBlockLabel = '';
 let currentBlockPct = null;
 const modelShards = new Map();
@@ -86,20 +107,71 @@ let activeSearchIdx = 0;
 let searchHitTimer = null;
 let searchHitEl = null;
 
-function sanitizeOverrides(raw) {
-  const base = createBlockOverrides();
-  if (!raw || typeof raw !== 'object') return base;
-  if (raw.edited && typeof raw.edited === 'object') {
-    for (const [k, v] of Object.entries(raw.edited)) {
-      if (typeof v === 'string' && v.trim()) base.edited[k] = v.trim();
-    }
+function destroyHarfBuzzEntry(entry) {
+  if (!entry) return;
+  try { if (typeof entry.font?.destroy === 'function') entry.font.destroy(); } catch {}
+  try { if (typeof entry.face?.destroy === 'function') entry.face.destroy(); } catch {}
+  try { if (typeof entry.blob?.destroy === 'function') entry.blob.destroy(); } catch {}
+}
+
+function destroyAllHarfBuzzHandles() {
+  for (const entry of harfBuzzFontCache.values()) {
+    destroyHarfBuzzEntry(entry);
   }
-  if (raw.hidden && typeof raw.hidden === 'object') {
-    for (const [k, v] of Object.entries(raw.hidden)) {
-      if (v === true) base.hidden[k] = true;
-    }
+  harfBuzzFontCache.clear();
+  invariant(harfBuzzFontCache.size === 0, 'destroyAllHarfBuzzHandles failed to clear font cache');
+  telemetry.setGauge('harfbuzzActiveFonts', 0);
+}
+
+async function readTranslationsBatch(keys) {
+  invariant(Array.isArray(keys), 'readTranslationsBatch requires an array of keys');
+  if (keys.length === 0) return new Map();
+  const span = telemetry.startSpan('cache.read');
+  telemetry.incCounter('idbBatchReads');
+  try {
+    return await cacheStore.getTranslationsBatch(keys);
+  } finally {
+    span.end();
   }
-  return base;
+}
+
+async function writeTranslationsBatch(entries) {
+  invariant(Array.isArray(entries), 'writeTranslationsBatch requires an array of entries');
+  if (entries.length === 0) return { ok: true, count: 0, quotaExceeded: false, error: null };
+  const span = telemetry.startSpan('cache.write');
+  telemetry.incCounter('idbBatchWrites');
+  try {
+    return await cacheStore.putTranslationsBatch(entries);
+  } finally {
+    span.end();
+  }
+}
+
+async function readPageBlocks(docId, pageNo, mode) {
+  const span = telemetry.startSpan('cache.read');
+  try {
+    return await cacheStore.getPageBlocks(docId, pageNo, mode);
+  } finally {
+    span.end();
+  }
+}
+
+async function writePageBlocks(docId, pageNo, mode, record) {
+  const span = telemetry.startSpan('cache.write');
+  try {
+    return await cacheStore.setPageBlocks(docId, pageNo, mode, record);
+  } finally {
+    span.end();
+  }
+}
+
+async function readAllPageBlocks(docId, mode) {
+  const span = telemetry.startSpan('cache.read');
+  try {
+    return await cacheStore.getAllPageBlocks(docId, mode);
+  } finally {
+    span.end();
+  }
 }
 
 function settleConfirmAbort(reason = 'abort') {
@@ -116,13 +188,15 @@ function cleanupPrefetchHandles() {
 }
 
 function dispatch(event) {
-  reader = transition(reader, event);
+  invariant(event && typeof event.type === 'string', 'dispatch requires an event with string type');
+  reader = transition(reader, event, { strict: true });
   return reader;
 }
 
 function dispatchApp(event) {
+  invariant(event && typeof event.type === 'string', 'dispatchApp requires an event with string type');
   const prev = appLifecycle;
-  const next = appTransition(prev, event);
+  const next = appTransition(prev, event, { strict: true });
   appLifecycle = next;
   if (
     prev.confirmGate.kind !== 'none' &&
@@ -178,11 +252,9 @@ const pageState = createPageCache(PAGE_CACHE_MAX, {
   onEvict: () => {},
 });
 
-function hasVisibleTranslation(blocks) {
-  return Boolean(Array.isArray(blocks) && blocks.some((b) => !b.preserve && !b.hidden && b.tr));
-}
-
 function setPageState(pageNo, entry) {
+  invariant(Number.isInteger(pageNo) && pageNo >= 1, 'setPageState requires positive integer pageNo');
+  invariant(entry && typeof entry === 'object', 'setPageState requires entry object');
   pageState.set(pageNo, entry);
   if (hasVisibleTranslation(entry?.blocks)) translatedPageNums.add(pageNo);
   else translatedPageNums.delete(pageNo);
@@ -194,7 +266,7 @@ function setPageState(pageNo, entry) {
 
 async function probeCachedTranslatedPages(expectedDocId, expectedModeKey, expectedPageVersion) {
   try {
-    const storedPages = await getAllPageBlocks(expectedDocId, expectedModeKey).catch(() => null);
+    const storedPages = await readAllPageBlocks(expectedDocId, expectedModeKey).catch(() => null);
     if (
       !(storedPages instanceof Map) ||
       reader.docId !== expectedDocId ||
@@ -202,22 +274,21 @@ async function probeCachedTranslatedPages(expectedDocId, expectedModeKey, expect
       modeCacheKey() !== expectedModeKey ||
       !doc
     ) return;
-    let changed = false;
+    const pendingPages = [];
     for (const [pageNum, st] of storedPages.entries()) {
-      if (
-        reader.docId !== expectedDocId ||
-        reader.pageVersion !== expectedPageVersion ||
-        modeCacheKey() !== expectedModeKey ||
-        !doc
-      ) return;
       if (!st?.blocks?.length || translatedPageNums.has(pageNum)) continue;
-      const restored = await restoreCachedTranslations(st.blocks, pageNum);
-      if (
-        reader.docId !== expectedDocId ||
-        reader.pageVersion !== expectedPageVersion ||
-        modeCacheKey() !== expectedModeKey ||
-        !doc
-      ) return;
+      pendingPages.push([pageNum, st.blocks]);
+    }
+    if (!pendingPages.length) return;
+    const restoredMap = await restoreCachedTranslationsForPages(pendingPages);
+    if (
+      reader.docId !== expectedDocId ||
+      reader.pageVersion !== expectedPageVersion ||
+      modeCacheKey() !== expectedModeKey ||
+      !doc
+    ) return;
+    let changed = false;
+    for (const [pageNum, restored] of restoredMap.entries()) {
       if (restored.hits > 0) {
         translatedPageNums.add(pageNum);
         changed = true;
@@ -248,9 +319,14 @@ const cfg = {
 
 function modeCacheKey() {
   const ocrLang = langInfo(cfg.sourceLang === 'auto' ? 'fr' : cfg.sourceLang).ocr || 'fr';
-  const tech = cfg.preserveTechnical ? 'tech1' : 'tech0';
-  const dl = cfg.deepLayout ? 'dl1' : 'dl0';
-  return cfg.forceOcr ? `ocr-${ocrLang}-${tech}-${dl}-${LAYOUT_CACHE_REV}` : `auto-${ocrLang}-${tech}-${dl}-${LAYOUT_CACHE_REV}`;
+  return buildModeCacheKey({
+    sourceLang: cfg.sourceLang,
+    ocrLang,
+    forceOcr: cfg.forceOcr,
+    preserveTechnical: cfg.preserveTechnical,
+    deepLayout: cfg.deepLayout,
+    rev: LAYOUT_CACHE_REV,
+  });
 }
 
 const prevDiag = window.__pdfTranslatorDiag;
@@ -270,6 +346,8 @@ const diagFn = () => {
 diagFn.getDeepLayout = () => Boolean($('chkDeepLayout')?.checked);
 diagFn.getModeCacheKey = () => modeCacheKey();
 diagFn.getLifecycle = () => appLifecycle;
+diagFn.getMetrics = () => telemetry.snapshot();
+diagFn.resetMetrics = () => telemetry.reset();
 if (prevDiag && (typeof prevDiag === 'object' || typeof prevDiag === 'function')) {
   if (prevDiag.layoutDetector !== undefined) diagFn.layoutDetector = prevDiag.layoutDetector;
   if (prevDiag.complexShaper !== undefined) diagFn.complexShaper = prevDiag.complexShaper;
@@ -514,8 +592,8 @@ function saveDocMetaNow(extra = {}) {
   };
   const run = async () => {
     try {
-      const cur = (await getDocMeta(docId)) || {};
-      await setDocMeta(docId, { ...cur, ...snapshot });
+      const cur = (await cacheStore.getDocMeta(docId)) || {};
+      await cacheStore.setDocMeta(docId, { ...cur, ...snapshot });
     } catch {}
   };
   const next = metaSaveChain.then(run, run);
@@ -523,9 +601,20 @@ function saveDocMetaNow(extra = {}) {
   return next;
 }
 
-async function translationKey(text) {
-  const gHash = glossaryEntries.length ? await hashKey(glossaryRaw) : '0';
-  return hashKey(`${reader.docId}|${providerCacheId(cfg)}|${cfg.sourceLang}|${cfg.targetLang}|${gHash}|${PROMPT_VERSION}|${text}`);
+function getGlossaryHashSync() {
+  if (!glossaryEntries.length) return '0';
+  if (cachedGlossaryRaw === glossaryRaw && cachedGlossaryHash !== '0') {
+    return cachedGlossaryHash;
+  }
+  const h = hashKeySync(glossaryRaw);
+  cachedGlossaryRaw = glossaryRaw;
+  cachedGlossaryHash = h;
+  return h;
+}
+
+function translationKeySync(text) {
+  const gHash = getGlossaryHashSync();
+  return hashKeySync(`${reader.docId}|${providerCacheId(cfg)}|${cfg.sourceLang}|${cfg.targetLang}|${gHash}|${PROMPT_VERSION}|${text}`);
 }
 
 function computeDisplayWidth() {
@@ -553,6 +642,7 @@ async function renderCanvas(pdfPage, canvas) {
     try { prev.cancel(); } catch {}
     await prev.promise.catch(() => {});
   }
+  const span = telemetry.startSpan('pdf.render');
   const targetCssW = computeDisplayWidth();
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const scale = Math.max(1.5, Math.min(2.6, (targetCssW / pageW) * dpr));
@@ -569,20 +659,26 @@ async function renderCanvas(pdfPage, canvas) {
     throw err;
   } finally {
     if (renderTasks.get(canvas) === task) renderTasks.delete(canvas);
+    span.end();
   }
   return vp;
 }
 
 async function renderOcrCanvas(pdfPage) {
-  const vp1 = pdfPage.getViewport({ scale: 1 });
-  const maxDim = Math.max(vp1.width, vp1.height);
-  const scale = maxDim * 1.5 > 1600 ? 1600 / maxDim : 1.5;
-  const vp = pdfPage.getViewport({ scale });
-  const c = document.createElement('canvas');
-  c.width = Math.round(vp.width);
-  c.height = Math.round(vp.height);
-  await pdfPage.render({ canvasContext: c.getContext('2d', { willReadFrequently: true }), viewport: vp }).promise;
-  return { canvas: c, vp1 };
+  const span = telemetry.startSpan('pdf.render');
+  try {
+    const vp1 = pdfPage.getViewport({ scale: 1 });
+    const maxDim = Math.max(vp1.width, vp1.height);
+    const scale = maxDim * 1.5 > 1600 ? 1600 / maxDim : 1.5;
+    const vp = pdfPage.getViewport({ scale });
+    const c = document.createElement('canvas');
+    c.width = Math.round(vp.width);
+    c.height = Math.round(vp.height);
+    await pdfPage.render({ canvasContext: c.getContext('2d', { willReadFrequently: true }), viewport: vp }).promise;
+    return { canvas: c, vp1 };
+  } finally {
+    span.end();
+  }
 }
 
 function applyZoomSizing() {
@@ -590,7 +686,7 @@ function applyZoomSizing() {
   const w = computeDisplayWidth();
   $('page').style.width = `${w}px`;
   if (sideBySide) $('origPage').style.width = `${w}px`;
-  const st = pageState.get(reader.currentPage);
+  const st = pageState.peek(reader.currentPage);
   if (st?.blocks?.length) drawOverlay(st.blocks);
 }
 
@@ -959,7 +1055,7 @@ function refreshSearchIndex() {
 
   const seed = new Map();
   for (const p of [...pageState.keys()]) {
-    const mem = pageState.get(p);
+    const mem = pageState.peek(p);
     if (!mem?.blocks?.length) continue;
     seed.set(p, { blocks: applyOverridesToBlocks(mem.blocks, p, blockOverrides) });
   }
@@ -969,24 +1065,29 @@ function refreshSearchIndex() {
   const p = (async () => {
     try {
       const merged = new Map();
-      const storedPages = await getAllPageBlocks(activeDocId, modeKey).catch(() => null);
+      const storedPages = await readAllPageBlocks(activeDocId, modeKey).catch(() => null);
       if (!isBuildCurrent()) return merged;
 
       if (storedPages instanceof Map) {
         const pageNums = [...storedPages.keys()].sort((a, b) => a - b);
+        const toRestore = [];
         for (const pageNum of pageNums) {
-          if (!isBuildCurrent()) return merged;
           if (pageState.has(pageNum)) continue;
           const st = storedPages.get(pageNum);
           if (!st?.blocks?.length) continue;
-          const restored = await restoreCachedTranslations(st.blocks, pageNum);
+          toRestore.push([pageNum, st.blocks]);
+        }
+        if (toRestore.length) {
+          const restoredMap = await restoreCachedTranslationsForPages(toRestore);
           if (!isBuildCurrent()) return merged;
-          merged.set(pageNum, { blocks: restored.blocks });
+          for (const [pageNum, restored] of restoredMap.entries()) {
+            merged.set(pageNum, { blocks: restored.blocks });
+          }
         }
       }
 
       for (const pageNum of [...pageState.keys()]) {
-        const mem = pageState.get(pageNum);
+        const mem = pageState.peek(pageNum);
         if (!mem?.blocks?.length) continue;
         merged.set(pageNum, { blocks: applyOverridesToBlocks(mem.blocks, pageNum, blockOverrides) });
       }
@@ -1014,6 +1115,10 @@ function refreshSearchIndex() {
 
 function closeSearchModal() {
   dispatchApp({ type: 'CLOSE_SEARCH' });
+  searchIndexMap = null;
+  searchIndexPromise = null;
+  searchHits = [];
+  activeSearchIdx = 0;
   const modal = $('searchModal');
   if (modal) modal.hidden = true;
   const btn = $('btnSearch');
@@ -1242,6 +1347,7 @@ function enrichTextContentStyles(tc, pdfPage) {
 }
 
 async function extractPage(n, { silent = false, signal = null, opStamp = null, prefetchStamp = null } = {}) {
+  invariant(Number.isInteger(n) && n >= 1, 'extractPage requires positive integer page number');
   if (signal?.aborted) throw new Error('Cancelled');
   const activeDocId = opStamp ? opStamp.docId : (prefetchStamp ? prefetchStamp.docId : reader.docId);
   const activePageVersion = opStamp ? opStamp.pageVersion : (prefetchStamp ? prefetchStamp.pageVersion : reader.pageVersion);
@@ -1279,7 +1385,7 @@ async function extractPage(n, { silent = false, signal = null, opStamp = null, p
   };
 
   if (!canCommit()) throw new Error('Cancelled');
-  const cached = await getPageBlocks(activeDocId, n, activeModeKey);
+  const cached = await readPageBlocks(activeDocId, n, activeModeKey);
   if (!canCommit()) throw new Error('Cancelled');
   if (cached?.blocks) return cached;
 
@@ -1306,11 +1412,17 @@ async function extractPage(n, { silent = false, signal = null, opStamp = null, p
       if (!canCommit()) throw new Error('Cancelled');
       const hasFullPageImage = detectFullPageImage(opList, vp1.width, vp1.height, pdfjsLib.OPS);
       const hasInvisibleOcrLayer = detectInvisibleOcrLayer(opList, pdfjsLib.OPS);
-      const res = extractDigitalBlocks(tc, vp1, {
-        hasFullPageImage,
-        hasInvisibleOcrLayer,
-        preserveTechnical: snapPreserveTech,
-      });
+      const clusterSpan = telemetry.startSpan('layout.cluster');
+      let res;
+      try {
+        res = extractDigitalBlocks(tc, vp1, {
+          hasFullPageImage,
+          hasInvisibleOcrLayer,
+          preserveTechnical: snapPreserveTech,
+        });
+      } finally {
+        clusterSpan.end();
+      }
       if (res.isDigital) blocks = res.blocks;
       else mode = 'ocr';
     } else {
@@ -1336,7 +1448,7 @@ async function extractPage(n, { silent = false, signal = null, opStamp = null, p
           if (readyRes.modeKeyChanged) {
             activeModeKey = opStamp ? opStamp.modeKey : modeCacheKey();
             if (!canCommit()) throw new Error('Cancelled');
-            const cachedStd = await getPageBlocks(activeDocId, n, activeModeKey);
+            const cachedStd = await readPageBlocks(activeDocId, n, activeModeKey);
             if (!canCommit()) throw new Error('Cancelled');
             if (cachedStd?.blocks) return cachedStd;
           }
@@ -1347,9 +1459,17 @@ async function extractPage(n, { silent = false, signal = null, opStamp = null, p
           }
         }
       }
-      if (!silent) startActivity(`Page ${n}: scanning with PP-OCRv6…`);
-      let ocrInput = c;
-      const prep = preprocessForOcr(rgba, c.width, c.height);
+      if (!silent) {
+        startActivity(runDeepLayout ? `Page ${n}: scanning OCR + deep layout…` : `Page ${n}: scanning with PP-OCRv6…`);
+      }
+      const prepSpan = telemetry.startSpan('ocr.preprocess');
+      let prep;
+      try {
+        prep = preprocessForOcr(rgba, c.width, c.height);
+      } finally {
+        prepSpan.end();
+      }
+      let ocrInput;
       if (prep?.applied && prep.data?.length === rgba.length) {
         const isOwnedView = prep.data instanceof Uint8ClampedArray &&
           prep.data.buffer !== rgba.buffer &&
@@ -1362,49 +1482,79 @@ async function extractPage(n, { silent = false, signal = null, opStamp = null, p
           height: c.height,
           transferBuffer: true,
         };
+      } else {
+        ocrInput = {
+          data: rgba,
+          width: c.width,
+          height: c.height,
+          transferBuffer: false,
+        };
       }
-      const raw = await ocrCanvas(ocrInput, snapSourceLang, {
-        priority: silent ? 'low' : 'high',
-        signal,
-        onStatus: silent ? null : (msg) => startActivity(msg),
-      });
-      if (!canCommit()) throw new Error('Cancelled');
-      let layoutRegions = null;
-      if (runDeepLayout) {
-        if (!silent) startActivity(`Page ${n}: detecting layout regions…`);
+      const ocrPromise = (async () => {
+        const span = telemetry.startSpan('ocr.detect');
         try {
-          const detected = await detectLayoutRegions(c, vp1.width, vp1.height, {
+          return await ocrCanvas(ocrInput, snapSourceLang, {
             priority: silent ? 'low' : 'high',
             signal,
-            detector: injectedDetector || undefined,
             onStatus: silent ? null : (msg) => startActivity(msg),
-            onProgress: silent ? null : (info) => {
-              const loaded = Number(info?.loaded) || 0;
-              const total = Number(info?.total) || 0;
-              if (total > 0) {
-                const pct = Math.min(100, Math.round((loaded / total) * 100));
-                const mb = (v) => Math.round(v / 1048576);
-                startActivity(`Downloading layout model ${pct}% (${mb(loaded)} / ${mb(total)} MB)`, pct);
-              } else if (loaded > 0) {
-                startActivity(`Downloading layout model (${Math.round(loaded / 1048576)} MB)…`);
-              }
-            },
           });
-          if (Array.isArray(detected) && detected.length > 0) {
-            layoutRegions = detected;
-          }
-        } catch {
-          if (!canCommit()) throw new Error('Cancelled');
-          layoutRegions = null;
-          usedDeepLayoutFallback = true;
+        } finally {
+          span.end();
         }
-      }
+      })();
+      const layoutPromise = runDeepLayout
+        ? (async () => {
+            const span = telemetry.startSpan('layout.heron');
+            try {
+              const detected = await detectLayoutRegions(
+                { data: rgba, width: c.width, height: c.height },
+                vp1.width,
+                vp1.height,
+                {
+                  priority: silent ? 'low' : 'high',
+                  signal,
+                  copyBuffer: true,
+                  detector: injectedDetector || undefined,
+                  onStatus: silent ? null : (msg) => startActivity(msg),
+                  onProgress: silent ? null : (info) => {
+                    const loaded = Number(info?.loaded) || 0;
+                    const total = Number(info?.total) || 0;
+                    if (total > 0) {
+                      const pct = Math.min(100, Math.round((loaded / total) * 100));
+                      const mb = (v) => Math.round(v / 1048576);
+                      startActivity(`Downloading layout model ${pct}% (${mb(loaded)} / ${mb(total)} MB)`, pct);
+                    } else if (loaded > 0) {
+                      startActivity(`Downloading layout model (${Math.round(loaded / 1048576)} MB)…`);
+                    }
+                  },
+                }
+              );
+              return {
+                regions: Array.isArray(detected) && detected.length > 0 ? detected : null,
+                fallback: false,
+              };
+            } catch {
+              return { regions: null, fallback: true };
+            } finally {
+              span.end();
+            }
+          })()
+        : Promise.resolve({ regions: null, fallback: false });
+
+      const [raw, layoutRes] = await Promise.all([ocrPromise, layoutPromise]);
       if (!canCommit()) throw new Error('Cancelled');
+      const layoutRegions = layoutRes.regions;
+      usedDeepLayoutFallback = layoutRes.fallback;
       const isDark = (pxBox) => sampleBlockColors(rgba, c.width, c.height, pxBox, { preferSides: true }).dark;
-      blocks = groupOcrItems(raw, c.width, c.height, vp1.width, vp1.height, isDark, {
-        layoutRegions,
-        preserveTechnical: snapPreserveTech,
-      });
+      const clusterSpan = telemetry.startSpan('layout.cluster');
+      try {
+        blocks = groupOcrItems(raw, c.width, c.height, vp1.width, vp1.height, isDark, {
+          layoutRegions,
+          preserveTechnical: snapPreserveTech,
+        });
+      } finally {
+        clusterSpan.end();
+      }
     }
 
     for (const b of blocks) {
@@ -1420,7 +1570,7 @@ async function extractPage(n, { silent = false, signal = null, opStamp = null, p
     const record = { mode, blocks };
     if (!canCommit()) throw new Error('Cancelled');
     if (!usedDeepLayoutFallback) {
-      await setPageBlocks(activeDocId, n, activeModeKey, record);
+      await writePageBlocks(activeDocId, n, activeModeKey, record);
     }
     return record;
   } finally {
@@ -1429,23 +1579,59 @@ async function extractPage(n, { silent = false, signal = null, opStamp = null, p
   }
 }
 
-async function restoreCachedTranslations(blocks, pageNum = reader.currentPage) {
-  const raw = [];
-  for (const b of blocks) {
-    if (b.preserve) {
-      raw.push({ ...b, tr: '' });
-      continue;
+async function restoreCachedTranslationsForPages(pageEntries) {
+  const outMap = new Map();
+  if (!Array.isArray(pageEntries) || pageEntries.length === 0) return outMap;
+  const uniqueKeys = [];
+  const keySet = new Set();
+  const pageKeyLists = [];
+  for (let i = 0; i < pageEntries.length; i++) {
+    const [pageNum, blocks] = pageEntries[i];
+    const list = Array.isArray(blocks) ? blocks : [];
+    const keys = new Array(list.length);
+    for (let j = 0; j < list.length; j++) {
+      const b = list[j];
+      if (!b || b.preserve) {
+        keys[j] = null;
+        continue;
+      }
+      const k = translationKeySync(b.text);
+      keys[j] = k;
+      if (!keySet.has(k)) {
+        keySet.add(k);
+        uniqueKeys.push(k);
+      }
     }
-    const k = await translationKey(b.text);
-    const val = await getTranslation(k);
-    raw.push({ ...b, tr: val !== null ? cleanOutput(val) : '' });
+    pageKeyLists.push({ pageNum, list, keys });
   }
-  const out = applyOverridesToBlocks(raw, pageNum, blockOverrides);
-  let hits = 0;
-  for (const b of out) {
-    if (!b.preserve && !b.hidden && b.tr) hits++;
+  const cachedMap = uniqueKeys.length ? await readTranslationsBatch(uniqueKeys) : new Map();
+  for (let i = 0; i < pageKeyLists.length; i++) {
+    const { pageNum, list, keys } = pageKeyLists[i];
+    const raw = new Array(list.length);
+    for (let j = 0; j < list.length; j++) {
+      const b = list[j];
+      const k = keys[j];
+      if (!k) {
+        raw[j] = { ...b, tr: '' };
+      } else {
+        const val = cachedMap.has(k) ? cachedMap.get(k) : null;
+        raw[j] = { ...b, tr: val !== null ? cleanOutput(val) : '' };
+      }
+    }
+    const out = applyOverridesToBlocks(raw, pageNum, blockOverrides);
+    let hits = 0;
+    for (let j = 0; j < out.length; j++) {
+      const b = out[j];
+      if (!b.preserve && !b.hidden && b.tr) hits++;
+    }
+    outMap.set(pageNum, { blocks: out, hits });
   }
-  return { blocks: out, hits };
+  return outMap;
+}
+
+async function restoreCachedTranslations(blocks, pageNum = reader.currentPage) {
+  const res = await restoreCachedTranslationsForPages([[pageNum, blocks]]);
+  return res.get(pageNum) || { blocks: [], hits: 0 };
 }
 
 function buildPageContext(blocks) {
@@ -1490,20 +1676,45 @@ async function translateBlocksForPage(n, {
     return { mode: extracted.mode, blocks: [], hits: 0, translated: 0 };
   }
 
+  const blockKeys = new Array(blocks.length);
+  const lookupKeys = [];
+  const lookupSeen = new Set();
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (b.preserve) {
+      blockKeys[i] = null;
+      continue;
+    }
+    const key = translationKeySync(b.text);
+    blockKeys[i] = key;
+    const force = forceSingleBlock && b.id === forceSingleBlock.id;
+    const needsLookup = b.hidden
+      ? !b.userEdited
+      : (!force && !b.userEdited);
+    if (needsLookup && !lookupSeen.has(key)) {
+      lookupSeen.add(key);
+      lookupKeys.push(key);
+    }
+  }
+  const cachedMap = lookupKeys.length ? await readTranslationsBatch(lookupKeys) : new Map();
+  if (stopCheck()) throw new Error('Cancelled');
+
   let hits = 0;
   let translated = 0;
   const workGroups = [];
   const byText = new Map();
+  const pendingWrites = new Map();
 
-  for (const b of blocks) {
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
     if (b.preserve) {
       b.tr = '';
       continue;
     }
-    const key = await translationKey(b.text);
+    const key = blockKeys[i];
     if (b.hidden) {
       if (!b.userEdited) {
-        const cachedHidden = await getTranslation(key);
+        const cachedHidden = cachedMap.has(key) ? cachedMap.get(key) : null;
         b.tr = cachedHidden !== null ? cleanOutput(cachedHidden) : '';
       }
       continue;
@@ -1513,7 +1724,7 @@ async function translateBlocksForPage(n, {
       hits++;
       continue;
     }
-    const cached = force ? null : await getTranslation(key);
+    const cached = !force && cachedMap.has(key) ? cachedMap.get(key) : null;
     if (cached !== null) {
       b.tr = cleanOutput(cached);
       hits++;
@@ -1522,7 +1733,7 @@ async function translateBlocksForPage(n, {
     const fastHit = lookupGlossaryExact(b.text, glossaryEntries);
     if (fastHit !== null) {
       b.tr = fastHit;
-      await setTranslation(key, fastHit);
+      pendingWrites.set(key, fastHit);
       translated++;
       continue;
     }
@@ -1535,110 +1746,130 @@ async function translateBlocksForPage(n, {
     grp.blocks.push(b);
   }
 
-  if (stopCheck()) throw new Error('Cancelled');
+  if (stopCheck()) {
+    if (pendingWrites.size > 0) await writeTranslationsBatch([...pendingWrites.entries()]);
+    throw new Error('Cancelled');
+  }
   if (!silent && n === reader.currentPage) drawOverlay(blocks);
 
   if (workGroups.length && cfg.provider === 'local') {
     if (silent && !shouldKeepWorkerOnCancel(appLifecycle) && !isLocalWorkerReady()) {
+      if (pendingWrites.size > 0) await writeTranslationsBatch([...pendingWrites.entries()]);
       return { mode: extracted.mode, blocks, hits, translated };
     }
     if (!silent) {
       await ensureLocalModelReady({ signal, navSeq: opStamp ? opStamp.navSeq : reader.navSeq });
-      if (stopCheck()) throw new Error('Cancelled');
+      if (stopCheck()) {
+        if (pendingWrites.size > 0) await writeTranslationsBatch([...pendingWrites.entries()]);
+        throw new Error('Cancelled');
+      }
     }
   }
 
   let doneGroups = 0;
   const totalGroups = workGroups.length;
 
-  if (cfg.provider === 'api' && !forceSingleBlock && totalGroups > 1) {
-    if (stopCheck()) throw new Error('Cancelled');
-    const pageContext = buildPageContext(blocks);
-    const recorded = new Set();
-    const applyGroupResult = (idx, rawTr) => {
-      const grp = workGroups[idx];
-      if (!grp || recorded.has(idx) || stopCheck()) return;
-      recorded.add(idx);
-      const clean = cleanOutput(rawTr);
-      doneGroups++;
-      for (const b of grp.blocks) {
-        b.tr = clean;
-        translated++;
-        if (!silent && n === reader.currentPage && !stopCheck()) {
-          upsertBlockEl(b, dispScale(), { streaming: false });
-        }
-      }
-      if (!silent) {
-        const pct = Math.round((doneGroups / Math.max(1, totalGroups)) * 100);
-        currentBlockLabel = `Page ${n} (${extracted.mode.toUpperCase()}): translating ${Math.min(totalGroups, doneGroups + 1)} / ${totalGroups}…`;
-        currentBlockPct = pct;
-        if (doneGroups < totalGroups) startActivity(currentBlockLabel, pct);
-      }
-    };
+  try {
+    if (totalGroups > 0) {
+      const trSpan = telemetry.startSpan('translate.batch');
+      try {
+        if (cfg.provider === 'api' && !forceSingleBlock && totalGroups > 1) {
+          if (stopCheck()) throw new Error('Cancelled');
+          const pageContext = buildPageContext(blocks);
+          const recorded = new Set();
+          const applyGroupResult = (idx, rawTr) => {
+            const grp = workGroups[idx];
+            if (!grp || recorded.has(idx) || stopCheck()) return;
+            recorded.add(idx);
+            const clean = cleanOutput(rawTr);
+            doneGroups++;
+            for (const b of grp.blocks) {
+              b.tr = clean;
+              translated++;
+              if (!silent && n === reader.currentPage && !stopCheck()) {
+                upsertBlockEl(b, dispScale(), { streaming: false });
+              }
+            }
+            if (!silent) {
+              const pct = Math.round((doneGroups / Math.max(1, totalGroups)) * 100);
+              currentBlockLabel = `Page ${n} (${extracted.mode.toUpperCase()}): translating ${Math.min(totalGroups, doneGroups + 1)} / ${totalGroups}…`;
+              currentBlockPct = pct;
+              if (doneGroups < totalGroups) startActivity(currentBlockLabel, pct);
+            }
+          };
 
-    if (!silent) {
-      currentBlockLabel = `Page ${n} (${extracted.mode.toUpperCase()}): translating 1 / ${totalGroups}…`;
-      currentBlockPct = Math.round((0.5 / Math.max(1, totalGroups)) * 100);
-      startActivity(currentBlockLabel, currentBlockPct);
-    }
-
-    const batchInputs = workGroups.map((g) => ({ text: g.text }));
-    const results = await translateBatch(batchInputs, cfg, glossaryEntries, {
-      signal,
-      concurrency: API_CONCURRENCY,
-      pageContext,
-      onBlockDone: (idx, tr) => applyGroupResult(idx, tr),
-    });
-
-    if (stopCheck()) throw new Error('Cancelled');
-    for (let i = 0; i < workGroups.length; i++) {
-      const rawTr = results?.[i] ?? '';
-      applyGroupResult(i, rawTr);
-      const finalTr = workGroups[i].blocks[0]?.tr ?? cleanOutput(rawTr);
-      await setTranslation(workGroups[i].key, finalTr);
-    }
-  } else {
-    const concurrency = cfg.provider === 'api' ? API_CONCURRENCY : 1;
-    await runConcurrentPool(workGroups, concurrency, async (grp, _idx, poolSignal) => {
-      const effSignal = poolSignal || signal;
-      if (stopCheck() || effSignal?.aborted) throw new Error('Cancelled');
-      const idxNow = Math.min(totalGroups, doneGroups + 1);
-      if (!silent) {
-        const pct = Math.round(((doneGroups + 0.5) / Math.max(1, totalGroups)) * 100);
-        currentBlockLabel = `Page ${n} (${extracted.mode.toUpperCase()}): translating ${idxNow} / ${totalGroups}…`;
-        currentBlockPct = pct;
-        const indet = cfg.provider === 'local' && !shouldKeepWorkerOnCancel(appLifecycle) && !isLocalWorkerReady();
-        startActivity(currentBlockLabel, indet ? null : pct);
-      }
-
-      const tr = await translateText(grp.text, cfg, glossaryEntries, {
-        signal: effSignal,
-        onToken: silent ? null : (partial) => {
-          if (n !== reader.currentPage || stopCheck() || effSignal?.aborted) return;
-          const k = dispScale();
-          for (const b of grp.blocks) {
-            b.tr = partial;
-            upsertBlockEl(b, k, { streaming: true });
+          if (!silent) {
+            currentBlockLabel = `Page ${n} (${extracted.mode.toUpperCase()}): translating 1 / ${totalGroups}…`;
+            currentBlockPct = Math.round((0.5 / Math.max(1, totalGroups)) * 100);
+            startActivity(currentBlockLabel, currentBlockPct);
           }
-        },
-      });
 
-      await setTranslation(grp.key, tr);
-      doneGroups++;
-      for (const b of grp.blocks) {
-        b.tr = tr;
-        translated++;
-        if (!silent && n === reader.currentPage && !stopCheck()) {
-          upsertBlockEl(b, dispScale(), { streaming: false });
+          const batchInputs = workGroups.map((g) => ({ text: g.text }));
+          const results = await translateBatch(batchInputs, cfg, glossaryEntries, {
+            signal,
+            concurrency: API_CONCURRENCY,
+            pageContext,
+            onBlockDone: (idx, tr) => applyGroupResult(idx, tr),
+          });
+
+          if (stopCheck()) throw new Error('Cancelled');
+          for (let i = 0; i < workGroups.length; i++) {
+            const rawTr = results?.[i] ?? '';
+            applyGroupResult(i, rawTr);
+            const finalTr = workGroups[i].blocks[0]?.tr ?? cleanOutput(rawTr);
+            pendingWrites.set(workGroups[i].key, finalTr);
+          }
+        } else {
+          const concurrency = cfg.provider === 'api' ? API_CONCURRENCY : 1;
+          await runConcurrentPool(workGroups, concurrency, async (grp, _idx, poolSignal) => {
+            const effSignal = poolSignal || signal;
+            if (stopCheck() || effSignal?.aborted) throw new Error('Cancelled');
+            const idxNow = Math.min(totalGroups, doneGroups + 1);
+            if (!silent) {
+              const pct = Math.round(((doneGroups + 0.5) / Math.max(1, totalGroups)) * 100);
+              currentBlockLabel = `Page ${n} (${extracted.mode.toUpperCase()}): translating ${idxNow} / ${totalGroups}…`;
+              currentBlockPct = pct;
+              const indet = cfg.provider === 'local' && !shouldKeepWorkerOnCancel(appLifecycle) && !isLocalWorkerReady();
+              startActivity(currentBlockLabel, indet ? null : pct);
+            }
+
+            const tr = await translateText(grp.text, cfg, glossaryEntries, {
+              signal: effSignal,
+              onToken: silent ? null : (partial) => {
+                if (n !== reader.currentPage || stopCheck() || effSignal?.aborted) return;
+                const k = dispScale();
+                for (const b of grp.blocks) {
+                  b.tr = partial;
+                  upsertBlockEl(b, k, { streaming: true });
+                }
+              },
+            });
+
+            pendingWrites.set(grp.key, tr);
+            doneGroups++;
+            for (const b of grp.blocks) {
+              b.tr = tr;
+              translated++;
+              if (!silent && n === reader.currentPage && !stopCheck()) {
+                upsertBlockEl(b, dispScale(), { streaming: false });
+              }
+            }
+            if (!silent) {
+              const pct = Math.round((doneGroups / Math.max(1, totalGroups)) * 100);
+              currentBlockLabel = `Page ${n} (${extracted.mode.toUpperCase()}): translating ${Math.min(totalGroups, doneGroups + 1)} / ${totalGroups}…`;
+              currentBlockPct = pct;
+              if (doneGroups < totalGroups) startActivity(currentBlockLabel, pct);
+            }
+          }, signal || stopCheck);
         }
+      } finally {
+        trSpan.end();
       }
-      if (!silent) {
-        const pct = Math.round((doneGroups / Math.max(1, totalGroups)) * 100);
-        currentBlockLabel = `Page ${n} (${extracted.mode.toUpperCase()}): translating ${Math.min(totalGroups, doneGroups + 1)} / ${totalGroups}…`;
-        currentBlockPct = pct;
-        if (doneGroups < totalGroups) startActivity(currentBlockLabel, pct);
-      }
-    }, signal || stopCheck);
+    }
+  } finally {
+    if (pendingWrites.size > 0) {
+      await writeTranslationsBatch([...pendingWrites.entries()]);
+    }
   }
 
   if (stopCheck()) throw new Error('Cancelled');
@@ -1753,8 +1984,9 @@ function showActionableError(prefix, err, { retryFn = null, suggestApi = false }
 
 function cancelPageOp() {
   cancelPrefetch();
-  dispatchApp({ type: 'CANCEL_PAGE_OP', navSeq: reader.navSeq });
   dispatch({ type: 'CANCEL_ACTIVE' });
+  dispatchApp({ type: 'CANCEL_PAGE_OP', navSeq: reader.navSeq });
+  invariant(appLifecycle.pageOp.navSeq === reader.navSeq, 'cancelPageOp navSeq desync');
   abortActiveTranslate();
   cancelTranslatorWork('Cancelled');
   stopActivity();
@@ -1886,7 +2118,7 @@ async function showPage(n, { allowAuto = true } = {}) {
       }
 
       $('overlay').innerHTML = '';
-      stored = pageState.get(targetPage) || await getPageBlocks(activeDocId, targetPage, snapModeKey);
+      stored = pageState.get(targetPage) || await readPageBlocks(activeDocId, targetPage, snapModeKey);
       if (shouldAbortPageOp(reader, appLifecycle, renderStamp)) return;
       if (stored?.blocks) {
         const res = await restoreCachedTranslations(stored.blocks, targetPage);
@@ -2059,7 +2291,7 @@ async function loadPdfBytes(bytes, name, startPage = null) {
     const numPages = loadedDoc.numPages;
     const nextDocId = computeDocId(nextBytes);
 
-    const meta = (await getDocMeta(nextDocId).catch(() => null)) || {};
+    const meta = (await cacheStore.getDocMeta(nextDocId).catch(() => null)) || {};
     if (
       !isNavCurrent(reader, loadNav) ||
       appLifecycle.docLoad.phase !== 'loading' ||
@@ -2347,22 +2579,53 @@ function drawVerticalCanvasText(ctx, text, { widthPt, heightPt, topOffset, size:
 async function renderUnicodeBlockCanvas(block, spec = {}) {
   if (typeof document === 'undefined' || !block?.tr || !block?.box) return null;
   const widthPt = Number.isFinite(spec?.width) && spec.width > 0 ? spec.width : block.box.w;
-  const heightPt = Number.isFinite(spec?.coverH) && spec.coverH > 0
+  const baseHeightPt = Number.isFinite(spec?.coverH) && spec.coverH > 0
     ? spec.coverH
     : (Number.isFinite(spec?.height) && spec.height > 0 ? spec.height : block.box.h);
-  if (!(widthPt > 0 && heightPt > 0)) return null;
+  if (!(widthPt > 0 && baseHeightPt > 0)) return null;
+
+  const split = block.bg?.splitBg;
+  const fontPref = spec?.fontPref || cfg.fontPref || 'auto';
+  const fam = block.kind === 'label'
+    ? FONT_STACKS.sans
+    : (fontPref === 'serif' ? FONT_STACKS.serif : fontPref === 'sans' ? FONT_STACKS.sans : (FONT_STACKS[block.family] || FONT_STACKS.serif));
+  const weight = (block.bold || block.kind === 'label' || block.bg?.inverted) ? '700' : '400';
+  const style = block.italic ? 'italic' : 'normal';
+  const makeFont = (sz) => `${style} ${weight} ${sz}px ${fam}`;
+
+  const isVertical = spec?.writingMode === 'vertical-rl' || resolveOverlayWritingMode(block, cfg.targetLang) === 'vertical-rl';
+  const isRtl = !isVertical && (isRtlLang(cfg.targetLang) || isRtlText(block.tr));
+  const maxHeightPt = (!split && !isVertical && block.kind !== 'label' && Number.isFinite(spec?.maxH) && spec.maxH > baseHeightPt)
+    ? spec.maxH
+    : baseHeightPt;
 
   const scale = 2;
   const canvas = document.createElement('canvas');
   try {
+    let heightPt = baseHeightPt;
     canvas.width = Math.max(2, Math.round(widthPt * scale));
     canvas.height = Math.max(2, Math.round(heightPt * scale));
     const ctx = canvas.getContext('2d');
     if (!ctx || typeof canvas.toBlob !== 'function') return null;
 
+    if (!split && !isVertical && block.kind !== 'label' && maxHeightPt > baseHeightPt) {
+      const pad = 2;
+      const innerW = Math.max(12, widthPt - pad * 2);
+      const lh = Math.max(1.1, Math.min(1.55, block.lineHeight || 1.24));
+      const indent = block.indent && block.indent > 0 && block.indent < innerW * 0.3 ? block.indent : 0;
+      const initSize = Math.max(5.5, Math.min(48, Number.isFinite(block.size) && block.size > 0 ? block.size : 10.5));
+      ctx.font = makeFont(initSize);
+      const initLines = wrapCanvasLines(ctx, block.tr, innerW, indent);
+      const neededH = initLines.length * initSize * lh + pad * 2;
+      if (neededH > baseHeightPt + 1) {
+        heightPt = Math.min(maxHeightPt, neededH);
+        canvas.height = Math.max(2, Math.round(heightPt * scale));
+      }
+    }
+    invariant(canvas.width >= 2 && canvas.height >= 2, 'renderUnicodeBlockCanvas produced degenerate canvas');
+
     ctx.scale(scale, scale);
 
-    const split = block.bg?.splitBg;
     let textY0 = 0;
     let textY1 = heightPt;
     if (split) {
@@ -2385,16 +2648,6 @@ async function renderUnicodeBlockCanvas(block, spec = {}) {
       ctx.fillRect(0, 0, widthPt, heightPt);
     }
 
-    const fontPref = spec?.fontPref || cfg.fontPref || 'auto';
-    const fam = block.kind === 'label'
-      ? FONT_STACKS.sans
-      : (fontPref === 'serif' ? FONT_STACKS.serif : fontPref === 'sans' ? FONT_STACKS.sans : (FONT_STACKS[block.family] || FONT_STACKS.serif));
-    const weight = (block.bold || block.kind === 'label' || block.bg?.inverted) ? '700' : '400';
-    const style = block.italic ? 'italic' : 'normal';
-    const makeFont = (sz) => `${style} ${weight} ${sz}px ${fam}`;
-
-    const isVertical = spec?.writingMode === 'vertical-rl' || resolveOverlayWritingMode(block, cfg.targetLang) === 'vertical-rl';
-    const isRtl = !isVertical && (isRtlLang(cfg.targetLang) || isRtlText(block.tr));
     ctx.direction = isRtl ? 'rtl' : 'ltr';
     ctx.fillStyle = rgbCss(block.bg?.fg || [22, 22, 24]);
 
@@ -2476,10 +2729,37 @@ async function loadHarfBuzzModule() {
   return harfBuzzModPromise;
 }
 
+function wrapShaperWithTelemetry(rawShaper) {
+  if (typeof rawShaper === 'function') {
+    return (bytes, text, opts) => {
+      const span = telemetry.startSpan('export.harfbuzz');
+      try {
+        return rawShaper(bytes, text, opts);
+      } finally {
+        span.end();
+      }
+    };
+  }
+  if (rawShaper && typeof rawShaper.shapeRun === 'function') {
+    return {
+      ...rawShaper,
+      shapeRun(bytes, text, opts) {
+        const span = telemetry.startSpan('export.harfbuzz');
+        try {
+          return rawShaper.shapeRun(bytes, text, opts);
+        } finally {
+          span.end();
+        }
+      },
+    };
+  }
+  return null;
+}
+
 async function ensureHarfBuzzShaper(fontBytes) {
   const injected = window.__pdfTranslatorDiag?.complexShaper;
   if (typeof injected === 'function' || (injected && typeof injected.shapeRun === 'function')) {
-    return injected;
+    return wrapShaperWithTelemetry(injected);
   }
   if (!fontBytes || !(fontBytes instanceof Uint8Array) || fontBytes.byteLength === 0) {
     return null;
@@ -2489,46 +2769,72 @@ async function ensureHarfBuzzShaper(fontBytes) {
     const getEntry = (bytes) => {
       let entry = harfBuzzFontCache.get(bytes);
       if (!entry) {
-        const blob = new hb.Blob(bytes);
-        const face = new hb.Face(blob, 0);
-        const font = new hb.Font(face);
+        if (harfBuzzFontCache.size >= HARFBUZZ_FONT_CACHE_MAX) {
+          const oldestKey = harfBuzzFontCache.keys().next().value;
+          const oldestEntry = harfBuzzFontCache.get(oldestKey);
+          harfBuzzFontCache.delete(oldestKey);
+          destroyHarfBuzzEntry(oldestEntry);
+        }
+        let blob = null;
+        let face = null;
+        let font = null;
+        try {
+          blob = new hb.Blob(bytes);
+          face = new hb.Face(blob, 0);
+          font = new hb.Font(face);
+        } catch (err) {
+          destroyHarfBuzzEntry({ font, face, blob });
+          throw err;
+        }
         entry = { blob, face, font };
         harfBuzzFontCache.set(bytes, entry);
+        invariant(harfBuzzFontCache.size <= HARFBUZZ_FONT_CACHE_MAX, 'harfBuzzFontCache exceeded max size');
+        telemetry.setGauge('harfbuzzActiveFonts', harfBuzzFontCache.size);
       }
       return entry;
     };
     getEntry(fontBytes);
     return {
       shapeRun(bytes, text, { direction, script } = {}) {
+        const span = telemetry.startSpan('export.harfbuzz');
         const srcBytes = bytes instanceof Uint8Array ? bytes : fontBytes;
         const { font } = getEntry(srcBytes);
         const buf = new hb.Buffer();
-        buf.addText(String(text || ''));
-        if (direction === 'rtl' && hb.Direction?.RTL !== undefined) {
-          buf.setDirection(hb.Direction.RTL);
-        } else if (direction === 'ltr' && hb.Direction?.LTR !== undefined) {
-          buf.setDirection(hb.Direction.LTR);
+        try {
+          buf.addText(String(text || ''));
+          if (direction === 'rtl' && hb.Direction?.RTL !== undefined) {
+            buf.setDirection(hb.Direction.RTL);
+          } else if (direction === 'ltr' && hb.Direction?.LTR !== undefined) {
+            buf.setDirection(hb.Direction.LTR);
+          }
+          if (script && script !== 'Zyyy') {
+            buf.setScript(script);
+          }
+          buf.guessSegmentProperties();
+          hb.shape(font, buf);
+          const infos = buf.getGlyphInfos();
+          const pos = buf.getGlyphPositions();
+          const len = Math.min(infos.length, pos.length);
+          const out = new Array(len);
+          for (let i = 0; i < len; i++) {
+            out[i] = {
+              gid: infos[i].codepoint,
+              cluster: infos[i].cluster,
+              xAdvance: pos[i].xAdvance,
+              yAdvance: pos[i].yAdvance,
+              xOffset: pos[i].xOffset,
+              yOffset: pos[i].yOffset,
+            };
+          }
+          return out;
+        } finally {
+          try {
+            if (typeof buf.destroy === 'function') buf.destroy();
+          } finally {
+            telemetry.incCounter('harfbuzzDestroyedBuffers');
+            span.end();
+          }
         }
-        if (script && script !== 'Zyyy') {
-          buf.setScript(script);
-        }
-        buf.guessSegmentProperties();
-        hb.shape(font, buf);
-        const infos = buf.getGlyphInfos();
-        const pos = buf.getGlyphPositions();
-        const len = Math.min(infos.length, pos.length);
-        const out = new Array(len);
-        for (let i = 0; i < len; i++) {
-          out[i] = {
-            gid: infos[i].codepoint,
-            cluster: infos[i].cluster,
-            xAdvance: pos[i].xAdvance,
-            yAdvance: pos[i].yAdvance,
-            xOffset: pos[i].xOffset,
-            yOffset: pos[i].yOffset,
-          };
-        }
-        return out;
       },
     };
   } catch {
@@ -2547,29 +2853,42 @@ async function doExport() {
   const mode = $('exportMode').value || 'overlay';
   startActivity('Building lossless PDF…');
   try {
-    const storedPages = await getAllPageBlocks(reader.docId, modeCacheKey());
+    const storedPages = await readAllPageBlocks(reader.docId, modeCacheKey());
     const pageMap = new Map();
+    const toRestore = [];
     for (const [n, st] of storedPages.entries()) {
-      const mem = pageState.has(n) ? pageState.get(n) : null;
-      const baseBlocks = mem?.blocks || (await restoreCachedTranslations(st.blocks || [], n)).blocks;
-      const blocks = applyOverridesToBlocks(baseBlocks, n, blockOverrides);
-      if (blocks.some((b) => !b.preserve && !b.hidden && b.tr)) pageMap.set(n, blocks);
+      const mem = pageState.has(n) ? pageState.peek(n) : null;
+      if (mem?.blocks) {
+        const blocks = applyOverridesToBlocks(mem.blocks, n, blockOverrides);
+        if (hasVisibleTranslation(blocks)) pageMap.set(n, blocks);
+      } else if (st?.blocks?.length) {
+        toRestore.push([n, st.blocks]);
+      }
+    }
+    if (toRestore.length) {
+      const restoredMap = await restoreCachedTranslationsForPages(toRestore);
+      for (const [n, restored] of restoredMap.entries()) {
+        if (hasVisibleTranslation(restored.blocks)) pageMap.set(n, restored.blocks);
+      }
     }
     for (const n of [...pageState.keys()]) {
-      const st = pageState.get(n);
+      const st = pageState.peek(n);
       if (!st?.blocks) continue;
       const blocks = applyOverridesToBlocks(st.blocks, n, blockOverrides);
-      if (blocks.some((b) => !b.preserve && !b.hidden && b.tr)) pageMap.set(n, blocks);
+      if (hasVisibleTranslation(blocks)) pageMap.set(n, blocks);
     }
     const customFontBytes = customExportFont?.bytes || null;
+    let parsedCustom = customExportFont?.parsed || null;
     let shaper = null;
     if (customFontBytes) {
       let hasComplexBlock = false;
-      let parsedCustom = null;
-      try {
-        parsedCustom = parseTrueType(customFontBytes);
-      } catch {
-        parsedCustom = null;
+      if (!parsedCustom) {
+        try {
+          parsedCustom = parseTrueType(customFontBytes);
+          if (customExportFont) customExportFont.parsed = parsedCustom;
+        } catch {
+          parsedCustom = null;
+        }
       }
       if (parsedCustom) {
         for (const blocks of pageMap.values()) {
@@ -2587,7 +2906,7 @@ async function doExport() {
       if (hasComplexBlock) {
         const injected = window.__pdfTranslatorDiag?.complexShaper;
         if (typeof injected === 'function' || (injected && typeof injected.shapeRun === 'function')) {
-          shaper = injected;
+          shaper = wrapShaperWithTelemetry(injected);
         } else {
           startActivity('Loading complex-script shaper…');
           shaper = await ensureHarfBuzzShaper(customFontBytes);
@@ -2595,29 +2914,36 @@ async function doExport() {
         }
       }
     }
-    const bytes = await exportPdf(originalBytes, pageMap, {
-      mode,
-      title: docName,
-      fontPref: cfg.fontPref,
-      targetLang: cfg.targetLang,
-      customFontBytes,
-      shaper,
-      pageCount: reader.totalPages,
-      renderUnicodeBlock: renderUnicodeBlockCanvas,
-      renderFallbackPage: async (n) => {
-        const p = await doc.getPage(n);
-        const c = document.createElement('canvas');
-        try {
-          const vp1 = p.getViewport({ scale: 1 });
-          await renderCanvas(p, c);
-          const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.82));
-          return { jpegBytes: new Uint8Array(await blob.arrayBuffer()), width: vp1.width, height: vp1.height };
-        } finally {
-          releaseCanvas(c);
-          cleanupPdfPage(p);
-        }
-      },
-    });
+    const exportSpan = telemetry.startSpan('export.pdf');
+    let bytes;
+    try {
+      bytes = await exportPdf(originalBytes, pageMap, {
+        mode,
+        title: docName,
+        fontPref: cfg.fontPref,
+        targetLang: cfg.targetLang,
+        customFontBytes,
+        parsedFont: parsedCustom,
+        shaper,
+        pageCount: reader.totalPages,
+        renderUnicodeBlock: renderUnicodeBlockCanvas,
+        renderFallbackPage: async (n) => {
+          const p = await doc.getPage(n);
+          const c = document.createElement('canvas');
+          try {
+            const vp1 = p.getViewport({ scale: 1 });
+            await renderCanvas(p, c);
+            const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.82));
+            return { jpegBytes: new Uint8Array(await blob.arrayBuffer()), width: vp1.width, height: vp1.height };
+          } finally {
+            releaseCanvas(c);
+            cleanupPdfPage(p);
+          }
+        },
+      });
+    } finally {
+      exportSpan.end();
+    }
     const stem = docName.replace(/\.pdf$/i, '');
     downloadBytes(bytes, `${stem}-${cfg.targetLang}-${mode}.pdf`);
     stopActivity();
@@ -2752,7 +3078,7 @@ async function runSuggestGlossary() {
     const modeKey = modeCacheKey();
     const pagesByNum = new Map();
 
-    const storedPages = await getAllPageBlocks(activeDocId, modeKey).catch(() => null);
+    const storedPages = await readAllPageBlocks(activeDocId, modeKey).catch(() => null);
     if (!isMineCurrent()) return;
     if (storedPages instanceof Map) {
       for (const [p, cached] of storedPages.entries()) {
@@ -2762,15 +3088,18 @@ async function runSuggestGlossary() {
       }
     }
     for (const p of [...pageState.keys()]) {
-      const mem = pageState.get(p);
+      const mem = pageState.peek(p);
       if (mem?.blocks?.length) {
         pagesByNum.set(p, { blocks: applyOverridesToBlocks(mem.blocks, p, blockOverrides) });
       }
     }
 
+    const missingPages = [];
     for (let p = 1; p <= total; p++) {
+      if (!pagesByNum.has(p)) missingPages.push(p);
+    }
+    await runConcurrentPool(missingPages, GLOSSARY_MINE_CONCURRENCY, async (p) => {
       if (!isMineCurrent()) return;
-      if (pagesByNum.has(p)) continue;
       let pdfPage = null;
       try {
         pdfPage = await activeDoc.getPage(p);
@@ -2794,7 +3123,7 @@ async function runSuggestGlossary() {
       } finally {
         cleanupPdfPage(pdfPage);
       }
-    }
+    }, () => !isMineCurrent());
     if (!isMineCurrent()) return;
     const pagesForMiner = [...pagesByNum.entries()]
       .sort((a, b) => a[0] - b[0])
@@ -2804,7 +3133,6 @@ async function runSuggestGlossary() {
       maxCandidates: 20,
       minCount: 2,
       minLabelCount: pagesForMiner.length >= 2 ? 2 : 1,
-      sourceLang: cfg.sourceLang,
     });
     renderGlossarySuggestions(candidates);
   } catch (err) {
@@ -2943,7 +3271,7 @@ function bindEvents() {
         e.preventDefault();
         const expectedDocId = reader.docId;
         const expectedPageVersion = reader.pageVersion;
-        if (appLifecycle.search.dirty || appLifecycle.search.phase === 'idle') {
+        if (!searchIndexMap || appLifecycle.search.dirty || appLifecycle.search.phase === 'idle') {
           await refreshSearchIndex();
         } else if (appLifecycle.search.phase === 'indexing' && searchIndexPromise) {
           await searchIndexPromise;
@@ -3148,8 +3476,15 @@ function bindEvents() {
           showActionableError('Unsupported font', new Error('Please choose a valid TrueType (.ttf or .ttc) font file (CFF/WOFF fonts are not supported).'));
           return;
         }
-        customExportFont = { name: f.name, bytes };
-        await setDocMeta(EXPORT_FONT_IDB_KEY, { name: f.name, bytes }).catch(() => {});
+        let parsed = null;
+        try {
+          parsed = parseTrueType(bytes);
+        } catch {
+          parsed = null;
+        }
+        destroyAllHarfBuzzHandles();
+        customExportFont = { name: f.name, bytes, parsed };
+        await cacheStore.setDocMeta(EXPORT_FONT_IDB_KEY, { name: f.name, bytes }).catch(() => {});
         syncSettingsUI();
         setStatus(`Loaded export font: ${f.name}`, 'ok');
       } catch (err) {
@@ -3162,8 +3497,9 @@ function bindEvents() {
   if ($('btnClearExportFont')) {
     $('btnClearExportFont').onclick = async () => {
       if (!canMutateConfig(reader, appLifecycle)) return;
+      destroyAllHarfBuzzHandles();
       customExportFont = null;
-      await setDocMeta(EXPORT_FONT_IDB_KEY, null).catch(() => {});
+      await cacheStore.setDocMeta(EXPORT_FONT_IDB_KEY, null).catch(() => {});
       syncSettingsUI();
       setStatus('Cleared custom export font');
     };
@@ -3171,7 +3507,7 @@ function bindEvents() {
   $('fontPref').onchange = async (e) => {
     cfg.fontPref = e.target.value;
     await saveDocMetaNow();
-    const st = pageState.get(reader.currentPage);
+    const st = pageState.peek(reader.currentPage);
     if (st?.blocks?.length) drawOverlay(st.blocks);
   };
 
@@ -3364,7 +3700,14 @@ function bindEvents() {
     }
   };
 
-  window.addEventListener('resize', () => applyZoomSizing());
+  let resizeRafId = null;
+  window.addEventListener('resize', () => {
+    if (resizeRafId !== null) return;
+    resizeRafId = requestAnimationFrame(() => {
+      resizeRafId = null;
+      applyZoomSizing();
+    });
+  });
 
   onPhase((ev) => {
     if (ev.phase === 'init') {
@@ -3450,31 +3793,66 @@ function bindEvents() {
   });
 }
 
+function isAllowedUrlScheme(raw, allowed) {
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  try {
+    const parsed = new URL(raw, location.href);
+    return allowed.has(parsed.protocol);
+  } catch {
+    return false;
+  }
+}
+
+function parseUrlStartPage(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n >= 1 ? n : null;
+}
+
 (async () => {
+  telemetry.setGauge('harfbuzzActiveFonts', harfBuzzFontCache.size);
   populateSelects();
   try { cfg.apiKey = sessionStorage.getItem('pdf-translator:api-key') || ''; } catch {}
-  if (params.get('source')) cfg.sourceLang = params.get('source');
-  if (params.get('target')) cfg.targetLang = params.get('target');
-  if (params.get('preset') && API_PRESETS[params.get('preset')]) {
+  const validLangCodes = new Set(LANGUAGES.map((l) => l.code));
+  const rawSource = params.get('source');
+  if (rawSource === 'auto' || (rawSource && validLangCodes.has(rawSource))) {
+    cfg.sourceLang = rawSource;
+  }
+  const rawTarget = params.get('target');
+  if (rawTarget && validLangCodes.has(rawTarget)) {
+    cfg.targetLang = rawTarget;
+  }
+  const rawPreset = params.get('preset');
+  if (rawPreset && Object.prototype.hasOwnProperty.call(API_PRESETS, rawPreset)) {
     cfg.provider = 'api';
-    cfg.preset = params.get('preset');
+    cfg.preset = rawPreset;
     Object.assign(cfg, { endpoint: API_PRESETS[cfg.preset].endpoint, model: API_PRESETS[cfg.preset].model, thinkingMode: API_PRESETS[cfg.preset].thinkingMode });
   }
-  if (params.get('api')) {
+  const rawApi = params.get('api');
+  if (rawApi && isAllowedUrlScheme(rawApi, new Set(['http:', 'https:']))) {
     cfg.provider = 'api';
     cfg.preset = 'custom';
-    cfg.endpoint = params.get('api');
+    cfg.endpoint = rawApi;
     cfg.thinkingMode = API_PRESETS.custom.thinkingMode;
-    if (params.get('model')) cfg.model = params.get('model');
+    const rawModel = params.get('model');
+    if (rawModel && rawModel.trim()) cfg.model = rawModel.trim();
   }
   try {
-    const savedFont = await getDocMeta(EXPORT_FONT_IDB_KEY);
+    const savedFont = await cacheStore.getDocMeta(EXPORT_FONT_IDB_KEY);
     if (savedFont?.name && savedFont?.bytes) {
       const u8 = savedFont.bytes instanceof Uint8Array
         ? savedFont.bytes
         : (savedFont.bytes instanceof ArrayBuffer ? new Uint8Array(savedFont.bytes) : null);
       if (u8 && u8.byteLength > 0 && isSupportedTrueType(u8)) {
-        customExportFont = { name: String(savedFont.name), bytes: u8 };
+        let parsed = null;
+        try {
+          parsed = parseTrueType(u8);
+        } catch {
+          parsed = null;
+        }
+        customExportFont = { name: String(savedFont.name), bytes: u8, parsed };
       }
     }
   } catch {}
@@ -3494,8 +3872,8 @@ function bindEvents() {
   });
 
   const pdfUrl = params.get('pdf');
-  const start = params.get('page');
-  if (pdfUrl) {
+  const start = parseUrlStartPage(params.get('page'));
+  if (pdfUrl && isAllowedUrlScheme(pdfUrl, new Set(['http:', 'https:', 'blob:']))) {
     try {
       startActivity('Fetching PDF…');
       const res = await fetch(pdfUrl);

@@ -13,6 +13,10 @@ const MAX_HERON_CLASSES = 256;
 const MAX_STREAM_CHUNKS = 1048576;
 const MAX_LAYOUT_WORKER_PENDING = 4096;
 const MAX_OCR_WORKER_PENDING = 4096;
+const MAX_CACHE_KEYS = 8192;
+const MAX_POLY_POINTS = 1024;
+const MAX_OCR_ITEMS = 65536;
+const MAX_HERON_OUTPUTS = 256;
 
 export const HERON_LABELS = Object.freeze([
   'Caption',
@@ -49,12 +53,24 @@ function invariant(cond, msg) {
   if (!cond) throw new Error(msg);
 }
 
+function compareCodeUnits(a, b) {
+  const sa = String(a);
+  const sb = String(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
 let enginePromise = null;
 let engineLang = null;
 let activeStatusCb = null;
-let layoutEnginePromise = null;
-let layoutEngineState = null;
-let activeLayoutStatusCb = null;
+let modelCacheErrorCount = 0;
+let modelCachePutErrorCount = 0;
+
+export function getModelCacheErrorStats() {
+  return {
+    total: modelCacheErrorCount,
+    put: modelCachePutErrorCount,
+  };
+}
 
 function makeAbortError() {
   const err = new Error('Aborted');
@@ -216,35 +232,192 @@ export function createOcrQueue() {
   };
 }
 
-const defaultOcrQueue = createOcrQueue();
+export const defaultOcrQueue = createOcrQueue();
+export const defaultLayoutQueue = createOcrQueue();
 
 export function shouldReuseOcrEngine(prevLang, nextLang, ocrVersion = 'PP-OCRv6') {
   return Boolean(prevLang && nextLang && (prevLang === nextLang || ocrVersion === 'PP-OCRv6'));
 }
 
-async function resolveOcrCache(openCache = null) {
+async function resolveNamedCache(cacheOrOpen = null, cacheName = OCR_MODEL_CACHE_NAME, onError = null, url = '') {
   try {
-    if (typeof openCache === 'function') {
-      return (await openCache(OCR_MODEL_CACHE_NAME)) || null;
+    if (typeof cacheOrOpen === 'function') {
+      return (await cacheOrOpen(cacheName)) || null;
     }
-    if (typeof globalThis !== 'undefined' && globalThis.caches && typeof globalThis.caches.open === 'function') {
-      return await globalThis.caches.open(OCR_MODEL_CACHE_NAME);
+    if (cacheOrOpen && typeof cacheOrOpen.open === 'function') {
+      return (await cacheOrOpen.open(cacheName)) || null;
     }
-  } catch {
+    if (cacheOrOpen && typeof cacheOrOpen.match === 'function') {
+      return cacheOrOpen;
+    }
+    if (!cacheOrOpen && typeof globalThis !== 'undefined' && globalThis.caches && typeof globalThis.caches.open === 'function') {
+      return await globalThis.caches.open(cacheName);
+    }
+  } catch (err) {
+    modelCacheErrorCount++;
+    if (typeof onError === 'function') {
+      try { onError(err, { op: 'open', cacheName, url }); } catch {}
+    }
     return null;
   }
   return null;
 }
 
+async function readResponseBytesWithProgress(res, url, onProgress, signal) {
+  if (typeof onProgress !== 'function' || !res.body || typeof res.body.getReader !== 'function') {
+    const buf = await res.arrayBuffer();
+    if (signal?.aborted) throw makeAbortError();
+    if (typeof onProgress === 'function') {
+      onProgress({ url, loaded: buf.byteLength, total: buf.byteLength });
+    }
+    return buf;
+  }
+  const totalHeader = Number(res.headers?.get?.('content-length'));
+  const total = Number.isFinite(totalHeader) && totalHeader > 0 ? totalHeader : 0;
+  const reader = res.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  try {
+    for (let iter = 0; iter < MAX_STREAM_CHUNKS; iter++) {
+      if (signal?.aborted) {
+        try { await reader.cancel(); } catch {}
+        throw makeAbortError();
+      }
+      const step = await reader.read();
+      if (step.done) break;
+      const chunk = step.value;
+      if (chunk && chunk.byteLength > 0) {
+        const bytes = chunk instanceof Uint8Array
+          ? chunk
+          : new Uint8Array(chunk.buffer, chunk.byteOffset || 0, chunk.byteLength);
+        chunks.push(bytes);
+        loaded += bytes.byteLength;
+        onProgress({ url, loaded, total });
+      }
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  const merged = new Uint8Array(loaded);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const c = chunks[i];
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return merged.buffer;
+}
+
+function createCachedModelFetch({
+  fetchImpl = globalThis.fetch,
+  openCache = null,
+  cacheStorage = null,
+  cacheName = OCR_MODEL_CACHE_NAME,
+  onCacheHit = null,
+  onCacheMiss = null,
+  onProgress = null,
+  onCacheError = null,
+} = {}) {
+  invariant(typeof cacheName === 'string' && cacheName.length > 0, 'createCachedModelFetch requires non-empty cacheName');
+  const cacheHandle = openCache ?? cacheStorage;
+  let cacheErrorCount = 0;
+  let cachePutErrorCount = 0;
+
+  const reportCacheError = (err, info) => {
+    cacheErrorCount++;
+    if (info.op === 'put') cachePutErrorCount++;
+    if (typeof onCacheError === 'function') {
+      try { onCacheError(err, info); } catch {}
+    }
+  };
+
+  const runFetch = (req, opts) => {
+    if (typeof fetchImpl !== 'function') {
+      throw new Error('fetch is not available');
+    }
+    if (fetchImpl === globalThis.fetch) {
+      return opts === undefined ? globalThis.fetch(req) : globalThis.fetch(req, opts);
+    }
+    return opts === undefined ? fetchImpl(req) : fetchImpl(req, opts);
+  };
+
+  async function cachedFetch(input, init) {
+    const rawMethod = init?.method ?? (input && typeof input === 'object' && 'method' in input ? input.method : null);
+    const isGet = !rawMethod || String(rawMethod).toUpperCase() === 'GET';
+    if (!isGet) {
+      return runFetch(input, init);
+    }
+
+    const url = typeof input === 'string'
+      ? input
+      : (input instanceof URL ? input.href : String(input?.url || ''));
+    if (!url) {
+      return runFetch(input, init);
+    }
+
+    const cache = await resolveNamedCache(cacheHandle, cacheName, reportCacheError, url);
+    if (cache && typeof cache.match === 'function') {
+      let hit = null;
+      try {
+        hit = await cache.match(url);
+      } catch (err) {
+        modelCacheErrorCount++;
+        reportCacheError(err, { op: 'match', cacheName, url });
+        hit = null;
+      }
+      if (hit) {
+        if (onCacheHit) onCacheHit(url);
+        return hit;
+      }
+    }
+
+    if (onCacheMiss) onCacheMiss(url);
+    const res = await runFetch(input, init);
+    const canCachePut = Boolean(cache && typeof cache.put === 'function');
+    if (res && res.ok && res.status === 200 && res.type !== 'opaque' && (canCachePut || typeof onProgress === 'function')) {
+      const buf = await readResponseBytesWithProgress(res, url, onProgress, init?.signal);
+      const headers = new Headers();
+      if (res.headers && typeof res.headers.get === 'function') {
+        for (const name of ['content-type', 'content-length', 'etag', 'last-modified']) {
+          const val = res.headers.get(name);
+          if (val !== null) headers.set(name, val);
+        }
+      }
+      if (!headers.has('content-length')) {
+        headers.set('content-length', String(buf.byteLength));
+      }
+      const statusText = res.statusText || 'OK';
+      if (canCachePut) {
+        try {
+          await cache.put(url, new Response(buf, { status: 200, statusText, headers }));
+        } catch (err) {
+          modelCacheErrorCount++;
+          modelCachePutErrorCount++;
+          reportCacheError(err, { op: 'put', cacheName, url });
+        }
+      }
+      return new Response(buf, { status: 200, statusText, headers });
+    }
+    return res;
+  }
+
+  cachedFetch.getCacheErrorCount = () => cacheErrorCount;
+  cachedFetch.getCachePutErrorCount = () => cachePutErrorCount;
+  return cachedFetch;
+}
+
 export async function hasCachedOcrModels(openCache = null) {
   try {
-    const cache = await resolveOcrCache(openCache);
+    const cache = await resolveNamedCache(openCache, OCR_MODEL_CACHE_NAME);
     if (!cache || typeof cache.keys !== 'function') return false;
     const keys = await cache.keys();
     if (!keys || typeof keys[Symbol.iterator] !== 'function') return false;
     let hasDet = false;
     let hasRec = false;
+    let scanned = 0;
     for (const entry of keys) {
+      if (scanned >= MAX_CACHE_KEYS) break;
+      scanned++;
       const url = typeof entry === 'string' ? entry : String(entry?.url || '');
       if (!url || !url.includes('PP-OCRv6')) continue;
       if (/_det_/i.test(url)) hasDet = true;
@@ -260,70 +433,22 @@ export async function hasCachedOcrModels(openCache = null) {
 export function createCachedOcrFetch({
   fetchImpl = globalThis.fetch,
   openCache = null,
+  cacheStorage = null,
+  cacheName = OCR_MODEL_CACHE_NAME,
   onCacheHit = null,
   onCacheMiss = null,
+  onCacheError = null,
 } = {}) {
-  const runFetch = (req, opts) => {
-    if (typeof fetchImpl !== 'function') {
-      throw new Error('fetch is not available');
-    }
-    if (fetchImpl === globalThis.fetch) {
-      return opts === undefined ? globalThis.fetch(req) : globalThis.fetch(req, opts);
-    }
-    return opts === undefined ? fetchImpl(req) : fetchImpl(req, opts);
-  };
-
-  return async function cachedFetch(input, init) {
-    const rawMethod = init?.method ?? (input && typeof input === 'object' && 'method' in input ? input.method : null);
-    const isGet = !rawMethod || String(rawMethod).toUpperCase() === 'GET';
-    if (!isGet) {
-      return runFetch(input, init);
-    }
-
-    const url = typeof input === 'string'
-      ? input
-      : (input instanceof URL ? input.href : String(input?.url || ''));
-    if (!url) {
-      return runFetch(input, init);
-    }
-
-    const cache = await resolveOcrCache(openCache);
-    if (cache && typeof cache.match === 'function') {
-      let hit = null;
-      try {
-        hit = await cache.match(url);
-      } catch {
-        hit = null;
-      }
-      if (hit) {
-        if (onCacheHit) onCacheHit(url);
-        return hit;
-      }
-    }
-
-    if (onCacheMiss) onCacheMiss(url);
-    const res = await runFetch(input, init);
-    if (cache && typeof cache.put === 'function' && res && res.ok && res.status === 200 && res.type !== 'opaque') {
-      const buf = await res.arrayBuffer();
-      const headers = new Headers();
-      if (res.headers && typeof res.headers.get === 'function') {
-        for (const name of ['content-type', 'content-length', 'etag', 'last-modified']) {
-          const val = res.headers.get(name);
-          if (val !== null) headers.set(name, val);
-        }
-      }
-      if (!headers.has('content-length')) {
-        headers.set('content-length', String(buf.byteLength));
-      }
-      const statusText = res.statusText || 'OK';
-      try {
-        await cache.put(url, new Response(buf, { status: 200, statusText, headers }));
-      } catch {
-      }
-      return new Response(buf, { status: 200, statusText, headers });
-    }
-    return res;
-  };
+  return createCachedModelFetch({
+    fetchImpl,
+    openCache,
+    cacheStorage,
+    cacheName,
+    onCacheHit,
+    onCacheMiss,
+    onProgress: null,
+    onCacheError,
+  });
 }
 
 async function getEngine(sourceLang, onStatus) {
@@ -385,23 +510,31 @@ export function extractOcrBox(item) {
     return { poly: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], x0, y0, x1, y1 };
   }
   if (Array.isArray(raw) && raw.length > 0) {
-    const xs = [];
-    const ys = [];
-    for (const p of raw) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let validPts = 0;
+    const ptCap = Math.min(raw.length, MAX_POLY_POINTS);
+    for (let idx = 0; idx < ptCap; idx++) {
+      const p = raw[idx];
       const x = Array.isArray(p) ? p[0] : p?.x;
       const y = Array.isArray(p) ? p[1] : p?.y;
       if (typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y)) {
-        xs.push(x);
-        ys.push(y);
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        validPts++;
       }
     }
-    if (xs.length > 0 && ys.length > 0) {
+    if (validPts > 0) {
       return {
         poly: raw,
-        x0: Math.min(...xs),
-        y0: Math.min(...ys),
-        x1: Math.max(...xs),
-        y1: Math.max(...ys),
+        x0: minX,
+        y0: minY,
+        x1: maxX,
+        y1: maxY,
       };
     }
   }
@@ -423,7 +556,10 @@ export function extractOcrBox(item) {
 
 function normalizeOcrItems(result) {
   const out = [];
-  for (const i of result?.items || []) {
+  const rawItems = Array.isArray(result?.items) ? result.items : [];
+  const cap = Math.min(rawItems.length, MAX_OCR_ITEMS);
+  for (let idx = 0; idx < cap; idx++) {
+    const i = rawItems[idx];
     const b = extractOcrBox(i);
     if (!b) continue;
     out.push({
@@ -687,7 +823,7 @@ export function createOcrWorkerClient({
     try { if (typeof w.terminate === 'function') w.terminate(); } catch {}
   }
 
-  function terminate(reason = 'OCR worker terminated') {
+  function terminate(reason = 'OCR worker terminated', terminateOpts = null) {
     activeWorkerGen++;
     workerReady = false;
     lastLang = null;
@@ -697,11 +833,14 @@ export function createOcrWorkerClient({
     const toReject = [...pending.values()];
     pending.clear();
     invariant(worker === null && !workerReady && pending.size === 0, 'OCR worker terminate failed to clear state');
+    const errName = typeof terminateOpts?.errorName === 'string' && terminateOpts.errorName ? terminateOpts.errorName : null;
     for (const entry of toReject) {
       if (entry.settled) continue;
       entry.settled = true;
       entry.cleanup();
-      entry.reject(new Error(reason));
+      const err = new Error(reason);
+      if (errName) err.name = errName;
+      entry.reject(err);
     }
   }
 
@@ -956,9 +1095,21 @@ export function createOcrWorkerClient({
       return runFallback(spawnErr || new Error('OCR worker is unavailable'));
     }
 
-    const { buffer: transferBuf } = prepareTransferableRgba(pixels.data, pixels.width, pixels.height, {
+    const { buffer: transferBuf, copied: transferCopied } = prepareTransferableRgba(pixels.data, pixels.width, pixels.height, {
       copyBuffer: !canTransferZeroCopy,
     });
+    if (!workerReady && !transferCopied && typeof effFallback === 'function') {
+      const backup = new Uint8ClampedArray(pixels.data.length);
+      backup.set(pixels.data);
+      invariant(
+        backup.buffer.byteLength >= minBytes && backup.length >= minBytes,
+        'OCR worker pre-ready fallback RGBA backup allocation failed'
+      );
+      fallbackArgs.rgba = backup;
+      if (!sourceCanvas) {
+        fallbackArgs.input = { data: backup, width: pixels.width, height: pixels.height };
+      }
+    }
     const wireOpts = serializeOcrWorkerOpts(options);
 
     return new Promise((resolve, reject) => {
@@ -987,7 +1138,7 @@ export function createOcrWorkerClient({
         cleanup();
         if (worker === w && activeWorkerGen === gen) {
           try { w.postMessage({ type: 'cancel', id }); } catch {}
-          terminate('OCR worker restarted after cancellation');
+          terminate('OCR worker restarted after cancellation', { errorName: 'AbortError' });
         }
         reject(makeAbortError());
       };
@@ -1047,7 +1198,8 @@ let defaultOcrWorkerClient = null;
 let customOcrWorkerEntry = null;
 
 function runOcrInThreadFallbackFromArgs(args) {
-  const target = args.canvas || { data: args.rgba, width: args.width, height: args.height };
+  const hasDomCanvas = Boolean(args.canvas && typeof args.canvas.getContext === 'function');
+  const target = hasDomCanvas ? args.canvas : { data: args.rgba, width: args.width, height: args.height };
   return ocrCanvasInThread(target, args.sourceLang || 'fr', args.opts || {});
 }
 
@@ -1208,7 +1360,7 @@ function finalizeHeronCandidates(candidates, pageW, pageH, {
   candCap,
   fnName,
 }) {
-  candidates.sort((a, b) => (b.score - a.score) || (a.y - b.y) || (a.x - b.x) || a.label.localeCompare(b.label));
+  candidates.sort((a, b) => (b.score - a.score) || (a.y - b.y) || (a.x - b.x) || compareCodeUnits(a.label, b.label));
 
   const kept = [];
   const candLimit = Math.min(candidates.length, candCap);
@@ -1501,33 +1653,16 @@ export function shouldReuseLayoutEngine(state, opts = {}) {
   return true;
 }
 
-async function resolveLayoutCache(cacheOrOpen = null, cacheName = HERON_MODEL_CACHE_NAME) {
-  try {
-    if (typeof cacheOrOpen === 'function') {
-      return (await cacheOrOpen(cacheName)) || null;
-    }
-    if (cacheOrOpen && typeof cacheOrOpen.open === 'function') {
-      return (await cacheOrOpen.open(cacheName)) || null;
-    }
-    if (cacheOrOpen && typeof cacheOrOpen.match === 'function') {
-      return cacheOrOpen;
-    }
-    if (!cacheOrOpen && typeof globalThis !== 'undefined' && globalThis.caches && typeof globalThis.caches.open === 'function') {
-      return await globalThis.caches.open(cacheName);
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 export async function hasCachedLayoutModels(cacheStorage = null, cacheName = HERON_MODEL_CACHE_NAME) {
   try {
-    const cache = await resolveLayoutCache(cacheStorage, cacheName);
+    const cache = await resolveNamedCache(cacheStorage, cacheName);
     if (!cache || typeof cache.keys !== 'function') return false;
     const keys = await cache.keys();
     if (!keys || typeof keys[Symbol.iterator] !== 'function') return false;
+    let scanned = 0;
     for (const entry of keys) {
+      if (scanned >= MAX_CACHE_KEYS) break;
+      scanned++;
       const url = typeof entry === 'string' ? entry : String(entry?.url || '');
       if (url && /model\.onnx(?:$|\?)/i.test(url)) return true;
     }
@@ -1535,50 +1670,6 @@ export async function hasCachedLayoutModels(cacheStorage = null, cacheName = HER
   } catch {
     return false;
   }
-}
-
-async function readResponseBytesWithProgress(res, url, onProgress, signal) {
-  if (typeof onProgress !== 'function' || !res.body || typeof res.body.getReader !== 'function') {
-    const buf = await res.arrayBuffer();
-    if (signal?.aborted) throw makeAbortError();
-    if (typeof onProgress === 'function') {
-      onProgress({ url, loaded: buf.byteLength, total: buf.byteLength });
-    }
-    return buf;
-  }
-  const totalHeader = Number(res.headers?.get?.('content-length'));
-  const total = Number.isFinite(totalHeader) && totalHeader > 0 ? totalHeader : 0;
-  const reader = res.body.getReader();
-  const chunks = [];
-  let loaded = 0;
-  try {
-    for (let iter = 0; iter < MAX_STREAM_CHUNKS; iter++) {
-      if (signal?.aborted) {
-        try { await reader.cancel(); } catch {}
-        throw makeAbortError();
-      }
-      const step = await reader.read();
-      if (step.done) break;
-      const chunk = step.value;
-      if (chunk && chunk.byteLength > 0) {
-        const bytes = chunk instanceof Uint8Array
-          ? chunk
-          : new Uint8Array(chunk.buffer, chunk.byteOffset || 0, chunk.byteLength);
-        chunks.push(bytes);
-        loaded += bytes.byteLength;
-        onProgress({ url, loaded, total });
-      }
-    }
-  } finally {
-    try { reader.releaseLock(); } catch {}
-  }
-  const merged = new Uint8Array(loaded);
-  let offset = 0;
-  for (const c of chunks) {
-    merged.set(c, offset);
-    offset += c.byteLength;
-  }
-  return merged.buffer;
 }
 
 export function createCachedLayoutFetch({
@@ -1589,71 +1680,18 @@ export function createCachedLayoutFetch({
   onCacheHit = null,
   onCacheMiss = null,
   onProgress = null,
+  onCacheError = null,
 } = {}) {
-  const cacheHandle = openCache ?? cacheStorage;
-  const runFetch = (req, opts) => {
-    if (typeof fetchImpl !== 'function') {
-      throw new Error('fetch is not available');
-    }
-    if (fetchImpl === globalThis.fetch) {
-      return opts === undefined ? globalThis.fetch(req) : globalThis.fetch(req, opts);
-    }
-    return opts === undefined ? fetchImpl(req) : fetchImpl(req, opts);
-  };
-
-  return async function cachedLayoutFetch(input, init) {
-    const rawMethod = init?.method ?? (input && typeof input === 'object' && 'method' in input ? input.method : null);
-    const isGet = !rawMethod || String(rawMethod).toUpperCase() === 'GET';
-    if (!isGet) {
-      return runFetch(input, init);
-    }
-
-    const url = typeof input === 'string'
-      ? input
-      : (input instanceof URL ? input.href : String(input?.url || ''));
-    if (!url) {
-      return runFetch(input, init);
-    }
-
-    const cache = await resolveLayoutCache(cacheHandle, cacheName);
-    if (cache && typeof cache.match === 'function') {
-      let hit = null;
-      try {
-        hit = await cache.match(url);
-      } catch {
-        hit = null;
-      }
-      if (hit) {
-        if (onCacheHit) onCacheHit(url);
-        return hit;
-      }
-    }
-
-    if (onCacheMiss) onCacheMiss(url);
-    const res = await runFetch(input, init);
-    if (res && res.ok && res.status === 200 && res.type !== 'opaque' && (cache || typeof onProgress === 'function')) {
-      const buf = await readResponseBytesWithProgress(res, url, onProgress, init?.signal);
-      const headers = new Headers();
-      if (res.headers && typeof res.headers.get === 'function') {
-        for (const name of ['content-type', 'content-length', 'etag', 'last-modified']) {
-          const val = res.headers.get(name);
-          if (val !== null) headers.set(name, val);
-        }
-      }
-      if (!headers.has('content-length')) {
-        headers.set('content-length', String(buf.byteLength));
-      }
-      const statusText = res.statusText || 'OK';
-      if (cache && typeof cache.put === 'function') {
-        try {
-          await cache.put(url, new Response(buf, { status: 200, statusText, headers }));
-        } catch {
-        }
-      }
-      return new Response(buf, { status: 200, statusText, headers });
-    }
-    return res;
-  };
+  return createCachedModelFetch({
+    fetchImpl,
+    openCache,
+    cacheStorage,
+    cacheName,
+    onCacheHit,
+    onCacheMiss,
+    onProgress,
+    onCacheError,
+  });
 }
 
 function getCanvasPixels(canvas) {
@@ -1700,7 +1738,7 @@ function sanitizeDetectedRegions(rawRegions, pageW, pageH, scoreThreshold) {
     if (!(w > 1e-4 && h > 1e-4)) continue;
     out.push({ id: out.length, label, score, x: x0, y: y0, w, h });
   }
-  out.sort((a, b) => (b.score - a.score) || (a.y - b.y) || (a.x - b.x) || a.label.localeCompare(b.label));
+  out.sort((a, b) => (b.score - a.score) || (a.y - b.y) || (a.x - b.x) || compareCodeUnits(a.label, b.label));
   for (let i = 0; i < out.length; i++) out[i].id = i;
   return out;
 }
@@ -1771,7 +1809,9 @@ export function selectHeronOutputs(outputs, session) {
   let labels = outputs.labels || null;
   let scores = outputs.scores || null;
 
-  for (const name of names) {
+  const nameCap = Math.min(names.length, MAX_HERON_OUTPUTS);
+  for (let idx = 0; idx < nameCap; idx++) {
+    const name = names[idx];
     const t = outputs[name];
     if (!t || !Array.isArray(t.dims)) continue;
     const dims = t.dims;
@@ -1970,198 +2010,246 @@ export async function runHeronSession(engine, rgba, imgW, imgH, pageW, pageH, op
   } finally {
     const outputs = runRes?.out;
     if (outputs && typeof outputs === 'object') {
-      for (const key of Object.keys(outputs)) {
-        try { outputs[key]?.dispose?.(); } catch {}
+      const keys = Object.keys(outputs);
+      const kCap = Math.min(keys.length, MAX_HERON_OUTPUTS);
+      for (let i = 0; i < kCap; i++) {
+        try { outputs[keys[i]]?.dispose?.(); } catch {}
       }
     }
   }
 }
 
-async function getLayoutEngine(opts = {}) {
-  const modelBaseUrl = String(opts.modelBaseUrl || HERON_MODEL_BASE_URL).replace(/\/+$/, '');
-  const backend = opts.backend || 'auto';
-  const onStatus = typeof opts.onStatus === 'function' ? opts.onStatus : null;
-  const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
-  const signal = opts.signal;
-  if (onStatus) activeLayoutStatusCb = onStatus;
+export function createHeronEngineController({
+  importOrt = () => import(ORT_CDN_URL),
+  wasmPaths = ORT_WASM_PATHS,
+  cacheName = HERON_MODEL_CACHE_NAME,
+  onReady = null,
+} = {}) {
+  invariant(typeof importOrt === 'function', 'createHeronEngineController requires importOrt function');
+  invariant(typeof cacheName === 'string' && cacheName.length > 0, 'createHeronEngineController requires cacheName');
 
-  if (canReuseCachedLayoutEngine(layoutEngineState, { modelBaseUrl, backend, forceReload: opts.forceReload })) {
-    return layoutEngineState;
-  }
-  if (!layoutEnginePromise || opts.forceReload || Boolean(layoutEngineState)) {
-    const prevPromise = layoutEnginePromise;
-    layoutEngineState = null;
-    const notify = (msg) => {
-      const cb = activeLayoutStatusCb || onStatus;
-      if (cb) cb(msg);
-    };
-    const nextPromise = (async () => {
-      if (prevPromise) {
-        try {
-          const prev = await prevPromise.catch(() => null);
-          if (prev) prev.modelBytes = null;
-          if (typeof prev?.session?.release === 'function') await prev.session.release();
-        } catch {}
-      }
-      if (signal?.aborted) throw makeAbortError();
-      const cacheHandle = opts.openCache ?? opts.cacheStorage ?? null;
-      const cached = await hasCachedLayoutModels(cacheHandle);
-      notify(cached ? 'Layout: loading cached Docling Heron…' : 'Layout: downloading Docling Heron (~171 MB, cached)…');
+  let engPromise = null;
+  let engState = null;
+  let activeStatus = null;
 
-      const ortMod = await import(ORT_CDN_URL);
-      const ort = ortMod?.default && ortMod.default.InferenceSession ? ortMod.default : ortMod;
-      if (signal?.aborted) throw makeAbortError();
+  async function getEngine(opts = {}) {
+    const modelBaseUrl = String(opts.modelBaseUrl || HERON_MODEL_BASE_URL).replace(/\/+$/, '');
+    const backend = opts.backend || 'auto';
+    const forceReload = Boolean(opts.forceReload);
+    const onStatus = typeof opts.onStatus === 'function' ? opts.onStatus : null;
+    const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
+    const onCacheError = typeof opts.onCacheError === 'function' ? opts.onCacheError : null;
+    const signal = opts.signal || null;
+    const isCancelled = typeof opts.isCancelled === 'function' ? opts.isCancelled : null;
+    const aborted = () => Boolean(signal?.aborted || (isCancelled && isCancelled()));
+    if (onStatus) activeStatus = onStatus;
 
-      if (ort?.env) {
-        ort.env.logLevel = 'error';
-      }
-      if (ort?.env?.wasm) {
-        ort.env.wasm.numThreads = 1;
-        ort.env.wasm.wasmPaths = ORT_WASM_PATHS;
-        ort.env.wasm.proxy = false;
-      }
+    if (canReuseCachedLayoutEngine(engState, { modelBaseUrl, backend, forceReload })) {
+      return engState;
+    }
+    if (!engPromise || forceReload || Boolean(engState)) {
+      const prevPromise = engPromise;
+      engState = null;
+      const notify = (msg) => {
+        const cb = activeStatus || onStatus;
+        if (cb) cb(msg);
+      };
+      const nextPromise = (async () => {
+        if (prevPromise) {
+          try {
+            const prev = await prevPromise.catch(() => null);
+            if (prev) prev.modelBytes = null;
+            if (typeof prev?.session?.release === 'function') await prev.session.release();
+          } catch {}
+        }
+        if (aborted()) throw makeAbortError();
+        const cacheHandle = opts.openCache ?? opts.cacheStorage ?? null;
+        const cached = await hasCachedLayoutModels(cacheHandle, cacheName);
+        notify(cached ? 'Layout: loading cached Docling Heron…' : 'Layout: downloading Docling Heron (~171 MB, cached)…');
 
-      const cachedFetch = createCachedLayoutFetch({
-        fetchImpl: opts.fetchImpl || globalThis.fetch,
-        openCache: opts.openCache || null,
-        cacheStorage: opts.cacheStorage || null,
-        onCacheMiss: (url) => {
-          if (/model\.onnx(?:$|\?)/i.test(url)) {
-            notify('Layout: downloading Docling Heron (~171 MB, cached)…');
+        const ortMod = await importOrt();
+        const ort = ortMod?.default && ortMod.default.InferenceSession ? ortMod.default : ortMod;
+        invariant(Boolean(ort?.InferenceSession?.create), 'Failed to load ONNX Runtime InferenceSession');
+        if (aborted()) throw makeAbortError();
+
+        if (ort?.env) {
+          ort.env.logLevel = 'error';
+        }
+        if (ort?.env?.wasm) {
+          ort.env.wasm.numThreads = 1;
+          ort.env.wasm.wasmPaths = wasmPaths;
+          ort.env.wasm.proxy = false;
+        }
+
+        const cachedFetch = createCachedLayoutFetch({
+          fetchImpl: opts.fetchImpl || globalThis.fetch,
+          openCache: opts.openCache || null,
+          cacheStorage: opts.cacheStorage || null,
+          cacheName,
+          onCacheError,
+          onCacheMiss: (url) => {
+            if (/model\.onnx(?:$|\?)/i.test(url)) {
+              notify('Layout: downloading Docling Heron (~171 MB, cached)…');
+            }
+          },
+          onProgress: onProgress
+            ? (info) => {
+              if (/model\.onnx(?:$|\?)/i.test(String(info?.url || ''))) onProgress(info);
+            }
+            : null,
+        });
+
+        const fetchInit = signal ? { signal } : undefined;
+        const [cfgRes, preRes] = await Promise.all([
+          cachedFetch(`${modelBaseUrl}/config.json`, fetchInit).catch(() => null),
+          cachedFetch(`${modelBaseUrl}/preprocessor_config.json`, fetchInit).catch(() => null),
+        ]);
+        if (aborted()) throw makeAbortError();
+
+        const config = cfgRes && cfgRes.ok ? await cfgRes.json().catch(() => null) : null;
+        const preproc = preRes && preRes.ok ? await preRes.json().catch(() => null) : null;
+
+        const modelRes = await cachedFetch(`${modelBaseUrl}/model.onnx`, fetchInit);
+        if (aborted()) throw makeAbortError();
+        if (!modelRes || !modelRes.ok) {
+          throw new Error(`Failed to fetch Heron ONNX model (${modelRes?.status || 'network error'})`);
+        }
+        const modelBuf = await modelRes.arrayBuffer();
+        if (aborted()) throw makeAbortError();
+
+        const modelBytes = new Uint8Array(modelBuf);
+        let session = null;
+        let resolvedBackend = 'wasm';
+        let webgpuFallback = false;
+        if (backend === 'webgpu') {
+          try {
+            session = await ort.InferenceSession.create(modelBytes, {
+              executionProviders: ['webgpu', 'wasm'],
+              logSeverityLevel: 3,
+            });
+            resolvedBackend = 'webgpu';
+          } catch {
+            if (aborted()) throw makeAbortError();
+            session = await ort.InferenceSession.create(modelBytes, {
+              executionProviders: ['wasm'],
+              logSeverityLevel: 3,
+            });
+            resolvedBackend = 'wasm';
+            webgpuFallback = true;
           }
-        },
-        onProgress: onProgress
-          ? (info) => {
-            if (/model\.onnx(?:$|\?)/i.test(String(info?.url || ''))) onProgress(info);
-          }
-          : null,
-      });
-
-      const fetchInit = signal ? { signal } : undefined;
-      const [cfgRes, preRes] = await Promise.all([
-        cachedFetch(`${modelBaseUrl}/config.json`, fetchInit).catch(() => null),
-        cachedFetch(`${modelBaseUrl}/preprocessor_config.json`, fetchInit).catch(() => null),
-      ]);
-      if (signal?.aborted) throw makeAbortError();
-
-      const config = cfgRes && cfgRes.ok ? await cfgRes.json().catch(() => null) : null;
-      const preproc = preRes && preRes.ok ? await preRes.json().catch(() => null) : null;
-
-      const modelRes = await cachedFetch(`${modelBaseUrl}/model.onnx`, fetchInit);
-      if (signal?.aborted) throw makeAbortError();
-      if (!modelRes || !modelRes.ok) {
-        throw new Error(`Failed to fetch Heron ONNX model (${modelRes?.status || 'network error'})`);
-      }
-      const modelBuf = await modelRes.arrayBuffer();
-      if (signal?.aborted) throw makeAbortError();
-
-      const modelBytes = new Uint8Array(modelBuf);
-      let session = null;
-      let resolvedBackend = 'wasm';
-      let webgpuFallback = false;
-      if (backend === 'webgpu') {
-        try {
-          session = await ort.InferenceSession.create(modelBytes, {
-            executionProviders: ['webgpu', 'wasm'],
-            logSeverityLevel: 3,
-          });
-          resolvedBackend = 'webgpu';
-        } catch {
-          if (signal?.aborted) throw makeAbortError();
+        } else {
           session = await ort.InferenceSession.create(modelBytes, {
             executionProviders: ['wasm'],
             logSeverityLevel: 3,
           });
           resolvedBackend = 'wasm';
-          webgpuFallback = true;
         }
-      } else {
-        session = await ort.InferenceSession.create(modelBytes, {
+
+        if (aborted()) {
+          try { await session?.release?.(); } catch {}
+          throw makeAbortError();
+        }
+
+        const state = {
+          ort,
+          session,
+          config,
+          preproc,
+          modelBaseUrl,
+          backend: resolvedBackend,
+          webgpuFallback,
+          modelBytes: resolvedBackend === 'webgpu' ? modelBytes : null,
+        };
+        engState = state;
+        if (typeof onReady === 'function') {
+          try { onReady(resolvedBackend, state); } catch {}
+        }
+        return state;
+      })().catch((err) => {
+        if (engPromise === nextPromise) {
+          engPromise = null;
+          engState = null;
+        }
+        throw err;
+      }).finally(() => {
+        if (engPromise === nextPromise) activeStatus = null;
+      });
+      engPromise = nextPromise;
+    }
+    return engPromise;
+  }
+
+  async function fallbackToWasm(brokenEngine, opts = {}) {
+    const signal = opts.signal || null;
+    const isCancelled = typeof opts.isCancelled === 'function' ? opts.isCancelled : null;
+    const aborted = () => Boolean(signal?.aborted || (isCancelled && isCancelled()));
+    const onStatus = typeof opts.onStatus === 'function' ? opts.onStatus : null;
+    if (engState === brokenEngine) {
+      engState = null;
+      engPromise = null;
+    }
+    try {
+      if (typeof brokenEngine?.session?.release === 'function') {
+        await brokenEngine.session.release();
+      }
+    } catch {}
+    if (aborted()) throw makeAbortError();
+    if (onStatus) onStatus('Layout: switching Docling Heron to WASM…');
+
+    const bytes = brokenEngine?.modelBytes;
+    if (bytes && bytes.byteLength > 0 && brokenEngine?.ort?.InferenceSession) {
+      let wasmSession = null;
+      try {
+        wasmSession = await brokenEngine.ort.InferenceSession.create(bytes, {
           executionProviders: ['wasm'],
           logSeverityLevel: 3,
         });
-        resolvedBackend = 'wasm';
+      } finally {
+        brokenEngine.modelBytes = null;
       }
-
-      if (signal?.aborted) {
-        try { await session?.release?.(); } catch {}
+      if (aborted()) {
+        try { await wasmSession?.release?.(); } catch {}
         throw makeAbortError();
       }
-
-      const state = {
-        ort,
-        session,
-        config,
-        preproc,
-        modelBaseUrl,
-        backend: resolvedBackend,
-        webgpuFallback,
-        modelBytes: resolvedBackend === 'webgpu' ? modelBytes : null,
+      const nextState = {
+        ort: brokenEngine.ort,
+        session: wasmSession,
+        config: brokenEngine.config,
+        preproc: brokenEngine.preproc,
+        modelBaseUrl: brokenEngine.modelBaseUrl,
+        backend: 'wasm',
+        webgpuFallback: true,
+        modelBytes: null,
       };
-      layoutEngineState = state;
-      return state;
-    })().catch((err) => {
-      if (layoutEnginePromise === nextPromise) {
-        layoutEnginePromise = null;
-        layoutEngineState = null;
+      engState = nextState;
+      engPromise = Promise.resolve(nextState);
+      if (typeof onReady === 'function') {
+        try { onReady('wasm', nextState); } catch {}
       }
-      throw err;
-    }).finally(() => {
-      if (layoutEnginePromise === nextPromise) activeLayoutStatusCb = null;
-    });
-    layoutEnginePromise = nextPromise;
+      return nextState;
+    }
+
+    const reloaded = await getEngine({ ...opts, backend: 'wasm', forceReload: true });
+    reloaded.webgpuFallback = true;
+    return reloaded;
   }
-  return layoutEnginePromise;
+
+  return {
+    getEngine,
+    fallbackToWasm,
+    getState: () => engState,
+    hasEngine: () => Boolean(engPromise || engState),
+  };
 }
 
-async function fallbackLayoutEngineToWasm(brokenEngine, opts = {}) {
-  const signal = opts.signal;
-  const onStatus = typeof opts.onStatus === 'function' ? opts.onStatus : null;
-  if (layoutEngineState === brokenEngine) {
-    layoutEngineState = null;
-    layoutEnginePromise = null;
-  }
-  try {
-    if (typeof brokenEngine?.session?.release === 'function') {
-      await brokenEngine.session.release();
-    }
-  } catch {}
-  if (signal?.aborted) throw makeAbortError();
-  if (onStatus) onStatus('Layout: switching Docling Heron to WASM…');
+const defaultLayoutEngineController = createHeronEngineController();
 
-  const bytes = brokenEngine?.modelBytes;
-  if (bytes && bytes.byteLength > 0 && brokenEngine?.ort?.InferenceSession) {
-    let wasmSession = null;
-    try {
-      wasmSession = await brokenEngine.ort.InferenceSession.create(bytes, {
-        executionProviders: ['wasm'],
-        logSeverityLevel: 3,
-      });
-    } finally {
-      brokenEngine.modelBytes = null;
-    }
-    if (signal?.aborted) {
-      try { await wasmSession?.release?.(); } catch {}
-      throw makeAbortError();
-    }
-    const nextState = {
-      ort: brokenEngine.ort,
-      session: wasmSession,
-      config: brokenEngine.config,
-      preproc: brokenEngine.preproc,
-      modelBaseUrl: brokenEngine.modelBaseUrl,
-      backend: 'wasm',
-      webgpuFallback: true,
-      modelBytes: null,
-    };
-    layoutEngineState = nextState;
-    layoutEnginePromise = Promise.resolve(nextState);
-    return nextState;
-  }
+function getLayoutEngine(opts = {}) {
+  return defaultLayoutEngineController.getEngine(opts);
+}
 
-  const reloaded = await getLayoutEngine({ ...opts, backend: 'wasm', forceReload: true });
-  reloaded.webgpuFallback = true;
-  return reloaded;
+function fallbackLayoutEngineToWasm(brokenEngine, opts = {}) {
+  return defaultLayoutEngineController.fallbackToWasm(brokenEngine, opts);
 }
 
 function prepareTransferableRgba(rgba, imgW, imgH, { copyBuffer = false } = {}) {
@@ -2221,8 +2309,9 @@ function parseLayoutDetectArgs(arg0, arg1, arg2, arg3, arg4, arg5) {
     };
   }
   if (arg0 && typeof arg0 === 'object' && typeof arg1 === 'number' && typeof arg2 === 'number') {
+    const isDomCanvas = typeof arg0.getContext === 'function';
     return {
-      sourceCanvas: arg0,
+      sourceCanvas: isDomCanvas ? arg0 : null,
       pixels: getCanvasPixels(arg0),
       pageW: arg1,
       pageH: arg2,
@@ -2230,13 +2319,14 @@ function parseLayoutDetectArgs(arg0, arg1, arg2, arg3, arg4, arg5) {
     };
   }
   if (arg0 && typeof arg0 === 'object') {
-    const srcCanvas = arg0.canvas || null;
+    const rawCanvas = arg0.canvas || null;
+    const srcCanvas = rawCanvas && typeof rawCanvas.getContext === 'function' ? rawCanvas : null;
     const rawData = arg0.rgba ?? arg0.data ?? null;
     const w = arg0.imgW ?? arg0.width;
     const h = arg0.imgH ?? arg0.height;
     const pixels = rawData
       ? { data: rawData, width: w, height: h }
-      : (srcCanvas ? getCanvasPixels(srcCanvas) : null);
+      : (rawCanvas ? getCanvasPixels(rawCanvas) : null);
     const mergedOpts = arg0.opts && typeof arg0.opts === 'object'
       ? { ...arg0, ...arg0.opts }
       : arg0;
@@ -2294,7 +2384,7 @@ export function createLayoutWorkerClient({
     try { if (typeof w.terminate === 'function') w.terminate(); } catch {}
   }
 
-  function terminate(reason = 'Layout worker terminated') {
+  function terminate(reason = 'Layout worker terminated', terminateOpts = null) {
     activeWorkerGen++;
     workerReady = false;
     lastBackend = null;
@@ -2304,11 +2394,14 @@ export function createLayoutWorkerClient({
     const toReject = [...pending.values()];
     pending.clear();
     invariant(worker === null && !workerReady && pending.size === 0, 'Layout worker terminate failed to clear state');
+    const errName = typeof terminateOpts?.errorName === 'string' && terminateOpts.errorName ? terminateOpts.errorName : null;
     for (const entry of toReject) {
       if (entry.settled) continue;
       entry.settled = true;
       entry.cleanup();
-      entry.reject(new Error(reason));
+      const err = new Error(reason);
+      if (errName) err.name = errName;
+      entry.reject(err);
     }
   }
 
@@ -2575,9 +2668,19 @@ export function createLayoutWorkerClient({
       return runFallback(spawnErr || new Error('Layout worker is unavailable'));
     }
 
-    const { buffer: transferBuf } = prepareTransferableRgba(pixels.data, pixels.width, pixels.height, {
+    const { buffer: transferBuf, copied: transferCopied } = prepareTransferableRgba(pixels.data, pixels.width, pixels.height, {
       copyBuffer: Boolean(options.copyBuffer),
     });
+    if (!workerReady && !transferCopied && typeof effFallback === 'function') {
+      const minBytes = pixels.width * pixels.height * 4;
+      const backup = new Uint8ClampedArray(pixels.data.length);
+      backup.set(pixels.data);
+      invariant(
+        backup.buffer.byteLength >= minBytes && backup.length >= minBytes,
+        'Layout worker pre-ready fallback RGBA backup allocation failed'
+      );
+      fallbackArgs.rgba = backup;
+    }
     const wireOpts = serializeLayoutWorkerOpts(options);
 
     return new Promise((resolve, reject) => {
@@ -2607,7 +2710,7 @@ export function createLayoutWorkerClient({
         cleanup();
         if (worker === w && activeWorkerGen === gen) {
           try { w.postMessage({ type: 'cancel', id }); } catch {}
-          terminate('Layout worker restarted after cancellation');
+          terminate('Layout worker restarted after cancellation', { errorName: 'AbortError' });
         }
         reject(makeAbortError());
       };
@@ -2687,7 +2790,8 @@ let defaultLayoutWorkerClient = null;
 let customLayoutWorkerEntry = null;
 
 function runInThreadFallbackFromArgs(args) {
-  const target = args.canvas || { data: args.rgba, width: args.imgW, height: args.imgH };
+  const hasDomCanvas = Boolean(args.canvas && typeof args.canvas.getContext === 'function');
+  const target = hasDomCanvas ? args.canvas : { data: args.rgba, width: args.imgW, height: args.imgH };
   return detectLayoutRegionsInThread(target, args.pageW, args.pageH, args.opts || {});
 }
 
@@ -2741,6 +2845,9 @@ export function terminateLayoutWorker(reason = 'Layout worker terminated') {
 }
 
 export function pingLayoutWorker(opts = {}) {
+  if (typeof opts?.WorkerCtor === 'function' || typeof opts?.workerUrl === 'string' || opts?.workerUrl instanceof URL) {
+    return getCustomLayoutWorkerClient(opts.WorkerCtor || null, opts.workerUrl || null).ping(opts);
+  }
   return getDefaultLayoutWorkerClient().ping(opts);
 }
 
@@ -2762,7 +2869,7 @@ export function detectLayoutRegions(canvas, pageW, pageH, opts = {}) {
   const classAware = Boolean(options.classAware);
   const maxDetections = options.maxDetections;
 
-  return defaultOcrQueue.enqueue(async () => {
+  return defaultLayoutQueue.enqueue(async () => {
     if (signal?.aborted) throw makeAbortError();
 
     if (typeof options.detector === 'function') {
@@ -2823,6 +2930,7 @@ export function detectLayoutRegions(canvas, pageW, pageH, opts = {}) {
     }
 
     const hasExplicitWorkerCtor = typeof options.WorkerCtor === 'function';
+    const hasExplicitWorkerUrl = typeof options.workerUrl === 'string' || options.workerUrl instanceof URL;
     const hasCustomInThreadHooks = Boolean(options.fetchImpl || options.openCache || options.cacheStorage);
     const shouldUseWorker = options.useWorker !== false && (
       hasExplicitWorkerCtor ||
@@ -2830,8 +2938,8 @@ export function detectLayoutRegions(canvas, pageW, pageH, opts = {}) {
     );
 
     if (shouldUseWorker) {
-      const client = hasExplicitWorkerCtor
-        ? getCustomLayoutWorkerClient(options.WorkerCtor, options.workerUrl || null)
+      const client = (hasExplicitWorkerCtor || hasExplicitWorkerUrl)
+        ? getCustomLayoutWorkerClient(options.WorkerCtor || null, options.workerUrl || null)
         : getDefaultLayoutWorkerClient();
       return await client.detect(canvas, pageW, pageH, options);
     }

@@ -8,6 +8,7 @@ const MAX_BIDI_LEVEL = 125;
 
 const EMBEDDER_TO_FONT = new WeakMap();
 const PARSED_FONTS = new WeakSet();
+const PARSED_FONT_LEN = new WeakMap();
 const HEX_BYTE = Array.from({ length: 256 }, (_, i) => i.toString(16).toUpperCase().padStart(2, '0'));
 const MAX_NON_ASCII_GID_CACHE = 16384;
 
@@ -488,7 +489,14 @@ export function encodeActualTextHex(text) {
 }
 
 function invariant(cond, msg) {
-  if (!cond) throw new Error(msg);
+  if (!cond) {
+    try {
+      throw new Error(`[invariant] truetype: ${msg}`);
+    } catch (err) {
+      err.isInvariant = true;
+      throw err;
+    }
+  }
 }
 
 function toUint8View(input) {
@@ -937,9 +945,18 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
       Array.isArray(subToOrigSeed) && subToOrigSeed.length > 0 && subToOrigSeed[0] === 0,
       'Subset glyph seed must start with .notdef'
     );
-    const list = subToOrigSeed.slice();
+    const list = new Array(subToOrigSeed.length);
     const oldToNew = new Map();
-    for (let i = 0; i < list.length; i++) oldToNew.set(list[i], i);
+    for (let i = 0; i < subToOrigSeed.length; i++) {
+      const origGid = subToOrigSeed[i];
+      invariant(
+        Number.isInteger(origGid) && origGid >= 0 && origGid < numGlyphs,
+        `Subset glyph seed out of range at index ${i}: ${origGid}`
+      );
+      invariant(!oldToNew.has(origGid), `Duplicate glyph ID in subset seed: ${origGid}`);
+      oldToNew.set(origGid, i);
+      list[i] = origGid;
+    }
 
     for (let i = 0; i < list.length && list.length <= numGlyphs; i++) {
       const origGid = list[i];
@@ -1176,7 +1193,17 @@ export function parseTrueType(rawBytes, { faceIndex = 0 } = {}) {
     },
   };
   PARSED_FONTS.add(parsedFont);
+  PARSED_FONT_LEN.set(parsedFont, bytes.byteLength);
   return parsedFont;
+}
+
+export function isParsedTrueType(font, fontBytes = null) {
+  if (!font || !PARSED_FONTS.has(font)) return false;
+  if (fontBytes !== null && fontBytes !== undefined) {
+    const raw = toUint8View(fontBytes);
+    if (!raw || PARSED_FONT_LEN.get(font) !== raw.byteLength) return false;
+  }
+  return true;
 }
 
 export function createMiniFontkit({ faceIndex = 0 } = {}) {
@@ -1224,9 +1251,13 @@ function resolveFontAndEmbedder(target) {
     embedder &&
     embedder.font &&
     embedder.subset &&
+    typeof embedder.subset.includeGlyph === 'function' &&
     Array.isArray(embedder.glyphs) &&
     embedder.glyphIdMap instanceof Map &&
-    embedder.glyphCache,
+    embedder.glyphCache &&
+    typeof embedder.glyphCache.access === 'function' &&
+    typeof embedder.glyphCache.invalidate === 'function' &&
+    typeof embedder.glyphId === 'function',
     'Invalid subset TrueType embedder target'
   );
   return { pdfFont, embedder };
@@ -1342,11 +1373,22 @@ function buildChunkedToUnicodeCmap(glyphs, glyphIdFn) {
 }
 
 export async function embedSubsetTrueType(pdfDoc, fontBytes, opts = {}) {
+  invariant(
+    pdfDoc && typeof pdfDoc.registerFontkit === 'function' && typeof pdfDoc.embedFont === 'function',
+    'embedSubsetTrueType requires pdf-lib PDFDocument with registerFontkit/embedFont hooks'
+  );
   const raw = toUint8View(fontBytes);
   const faceIndex = Number.isInteger(opts?.faceIndex) ? opts.faceIndex : 0;
-  let preParsed = opts?.parsedFont && PARSED_FONTS.has(opts.parsedFont) ? opts.parsedFont : null;
   if (!raw || raw.byteLength < 64) {
     throw new Error('Unsupported or invalid TrueType font');
+  }
+  let preParsed = null;
+  if (opts?.parsedFont !== undefined && opts?.parsedFont !== null) {
+    invariant(
+      isParsedTrueType(opts.parsedFont, raw),
+      'embedSubsetTrueType received invalid or mismatched parsedFont'
+    );
+    preParsed = opts.parsedFont;
   }
   if (!preParsed) {
     try {
@@ -1369,18 +1411,36 @@ export async function embedSubsetTrueType(pdfDoc, fontBytes, opts = {}) {
     subset: true,
     customName: opts?.customName,
   });
-  if (pdfFont?.embedder) {
-    EMBEDDER_TO_FONT.set(pdfFont.embedder, pdfFont);
-    pdfFont.embedder.includeShapedGlyph = (origGid, unicodeInput = '') =>
-      includeShapedGlyph(pdfFont, origGid, unicodeInput);
-    pdfFont.embedder.registerShapedGlyphs = (entries) =>
-      registerShapedGlyphs(pdfFont, entries);
-    pdfFont.embedder.embedUnicodeCmap = function embedChunkedUnicodeCmap(context) {
-      const glyphs = this.glyphCache.access();
-      const cmap = buildChunkedToUnicodeCmap(glyphs, this.glyphId.bind(this));
-      const stream = cmap.length <= 2048 ? context.stream(cmap) : context.flateStream(cmap);
-      return context.register(stream);
-    };
-  }
+  invariant(
+    pdfFont &&
+    pdfFont.embedder &&
+    pdfFont.embedder.subset &&
+    typeof pdfFont.embedder.subset.includeGlyph === 'function' &&
+    Array.isArray(pdfFont.embedder.glyphs) &&
+    pdfFont.embedder.glyphIdMap instanceof Map &&
+    pdfFont.embedder.glyphCache &&
+    typeof pdfFont.embedder.glyphCache.access === 'function' &&
+    typeof pdfFont.embedder.glyphCache.invalidate === 'function' &&
+    typeof pdfFont.embedder.glyphId === 'function',
+    'pdf-lib custom font embedder missing required subset hooks'
+  );
+  EMBEDDER_TO_FONT.set(pdfFont.embedder, pdfFont);
+  pdfFont.embedder.includeShapedGlyph = (origGid, unicodeInput = '') =>
+    includeShapedGlyph(pdfFont, origGid, unicodeInput);
+  pdfFont.embedder.registerShapedGlyphs = (entries) =>
+    registerShapedGlyphs(pdfFont, entries);
+  pdfFont.embedder.embedUnicodeCmap = function embedChunkedUnicodeCmap(context) {
+    invariant(
+      context &&
+      typeof context.stream === 'function' &&
+      typeof context.flateStream === 'function' &&
+      typeof context.register === 'function',
+      'pdf-lib PDFContext missing stream/flateStream/register hooks'
+    );
+    const glyphs = this.glyphCache.access();
+    const cmap = buildChunkedToUnicodeCmap(glyphs, this.glyphId.bind(this));
+    const stream = cmap.length <= 2048 ? context.stream(cmap) : context.flateStream(cmap);
+    return context.register(stream);
+  };
   return pdfFont;
 }

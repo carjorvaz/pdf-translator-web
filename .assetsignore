@@ -4,7 +4,6 @@
 node_modules/
 test/
 eval/
-docs/
 *.pdf
 *.png
 .gitignore
@@ -15,3 +14,7 @@ AGENTS.md
 .env
 .env.*
 .DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

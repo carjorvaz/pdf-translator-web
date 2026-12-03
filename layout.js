@@ -55,7 +55,18 @@ const LAYOUT_SPECIAL_LABELS = new Set([
 ]);
 
 function invariant(cond, msg) {
-  if (!cond) throw new Error(`layout invariant failed: ${msg}`);
+  if (!cond) {
+    try {
+      throw new Error(`[invariant] layout: ${msg}`);
+    } catch (err) {
+      err.isInvariant = true;
+      throw err;
+    }
+  }
+}
+
+function cmpCodeUnits(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function assertValidBlocks(blocks, pageW, pageH) {
@@ -103,6 +114,7 @@ const OCR_INLINE_TOKEN_RE = /^[\p{L}\p{Nd}]+(?:['’][\p{L}\p{Nd}]*)?[.,;:!?»"'
 const OCR_CHOICE_START_RE = /^(?:[a-zA-Z0-9]{1,2}[.)]|[-–—•▪▸])\s+/;
 
 const UNI_MATH_OPS_RE = /[\u2200-\u22FF\u2190-\u21FF\u27C0-\u27EF\u2980-\u2AFF\u{1D400}-\u{1D7FF}±×÷¬]/gu;
+const UNI_MATH_OPS_TEST_RE = /[\u2200-\u22FF\u2190-\u21FF\u27C0-\u27EF\u2980-\u2AFF\u{1D400}-\u{1D7FF}±×÷¬]/u;
 const ASCII_MATH_OPS_RE = /(?:<=|>=|!=|==|:=|->|=>|\|\||\\(?:frac|sum|int|prod|sqrt|lim|log|exp|sin|cos|alpha|beta|gamma|theta|lambda|sigma|omega|infty|partial|nabla|cdot|times|leq|geq|approx|equiv)|[=<>^_])/g;
 const MATH_REL_RE = /(?:<=|>=|!=|==|[=≤≥≈≡∝↦∈∉⊂⊃⊆⊇])/;
 const MATH_EXPR_RE = /(?:\b[A-Za-z][A-Za-z0-9_]*\([^)\n]{1,40}\)|\|\|[^|\n]+\|\||[A-Za-z\p{Script=Greek}0-9]\s*[\^_]\s*(?:\{[^}\n]+\}|[A-Za-z\p{Script=Greek}0-9]+)|[A-Z]{2,}\^T|\b(?:softmax|argmax|argmin|exp|log|sqrt|sin|cos|tanh)\s*\()/gu;
@@ -375,10 +387,7 @@ export function isNoiseText(text, score = 1) {
     const uDigits = (t.match(DIGIT_G_RE) || []).length;
     if ((uLetters + uDigits) / uNonSpace >= 0.75) return false;
   }
-  if (UNI_MATH_OPS_RE.test(t)) {
-    UNI_MATH_OPS_RE.lastIndex = 0;
-    return false;
-  }
+  if (UNI_MATH_OPS_TEST_RE.test(t)) return false;
   if (uLetters >= 4 && t.includes('=') && NOISE_EQ_CODE_RE.test(t)) return false;
   if (uLetters >= 3 && NOISE_BIG_O_RE.test(t)) return false;
   return true;
@@ -1452,6 +1461,14 @@ function trySplitPairAlongAxis(a, b, ra, rb, axis, rawSepX, rawSepY, minW, minH)
 }
 
 function resolveBoxOverlaps(blocks, rawBoxes, pageW, pageH) {
+  invariant(
+    Array.isArray(blocks) && Array.isArray(rawBoxes) && blocks.length === rawBoxes.length,
+    'resolveBoxOverlaps blocks/rawBoxes mismatch'
+  );
+  invariant(
+    Number.isFinite(pageW) && pageW > 0 && Number.isFinite(pageH) && pageH > 0,
+    'resolveBoxOverlaps requires positive finite page dimensions'
+  );
   const minW = Math.min(1, pageW);
   const minH = Math.min(1, pageH);
   const n = blocks.length;
@@ -1488,6 +1505,17 @@ function resolveBoxOverlaps(blocks, rawBoxes, pageW, pageH) {
       }
     }
     if (!anyResolved) break;
+  }
+  for (let i = 0; i < n; i++) {
+    const b = blocks[i].box;
+    invariant(
+      b && Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.w) && Number.isFinite(b.h),
+      'resolveBoxOverlaps produced non-finite box coordinates'
+    );
+    invariant(
+      b.w >= 0 && b.h >= 0 && b.x >= -1e-4 && b.y >= -1e-4 && b.x + b.w <= pageW + 1e-4 && b.y + b.h <= pageH + 1e-4,
+      'resolveBoxOverlaps produced out-of-bounds box'
+    );
   }
 }
 
@@ -1645,6 +1673,7 @@ function createLineCluster(l, standalone, tableMeta = null) {
   const bx0 = l.dropCapLeft ?? l.x0;
   const cluster = {
     lines: [l],
+    lineSet: new Set([l]),
     heights: [l.h],
     bodyX0s: [],
     gaps: [],
@@ -1673,6 +1702,7 @@ function appendLineToCluster(b, l) {
   const prev = b.lines.at(-1);
   b.gaps.push(Math.max(0, l.y0 - prev.y1));
   b.lines.push(l);
+  b.lineSet.add(l);
   b.heights.push(l.h);
   b.bodyX0s.push(l.x0);
   b.chars += l.text.length + 1;
@@ -1686,7 +1716,7 @@ function appendLineToCluster(b, l) {
 }
 
 function canAttachLineToBlock(b, l, ctx) {
-  const { ordered, lineHasRowSibling, getBodyGapRatio, curHasSibling, source, maxGapFactor, regionW } = ctx;
+  const { ordered, ySorted, maxY1, lineHasRowSibling, getBodyGapRatio, curHasSibling, source, maxGapFactor, regionW } = ctx;
   if (b.standalone || b.tableId != null) return false;
   if ((b.techKind || null) !== (l.techKind || null)) return false;
   if (Boolean(b.dark) !== Boolean(l.dark)) return false;
@@ -1710,13 +1740,24 @@ function canAttachLineToBlock(b, l, ctx) {
   const newBy0 = Math.min(by0, l.y0);
   const newBy1 = Math.max(by1, l.y1);
   const ovTol = Math.min(2, refH * 0.25);
-  for (const o of ordered) {
+  const yLoThresh = newBy0 + ovTol - 1e-9;
+  const yHiThresh = newBy1 - ovTol + 1e-9;
+  let lo = 0;
+  let hi = ySorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (maxY1[mid] > yLoThresh) hi = mid;
+    else lo = mid + 1;
+  }
+  for (let k = lo; k < ySorted.length; k++) {
+    const o = ySorted[k];
+    if (o.y0 >= yHiThresh) break;
     if (o === l) continue;
     const oy = Math.min(newBy1, o.y1) - Math.max(newBy0, o.y0);
     if (oy <= ovTol) continue;
     const ox = Math.min(newBx1, o.x1) - Math.max(newBx0, o.x0);
     if (ox <= ovTol) continue;
-    if (b.lines.includes(o)) continue;
+    if (b.lineSet.has(o)) continue;
     if (l.dropCapGroup != null && o.dropCapGroup === l.dropCapGroup) continue;
     const preOx = Math.min(l.x1, o.x1) - Math.max(l.x0, o.x0);
     const preOy = Math.min(l.y1, o.y1) - Math.max(l.y0, o.y0);
@@ -1775,7 +1816,14 @@ function canAttachLineToBlock(b, l, ctx) {
 
 function mergeOrderedLinesIntoBlocks(ordered, { lineHasRowSibling, getBodyGapRatio, source, maxGapFactor, regionW }) {
   const blocks = [];
-  const ctx = { ordered, lineHasRowSibling, getBodyGapRatio, curHasSibling: false, source, maxGapFactor, regionW };
+  const ySorted = [...ordered].sort((a, b) => a.y0 - b.y0);
+  const maxY1 = new Float64Array(ySorted.length);
+  let runMaxY1 = -Infinity;
+  for (let i = 0; i < ySorted.length; i++) {
+    if (ySorted[i].y1 > runMaxY1) runMaxY1 = ySorted[i].y1;
+    maxY1[i] = runMaxY1;
+  }
+  const ctx = { ordered, ySorted, maxY1, lineHasRowSibling, getBodyGapRatio, curHasSibling: false, source, maxGapFactor, regionW };
 
   for (const l of ordered) {
     if (l.standalone) {
@@ -2097,7 +2145,7 @@ function extractStackedVerticalCjk(uprightSpans) {
 function groupVerticalSpansToColumns(vertSpans) {
   if (!vertSpans.length) return [];
   const sorted = [...vertSpans].sort(
-    (a, b) => (((b.x0 + b.x1) / 2) - ((a.x0 + a.x1) / 2)) || (a.y0 - b.y0) || a.str.localeCompare(b.str)
+    (a, b) => (((b.x0 + b.x1) / 2) - ((a.x0 + a.x1) / 2)) || (a.y0 - b.y0) || cmpCodeUnits(a.str, b.str)
   );
   const xGroups = [];
   for (const s of sorted) {
@@ -2594,7 +2642,7 @@ export function detectInvisibleOcrLayer(opList, OPS = DEFAULT_PDF_OPS) {
 const SINGLE_UPPER_RE = /^\p{Lu}$/u;
 
 function refreshRawLineMeta(rl) {
-  rl.spans.sort((a, b) => (a.x0 - b.x0) || (a.x1 - b.x1) || a.str.localeCompare(b.str));
+  rl.spans.sort((a, b) => (a.x0 - b.x0) || (a.x1 - b.x1) || cmpCodeUnits(a.str, b.str));
   const baseSpans = rl.spans.filter((s) => !s._isScript);
   const hSource = baseSpans.length ? baseSpans : rl.spans;
   rl.medH = hSource.length === 1
@@ -2614,7 +2662,7 @@ function refreshRawLineMeta(rl) {
 
 function clusterSpansByBaseline(spanList) {
   const sortedSpans = [...spanList].sort(
-    (a, b) => (a.by - b.by) || (a.x0 - b.x0) || (a.x1 - b.x1) || a.str.localeCompare(b.str)
+    (a, b) => (a.by - b.by) || (a.x0 - b.x0) || (a.x1 - b.x1) || cmpCodeUnits(a.str, b.str)
   );
   const rawLinesInit = [];
   for (const s of sortedSpans) {
@@ -2720,12 +2768,29 @@ function attachScriptClustersToHosts(rawLinesInit, scale) {
   return rawLinesInit.filter((rl) => rl.spans.length > 0);
 }
 
-function hasDigitalCrossingLine(rawLines, ri, rl, cutX, bandMinY, bandMaxY, scale) {
+function lowerBoundBy(sortedLines, targetBy) {
+  let lo = 0;
+  let hi = sortedLines.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sortedLines[mid].by < targetBy) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function hasDigitalCrossingLine(bySorted, rl, cutX, bandMinY, bandMaxY, scale) {
   const medH = rl.medH;
   const isNarrow = rl.w < Math.max(240 * scale, medH * 24);
-  for (let oj = 0; oj < rawLines.length; oj++) {
-    if (oj === ri) continue;
-    const other = rawLines[oj];
+  const maxPossibleH = Math.max(1, medH) * 1.35;
+  const yPad = Math.max(1, maxPossibleH * 1.8) + 1e-6;
+  const minBy = bandMinY - yPad;
+  const maxBy = bandMaxY + yPad;
+  for (let oj = lowerBoundBy(bySorted, minBy); oj < bySorted.length; oj++) {
+    const other = bySorted[oj];
+    if (other.by > maxBy) break;
+    if (other === rl) continue;
+    if (other.x0 >= cutX - 0.1 || other.x1 <= cutX + 0.1) continue;
     const maxH = Math.max(medH, other.medH);
     const minH = Math.min(medH, other.medH);
     if (maxH / Math.max(1, minH) > 1.35) continue;
@@ -2756,12 +2821,8 @@ function splitDigitalLineSegments(rawLines, scale) {
     }
   }
 
-  for (let ri = 0; ri < rawLines.length; ri++) {
-    const rl = rawLines[ri];
-    for (const g of rl.candGaps) {
-      g.crossed = hasDigitalCrossingLine(rawLines, ri, rl, (g.x0 + g.x1) / 2, rl.by, rl.by, scale);
-    }
-  }
+  const bySorted = [...rawLines].sort((a, b) => a.by - b.by);
+  const gapLinesSorted = bySorted.filter((rl) => rl.candGaps.length > 0);
 
   const segmented = [];
   for (let ri = 0; ri < rawLines.length; ri++) {
@@ -2771,6 +2832,9 @@ function splitDigitalLineSegments(rawLines, scale) {
     const minAlignedGap = Math.max(medH * 1.15, 10.5 * scale);
     const minMedianAlignedGap = Math.max(medH * 1.26, 12.5 * scale);
     const minOverlap = Math.max(medH * 0.5, 4 * scale);
+    const yRadius = Math.max(1, medH) * 9.45 + 1e-6;
+    const gapStartIdx = rl.candGaps.length ? lowerBoundBy(gapLinesSorted, rl.by - yRadius) : 0;
+    const gapMaxBy = rl.by + yRadius;
 
     const segments = [[]];
     for (let i = 0; i < rl.spans.length; i++) {
@@ -2788,10 +2852,10 @@ function splitDigitalLineSegments(rawLines, scale) {
           let chanX0 = prev.x1;
           let chanX1 = s.x0;
 
-          for (let oj = 0; oj < rawLines.length; oj++) {
-            if (oj === ri) continue;
-            const other = rawLines[oj];
-            if (!other.candGaps.length) continue;
+          for (let oj = gapStartIdx; oj < gapLinesSorted.length; oj++) {
+            const other = gapLinesSorted[oj];
+            if (other.by > gapMaxBy) break;
+            if (other === rl) continue;
             const maxH = Math.max(medH, other.medH);
             const minH = Math.min(medH, other.medH);
             if (Math.abs(other.by - rl.by) > maxH * 7) continue;
@@ -2808,12 +2872,24 @@ function splitDigitalLineSegments(rawLines, scale) {
 
           if (alignedWidths.length >= 2 && median(alignedWidths, 0) >= minMedianAlignedGap) {
             const cutX = chanX1 > chanX0 ? (chanX0 + chanX1) / 2 : (prev.x1 + s.x0) / 2;
-            const crossed = hasDigitalCrossingLine(rawLines, ri, rl, cutX, bandMinY, bandMaxY, scale);
+            const crossed = hasDigitalCrossingLine(bySorted, rl, cutX, bandMinY, bandMaxY, scale);
             if (!crossed) {
               const isNarrowLine = rl.w < Math.max(240 * scale, medH * 24);
-              const hasEquallyWideCrossedGap = isNarrowLine && rl.candGaps.some(
-                (og) => og.idx !== i && og.crossed && og.w >= Math.max(medH * 1.15, gap * 0.70)
-              );
+              let hasEquallyWideCrossedGap = false;
+              if (isNarrowLine && rl.candGaps.length >= 2) {
+                const minW = Math.max(medH * 1.15, gap * 0.70);
+                for (let gi = 0; gi < rl.candGaps.length; gi++) {
+                  const og = rl.candGaps[gi];
+                  if (og.idx === i || og.w < minW) continue;
+                  if (og.crossed === undefined) {
+                    og.crossed = hasDigitalCrossingLine(bySorted, rl, (og.x0 + og.x1) / 2, rl.by, rl.by, scale);
+                  }
+                  if (og.crossed) {
+                    hasEquallyWideCrossedGap = true;
+                    break;
+                  }
+                }
+              }
               const leftSideW = prev.x1 - rl.x0;
               const rightSideW = rl.x1 - s.x0;
               const tinySliver = isNarrowLine && Math.min(leftSideW, rightSideW) < medH * 2.5;
@@ -3038,10 +3114,11 @@ function detectTableBands(lines, { source = 'pdf', startTableId = 0, inTableRegi
       const minPitch = Math.min(...pitches);
       const maxPitch = Math.max(...pitches);
       const meanPitch = (run.at(-1).by - run[0].by) / (run.length - 1);
-      invariant(
-        pitches.length === run.length - 1 && Number.isFinite(meanPitch) && meanPitch > 0,
-        'detectTableBands meanPitch must be positive and finite'
-      );
+      invariant(pitches.length === run.length - 1, 'detectTableBands pitches length mismatch');
+      if (!(Number.isFinite(meanPitch) && meanPitch > 0)) {
+        i = j + 1;
+        continue;
+      }
 
       const row0Bold = run[0].segs.filter((s) => s.bold).length / run[0].segs.length;
       const bodySegs = run.slice(1).flatMap((r) => r.segs);
@@ -3272,8 +3349,7 @@ function tagDigitalTablesAndTechnical(lines, vertSpans, preserveTechnical) {
       if (l.techKind !== 'math' || l.tableId != null) continue;
       if ((l.mathCharRatio || 0) >= 0.40) continue;
       const lt = l.text.trim();
-      if (!/\.\s*$/.test(lt) || UNI_MATH_OPS_RE.test(lt)) {
-        UNI_MATH_OPS_RE.lastIndex = 0;
+      if (!/\.\s*$/.test(lt) || UNI_MATH_OPS_TEST_RE.test(lt)) {
         continue;
       }
       const lw = l.x1 - l.x0;
@@ -3520,7 +3596,7 @@ function deskewAndPartitionOcrItems(parsed, canvasW, canvasH, pageW, pageH) {
 
 function bucketOcrChunksIntoRows(proseChunks) {
   proseChunks.sort(
-    (a, b) => (a.cy - b.cy) || (a.x0 - b.x0) || (a.x1 - b.x1) || a.text.localeCompare(b.text)
+    (a, b) => (a.cy - b.cy) || (a.x0 - b.x0) || (a.x1 - b.x1) || cmpCodeUnits(a.text, b.text)
   );
   const rows = [];
   for (const c of proseChunks) {
@@ -3844,7 +3920,7 @@ function pickBestContainingRegion(box, regions, minIoa) {
   return best;
 }
 
-export function assignOcrLayoutRegions(lines, layoutRegions, opts = {}) {
+function assignSanitizedOcrLayoutRegions(lines, regions, opts = {}) {
   if (!Array.isArray(lines) || lines.length === 0) {
     return { lines: [], droppedObstacles: [] };
   }
@@ -3857,8 +3933,7 @@ export function assignOcrLayoutRegions(lines, layoutRegions, opts = {}) {
   const pageArea = (pageW > 0 && pageH > 0) ? pageW * pageH : 0;
   const skew = opts?.skew || null;
 
-  const regions = sanitizeLayoutRegions(layoutRegions, { pageW, pageH, skew });
-  if (!regions.length) {
+  if (!Array.isArray(regions) || !regions.length) {
     return { lines: lines.map((l) => ({ ...l })), droppedObstacles: [] };
   }
 
@@ -3984,6 +4059,17 @@ export function assignOcrLayoutRegions(lines, layoutRegions, opts = {}) {
   return { lines: keptLines, droppedObstacles };
 }
 
+export function assignOcrLayoutRegions(lines, layoutRegions, opts = {}) {
+  if (!Array.isArray(lines) || lines.length === 0) {
+    return { lines: [], droppedObstacles: [] };
+  }
+  const pageW = Number.isFinite(opts?.pageW) && opts.pageW > 0 ? opts.pageW : 0;
+  const pageH = Number.isFinite(opts?.pageH) && opts.pageH > 0 ? opts.pageH : 0;
+  const skew = opts?.skew || null;
+  const regions = sanitizeLayoutRegions(layoutRegions, { pageW, pageH, skew });
+  return assignSanitizedOcrLayoutRegions(lines, regions, opts);
+}
+
 function classifyChunkLayoutRegion(chunk, regions, pictureMinScore, pageArea = 0) {
   let best = null;
   for (let i = 0; i < regions.length; i++) {
@@ -4023,7 +4109,7 @@ function joinOcrRowsToLines(rows, darkLines, pageW, pageH, layoutRegions = null,
   };
 
   for (const r of rows) {
-    r.chunks.sort((a, b) => (a.x0 - b.x0) || (a.x1 - b.x1) || a.text.localeCompare(b.text));
+    r.chunks.sort((a, b) => (a.x0 - b.x0) || (a.x1 - b.x1) || cmpCodeUnits(a.text, b.text));
     r.candGaps = [];
     for (let i = 1; i < r.chunks.length; i++) {
       const prev = r.chunks[i - 1];
@@ -4131,7 +4217,7 @@ export function groupOcrItems(rawItems, canvasW, canvasH, pageW, pageH, isDarkFn
 
   let extraObstacles = null;
   if (hasLayoutRegions) {
-    const assigned = assignOcrLayoutRegions(lines, rawLayoutRegions, {
+    const assigned = assignSanitizedOcrLayoutRegions(lines, sanitizedRegions, {
       pageW,
       pageH,
       skew,

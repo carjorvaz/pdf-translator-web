@@ -81,7 +81,14 @@ const BANNER_B = new Uint8Array(128);
 const BANNER_TMP = new Uint8Array(128);
 
 function invariant(cond, msg) {
-  if (!cond) throw new Error(`background invariant failed: ${msg}`);
+  if (!cond) {
+    try {
+      throw new Error(`[invariant] background: ${msg}`);
+    } catch (err) {
+      err.isInvariant = true;
+      throw err;
+    }
+  }
 }
 
 function isValidRgb(c) {
@@ -718,6 +725,7 @@ function detectSplitBanner(rgba, imgW, imgH, left, top, right, bottom) {
       rc++;
     }
     if (rc >= 6) {
+      invariant(n < BANNER_Y.length, `detectSplitBanner row buffer overflow: ${n}`);
       BANNER_Y[n] = y;
       BANNER_R[n] = smallMedianByte(ROW_SAMPLE_R, rc);
       BANNER_G[n] = smallMedianByte(ROW_SAMPLE_G, rc);
@@ -1308,8 +1316,17 @@ export function preprocessForOcr(rgba, w, h, opts = {}) {
   const needsStretch = !isSparseCrisp && dynamicRange < rangeThreshold && (p99 - p0) >= 12;
 
   if (!needsIllum && !needsStretch) {
+    const passthrough = rgba instanceof Uint8ClampedArray
+      ? (rgba.length === byteLen ? rgba : rgba.subarray(0, byteLen))
+      : (rgba instanceof Uint8Array
+        ? new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, byteLen)
+        : new Uint8ClampedArray(rgba.slice(0, byteLen)));
+    invariant(
+      passthrough instanceof Uint8ClampedArray && passthrough.length === byteLen,
+      'preprocessForOcr passthrough length mismatch'
+    );
     return {
-      data: new Uint8ClampedArray(rgba.subarray ? rgba.subarray(0, byteLen) : rgba.slice(0, byteLen)),
+      data: passthrough,
       width,
       height,
       applied: false,

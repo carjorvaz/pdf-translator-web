@@ -31,8 +31,137 @@ import { exportPdf, winAnsi } from '../export.js';
 const ocrMod = await import('../ocr.js').catch(() => null);
 const stateMod = await import('../state.js').catch(() => null);
 const truetypeMod = await import('../truetype.js').catch(() => null);
+const cacheMod = await import('../cache.js').catch(() => null);
+const ocrWorkerMod = await import('../workers/ocr.worker.js').catch(() => null);
+const layoutWorkerMod = await import('../workers/layout.worker.js').catch(() => null);
+const translateWorkerMod = await import('../workers/translate.worker.js').catch(() => null);
 
-export const SUITES = ['layout', 'background', 'prompt', 'pool', 'export', 'ocr', 'state'];
+export const SUITES = ['layout', 'background', 'prompt', 'pool', 'export', 'ocr', 'state', 'cache'];
+
+export const RETAINED_SEEDS = Object.freeze({
+  layout: Object.freeze([1, 7, 42]),
+  background: Object.freeze([1, 7, 42, 369]),
+  prompt: Object.freeze([1, 7, 42]),
+  pool: Object.freeze([1, 7, 42]),
+  export: Object.freeze([1, 7, 42]),
+  ocr: Object.freeze([1, 7, 42]),
+  state: Object.freeze([1, 7, 42]),
+  cache: Object.freeze([1, 7, 42]),
+});
+
+let activeCoverage = null;
+
+function recordCoverage(tag, count = 1) {
+  if (!activeCoverage || !tag) return;
+  activeCoverage[tag] = (activeCoverage[tag] || 0) + count;
+}
+
+function mergeCoverage(target, source) {
+  if (!source || typeof source !== 'object') return target;
+  for (const [k, v] of Object.entries(source)) {
+    target[k] = (target[k] || 0) + v;
+  }
+  return target;
+}
+
+export async function shrinkTrace(steps, runSteps, { maxAttempts = 200 } = {}) {
+  const input = Array.isArray(steps) ? [...steps] : [];
+  const cap = Math.max(1, Math.floor(Number(maxAttempts) || 200));
+  let attempts = 0;
+
+  const evalCandidate = async (cand) => {
+    attempts++;
+    try {
+      const res = await runSteps(cand);
+      if (typeof res === 'boolean') return { failed: res, violation: null };
+      if (res && typeof res === 'object') return { failed: Boolean(res.failed), violation: res.violation ?? null };
+      return { failed: false, violation: null };
+    } catch (err) {
+      return { failed: true, violation: err instanceof DstFailure ? { invariant: err.invariant, message: err.message } : { invariant: 'throw', message: err?.message || String(err) } };
+    }
+  };
+
+  const initial = await evalCandidate(input);
+  if (!initial.failed || input.length <= 1) {
+    return {
+      shrunk: false,
+      originalLength: input.length,
+      minimalLength: input.length,
+      attempts,
+      steps: input,
+      violation: initial.violation,
+    };
+  }
+
+  let best = input;
+  let bestViolation = initial.violation;
+
+  let lo = 1;
+  let hi = best.length;
+  while (lo < hi && attempts < cap) {
+    const mid = (lo + hi) >>> 1;
+    const prefix = best.slice(0, mid);
+    const probe = await evalCandidate(prefix);
+    if (probe.failed) {
+      best = prefix;
+      bestViolation = probe.violation;
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+
+  let gran = 2;
+  while (best.length > 1 && gran <= best.length && attempts < cap) {
+    let reduced = false;
+    const chunkSize = Math.max(1, Math.ceil(best.length / gran));
+    for (let start = 0; start < best.length && attempts < cap; start += chunkSize) {
+      const end = Math.min(best.length, start + chunkSize);
+      if (end - start >= best.length) continue;
+      const cand = best.slice(0, start).concat(best.slice(end));
+      if (cand.length === 0) continue;
+      const probe = await evalCandidate(cand);
+      if (probe.failed) {
+        best = cand;
+        bestViolation = probe.violation;
+        reduced = true;
+        gran = Math.max(2, gran - 1);
+        break;
+      }
+    }
+    if (!reduced) {
+      if (gran >= best.length) break;
+      gran = Math.min(best.length, gran * 2);
+    }
+  }
+
+  let passImproved = true;
+  let singlePasses = 0;
+  const maxSinglePasses = Math.min(best.length + 1, 64);
+  while (passImproved && best.length > 1 && attempts < cap && singlePasses < maxSinglePasses) {
+    passImproved = false;
+    singlePasses++;
+    for (let i = best.length - 1; i >= 0 && attempts < cap; i--) {
+      if (best.length <= 1) break;
+      const cand = best.slice(0, i).concat(best.slice(i + 1));
+      const probe = await evalCandidate(cand);
+      if (probe.failed) {
+        best = cand;
+        bestViolation = probe.violation;
+        passImproved = true;
+      }
+    }
+  }
+
+  return {
+    shrunk: best.length < input.length,
+    originalLength: input.length,
+    minimalLength: best.length,
+    attempts,
+    steps: best,
+    violation: bestViolation,
+  };
+}
 
 function hashString32(str) {
   let h = 0x811c9dc5;
@@ -9059,6 +9188,254 @@ async function runPoolSeed(seed, rng, violations) {
     const d2 = await runWarmCancelSim();
     check(deepEqual(d1, d2), 'pool.local-worker-deterministic', 'local worker warm/cold cancel differential trace not deterministic', { seed });
   });
+
+  await runPart(violations, async () => {
+    const fetchChat = translatorMod?.fetchChat;
+    const parseRetryAfterMs = translatorMod?.parseRetryAfterMs;
+    const translateBatch = translatorMod?.translateBatch;
+    check(
+      typeof fetchChat === 'function' && typeof parseRetryAfterMs === 'function' && typeof translateBatch === 'function',
+      'pool.http-exports',
+      'translator.js must export fetchChat, parseRetryAfterMs, and translateBatch',
+      { seed }
+    );
+
+    const r = createRng('pool:http-fault-matrix', seed);
+    const baseNowMs = 1760000000000 + r.int(0, 100000) * 1000;
+    const deltaSec = r.int(1, 9);
+    const deltaMs = parseRetryAfterMs(String(deltaSec), 0, () => baseNowMs);
+    recordCoverage('pool.http.retry-after-delta');
+    check(
+      deltaMs === deltaSec * 1000,
+      'pool.http-retry-after-delta',
+      `parseRetryAfterMs("${deltaSec}") returned ${deltaMs}, expected ${deltaSec * 1000}`,
+      { seed, deltaSec, deltaMs }
+    );
+
+    const zeroDelta = parseRetryAfterMs('0', 0, baseNowMs);
+    const hugeDelta = parseRetryAfterMs('999999', 0, baseNowMs);
+    const negDelta = parseRetryAfterMs('-5', 1, baseNowMs);
+    const badHeader = parseRetryAfterMs('not-a-date-or-number', 1, baseNowMs);
+    recordCoverage('pool.http.retry-after-malformed');
+    check(
+      zeroDelta === 0 && hugeDelta === 10000 &&
+      negDelta >= 0 && negDelta <= 10000 &&
+      badHeader >= 0 && badHeader <= 10000,
+      'pool.http-retry-after-bounds',
+      `parseRetryAfterMs bounds failed: zero=${zeroDelta} huge=${hugeDelta} neg=${negDelta} bad=${badHeader}`,
+      { seed, zeroDelta, hugeDelta, negDelta, badHeader }
+    );
+
+    const futureSec = r.int(1, 8);
+    const futureDateHdr = new Date(baseNowMs + futureSec * 1000).toUTCString();
+    const pastDateHdr = new Date(baseNowMs - 5000).toUTCString();
+    const futureMsFn = parseRetryAfterMs(futureDateHdr, 0, () => baseNowMs);
+    const futureMsNum = parseRetryAfterMs(futureDateHdr, 0, baseNowMs);
+    const pastMs = parseRetryAfterMs(pastDateHdr, 0, baseNowMs);
+    recordCoverage('pool.http.retry-after-date');
+    check(
+      futureMsFn === futureSec * 1000 && futureMsNum === futureSec * 1000 && pastMs === 0,
+      'pool.http-retry-after-http-date',
+      `HTTP-date Retry-After mismatch: futureFn=${futureMsFn} futureNum=${futureMsNum} past=${pastMs} expected=${futureSec * 1000}`,
+      { seed, futureDateHdr, futureMsFn, futureMsNum, pastMs }
+    );
+
+    const origFetch = globalThis.fetch;
+    const baseCfg = {
+      provider: 'api',
+      preset: 'openai',
+      endpoint: 'https://api.openai.com/v1',
+      model: 'mock-http-model',
+      apiKey: 'sk-dst',
+      sourceLang: 'fr',
+      targetLang: 'en',
+      timeoutMs: 0,
+    };
+
+    try {
+      const retryStatuses = [429, 500, 502, 503];
+      for (const st of retryStatuses) {
+        recordCoverage(`pool.http.status-${st}`);
+        let calls = 0;
+        const sleepDelays = [];
+        const useDateHdr = (seed + st) % 2 === 0;
+        const waitSec = r.int(1, 4);
+        const hdrVal = useDateHdr
+          ? new Date(baseNowMs + waitSec * 1000).toUTCString()
+          : String(waitSec);
+        globalThis.fetch = async () => {
+          calls++;
+          if (calls <= 2) {
+            return new Response(`transient ${st}`, {
+              status: st,
+              headers: { 'retry-after': hdrVal },
+            });
+          }
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: `OK_${st}_${seed}` } }] }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        };
+        const out = await fetchChat('sys', 'user', baseCfg, {
+          maxRetries: 3,
+          now: () => baseNowMs,
+          sleep: async (ms) => { sleepDelays.push(ms); },
+        });
+        check(
+          out === `OK_${st}_${seed}` && calls === 3 && sleepDelays.length === 2 &&
+          sleepDelays.every((d) => d === waitSec * 1000),
+          'pool.http-retryable-recovery',
+          `status ${st} recovery failed: out=${JSON.stringify(out)} calls=${calls} sleeps=${JSON.stringify(sleepDelays)}`,
+          { seed, st, calls, sleepDelays, waitSec }
+        );
+      }
+
+      const failStatus = r.pick(retryStatuses);
+      let exhaustedCalls = 0;
+      globalThis.fetch = async () => {
+        exhaustedCalls++;
+        return new Response('still failing', { status: failStatus, headers: { 'retry-after': '1' } });
+      };
+      let exhaustedErr = null;
+      try {
+        await fetchChat('sys', 'user', baseCfg, {
+          maxRetries: 0,
+          now: () => baseNowMs,
+          sleep: async () => {},
+        });
+      } catch (err) {
+        exhaustedErr = err;
+      }
+      recordCoverage('pool.http.max-retries-zero');
+      check(
+        exhaustedCalls === 1 && exhaustedErr instanceof Error && exhaustedErr.message.includes(`HTTP ${failStatus}`),
+        'pool.http-max-retries-zero',
+        `maxRetries:0 failed: calls=${exhaustedCalls} err=${exhaustedErr?.message}`,
+        { seed, failStatus, exhaustedCalls }
+      );
+
+      const badBodies = [
+        {},
+        { choices: [] },
+        { choices: [{}] },
+        { choices: [{ message: {} }] },
+        { choices: [{ message: { content: null } }] },
+      ];
+      for (let bi = 0; bi < badBodies.length; bi++) {
+        globalThis.fetch = async () => new Response(JSON.stringify(badBodies[bi]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+        let schemaErr = null;
+        try {
+          await fetchChat('sys', 'user', baseCfg, { maxRetries: 0, sleep: async () => {} });
+        } catch (err) {
+          schemaErr = err;
+        }
+        recordCoverage('pool.http.invalid-200-schema');
+        check(
+          schemaErr instanceof Error,
+          'pool.http-invalid-200-rejected',
+          `HTTP 200 invalid body #${bi} was silently accepted instead of throwing`,
+          { seed, bi, body: badBodies[bi] }
+        );
+      }
+
+      const abortAc = new AbortController();
+      let sleepAbortCalls = 0;
+      globalThis.fetch = async () => {
+        sleepAbortCalls++;
+        return new Response('rate limited', { status: 429, headers: { 'retry-after': '5' } });
+      };
+      let sleepAbortErr = null;
+      try {
+        await fetchChat('sys', 'user', baseCfg, {
+          signal: abortAc.signal,
+          maxRetries: 4,
+          now: () => baseNowMs,
+          sleep: (_ms, sig) => new Promise((_resolve, reject) => {
+            queueMicrotask(() => abortAc.abort());
+            if (sig) {
+              sig.addEventListener('abort', () => reject(new Error('sleep-aborted')), { once: true });
+            }
+          }),
+        });
+      } catch (err) {
+        sleepAbortErr = err;
+      }
+      recordCoverage('pool.http.abort-during-sleep');
+      check(
+        sleepAbortCalls === 1 && sleepAbortErr instanceof Error && /Cancelled/.test(sleepAbortErr.message),
+        'pool.http-abort-during-sleep',
+        `abort during retry sleep did not halt before retry: calls=${sleepAbortCalls} err=${sleepAbortErr?.message}`,
+        { seed, sleepAbortCalls, err: sleepAbortErr?.message }
+      );
+
+      const poolConc = r.int(1, 5);
+      const blockCount = r.int(8, 16);
+      const blocks = Array.from({ length: blockCount }, (_, i) => `Phrase source numero ${i + 1} seed ${seed}.`);
+      const clock = createVirtualClock();
+      let activeFetches = 0;
+      let peakActiveFetches = 0;
+      let totalFetches = 0;
+      let batchCalls = 0;
+      let fallbackCalls = 0;
+
+      globalThis.fetch = async (_url, reqOpts) => {
+        totalFetches++;
+        activeFetches++;
+        if (activeFetches > peakActiveFetches) peakActiveFetches = activeFetches;
+        const parsed = JSON.parse(reqOpts.body);
+        const userText = parsed.messages?.[1]?.content || '';
+        const isBatched = userText.includes('<<<1>>>') && userText.includes('<<<2>>>');
+        if (isBatched) batchCalls++;
+        else fallbackCalls++;
+        const delayTicks = r.int(2, 12);
+        try {
+          await clock.sleep(delayTicks, reqOpts.signal);
+          const content = isBatched
+            ? 'UNPARSEABLE_MALFORMED_BATCH_RESPONSE_FORCING_FALLBACK'
+            : `TR_${userText.slice(0, 24)}`;
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content } }] }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        } finally {
+          activeFetches--;
+        }
+      };
+
+      let stormDone = false;
+      const stormP = translateBatch(blocks, baseCfg, [], {
+        concurrency: poolConc,
+        maxBlocks: 4,
+        maxRetries: 0,
+        now: () => baseNowMs,
+        sleep: async () => {},
+      }).finally(() => { stormDone = true; });
+
+      for (let ticks = 0; ticks < 400 && !stormDone; ticks++) {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        if (!clock.stepNext() && !stormDone) {
+          await new Promise((res) => setImmediate(res));
+        }
+      }
+      const stormOut = await stormP;
+      recordCoverage('pool.http.fallback-storm-gate');
+      check(
+        peakActiveFetches <= poolConc && activeFetches === 0 &&
+        stormOut.length === blockCount && batchCalls >= 2 && fallbackCalls === blockCount,
+        'pool.http-fallback-storm-concurrency-cap',
+        `fallback storm violated concurrency cap: peak=${peakActiveFetches} limit=${poolConc} active=${activeFetches} batches=${batchCalls} fallbacks=${fallbackCalls}`,
+        { seed, poolConc, blockCount, peakActiveFetches, activeFetches, totalFetches, batchCalls, fallbackCalls }
+      );
+    } finally {
+      cancelActive('dst-http-cleanup', { keepWorker: true });
+      globalThis.fetch = origFetch;
+    }
+  });
 }
 
 let probeFontsPromise = null;
@@ -11171,6 +11548,105 @@ async function runExportSeed(seed, rng, violations) {
         { seed, label, ops, baseOps }
       );
     }
+  });
+
+  await runPart(violations, async () => {
+    const r = createRng('export:failfast', seed);
+    const { bytes: validBytes } = await getStaticSinglePagePdf(595, 842);
+    const minimalJpeg = new Uint8Array([
+      0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+      0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08,
+      0x07, 0x07, 0x07, 0x09, 0x09, 0x08, 0x0A, 0x0C, 0x14, 0x0D, 0x0C, 0x0B, 0x0B, 0x0C, 0x19, 0x12,
+      0x13, 0x0F, 0x14, 0x1D, 0x1A, 0x1F, 0x1E, 0x1D, 0x1A, 0x1C, 0x1C, 0x20, 0x24, 0x2E, 0x27, 0x20,
+      0x22, 0x2C, 0x23, 0x1C, 0x1C, 0x28, 0x37, 0x29, 0x2C, 0x30, 0x31, 0x34, 0x34, 0x34, 0x1F, 0x27,
+      0x39, 0x3D, 0x38, 0x32, 0x3C, 0x2E, 0x33, 0x34, 0x32, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01,
+      0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0xFF, 0xC4, 0x00, 0x14,
+      0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x7F, 0xFF, 0xD9,
+    ]);
+    const pageMapWithNonLatin = new Map([[1, [{
+      id: 0,
+      kind: 'prose',
+      box: { x: 40, y: 80, w: 300, h: 36 },
+      size: 11,
+      bold: false,
+      family: 'sans',
+      align: 'left',
+      tr: `日本語テスト ${seed}`,
+      bg: { bg: [255, 255, 255], fg: [20, 20, 20], confident: true },
+    }]]]);
+
+    let fbInvCalls = 0;
+    let invErr = null;
+    try {
+      await exportPdf(validBytes, pageMapWithNonLatin, {
+        mode: 'overlay',
+        pageCount: 1,
+        renderUnicodeBlock: async () => {
+          const e = new Error(`[invariant] dst injected invariant failure ${seed}`);
+          e.isInvariant = true;
+          throw e;
+        },
+        renderFallbackPage: async () => {
+          fbInvCalls++;
+          return { jpegBytes: minimalJpeg, width: 595, height: 842 };
+        },
+      });
+    } catch (err) {
+      invErr = err;
+    }
+    recordCoverage('export.failfast.invariant-rethrow');
+    check(
+      invErr instanceof Error && invErr.isInvariant === true && fbInvCalls === 0,
+      'export.failfast-rethrows-invariant',
+      `exportPdf swallowed isInvariant error into JPEG fallback (fbCalls=${fbInvCalls}, err=${invErr?.message})`,
+      { seed, fbInvCalls, err: invErr?.message }
+    );
+
+    let fbTypeCalls = 0;
+    let typeErr = null;
+    try {
+      await exportPdf(validBytes, pageMapWithNonLatin, {
+        mode: 'overlay',
+        pageCount: 1,
+        renderUnicodeBlock: async () => {
+          throw new TypeError(`dst injected TypeError ${seed}`);
+        },
+        renderFallbackPage: async () => {
+          fbTypeCalls++;
+          return { jpegBytes: minimalJpeg, width: 595, height: 842 };
+        },
+      });
+    } catch (err) {
+      typeErr = err;
+    }
+    recordCoverage('export.failfast.typeerror-rethrow');
+    check(
+      typeErr instanceof TypeError && fbTypeCalls === 0,
+      'export.failfast-rethrows-typeerror',
+      `exportPdf swallowed TypeError into JPEG fallback (fbCalls=${fbTypeCalls}, err=${typeErr?.message})`,
+      { seed, fbTypeCalls, err: typeErr?.message }
+    );
+
+    const corruptBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x0a, r.int(1, 250), 0xFF, 0x00]);
+    let fbCorruptCalls = 0;
+    const fbOut = await exportPdf(corruptBytes, new Map(), {
+      mode: 'overlay',
+      pageCount: 1,
+      renderFallbackPage: async () => {
+        fbCorruptCalls++;
+        return { jpegBytes: minimalJpeg, width: 595, height: 842 };
+      },
+    });
+    const fbReloaded = await PDFDocument.load(fbOut, DST_PDF_LOAD_OPTS);
+    recordCoverage('export.failfast.corrupt-pdf-fallback');
+    check(
+      fbCorruptCalls === 1 && fbReloaded.getPageCount() === 1,
+      'export.corrupt-pdf-still-falls-back',
+      `corrupt source PDF did not fall back to renderFallbackPage cleanly (fbCalls=${fbCorruptCalls}, pages=${fbReloaded.getPageCount()})`,
+      { seed, fbCorruptCalls }
+    );
   });
 }
 
@@ -15222,7 +15698,7 @@ async function runOcrSeed(seed, rng, violations) {
               oracle.lastBackend = null;
               for (const other of oracle.pending.values()) {
                 oracle.settledIds.push(other.id);
-                other.oracleOutcome = { ok: false, name: 'Error', msgSub: 'restarted after cancellation' };
+                other.oracleOutcome = { ok: false, name: 'AbortError', msgSub: 'restarted after cancellation' };
               }
               oracle.pending.clear();
             }
@@ -16689,7 +17165,7 @@ async function runOcrSeed(seed, rng, violations) {
               oracle.lastLang = null;
               for (const other of oracle.pending.values()) {
                 oracle.settledIds.push(other.id);
-                other.oracleOutcome = { ok: false, name: 'Error', msgSub: 'restarted after cancellation' };
+                other.oracleOutcome = { ok: false, name: 'AbortError', msgSub: 'restarted after cancellation' };
               }
               oracle.pending.clear();
             }
@@ -17000,6 +17476,373 @@ async function runOcrSeed(seed, rng, violations) {
       terminateOcrWorker('dst-ppocr-finally-cleanup');
       process.off('unhandledRejection', onUnhandled);
     }
+  });
+
+  await runPart(violations, async () => {
+    const createOcrWorkerHandler = ocrWorkerMod?.createOcrWorkerHandler;
+    const createLayoutWorkerHandler = layoutWorkerMod?.createLayoutWorkerHandler;
+    const createTranslateWorkerHandler = translateWorkerMod?.createTranslateWorkerHandler;
+    check(
+      typeof createOcrWorkerHandler === 'function' &&
+      typeof createLayoutWorkerHandler === 'function' &&
+      typeof createTranslateWorkerHandler === 'function',
+      'ocr.real-worker-handler-exports',
+      'workers/*.worker.js must export createOcrWorkerHandler, createLayoutWorkerHandler, and createTranslateWorkerHandler',
+      { seed }
+    );
+
+    const r = createRng('ocr:real-workers-and-wave-a', seed);
+    const malformedInputs = [null, undefined, 0, 42, 'bad-msg', true, [], { type: 'unknown' }];
+
+    const ocrPosted = [];
+    let ocrAttempt = 0;
+    class FakeCvMat {
+      constructor(img) {
+        this.img = img;
+        this.deleted = false;
+      }
+      delete() {
+        this.deleted = true;
+      }
+    }
+    const createdMats = [];
+    const ocrHandler = createOcrWorkerHandler({
+      postMessage: (m) => ocrPosted.push(m),
+      maxCancelledIds: 2048,
+      loadEngine: async () => ({
+        cv: {
+          Mat: FakeCvMat,
+          matFromImageData: (img) => {
+            const mat = new FakeCvMat(img);
+            createdMats.push(mat);
+            return mat;
+          },
+        },
+        predict: async () => {
+          ocrAttempt++;
+          if (ocrAttempt === 1) throw new Error(`ocr-engine-transient-${seed}`);
+          return [{
+            items: [{ text: `OCR_OK_${seed}_${ocrAttempt}`, score: 0.96, box: [[0, 0], [12, 0], [12, 8], [0, 8]] }],
+          }];
+        },
+      }),
+    });
+
+    for (const bad of malformedInputs) ocrHandler.onMessage(bad);
+    ocrHandler.onMessage({ data: { type: 'ping', id: 101 } });
+    const hugeCancelIds = Array.from({ length: 2400 }, (_, i) => 50000 + i);
+    ocrHandler.onMessage({ data: { type: 'cancel', ids: hugeCancelIds } });
+    const ocrCapState = ocrHandler.getState();
+    recordCoverage('ocr.real-worker.ocr-handler');
+    check(
+      ocrPosted.some((m) => m.type === 'pong' && m.id === 101) &&
+      ocrCapState.cancelledCount <= 2048 && ocrCapState.cancelledCount === 2048,
+      'ocr.real-ocr-worker-ping-and-cancel-cap',
+      `OCR worker ping/cancel-cap failed: count=${ocrCapState.cancelledCount}`,
+      { seed, ocrCapState }
+    );
+
+    const rgbaBuf1 = new Uint8ClampedArray(4 * 4 * 4).buffer;
+    const rgbaBuf2 = new Uint8ClampedArray(4 * 4 * 4).buffer;
+    ocrHandler.onMessage({ data: { type: 'ocr', id: 1, rgbaBuffer: rgbaBuf1, width: 4, height: 4, sourceLang: 'fr' } });
+    ocrHandler.onMessage({ data: { type: 'ocr', id: 2, rgbaBuffer: rgbaBuf2, width: 4, height: 4, sourceLang: 'fr' } });
+    await ocrHandler.flushQueue();
+    const ocrErr1 = ocrPosted.find((m) => m.type === 'error' && m.id === 1);
+    const ocrRes2 = ocrPosted.find((m) => m.type === 'result' && m.id === 2);
+    check(
+      Boolean(ocrErr1) && Boolean(ocrRes2) && ocrRes2.items.length === 1 &&
+      ocrRes2.items[0].text === `OCR_OK_${seed}_2` &&
+      createdMats.length === 2 && createdMats.every((m) => m.deleted === true),
+      'ocr.real-ocr-worker-queue-recovery',
+      'OCR worker serial queue did not recover cleanly after rejection or leaked cv.Mat',
+      { seed, ocrErr1, ocrRes2, mats: createdMats.length }
+    );
+
+    const layPosted = [];
+    let layRunCount = 0;
+    const layHandler = createLayoutWorkerHandler({
+      postMessage: (m) => layPosted.push(m),
+      maxCancelledIds: 2048,
+      loadEngine: async () => ({ backend: 'webgpu', session: { id: 1 } }),
+      fallbackEngine: async () => ({ backend: 'wasm', session: { id: 2 } }),
+      runSession: async (eng) => {
+        layRunCount++;
+        if (layRunCount === 1) throw new Error(`layout-session-fail-${seed}`);
+        return {
+          regions: [{ id: 0, label: 'Text', score: 0.91, x: 10, y: 20, w: 100, h: 40 }],
+          backend: eng?.backend || 'wasm',
+        };
+      },
+    });
+    for (const bad of malformedInputs) layHandler.onMessage(bad);
+    layHandler.onMessage({ data: { type: 'ping', id: 202 } });
+    layHandler.onMessage({ data: { type: 'cancel', ids: hugeCancelIds } });
+    const layCapState = layHandler.getState();
+    recordCoverage('ocr.real-worker.layout-handler');
+    check(
+      layPosted.some((m) => m.type === 'pong' && m.id === 202) &&
+      layCapState.cancelledCount <= 2048 && layCapState.cancelledCount === 2048,
+      'ocr.real-layout-worker-ping-and-cancel-cap',
+      `Layout worker ping/cancel-cap failed: count=${layCapState.cancelledCount}`,
+      { seed, layCapState }
+    );
+    layHandler.onMessage({
+      data: {
+        type: 'detect',
+        id: 11,
+        rgbaBuffer: new Uint8ClampedArray(4 * 4 * 4).buffer,
+        imgW: 4,
+        imgH: 4,
+        pageW: 595,
+        pageH: 842,
+      },
+    });
+    layHandler.onMessage({
+      data: {
+        type: 'detect',
+        id: 12,
+        rgbaBuffer: new Uint8ClampedArray(4 * 4 * 4).buffer,
+        imgW: 4,
+        imgH: 4,
+        pageW: 595,
+        pageH: 842,
+      },
+    });
+    await layHandler.flushQueue();
+    const layRes11 = layPosted.find((m) => m.type === 'result' && m.id === 11);
+    const layRes12 = layPosted.find((m) => m.type === 'result' && m.id === 12);
+    check(
+      Boolean(layRes11 || layPosted.some((m) => m.type === 'error' && m.id === 11)) &&
+      Boolean(layRes12) && layRes12.regions.length === 1,
+      'ocr.real-layout-worker-queue-recovery',
+      'Layout worker serial queue failed recovery after rejection',
+      { seed, layPosted }
+    );
+
+    const trPosted = [];
+    let trClockMs = 1000;
+    let trPipeCalls = 0;
+    class FakeTextStreamer {
+      constructor(_tok, cfg) {
+        this.cb = cfg.callback_function;
+      }
+      push(chunk) {
+        this.cb(chunk);
+      }
+    }
+    const trHandler = createTranslateWorkerHandler({
+      postMessage: (m) => trPosted.push(m),
+      now: () => trClockMs,
+      tokenEmitIntervalMs: 90,
+      maxCancelledIds: 2048,
+      TextStreamer: FakeTextStreamer,
+      getPipe: async () => {
+        const fn = async (_messages, opts) => {
+          trPipeCalls++;
+          if (trPipeCalls === 1) throw new Error(`translate-pipe-fail-${seed}`);
+          if (opts?.streamer) {
+            trClockMs += 100;
+            opts.streamer.push('Hello');
+            trClockMs += 20;
+            opts.streamer.push(' mid');
+            trClockMs += 95;
+            opts.streamer.push(' world');
+          }
+          return [{ generated_text: [{ role: 'assistant', content: `Hello mid world ${seed}` }] }];
+        };
+        fn.tokenizer = {};
+        return fn;
+      },
+    });
+    for (const bad of malformedInputs) trHandler.onMessage(bad);
+    trHandler.onMessage({ data: { type: 'ping', id: 303 } });
+    trHandler.onMessage({ data: { type: 'cancel', ids: hugeCancelIds } });
+    const trCapState = trHandler.getState();
+    recordCoverage('ocr.real-worker.translate-handler');
+    check(
+      trPosted.some((m) => m.type === 'pong' && m.id === 303) &&
+      trCapState.cancelledCount <= 2048 && trCapState.cancelledCount === 2048,
+      'ocr.real-translate-worker-ping-and-cancel-cap',
+      `Translate worker ping/cancel-cap failed: count=${trCapState.cancelledCount}`,
+      { seed, trCapState }
+    );
+    trHandler.onMessage({ data: { id: 21, text: 'Bonjour un', sourceLang: 'fr', targetLang: 'en' } });
+    trHandler.onMessage({ data: { id: 22, text: 'Bonjour deux', sourceLang: 'fr', targetLang: 'en' } });
+    await trHandler.flushQueue();
+    const trErr21 = trPosted.find((m) => m.id === 21 && m.error);
+    const trRes22 = trPosted.find((m) => m.id === 22 && typeof m.text === 'string' && !m.type);
+    const trToks22 = trPosted.filter((m) => m.type === 'token' && m.id === 22);
+    check(
+      Boolean(trErr21) && trRes22?.text === `Hello mid world ${seed}` && trToks22.length === 2,
+      'ocr.real-translate-worker-queue-and-clock',
+      `Translate worker recovery/clock failed: err21=${JSON.stringify(trErr21)} res22=${JSON.stringify(trRes22)} toks=${trToks22.length}`,
+      { seed, trErr21, trRes22, trToks22 }
+    );
+
+    const makeDetachingCrashWorker = (fatalMsg) => class DetachingCrashWorker {
+      constructor() {
+        this.onmessage = null;
+        this.onerror = null;
+        this.terminated = false;
+      }
+      postMessage(msg, transfer = []) {
+        structuredClone(msg, { transfer });
+        queueMicrotask(() => {
+          if (!this.terminated && typeof this.onmessage === 'function') {
+            this.onmessage({ data: { type: 'fatal', message: fatalMsg } });
+          }
+        });
+      }
+      terminate() {
+        this.terminated = true;
+      }
+    };
+
+    const rawW = 8;
+    const rawH = 6;
+    const rawByteLen = rawW * rawH * 4;
+    const ocrOrigPx = new Uint8ClampedArray(rawByteLen);
+    for (let i = 0; i < rawByteLen; i++) ocrOrigPx[i] = (i * 17 + seed) & 255;
+    const ocrExpectedSnap = new Uint8ClampedArray(ocrOrigPx);
+    let ocrFbSawIntact = false;
+    const ocrDetachClient = ocrMod.createOcrWorkerClient({
+      WorkerCtor: makeDetachingCrashWorker(`ocr-pre-ready-detach-${seed}`),
+      fallbackOcr: async (args) => {
+        const px = args?.rgba || args?.input?.data;
+        ocrFbSawIntact = Boolean(
+          px && px.length === rawByteLen &&
+          px[0] === ocrExpectedSnap[0] && px[rawByteLen - 1] === ocrExpectedSnap[rawByteLen - 1]
+        );
+        return [{ text: 'INTACT_OCR_FB', score: 0.99, x0: 0, y0: 0, x1: 8, y1: 6 }];
+      },
+    });
+    const ocrDetachRes = await ocrDetachClient.ocr({ data: ocrOrigPx, width: rawW, height: rawH, transferBuffer: true }, 'fr');
+    recordCoverage('ocr.pre-ready-detached-buffer-fallback');
+    check(
+      ocrOrigPx.buffer.byteLength === 0 && ocrFbSawIntact && ocrDetachRes[0]?.text === 'INTACT_OCR_FB',
+      'ocr.pre-ready-ocr-detached-buffer-fallback',
+      `OCR pre-ready detached-buffer fallback failed: origLen=${ocrOrigPx.buffer.byteLength} intact=${ocrFbSawIntact}`,
+      { seed, origLen: ocrOrigPx.buffer.byteLength, ocrFbSawIntact }
+    );
+
+    const layOrigPx = new Uint8ClampedArray(rawByteLen);
+    for (let i = 0; i < rawByteLen; i++) layOrigPx[i] = (i * 23 + seed) & 255;
+    const layExpectedSnap = new Uint8ClampedArray(layOrigPx);
+    let layFbSawIntact = false;
+    const layDetachClient = ocrMod.createLayoutWorkerClient({
+      WorkerCtor: makeDetachingCrashWorker(`lay-pre-ready-detach-${seed}`),
+      fallbackDetect: async (args) => {
+        const px = args?.rgba;
+        layFbSawIntact = Boolean(
+          px && px.length === rawByteLen &&
+          px[0] === layExpectedSnap[0] && px[rawByteLen - 1] === layExpectedSnap[rawByteLen - 1]
+        );
+        return [{ id: 0, label: 'Text', score: 0.95, x: 0, y: 0, w: 50, h: 20 }];
+      },
+    });
+    const layDetachRes = await layDetachClient.detect({ data: layOrigPx, width: rawW, height: rawH, transferBuffer: true }, 595, 842);
+    check(
+      layOrigPx.buffer.byteLength === 0 && layFbSawIntact && layDetachRes[0]?.label === 'Text',
+      'ocr.pre-ready-layout-detached-buffer-fallback',
+      `Layout pre-ready detached-buffer fallback failed: origLen=${layOrigPx.buffer.byteLength} intact=${layFbSawIntact}`,
+      { seed, origLen: layOrigPx.buffer.byteLength, layFbSawIntact }
+    );
+
+    check(
+      ocrMod.defaultOcrQueue && ocrMod.defaultLayoutQueue && ocrMod.defaultOcrQueue !== ocrMod.defaultLayoutQueue,
+      'ocr.decoupled-default-queues',
+      'defaultOcrQueue and defaultLayoutQueue must be distinct independent queues',
+      { seed }
+    );
+    let bothRunning = 0;
+    let peakParallel = 0;
+    let releaseOcr;
+    let releaseLay;
+    const pQ1 = ocrMod.defaultOcrQueue.enqueue(async () => {
+      bothRunning++;
+      if (bothRunning > peakParallel) peakParallel = bothRunning;
+      await new Promise((res) => { releaseOcr = res; });
+      bothRunning--;
+      return 'ocr-done';
+    });
+    const pQ2 = ocrMod.defaultLayoutQueue.enqueue(async () => {
+      bothRunning++;
+      if (bothRunning > peakParallel) peakParallel = bothRunning;
+      await new Promise((res) => { releaseLay = res; });
+      bothRunning--;
+      return 'lay-done';
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    if (releaseOcr) releaseOcr();
+    if (releaseLay) releaseLay();
+    const [q1Out, q2Out] = await Promise.all([pQ1, pQ2]);
+    recordCoverage('ocr.parallel-default-queues');
+    check(
+      peakParallel === 2 && q1Out === 'ocr-done' && q2Out === 'lay-done',
+      'ocr.parallel-default-queues-concurrent',
+      `defaultOcrQueue and defaultLayoutQueue did not run in parallel (peak=${peakParallel})`,
+      { seed, peakParallel }
+    );
+
+    let capturedLayoutUrl = null;
+    class CustomPingLayoutWorker {
+      constructor(url) {
+        capturedLayoutUrl = String(url);
+        this.onmessage = null;
+        this.terminated = false;
+      }
+      postMessage(msg) {
+        if (msg?.type === 'ping') {
+          queueMicrotask(() => {
+            if (!this.terminated && typeof this.onmessage === 'function') {
+              this.onmessage({ data: { type: 'pong', id: msg.id } });
+            }
+          });
+        }
+      }
+      terminate() {
+        this.terminated = true;
+      }
+    }
+    const customUrl = `blob:dst-layout-ping-${seed}`;
+    const lp = await ocrMod.pingLayoutWorker({ WorkerCtor: CustomPingLayoutWorker, workerUrl: customUrl });
+    ocrMod.terminateLayoutWorker('dst-custom-ping-done');
+    recordCoverage('ocr.ping-layout-worker-custom');
+    check(
+      lp?.ok === true && capturedLayoutUrl === customUrl && ocrMod.isLayoutWorkerReady() === false,
+      'ocr.pingLayoutWorker-custom-url',
+      `pingLayoutWorker({ WorkerCtor, workerUrl }) failed: res=${JSON.stringify(lp)} url=${capturedLayoutUrl}`,
+      { seed, lp, capturedLayoutUrl }
+    );
+
+    const errEvents = [];
+    const statsBefore = ocrMod.getModelCacheErrorStats();
+    const quotaCache = {
+      async match() { return null; },
+      async put() {
+        const e = new Error(`quota-exceeded-${seed}`);
+        e.name = 'QuotaExceededError';
+        throw e;
+      },
+    };
+    const qFetch = ocrMod.createCachedOcrFetch({
+      fetchImpl: async () => new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 }),
+      openCache: async () => quotaCache,
+      onCacheError: (err, meta) => errEvents.push({ name: err?.name, op: meta?.op, cacheName: meta?.cacheName }),
+    });
+    const qRes = await qFetch(`https://cdn.jsdelivr.net/npm/dst-quota-${seed}.bin`);
+    const statsAfter = ocrMod.getModelCacheErrorStats();
+    recordCoverage('ocr.model-cache-error-counters');
+    check(
+      qRes.status === 200 &&
+      errEvents.length === 1 && errEvents[0].op === 'put' &&
+      qFetch.getCacheErrorCount() === 1 && qFetch.getCachePutErrorCount() === 1 &&
+      statsAfter.total >= statsBefore.total + 1 && statsAfter.put >= statsBefore.put + 1,
+      'ocr.onCacheError-and-quota-counters',
+      `onCacheError/quota counters failed: events=${JSON.stringify(errEvents)} count=${qFetch.getCacheErrorCount()}/${qFetch.getCachePutErrorCount()}`,
+      { seed, errEvents, statsBefore, statsAfter }
+    );
   });
 }
 
@@ -18342,7 +19185,7 @@ async function runStateSeed(seed, rng, violations) {
     );
   });
 
-  await runPart(violations, () => {
+  await runPart(violations, async () => {
     const createReaderState = stateMod?.createReaderState;
     const transition = stateMod?.transition;
     const createAppLifecycleState = stateMod?.createAppLifecycleState;
@@ -19260,7 +20103,816 @@ async function runStateSeed(seed, rng, violations) {
 
     let replayed = createAppLifecycleState();
     for (const ev of trace) replayed = appTransition(replayed, ev);
-    check(deepEqual(replayed, actual), 'state.app-full-trace-replay', 'replaying 84-step appTransition trace produced different final state', { seed });
+    if (!deepEqual(replayed, actual)) {
+      const shrunk = await shrinkTrace(trace, (cand) => {
+        let s1 = createAppLifecycleState();
+        let s2 = createAppLifecycleState();
+        for (const ev of cand) {
+          s1 = appTransition(s1, ev);
+          s2 = refAppTransition(s2, ev);
+          if (!deepEqual(s1, s2)) return { failed: true };
+        }
+        return { failed: false };
+      }, { maxAttempts: 120 });
+      check(false, 'state.app-full-trace-replay', 'replaying 84-step appTransition trace produced different final state', { seed, minimalTrace: shrunk.steps });
+    }
+  });
+
+  await runPart(violations, async () => {
+    const createTelemetryTracker = stateMod?.createTelemetryTracker;
+    const modeCacheKey = stateMod?.modeCacheKey;
+    const sanitizeOverrides = stateMod?.sanitizeOverrides;
+    const hasVisibleTranslation = stateMod?.hasVisibleTranslation;
+    const createPageCache = stateMod?.createPageCache;
+    const createReaderState = stateMod?.createReaderState;
+    const transition = stateMod?.transition;
+    const createAppLifecycleState = stateMod?.createAppLifecycleState;
+    const appTransition = stateMod?.appTransition;
+
+    check(
+      typeof createTelemetryTracker === 'function' &&
+      typeof modeCacheKey === 'function' &&
+      typeof sanitizeOverrides === 'function' &&
+      typeof hasVisibleTranslation === 'function',
+      'state.wave-a-exports',
+      'state.js missing createTelemetryTracker, modeCacheKey, sanitizeOverrides, or hasVisibleTranslation',
+      { seed }
+    );
+
+    const r = createRng('state:wave-a-oracles', seed);
+
+    let tNow = 100;
+    const maxSamples = r.int(4, 16);
+    const maxStages = r.int(2, 5);
+    const maxCounters = r.int(2, 5);
+    const maxGauges = r.int(2, 5);
+    const tracker = createTelemetryTracker({
+      maxSamples,
+      maxStages,
+      maxCounters,
+      maxGauges,
+      now: () => tNow,
+    });
+    const refStages = new Map();
+    const refCounters = new Map();
+    const refGauges = new Map();
+    const refRecent = [];
+    const stagePool = Array.from({ length: maxStages + 3 }, (_, i) => `stage_${i}`);
+    const counterPool = Array.from({ length: maxCounters + 3 }, (_, i) => `ctr_${i}`);
+    const gaugePool = Array.from({ length: maxGauges + 3 }, (_, i) => `g_${i}`);
+
+    const opsCount = r.int(24, 48);
+    for (let i = 0; i < opsCount; i++) {
+      const kind = r.pick(['record', 'span', 'counter', 'gauge', 'reset']);
+      if (kind === 'reset' && i === Math.floor(opsCount / 2)) {
+        tracker.reset();
+        refStages.clear();
+        refCounters.clear();
+        refGauges.clear();
+        refRecent.length = 0;
+        recordCoverage('state.telemetry.reset');
+        continue;
+      }
+      if (kind === 'record' || kind === 'span') {
+        const name = r.pick(stagePool);
+        let dur;
+        if (kind === 'record') {
+          dur = +r.float(0.1, 250).toFixed(2);
+          tNow += r.int(1, 25);
+          tracker.recordStage(name, dur, { idx: i });
+        } else {
+          const sp = tracker.startSpan(name, { idx: i });
+          const adv = r.int(0, 120);
+          tNow += adv;
+          dur = adv;
+          const ended1 = sp.end({ ok: true });
+          const ended2 = sp.end({ ok: false });
+          check(
+            deepEqual(ended1, ended2),
+            'state.telemetry-span-end-idempotent',
+            'startSpan().end() must be idempotent on repeat calls',
+            { seed, i, ended1, ended2 }
+          );
+        }
+        if (!refStages.has(name)) {
+          if (refStages.size >= maxStages) {
+            refStages.delete(refStages.keys().next().value);
+          }
+          refStages.set(name, { count: 0, totalMs: 0, minMs: Infinity, maxMs: 0, lastMs: 0, ring: [] });
+        }
+        const b = refStages.get(name);
+        b.count++;
+        b.totalMs += dur;
+        if (dur < b.minMs) b.minMs = dur;
+        if (dur > b.maxMs) b.maxMs = dur;
+        b.lastMs = dur;
+        b.ring.push(dur);
+        if (b.ring.length > maxSamples) b.ring.shift();
+        refRecent.push({ stage: name, durationMs: dur });
+        if (refRecent.length > maxSamples) refRecent.shift();
+      } else if (kind === 'counter') {
+        const cName = r.pick(counterPool);
+        const delta = r.int(1, 5);
+        tracker.incCounter(cName, delta);
+        if (!refCounters.has(cName) && refCounters.size >= maxCounters) {
+          refCounters.delete(refCounters.keys().next().value);
+        }
+        refCounters.set(cName, (refCounters.get(cName) || 0) + delta);
+      } else if (kind === 'gauge') {
+        const gName = r.pick(gaugePool);
+        const val = r.int(0, 100);
+        tracker.setGauge(gName, val);
+        if (!refGauges.has(gName) && refGauges.size >= maxGauges) {
+          refGauges.delete(refGauges.keys().next().value);
+        }
+        refGauges.set(gName, val);
+      }
+    }
+    const snap = tracker.snapshot();
+    recordCoverage('state.telemetry.snapshot');
+    check(
+      Object.keys(snap.stages).length === refStages.size &&
+      Object.keys(snap.stages).length <= maxStages &&
+      Object.keys(snap.counters).length === refCounters.size &&
+      Object.keys(snap.counters).length <= maxCounters &&
+      Object.keys(snap.gauges).length === refGauges.size &&
+      Object.keys(snap.gauges).length <= maxGauges &&
+      snap.recentSpans.length === refRecent.length &&
+      snap.recentSpans.length <= maxSamples,
+      'state.telemetry-bounds',
+      `telemetry snapshot bounds diverged from oracle`,
+      { seed, snapCounts: { s: Object.keys(snap.stages).length, c: Object.keys(snap.counters).length, g: Object.keys(snap.gauges).length, r: snap.recentSpans.length } }
+    );
+    for (const [name, b] of refStages) {
+      const got = snap.stages[name];
+      const sorted = [...b.ring].sort((a, c) => a - c);
+      const p95Idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * 0.95) - 1));
+      const expP95 = sorted[p95Idx];
+      const expAvg = b.totalMs / b.count;
+      check(
+        Boolean(got) &&
+        got.count === b.count &&
+        Math.abs(got.totalMs - b.totalMs) <= 1e-6 &&
+        Math.abs(got.minMs - b.minMs) <= 1e-9 &&
+        Math.abs(got.maxMs - b.maxMs) <= 1e-9 &&
+        Math.abs(got.lastMs - b.lastMs) <= 1e-9 &&
+        Math.abs(got.p95Ms - expP95) <= 1e-9 &&
+        Math.abs(got.avgMs - expAvg) <= 1e-6,
+        'state.telemetry-p95-oracle',
+        `telemetry stage "${name}" diverged from oracle`,
+        { seed, name, got, exp: { count: b.count, totalMs: b.totalMs, minMs: b.minMs, maxMs: b.maxMs, p95Ms: expP95, avgMs: expAvg } }
+      );
+    }
+
+    const forceOcr = r.bool(0.5);
+    const preserveTechnical = r.bool(0.5);
+    const deepLayout = r.bool(0.5);
+    const ocrLang = r.pick(['fr', 'en', 'de', 'ja', 'zh', 'ar']);
+    const rev = r.pick(['v8', 'v9']);
+    const mk1 = modeCacheKey({ ocrLang, forceOcr, preserveTechnical, deepLayout, rev });
+    const mk2 = modeCacheKey({ ocrLang, forceOcr, preserveTechnical, deepLayout, rev });
+    const expMk = `${forceOcr ? 'ocr' : 'auto'}-${ocrLang}-${preserveTechnical ? 'tech1' : 'tech0'}-${deepLayout ? 'dl1' : 'dl0'}-${rev}`;
+    recordCoverage('state.modeCacheKey');
+    check(
+      mk1 === expMk && mk1 === mk2,
+      'state.modeCacheKey-exact',
+      `modeCacheKey returned ${JSON.stringify(mk1)}, expected ${JSON.stringify(expMk)}`,
+      { seed, mk1, expMk }
+    );
+
+    const rawOverrides = JSON.parse(`{"edited":{"1:0":"ok text","__proto__":"evil","constructor":"evil","prototype":"evil","2:1":"${'x'.repeat(80)}"},"hidden":{"1:2":true,"__proto__":true,"constructor":true,"3:0":false}}`);
+    const cleanOv = sanitizeOverrides(rawOverrides, { maxEntries: 10, maxTextLength: 32 });
+    recordCoverage('state.sanitizeOverrides-proto-safe');
+    check(
+      cleanOv.edited['1:0'] === 'ok text' &&
+      !Object.prototype.hasOwnProperty.call(cleanOv.edited, '__proto__') &&
+      !Object.prototype.hasOwnProperty.call(cleanOv.edited, 'constructor') &&
+      !Object.prototype.hasOwnProperty.call(cleanOv.edited, 'prototype') &&
+      cleanOv.edited['2:1'].length <= 32 &&
+      cleanOv.hidden['1:2'] === true &&
+      !Object.prototype.hasOwnProperty.call(cleanOv.hidden, '__proto__') &&
+      !Object.prototype.hasOwnProperty.call(cleanOv.hidden, 'constructor') &&
+      cleanOv.hidden['3:0'] === undefined &&
+      Object.prototype.evil === undefined,
+      'state.sanitizeOverrides-proto-and-bounds',
+      `sanitizeOverrides failed prototype-pollution or length bound checks`,
+      { seed, cleanOv }
+    );
+
+    const visBlocks = [
+      { id: 0, tr: '   ', preserve: false, hidden: false },
+      { id: 1, tr: 'Hidden text', preserve: false, hidden: true },
+      { id: 2, tr: 'Preserved eq', preserve: true, hidden: false },
+    ];
+    const hasVisFalse = hasVisibleTranslation(visBlocks);
+    const hasVisTrue = hasVisibleTranslation([...visBlocks, { id: 3, tr: 'Visible', preserve: false, hidden: false }]);
+    recordCoverage('state.hasVisibleTranslation');
+    check(
+      hasVisFalse === false && hasVisTrue === true && hasVisibleTranslation([]) === false,
+      'state.hasVisibleTranslation-oracle',
+      `hasVisibleTranslation returned false=${hasVisFalse} true=${hasVisTrue}`,
+      { seed, hasVisFalse, hasVisTrue }
+    );
+
+    const pc = createPageCache(4);
+    pc.set('p1', 'v1');
+    pc.set('p2', 'v2');
+    pc.set('p3', 'v3');
+    const statsBefore = pc.stats();
+    const peeked = pc.peek('p1');
+    const peekMiss = pc.peek('missing');
+    const entsBefore = pc.entries();
+    const statsAfter = pc.stats();
+    pc.set('p4', 'v4');
+    pc.set('p5', 'v5');
+    recordCoverage('state.pageCache.peek-and-entries');
+    check(
+      peeked === 'v1' && peekMiss === undefined &&
+      deepEqual(statsBefore, statsAfter) &&
+      deepEqual(entsBefore, [['p1', 'v1'], ['p2', 'v2'], ['p3', 'v3']]) &&
+      pc.has('p1') === false && pc.has('p2') === true,
+      'state.pageCache-peek-entries-non-mutating',
+      'pageCache.peek() or entries() mutated LRU order or stats',
+      { seed, peeked, peekMiss, entsBefore, statsBefore, statsAfter }
+    );
+
+    const rInit = createReaderState();
+    const aInit = createAppLifecycleState();
+    const rNoop = transition(rInit, { type: 'BOGUS_UNKNOWN_EVENT' });
+    const aNoop = appTransition(aInit, { type: 'BOGUS_UNKNOWN_EVENT' });
+    let rStrictErr = null;
+    try { transition(rInit, { type: 'BOGUS_UNKNOWN_EVENT' }, { strict: true }); } catch (e) { rStrictErr = e; }
+    let aStrictErr = null;
+    try { appTransition(aInit, { type: 'BOGUS_UNKNOWN_EVENT' }, { strict: true }); } catch (e) { aStrictErr = e; }
+    recordCoverage('state.strict-transition-throw');
+    check(
+      rNoop === rInit && aNoop === aInit &&
+      rStrictErr instanceof Error && rStrictErr.isInvariant === true &&
+      aStrictErr instanceof Error && aStrictErr.isInvariant === true,
+      'state.strict-unknown-event-fail-fast',
+      'strict:true transition/appTransition did not fail-fast with isInvariant=true',
+      { seed, rStrict: rStrictErr?.message, aStrict: aStrictErr?.message }
+    );
+  });
+}
+
+function createSimulatedIdb(clock, opts = {}) {
+  const stores = new Map();
+  let nextOpenFault = opts.initialOpenFault || null;
+  let missingStoresOnNextOpen = Boolean(opts.missingStoresOnFirstOpen);
+  let blockDeleteDatabase = Boolean(opts.blockDeleteDatabase);
+  let nextTxFault = null;
+  const txCounts = { readonly: 0, readwrite: 0, total: 0 };
+  const openCounts = { opens: 0, deletes: 0 };
+
+  const makeDomErr = (name, message, extra = {}) => {
+    const e = new Error(message || name);
+    e.name = name;
+    Object.assign(e, extra);
+    return e;
+  };
+
+  const IDBKeyRangeSim = {
+    bound(lower, upper, lowerOpen = false, upperOpen = false) {
+      return { lower, upper, lowerOpen, upperOpen };
+    },
+  };
+
+  const matchesRange = (key, range) => {
+    if (!range) return true;
+    if (range.lower !== undefined) {
+      if (range.lowerOpen ? !(key > range.lower) : !(key >= range.lower)) return false;
+    }
+    if (range.upper !== undefined) {
+      if (range.upperOpen ? !(key < range.upper) : !(key <= range.upper)) return false;
+    }
+    return true;
+  };
+
+  const makeDb = (missingStores = false) => {
+    const db = {
+      closed: false,
+      onversionchange: null,
+      onclose: null,
+      objectStoreNames: {
+        contains: (name) => (missingStores ? name === 'translations' : stores.has(name)),
+      },
+      createObjectStore: (name) => {
+        if (!stores.has(name)) stores.set(name, new Map());
+      },
+      close: () => {
+        db.closed = true;
+      },
+      transaction: (storeName, mode = 'readonly') => {
+        txCounts.total++;
+        if (mode === 'readwrite') txCounts.readwrite++;
+        else txCounts.readonly++;
+        const fault = nextTxFault;
+        nextTxFault = null;
+        const map = stores.get(storeName);
+        const staged = mode === 'readwrite' ? new Map(map || []) : null;
+        const tx = { oncomplete: null, onerror: null, onabort: null, error: null };
+        let pending = 0;
+        let finished = false;
+        let failed = false;
+
+        const finishTx = () => {
+          if (finished || pending > 0) return;
+          finished = true;
+          queueMicrotask(() => {
+            if (failed) return;
+            if (mode === 'readwrite' && map && staged) {
+              map.clear();
+              for (const [k, v] of staged) map.set(k, v);
+            }
+            if (typeof tx.oncomplete === 'function') tx.oncomplete();
+          });
+        };
+
+        const failTx = (err, abort = false) => {
+          if (finished) return;
+          finished = true;
+          failed = true;
+          tx.error = err;
+          queueMicrotask(() => {
+            if (abort && typeof tx.onabort === 'function') tx.onabort();
+            else if (typeof tx.onerror === 'function') tx.onerror();
+          });
+        };
+
+        tx.objectStore = (name) => {
+          if (!stores.has(name)) {
+            throw makeDomErr('NotFoundError', `Object store "${name}" not found`);
+          }
+          const activeMap = mode === 'readwrite' ? staged : stores.get(name);
+          return {
+            get: (k) => {
+              pending++;
+              const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+              queueMicrotask(() => {
+                if (fault && fault.op !== 'put') {
+                  req.error = fault.err;
+                  if (typeof req.onerror === 'function') req.onerror();
+                  failTx(fault.err, fault.abort);
+                  return;
+                }
+                req.result = activeMap.has(k) ? activeMap.get(k) : undefined;
+                if (typeof req.onsuccess === 'function') req.onsuccess();
+                pending--;
+                finishTx();
+              });
+              return req;
+            },
+            put: (v, k) => {
+              pending++;
+              const req = { result: k, error: null, onsuccess: null, onerror: null };
+              queueMicrotask(() => {
+                if (fault) {
+                  req.error = fault.err;
+                  if (typeof req.onerror === 'function') req.onerror();
+                  failTx(fault.err, fault.abort);
+                  return;
+                }
+                activeMap.set(k, v);
+                if (typeof req.onsuccess === 'function') req.onsuccess();
+                pending--;
+                finishTx();
+              });
+              return req;
+            },
+            openCursor: (range) => {
+              pending++;
+              const req = { result: null, error: null, onsuccess: null, onerror: null };
+              const matchingKeys = [...activeMap.keys()]
+                .filter((k) => matchesRange(k, range))
+                .sort((a, b) => (a < b ? -1 : (a > b ? 1 : 0)));
+              let idx = 0;
+              const emitNext = () => {
+                queueMicrotask(() => {
+                  if (fault) {
+                    req.error = fault.err;
+                    if (typeof req.onerror === 'function') req.onerror();
+                    failTx(fault.err, fault.abort);
+                    return;
+                  }
+                  if (idx >= matchingKeys.length) {
+                    req.result = null;
+                    if (typeof req.onsuccess === 'function') req.onsuccess();
+                    pending--;
+                    finishTx();
+                    return;
+                  }
+                  const key = matchingKeys[idx++];
+                  req.result = {
+                    key,
+                    value: activeMap.get(key),
+                    continue: () => emitNext(),
+                  };
+                  if (typeof req.onsuccess === 'function') req.onsuccess();
+                });
+              };
+              emitNext();
+              return req;
+            },
+          };
+        };
+        return tx;
+      },
+    };
+    return db;
+  };
+
+  const indexedDB = {
+    IDBKeyRange: IDBKeyRangeSim,
+    open: () => {
+      openCounts.opens++;
+      const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+      const openFault = nextOpenFault;
+      nextOpenFault = null;
+      if (openFault === 'stall') {
+        return req;
+      }
+      queueMicrotask(() => {
+        if (openFault === 'version-error') {
+          req.error = makeDomErr('VersionError', 'Simulated IDB VersionError');
+          if (typeof req.onerror === 'function') req.onerror();
+          return;
+        }
+        if (openFault === 'blocked') {
+          if (typeof req.onblocked === 'function') req.onblocked();
+          return;
+        }
+        const corruptSchema = missingStoresOnNextOpen;
+        missingStoresOnNextOpen = false;
+        const db = makeDb(corruptSchema);
+        req.result = db;
+        if (!corruptSchema && stores.size === 0 && typeof req.onupgradeneeded === 'function') {
+          req.onupgradeneeded();
+        }
+        if (typeof req.onsuccess === 'function') req.onsuccess();
+      });
+      return req;
+    },
+    deleteDatabase: () => {
+      openCounts.deletes++;
+      const req = { onsuccess: null, onerror: null, onblocked: null };
+      stores.clear();
+      if (!blockDeleteDatabase) {
+        queueMicrotask(() => {
+          if (typeof req.onsuccess === 'function') req.onsuccess();
+        });
+      }
+      return req;
+    },
+  };
+
+  return {
+    indexedDB,
+    IDBKeyRange: IDBKeyRangeSim,
+    stores,
+    txCounts,
+    openCounts,
+    setNextOpenFault(kind) { nextOpenFault = kind; },
+    setMissingStoresOnNextOpen(v) { missingStoresOnNextOpen = Boolean(v); },
+    setBlockDeleteDatabase(v) { blockDeleteDatabase = Boolean(v); },
+    setNextTxFault(err, { abort = false, op = 'any' } = {}) { nextTxFault = { err, abort, op }; },
+    injectCorruptRecord(storeName, key, badVal) {
+      if (!stores.has(storeName)) stores.set(storeName, new Map());
+      stores.get(storeName).set(key, badVal);
+    },
+    makeDomErr,
+  };
+}
+
+async function runCacheSeed(seed, rng, violations) {
+  await runPart(violations, async () => {
+    const createCacheStore = cacheMod?.createCacheStore;
+    const hashKeySync = cacheMod?.hashKeySync;
+    const hashKey = cacheMod?.hashKey;
+    check(
+      typeof createCacheStore === 'function' && typeof hashKeySync === 'function' && typeof hashKey === 'function',
+      'cache.exports',
+      'cache.js must export createCacheStore, hashKeySync, and hashKey',
+      { seed }
+    );
+
+    const r = createRng('cache:hash', seed);
+    const samples = [
+      '',
+      `ascii-key-${seed}`,
+      `Français élève naïve ${seed}`,
+      `日本語テスト ${seed}`,
+      `العربية النص ${seed}`,
+      `emoji 🔥📄✨ ${r.int(1, 99999)}`,
+      'a'.repeat(r.int(64, 512)),
+    ];
+    for (const s of samples) {
+      const syncHex = hashKeySync(s);
+      const asyncHex = await hashKey(s);
+      check(
+        syncHex === asyncHex && /^[0-9a-f]{32}$/.test(syncHex),
+        'cache.hashKeySync-matches-hashKey',
+        `hashKeySync(${JSON.stringify(s.slice(0, 24))})=${syncHex} != hashKey=${asyncHex}`,
+        { seed, syncHex, asyncHex }
+      );
+    }
+    recordCoverage('cache.hash-parity');
+
+    const rSim = createRng('cache:sim-trace', seed);
+    const keyPool = Array.from({ length: 12 }, (_, i) => hashKeySync(`dst-tr-s${seed}-k${i}`));
+    const docIds = [`docA_${seed}`, `docB_${seed}`];
+    const modes = ['auto-fr-tech1-dl0-v8', 'ocr-fr-tech0-dl1-v8'];
+    const stepCount = rSim.int(24, 36);
+    const trace = [];
+    for (let i = 0; i < stepCount; i++) {
+      const op = rSim.pick([
+        'setTr', 'getTr', 'putBatch', 'getBatch', 'setPage', 'getPage', 'getAllPages',
+        'setDoc', 'getDoc', 'faultQuota', 'faultAbort', 'faultCorrupt',
+      ]);
+      trace.push({
+        op,
+        keyIdx: rSim.int(0, keyPool.length - 1),
+        batchSize: rSim.int(2, 8),
+        docIdx: rSim.int(0, docIds.length - 1),
+        pageNo: rSim.int(1, 5),
+        modeIdx: rSim.int(0, modes.length - 1),
+        val: `tr_${seed}_${i}_${rSim.int(1, 999)}`,
+        useQuotaCode: rSim.bool(0.5),
+      });
+    }
+
+    const executeTrace = async (steps, verifyCoverage = false) => {
+      const clock = createVirtualClock();
+      const sim = createSimulatedIdb(clock);
+      const errLog = [];
+      const store = createCacheStore({
+        indexedDB: sim.indexedDB,
+        IDBKeyRange: sim.IDBKeyRange,
+        clock,
+        onError: (ev) => errLog.push(ev),
+        maxScan: 100,
+        openTimeoutMs: 500,
+        deleteTimeoutMs: 250,
+      });
+
+      const refTr = new Map();
+      const refPages = new Map();
+      const refDocs = new Map();
+
+      try {
+        for (let si = 0; si < steps.length; si++) {
+          const st = steps[si];
+          const k = keyPool[st.keyIdx % keyPool.length];
+          const docId = docIds[st.docIdx % docIds.length];
+          const mode = modes[st.modeIdx % modes.length];
+
+          if (st.op === 'setTr') {
+            const res = await store.setTranslation(k, st.val);
+            if (!res.ok || res.quotaExceeded || res.error !== null) {
+              return { failed: true, violation: { invariant: 'cache.setTranslation-ok', message: `setTranslation failed at step ${si}`, step: si } };
+            }
+            refTr.set(k, st.val);
+          } else if (st.op === 'getTr') {
+            const got = await store.getTranslation(k);
+            const exp = refTr.has(k) ? refTr.get(k) : null;
+            if (got !== exp) {
+              return { failed: true, violation: { invariant: 'cache.getTranslation-oracle', message: `getTranslation mismatch at step ${si}: got=${JSON.stringify(got)} exp=${JSON.stringify(exp)}`, step: si } };
+            }
+          } else if (st.op === 'putBatch') {
+            const entries = [];
+            for (let b = 0; b < st.batchSize; b++) {
+              const bk = keyPool[(st.keyIdx + b) % keyPool.length];
+              entries.push([bk, `${st.val}_b${b}`]);
+            }
+            const txBefore = sim.txCounts.readwrite;
+            const res = await store.putTranslationsBatch(entries);
+            const txDelta = sim.txCounts.readwrite - txBefore;
+            if (verifyCoverage) recordCoverage('cache.single-tx-put-batch');
+            if (!res.ok || res.count !== entries.length || txDelta !== 1) {
+              return { failed: true, violation: { invariant: 'cache.putTranslationsBatch-single-tx', message: `putTranslationsBatch txDelta=${txDelta} ok=${res.ok} count=${res.count}`, step: si } };
+            }
+            for (const [bk, bv] of entries) refTr.set(bk, bv);
+          } else if (st.op === 'getBatch') {
+            const reqKeys = [];
+            for (let b = 0; b < st.batchSize; b++) {
+              reqKeys.push(keyPool[(st.keyIdx + b) % keyPool.length]);
+            }
+            const txBefore = sim.txCounts.readonly;
+            const gotMap = await store.getTranslationsBatch(reqKeys);
+            const txDelta = sim.txCounts.readonly - txBefore;
+            if (verifyCoverage) recordCoverage('cache.single-tx-get-batch');
+            if (txDelta !== 1) {
+              return { failed: true, violation: { invariant: 'cache.getTranslationsBatch-single-tx', message: `getTranslationsBatch txDelta=${txDelta}, expected 1`, step: si } };
+            }
+            const expMap = new Map();
+            for (const rk of new Set(reqKeys)) {
+              if (refTr.has(rk)) expMap.set(rk, refTr.get(rk));
+            }
+            if (!deepEqual(gotMap, expMap)) {
+              return { failed: true, violation: { invariant: 'cache.getTranslationsBatch-oracle', message: `getTranslationsBatch diverged at step ${si}`, step: si } };
+            }
+          } else if (st.op === 'setPage') {
+            const payload = { blocks: [{ id: 0, text: st.val }], pageNo: st.pageNo };
+            const res = await store.setPageBlocks(docId, st.pageNo, mode, payload);
+            if (!res.ok) {
+              return { failed: true, violation: { invariant: 'cache.setPageBlocks-ok', message: `setPageBlocks failed at step ${si}`, step: si } };
+            }
+            refPages.set(`${docId}:${st.pageNo}:${mode}`, payload);
+          } else if (st.op === 'getPage') {
+            const got = await store.getPageBlocks(docId, st.pageNo, mode);
+            const exp = refPages.get(`${docId}:${st.pageNo}:${mode}`) ?? null;
+            if (!deepEqual(got, exp)) {
+              return { failed: true, violation: { invariant: 'cache.getPageBlocks-oracle', message: `getPageBlocks diverged at step ${si}`, step: si } };
+            }
+          } else if (st.op === 'getAllPages') {
+            const gotMap = await store.getAllPageBlocks(docId, mode);
+            const expMap = new Map();
+            const prefix = `${docId}:`;
+            const suffix = `:${mode}`;
+            for (const [pk, pv] of refPages) {
+              if (pk.startsWith(prefix) && pk.endsWith(suffix)) {
+                const pNum = Number(pk.slice(prefix.length, pk.length - suffix.length));
+                if (Number.isInteger(pNum) && pNum >= 1) expMap.set(pNum, pv);
+              }
+            }
+            if (!deepEqual(gotMap, expMap)) {
+              return { failed: true, violation: { invariant: 'cache.getAllPageBlocks-oracle', message: `getAllPageBlocks diverged at step ${si}`, step: si } };
+            }
+          } else if (st.op === 'setDoc') {
+            const meta = { lastPage: st.pageNo, tag: st.val };
+            const res = await store.setDocMeta(docId, meta);
+            if (!res.ok) {
+              return { failed: true, violation: { invariant: 'cache.setDocMeta-ok', message: `setDocMeta failed at step ${si}`, step: si } };
+            }
+            refDocs.set(docId, meta);
+          } else if (st.op === 'getDoc') {
+            const got = await store.getDocMeta(docId);
+            const exp = refDocs.get(docId) ?? null;
+            if (!deepEqual(got, exp)) {
+              return { failed: true, violation: { invariant: 'cache.getDocMeta-oracle', message: `getDocMeta diverged at step ${si}`, step: si } };
+            }
+          } else if (st.op === 'faultQuota') {
+            const qErr = st.useQuotaCode
+              ? sim.makeDomErr('DOMException', 'quota hit', { code: 22 })
+              : sim.makeDomErr('QuotaExceededError', 'quota exceeded');
+            const errBefore = errLog.length;
+            sim.setNextTxFault(qErr, { abort: true, op: 'put' });
+            const res = await store.putTranslationsBatch([[k, 'should-not-persist']]);
+            if (verifyCoverage) recordCoverage('cache.fault.quota-exceeded');
+            if (res.ok !== false || res.quotaExceeded !== true || errLog.length <= errBefore) {
+              return { failed: true, violation: { invariant: 'cache.quota-exceeded-surfaced', message: `QuotaExceededError not surfaced at step ${si}`, step: si } };
+            }
+          } else if (st.op === 'faultAbort') {
+            const errBefore = errLog.length;
+            sim.setNextTxFault(sim.makeDomErr('AbortError', 'tx aborted'), { abort: true });
+            const res = await store.setTranslation(k, 'aborted-write');
+            if (verifyCoverage) recordCoverage('cache.fault.abort-error');
+            if (res.ok !== false || res.quotaExceeded !== false || errLog.length <= errBefore) {
+              return { failed: true, violation: { invariant: 'cache.abort-error-surfaced', message: `AbortError not surfaced cleanly at step ${si}`, step: si } };
+            }
+          } else if (st.op === 'faultCorrupt') {
+            await store.getTranslation(k);
+            sim.injectCorruptRecord('translations', k, { corrupt: true });
+            const errBefore = errLog.length;
+            const got = await store.getTranslation(k);
+            if (verifyCoverage) recordCoverage('cache.fault.corrupt-record');
+            if (got !== null || errLog.length <= errBefore) {
+              return { failed: true, violation: { invariant: 'cache.corrupt-record-guarded', message: `corrupt translation record not rejected at step ${si}`, step: si } };
+            }
+            if (refTr.has(k)) {
+              await store.setTranslation(k, refTr.get(k));
+            } else {
+              sim.stores.get('translations').delete(k);
+            }
+          }
+        }
+        return { failed: false, stats: store.stats() };
+      } finally {
+        store.close();
+      }
+    };
+
+    const traceOutcome = await executeTrace(trace, true);
+    if (traceOutcome.failed) {
+      const shrunk = await shrinkTrace(trace, (cand) => executeTrace(cand, false), { maxAttempts: 120 });
+      check(
+        false,
+        traceOutcome.violation.invariant,
+        traceOutcome.violation.message,
+        { seed, minimalTrace: shrunk.steps, shrunkFrom: trace.length, shrunkTo: shrunk.minimalLength }
+      );
+    }
+
+    const healClock = createVirtualClock();
+    const healSim = createSimulatedIdb(healClock, { missingStoresOnFirstOpen: true, blockDeleteDatabase: true });
+    const healErrors = [];
+    const healStore = createCacheStore({
+      indexedDB: healSim.indexedDB,
+      IDBKeyRange: healSim.IDBKeyRange,
+      clock: healClock,
+      onError: (ev) => healErrors.push(ev),
+      deleteTimeoutMs: 120,
+      openTimeoutMs: 500,
+    });
+    let healDone = false;
+    const healP = healStore.setTranslation(keyPool[0], `healed_${seed}`).finally(() => { healDone = true; });
+    for (let t = 0; t < 20 && !healDone; t++) {
+      await Promise.resolve();
+      await Promise.resolve();
+      healClock.stepNext();
+    }
+    const healWriteRes = await healP;
+    const healRead = await healStore.getTranslation(keyPool[0]);
+    const healStats = healStore.stats();
+    healStore.close();
+    recordCoverage('cache.fault.missing-store-self-heal');
+    check(
+      healWriteRes.ok === true && healRead === `healed_${seed}` &&
+      healStats.heals === 1 && healSim.openCounts.deletes === 1 &&
+      healErrors.some((e) => e.op === 'open:heal'),
+      'cache.missing-store-self-heal',
+      `missing-store self-heal failed: write=${JSON.stringify(healWriteRes)} read=${JSON.stringify(healRead)} stats=${JSON.stringify(healStats)}`,
+      { seed, healWriteRes, healRead, healStats }
+    );
+
+    const verClock = createVirtualClock();
+    const verSim = createSimulatedIdb(verClock, { initialOpenFault: 'version-error' });
+    const verErrors = [];
+    const verStore = createCacheStore({
+      indexedDB: verSim.indexedDB,
+      IDBKeyRange: verSim.IDBKeyRange,
+      clock: verClock,
+      onError: (ev) => verErrors.push(ev),
+    });
+    const firstFail = await verStore.setTranslation(keyPool[0], 'v1');
+    const secondOk = await verStore.setTranslation(keyPool[0], 'v2');
+    const afterRecover = await verStore.getTranslation(keyPool[0]);
+    verStore.close();
+    recordCoverage('cache.fault.version-error-recovery');
+    check(
+      firstFail.ok === false && secondOk.ok === true && afterRecover === 'v2' &&
+      verErrors.some((e) => e.error?.name === 'VersionError'),
+      'cache.version-error-recovery',
+      `VersionError recovery failed: first=${JSON.stringify(firstFail)} second=${JSON.stringify(secondOk)} read=${afterRecover}`,
+      { seed, firstFail, secondOk, afterRecover }
+    );
+
+    const toClock = createVirtualClock();
+    const toSim = createSimulatedIdb(toClock, { initialOpenFault: 'stall' });
+    const toErrors = [];
+    const toStore = createCacheStore({
+      indexedDB: toSim.indexedDB,
+      IDBKeyRange: toSim.IDBKeyRange,
+      clock: toClock,
+      onError: (ev) => toErrors.push(ev),
+      openTimeoutMs: 200,
+    });
+    let toDone = false;
+    const toP = toStore.getTranslation(keyPool[0]).finally(() => { toDone = true; });
+    for (let t = 0; t < 12 && !toDone; t++) {
+      await Promise.resolve();
+      toClock.stepNext();
+    }
+    const toVal = await toP;
+    const postToWrite = await toStore.setTranslation(keyPool[0], `after_timeout_${seed}`);
+    toStore.close();
+    recordCoverage('cache.fault.open-timeout');
+    check(
+      toVal === null && postToWrite.ok === true && toClock.now === 200 &&
+      toErrors.some((e) => e.error?.name === 'TimeoutError'),
+      'cache.open-timeout-virtual-clock',
+      `IDB open timeout failed: toVal=${toVal} now=${toClock.now} postWrite=${JSON.stringify(postToWrite)}`,
+      { seed, toVal, now: toClock.now, toErrors }
+    );
+
+    const scanClock = createVirtualClock();
+    const scanSim = createSimulatedIdb(scanClock);
+    const scanErrors = [];
+    const scanStore = createCacheStore({
+      indexedDB: scanSim.indexedDB,
+      IDBKeyRange: scanSim.IDBKeyRange,
+      clock: scanClock,
+      onError: (ev) => scanErrors.push(ev),
+      maxScan: 3,
+    });
+    for (let p = 1; p <= 5; p++) {
+      await scanStore.setPageBlocks(`scanDoc_${seed}`, p, modes[0], { blocks: [], pageNo: p });
+    }
+    const scannedPages = await scanStore.getAllPageBlocks(`scanDoc_${seed}`, modes[0]);
+    let batchCapErr = null;
+    try {
+      await scanStore.getTranslationsBatch(['k1', 'k2', 'k3', 'k4']);
+    } catch (err) {
+      batchCapErr = err;
+    }
+    scanStore.close();
+    recordCoverage('cache.fault.max-scan-cap');
+    check(
+      scannedPages.size <= 3 && batchCapErr instanceof Error && batchCapErr.isInvariant === true,
+      'cache.maxScan-cursor-and-batch-cap',
+      `maxScan cap failed: scannedPages=${scannedPages.size} batchCapErr=${batchCapErr?.message}`,
+      { seed, scannedSize: scannedPages.size, batchCapErr: batchCapErr?.message }
+    );
   });
 }
 
@@ -19272,16 +20924,48 @@ const SUITE_RUNNERS = {
   export: runExportSeed,
   ocr: runOcrSeed,
   state: runStateSeed,
+  cache: runCacheSeed,
 };
+
+function buildSeedPlan(suite, startSeed, count, includeRetained = true) {
+  const out = [];
+  const seen = new Set();
+  if (includeRetained && startSeed <= 1 && Array.isArray(RETAINED_SEEDS[suite])) {
+    for (const s of RETAINED_SEEDS[suite]) {
+      if (out.length >= count) break;
+      if (!seen.has(s)) {
+        seen.add(s);
+        out.push(s);
+      }
+    }
+  }
+  let cur = startSeed;
+  while (out.length < count) {
+    if (!seen.has(cur)) {
+      seen.add(cur);
+      out.push(cur);
+    }
+    cur++;
+  }
+  return out;
+}
 
 export async function runSeed(suite, seed) {
   const fn = SUITE_RUNNERS[suite];
   if (!fn) throw new Error(`Unknown DST suite "${suite}". Valid suites: ${SUITES.join(', ')}`);
   const rng = createRng(suite, seed);
   const violations = [];
-  await runPart(violations, () => fn(seed, rng, violations));
+  const prevCov = activeCoverage;
+  const cov = {};
+  activeCoverage = cov;
+  try {
+    recordCoverage(`suite.${suite}`);
+    await runPart(violations, () => fn(seed, rng, violations));
+  } finally {
+    activeCoverage = prevCov;
+  }
   if (violations.length === 0) {
-    return { suite, seed, ok: true, violations: [] };
+    return { suite, seed, ok: true, violations: [], coverage: cov };
   }
   const primary = violations[0];
   return {
@@ -19292,6 +20976,7 @@ export async function runSeed(suite, seed) {
     message: primary.message,
     repro: `node eval/dst.mjs --seed ${seed} --only ${suite}`,
     payload: primary.payload,
+    coverage: cov,
     violations: violations.map((v) => ({
       ...v,
       repro: `node eval/dst.mjs --seed ${seed} --only ${suite}`,
@@ -19302,11 +20987,13 @@ export async function runSeed(suite, seed) {
 export async function runSuite(suite, seedList, { failFast = false } = {}) {
   const t0 = performance.now();
   const failures = [];
+  const coverage = {};
   let passed = 0;
   let ran = 0;
   for (const seed of seedList) {
     const res = await runSeed(suite, seed);
     ran++;
+    mergeCoverage(coverage, res.coverage);
     if (res.ok) {
       passed++;
     } else {
@@ -19320,6 +21007,7 @@ export async function runSuite(suite, seedList, { failFast = false } = {}) {
     passed,
     failed: failures.length,
     durationMs: +(performance.now() - t0).toFixed(1),
+    coverage,
     failures,
   };
 }
@@ -19331,6 +21019,7 @@ function makeSuiteAccumulator(suite) {
     passed: 0,
     failed: 0,
     durationMs: 0,
+    coverage: {},
     failures: [],
   };
 }
@@ -19345,6 +21034,10 @@ async function runWithWorkers({
 }) {
   const suitesAcc = Object.fromEntries(targetSuites.map((s) => [s, makeSuiteAccumulator(s)]));
   const deadline = durationMs !== null ? performance.now() + durationMs : null;
+  const perSuitePlans = Number.isFinite(maxSeedsPerSuite)
+    ? Object.fromEntries(targetSuites.map((s) => [s, buildSeedPlan(s, startSeed, maxSeedsPerSuite, startSeed <= 1)]))
+    : null;
+  const perSuiteIdx = Object.fromEntries(targetSuites.map((s) => [s, 0]));
   let curSeed = startSeed;
   let curSuiteIdx = 0;
   let halted = false;
@@ -19353,7 +21046,17 @@ async function runWithWorkers({
   const nextTask = () => {
     if (halted) return null;
     if (deadline !== null && performance.now() >= deadline) return null;
-    if (Number.isFinite(maxSeedsPerSuite) && curSeed >= startSeed + maxSeedsPerSuite) return null;
+    if (perSuitePlans) {
+      for (let tries = 0; tries < targetSuites.length; tries++) {
+        const s = targetSuites[curSuiteIdx];
+        curSuiteIdx = (curSuiteIdx + 1) % targetSuites.length;
+        const plan = perSuitePlans[s];
+        if (perSuiteIdx[s] < plan.length) {
+          return { suite: s, seed: plan[perSuiteIdx[s]++] };
+        }
+      }
+      return null;
+    }
     const task = { suite: targetSuites[curSuiteIdx], seed: curSeed };
     curSuiteIdx++;
     if (curSuiteIdx >= targetSuites.length) {
@@ -19400,6 +21103,7 @@ async function runWithWorkers({
         if (acc) {
           acc.total++;
           acc.durationMs += elapsedMs || 0;
+          mergeCoverage(acc.coverage, res.coverage);
           if (res.ok) {
             acc.passed++;
           } else {
@@ -19489,17 +21193,23 @@ export async function runAll({
   } else if (isDuration || failFast) {
     suitesOut = Object.fromEntries(targetSuites.map((s) => [s, makeSuiteAccumulator(s)]));
     const deadline = durationMs !== null ? t0 + durationMs : null;
+    const plans = Number.isFinite(maxSeedsPerSuite)
+      ? Object.fromEntries(targetSuites.map((s) => [s, buildSeedPlan(s, effStartSeed, maxSeedsPerSuite, effStartSeed <= 1)]))
+      : null;
+    let stepIdx = 0;
     let curSeed = effStartSeed;
     let stop = false;
     while (!stop) {
-      if (Number.isFinite(maxSeedsPerSuite) && curSeed >= effStartSeed + maxSeedsPerSuite) break;
+      if (plans && stepIdx >= maxSeedsPerSuite) break;
       for (const s of targetSuites) {
         if (deadline !== null && performance.now() >= deadline) { stop = true; break; }
+        const seedToRun = plans ? plans[s][stepIdx] : curSeed;
         const st0 = performance.now();
-        const res = await runSeed(s, curSeed);
+        const res = await runSeed(s, seedToRun);
         const acc = suitesOut[s];
         acc.total++;
         acc.durationMs += performance.now() - st0;
+        mergeCoverage(acc.coverage, res.coverage);
         if (res.ok) {
           acc.passed++;
         } else {
@@ -19508,28 +21218,31 @@ export async function runAll({
           if (failFast) { stop = true; break; }
         }
       }
+      stepIdx++;
       curSeed++;
     }
     for (const s of targetSuites) {
       suitesOut[s].durationMs = +suitesOut[s].durationMs.toFixed(1);
     }
   } else {
-    const seedList = isSingle
-      ? [seed]
-      : Array.from({ length: maxSeedsPerSuite }, (_, i) => effStartSeed + i);
     suitesOut = {};
     for (const s of targetSuites) {
+      const seedList = isSingle
+        ? [seed]
+        : buildSeedPlan(s, effStartSeed, maxSeedsPerSuite, effStartSeed <= 1);
       suitesOut[s] = await runSuite(s, seedList);
     }
   }
 
   const allFailures = [];
+  const totalCoverage = {};
   let totalRuns = 0;
   let totalPassed = 0;
   for (const s of targetSuites) {
     const res = suitesOut[s];
     totalRuns += res.total;
     totalPassed += res.passed;
+    mergeCoverage(totalCoverage, res.coverage);
     for (const f of res.failures) allFailures.push(f);
   }
 
@@ -19564,6 +21277,7 @@ export async function runAll({
     durationLimitSec: isDuration ? duration : null,
     durationMs: totalDurationMs,
     seedsPerSec,
+    coverage: totalCoverage,
     suites: suitesOut,
     summary: {
       totalRuns,
@@ -19679,7 +21393,9 @@ async function main() {
           console.log(`         invariant : ${inv} (${list.length} seed${list.length === 1 ? '' : 's'})`);
           console.log(`         message   : ${first.message}`);
           console.log(`         repro     : ${first.repro}`);
-          if (first.payload !== null && first.payload !== undefined) {
+          if (first.payload?.minimalTrace) {
+            console.log(`         minimal   : ${JSON.stringify(first.payload.minimalTrace)}`);
+          } else if (first.payload !== null && first.payload !== undefined) {
             console.log(`         payload   : ${compactPayload(first.payload)}`);
           }
           if (list.length > 1) {
@@ -19690,7 +21406,8 @@ async function main() {
       }
     }
     console.log('─'.repeat(76));
-    console.log(`Total: ${report.summary.passed}/${report.summary.totalRuns} passed, ${report.summary.failed} failed (${report.seedsPerSec} runs/s)`);
+    const covCount = Object.keys(report.coverage || {}).length;
+    console.log(`Total: ${report.summary.passed}/${report.summary.totalRuns} passed, ${report.summary.failed} failed (${report.seedsPerSec} runs/s, ${covCount} coverage tags)`);
   }
 
   process.exitCode = report.summary.failed === 0 ? 0 : 1;

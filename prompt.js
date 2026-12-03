@@ -1,7 +1,14 @@
 export const PROMPT_VERSION = 'v2';
 
 function invariant(cond, msg) {
-  if (!cond) throw new Error(`prompt invariant failed: ${msg}`);
+  if (!cond) {
+    try {
+      throw new Error(`[invariant] prompt: ${msg}`);
+    } catch (err) {
+      err.isInvariant = true;
+      throw err;
+    }
+  }
 }
 
 export const LANGUAGES = [
@@ -180,7 +187,10 @@ function matchesGlossaryEntry(padded, key) {
   const needRightBound = !SPACELESS_CHAR_RE.test(chars[chars.length - 1]);
   if (!needLeftBound && !needRightBound) return padded.includes(key);
   let idx = padded.indexOf(key);
-  while (idx !== -1) {
+  const maxIters = padded.length + 1;
+  let iters = 0;
+  while (idx !== -1 && iters < maxIters) {
+    iters++;
     const left = padded[idx - 1] || ' ';
     const right = padded[idx + key.length] || ' ';
     const leftOk = !needLeftBound || left === ' ' || SPACELESS_CHAR_RE.test(left);
@@ -188,6 +198,7 @@ function matchesGlossaryEntry(padded, key) {
     if (leftOk && rightOk) return true;
     idx = padded.indexOf(key, idx + 1);
   }
+  invariant(iters <= maxIters, 'matchesGlossaryEntry scan exceeded iteration bound');
   return false;
 }
 
@@ -276,6 +287,7 @@ function stripMarkdownEmphasis(t) {
 
 export function cleanOutput(raw) {
   let t = String(raw || '').trim();
+  let converged = false;
   for (let pass = 0; pass < 8; pass++) {
     const prev = t;
     t = t
@@ -296,9 +308,16 @@ export function cleanOutput(raw) {
     }
     t = t.replace(PREAMBLE_RE, '').trim();
     t = stripMarkdownEmphasis(t).trim();
-    if (t === prev) break;
+    if (t === prev) {
+      converged = true;
+      break;
+    }
   }
   if (isRefusal(t)) return '';
+  invariant(typeof t === 'string' && (!t || !isRefusal(t)), 'cleanOutput post-condition failed');
+  if (converged) {
+    invariant(!/<\/?(?:think|thought|reasoning)>/i.test(t), 'cleanOutput leaked reasoning tag');
+  }
   return t;
 }
 
@@ -318,6 +337,8 @@ export function packTranslationBatches(blocks, opts = {}) {
   const maxChars = rawMaxChars == null
     ? 1400
     : Math.max(1, Number.isFinite(Number(rawMaxChars)) ? Math.floor(Number(rawMaxChars)) : 1400);
+  invariant(Number.isInteger(maxBlocks) && maxBlocks >= 1, 'packTranslationBatches maxBlocks must be a positive integer');
+  invariant(Number.isInteger(maxChars) && maxChars >= 1, 'packTranslationBatches maxChars must be a positive integer');
 
   const batches = [];
   let cur = [];
@@ -343,6 +364,13 @@ export function packTranslationBatches(blocks, opts = {}) {
     curChars += len;
   }
   if (cur.length) batches.push(cur);
+  let packedCount = 0;
+  for (let i = 0; i < batches.length; i++) {
+    const b = batches[i];
+    invariant(Array.isArray(b) && b.length >= 1 && b.length <= maxBlocks, 'packTranslationBatches batch size out of bounds');
+    packedCount += b.length;
+  }
+  invariant(packedCount === list.length, 'packTranslationBatches block count mismatch');
   return batches;
 }
 
@@ -369,6 +397,8 @@ export function buildBatchPrompt(blocks, opts = {}) {
 
 export function parseBatchOutput(raw, expectedCount) {
   if (!Number.isFinite(expectedCount) || expectedCount <= 0) return [];
+  const count = Math.floor(expectedCount);
+  if (count <= 0) return [];
   if (raw == null) return null;
 
   let s = String(raw).trim();
@@ -398,19 +428,23 @@ export function parseBatchOutput(raw, expectedCount) {
   let prevId = 0;
   for (const m of matches) {
     const id = Number(m[1]);
-    if (!Number.isInteger(id) || id < 1 || id > expectedCount) return null;
+    if (!Number.isInteger(id) || id < 1 || id > count) return null;
     if (seen.has(id) || id <= prevId) return null;
     seen.add(id);
     prevId = id;
   }
 
-  const out = new Array(expectedCount).fill(null);
+  const out = new Array(count).fill(null);
   for (let i = 0; i < matches.length; i++) {
     const id = Number(matches[i][1]);
     const start = matches[i].index + matches[i][0].length;
     const end = i + 1 < matches.length ? matches[i + 1].index : s.length;
     const cleaned = cleanOutput(s.slice(start, end).trim());
     out[id - 1] = cleaned || null;
+  }
+  invariant(Array.isArray(out) && out.length === count, 'parseBatchOutput length mismatch');
+  for (let i = 0; i < out.length; i++) {
+    invariant(out[i] === null || (typeof out[i] === 'string' && out[i].length > 0), 'parseBatchOutput emitted invalid slot value');
   }
   return out;
 }
@@ -664,6 +698,9 @@ export function extractGlossaryCandidates(blocksOrPages, opts = {}) {
   const minLabelCount = rawMinLabel == null
     ? 1
     : Math.max(1, Number.isFinite(Number(rawMinLabel)) ? Math.floor(Number(rawMinLabel)) : 1);
+  invariant(Number.isInteger(maxCandidates) && maxCandidates >= 1, 'extractGlossaryCandidates maxCandidates must be positive');
+  invariant(Number.isInteger(minCount) && minCount >= 1, 'extractGlossaryCandidates minCount must be positive');
+  invariant(Number.isInteger(minLabelCount) && minLabelCount >= 1, 'extractGlossaryCandidates minLabelCount must be positive');
 
   const blocks = collectMinerBlocks(blocksOrPages);
   if (!blocks.length) return [];
@@ -709,5 +746,23 @@ export function extractGlossaryCandidates(blocksOrPages, opts = {}) {
   }
 
   out.sort((a, b) => (b.score - a.score) || (a.term < b.term ? -1 : a.term > b.term ? 1 : 0));
-  return out.slice(0, maxCandidates);
+  const result = out.slice(0, maxCandidates);
+  invariant(result.length <= maxCandidates, 'extractGlossaryCandidates exceeded maxCandidates');
+  for (let i = 0; i < result.length; i++) {
+    const c = result[i];
+    invariant(
+      typeof c.term === 'string' && c.term.length > 0 &&
+      Number.isInteger(c.count) && c.count >= 1 &&
+      Number.isFinite(c.score) && c.score > 0,
+      'extractGlossaryCandidates emitted invalid candidate'
+    );
+    if (i > 0) {
+      const prev = result[i - 1];
+      invariant(
+        prev.score > c.score || (prev.score === c.score && prev.term <= c.term),
+        'extractGlossaryCandidates output not deterministically ordered'
+      );
+    }
+  }
+  return result;
 }
